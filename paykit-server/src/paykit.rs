@@ -56,8 +56,15 @@ use crate::{
     },
 };
 
+#[cfg(feature = "test-utils")]
+#[derive(Clone)]
+struct TestImportGate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 /// Creator-owned live Pubky access restored from encrypted server credentials.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct CreatorSessionProvider {
     creators: CreatorStore,
     creator: CreatorPubky,
@@ -66,6 +73,18 @@ pub struct CreatorSessionProvider {
     cache: Arc<TokioMutex<Option<CachedSession>>>,
     payment_request_refreshes: Arc<payment_status::PaymentRequestRefreshes>,
     verified_reconnect: bool,
+    runtime: Option<Arc<crate::runtime::Runtime>>,
+    #[cfg(feature = "test-utils")]
+    import_gate: Option<TestImportGate>,
+}
+
+impl std::fmt::Debug for CreatorSessionProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreatorSessionProvider")
+            .field("client_id", &self.client_id)
+            .field("verified_reconnect", &self.verified_reconnect)
+            .finish_non_exhaustive()
+    }
 }
 
 impl CreatorSessionProvider {
@@ -96,15 +115,70 @@ impl CreatorSessionProvider {
             cache: Arc::new(TokioMutex::new(None)),
             payment_request_refreshes: Arc::new(payment_status::PaymentRequestRefreshes::default()),
             verified_reconnect: false,
+            runtime: None,
+            #[cfg(feature = "test-utils")]
+            import_gate: None,
         }
+    }
+
+    fn with_runtime(mut self, runtime: Option<Arc<crate::runtime::Runtime>>) -> Self {
+        self.runtime = runtime;
+        self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_import_gate_for_test(
+        mut self,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        self.import_gate = Some(TestImportGate { entered, release });
+        self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn is_cached_for_test(&self) -> bool {
+        self.cache.lock().await.is_some()
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn seed_cached_session_for_test(
+        &self,
+        session_secret: &str,
+        access: PubkySessionAccess,
+    ) {
+        let mut cache = self.cache.lock().await;
+        *cache = Some(CachedSession {
+            session_secret: zeroize::Zeroizing::new(session_secret.to_owned()),
+            access,
+        });
     }
 }
 
 #[async_trait]
 impl PubkySessionProvider for CreatorSessionProvider {
     async fn load_session_access(&self) -> paykit_sdk::Result<Option<PubkySessionAccess>> {
+        if let Some(runtime) = &self.runtime
+            && !runtime.owns_process_lock()
+        {
+            return Err(PaykitSdkError::Storage {
+                context: "server process ownership is inactive".into(),
+                source: None,
+            });
+        }
         let mut cache = self.cache.lock().await;
         if self.verified_reconnect {
+            if let Some(runtime) = &self.runtime
+                && !runtime.owns_process_lock()
+            {
+                return Err(PaykitSdkError::Storage {
+                    context: "server process ownership is inactive".into(),
+                    source: None,
+                });
+            }
             return Ok(cache.as_ref().map(|cached| cached.access.clone()));
         }
         let credentials = self
@@ -128,21 +202,82 @@ impl PubkySessionProvider for CreatorSessionProvider {
             && cached.access.paykit_identity_secret_key.as_ref()
                 == Some(credentials.paykit_identity_secret())
         {
+            if let Some(runtime) = &self.runtime
+                && !runtime.owns_process_lock()
+            {
+                return Err(PaykitSdkError::Storage {
+                    context: "server process ownership is inactive".into(),
+                    source: None,
+                });
+            }
             return Ok(Some(cached.access.clone()));
         }
+        let _import_guard = match &self.runtime {
+            Some(runtime) => match runtime.try_enter_owned_background_work() {
+                Some(guard) => Some(guard),
+                None => {
+                    return Err(PaykitSdkError::Storage {
+                        context: "server process ownership is inactive".into(),
+                        source: None,
+                    });
+                }
+            },
+            None => None,
+        };
         let bootstrap =
             PubkySessionBootstrap::with_pubky(self.public_client.clone(), &self.client_id)?;
-        let mut access = bootstrap
+        #[cfg(feature = "test-utils")]
+        let imported = {
+            if let Some(gate) = &self.import_gate {
+                let import_fut = bootstrap.import_session(
+                    credentials.session_secret(),
+                    None,
+                    PAYKIT_SESSION_CAPABILITIES,
+                );
+                let gate_fut = async {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                };
+                let (imported, ()) = tokio::join!(import_fut, gate_fut);
+                imported?
+            } else {
+                bootstrap
+                    .import_session(
+                        credentials.session_secret(),
+                        None,
+                        PAYKIT_SESSION_CAPABILITIES,
+                    )
+                    .await?
+            }
+        };
+        #[cfg(not(feature = "test-utils"))]
+        let imported = bootstrap
             .import_session(
                 credentials.session_secret(),
                 None,
                 PAYKIT_SESSION_CAPABILITIES,
             )
-            .await?
-            .access;
+            .await?;
+        let mut access = imported.access;
+        if let Some(runtime) = &self.runtime
+            && !runtime.owns_process_lock()
+        {
+            return Err(PaykitSdkError::Storage {
+                context: "server process ownership is inactive".into(),
+                source: None,
+            });
+        }
         access.paykit_identity_secret_key = Some(credentials.paykit_identity_secret().clone());
         bind_session_to_creator(access.public_key()?, &self.creator)?;
         access.validate_for_capabilities(PAYKIT_SESSION_CAPABILITIES)?;
+        if let Some(runtime) = &self.runtime
+            && !runtime.owns_process_lock()
+        {
+            return Err(PaykitSdkError::Storage {
+                context: "server process ownership is inactive".into(),
+                source: None,
+            });
+        }
         *cache = Some(CachedSession {
             session_secret: zeroize::Zeroizing::new(credentials.session_secret().to_owned()),
             access: access.clone(),
@@ -181,6 +316,7 @@ pub struct CreatorSessions {
     pubky: Pubky,
     config: PaykitConfig,
     providers: Arc<StdMutex<HashMap<String, CreatorSessionProvider>>>,
+    runtime: Option<Arc<crate::runtime::Runtime>>,
 }
 
 impl CreatorSessions {
@@ -190,7 +326,19 @@ impl CreatorSessions {
             pubky,
             config,
             providers: Arc::new(StdMutex::new(HashMap::new())),
+            runtime: None,
         }
+    }
+
+    pub(crate) fn with_runtime(mut self, runtime: Arc<crate::runtime::Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_runtime_for_test(self, runtime: Arc<crate::runtime::Runtime>) -> Self {
+        self.with_runtime(runtime)
     }
 
     pub fn provider(&self, creator: &CreatorPubky) -> CreatorSessionProvider {
@@ -207,8 +355,20 @@ impl CreatorSessions {
                     self.pubky.clone(),
                     &self.config,
                 )
+                .with_runtime(self.runtime.clone())
             })
             .clone()
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn verified_reconnect_provider_for_test(
+        &self,
+        creator: &CreatorPubky,
+        session_secret: &str,
+        access: PubkySessionAccess,
+    ) -> CreatorSessionProvider {
+        self.verified_reconnect_provider(creator, session_secret, access)
     }
 
     /// Isolated provider for reconciliation before changed-account credentials
@@ -230,6 +390,9 @@ impl CreatorSessions {
             }))),
             payment_request_refreshes: Arc::new(payment_status::PaymentRequestRefreshes::default()),
             verified_reconnect: true,
+            runtime: self.runtime.clone(),
+            #[cfg(feature = "test-utils")]
+            import_gate: None,
         }
     }
 }
