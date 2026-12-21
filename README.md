@@ -59,6 +59,9 @@ payment-method tolerance, as paying the request
 ([Payment time and attribution](https://github.com/pubky/paykit-rs/blob/v0.1.1-rc9/specs/payment-requests.md#payment-time-and-attribution)).
 Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
+The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
+`paykit-sdk-v02` (`v0.2.0-rc2`). Until that is finished, v0.1 serves every request.
+
 Shared-state recovery requires Homeserver `0.16.2` or newer with the required GCS
 behavior on every serving instance. Drain older writes and coordinate all
 writers before adopting this release; updating the dependency does not deploy

@@ -10,6 +10,7 @@ cat >"$tmp/Cargo.toml" <<'EOF'
 locks-core = { git = "https://github.com/pubky/locks.git", tag = "v0.1.1-rc5" }
 paykit-lib = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9" }
 paykit-sdk = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9" }
+paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc2" }
 EOF
 
 cat >"$tmp/Cargo.lock" <<'EOF'
@@ -27,6 +28,11 @@ source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.1.1-rc9#0b9c63d25dbd
 name = "paykit-sdk"
 version = "0.1.1-rc9"
 source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.1.1-rc9#0b9c63d25dbd0cd5e7cf6ec577bc170732d350be"
+
+[[package]]
+name = "paykit-sdk"
+version = "0.2.0-rc2"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc2#d2e1e8aaadcabcea4b537a783ef3957ed88bcb9b"
 EOF
 
 sh "$root/scripts/prepare-local-docker-sources.sh" \
@@ -35,5 +41,7 @@ sh "$root/scripts/prepare-local-docker-sources.sh" \
 grep -Fx 'locks-core = { path = "/build/locks/locks-core" }' "$tmp/Cargo.toml"
 grep -Fx 'paykit-lib = { path = "/build/paykit-rs/paykit-lib" }' "$tmp/Cargo.toml"
 grep -Fx 'paykit-sdk = { path = "/build/paykit-rs/paykit-sdk" }' "$tmp/Cargo.toml"
+grep -Fx 'paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc2" }' "$tmp/Cargo.toml"
+grep -Fx 'source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc2#d2e1e8aaadcabcea4b537a783ef3957ed88bcb9b"' "$tmp/Cargo.lock"
 ! grep -Fq 'git+https://github.com/pubky/locks.git?tag=v0.1.1-rc5' "$tmp/Cargo.lock"
-! grep -Fq 'git+https://github.com/pubky/paykit-rs.git' "$tmp/Cargo.lock"
+! grep -Fq 'git+https://github.com/pubky/paykit-rs.git?tag=v0.1.1-rc9' "$tmp/Cargo.lock"
