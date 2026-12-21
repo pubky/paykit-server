@@ -826,6 +826,25 @@ Creator's shared SDK state (see [Seller Receipts](docs/architecture.md#seller-re
 
 There is no payload-retention or pruning contract, retention worker, runtime idle eviction, or SDK compaction contract. Operators must treat encrypted Creator, SDK, invoice, assignment, outbox, internal relay, and Bitcoin observation records as retained according to current database/SDK behavior. Any deletion policy requires a separate product and migration decision.
 
+### Seller app state
+
+`seller_apps` and `seller_app_state` hold the state of each seller's Paykit v0.2
+app. The server does not write them yet. Every key and value is encrypted with the
+deployment master key and bound to its row, app and Creator.
+
+This state contains private keys and messages, and Paykit deletes parts of it on
+purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum removes
+it, and longer in the write-ahead log and in backups. A deployment must therefore:
+
+- keep `PAYKIT_MASTER_KEY` out of the database and out of every database backup;
+- leave autovacuum on. The table's own settings make it run after about 100 changed
+  rows;
+- delete log archives and backups after a fixed, short time.
+
+These rules limit the exposure, but they are not deletion in the strict sense of
+the Pubky Dispatch specification: whoever gets both the database files and the
+master key can still read old encrypted rows.
+
 ### Backup and recovery
 
 Back up the whole PostgreSQL database as one consistent snapshot, including

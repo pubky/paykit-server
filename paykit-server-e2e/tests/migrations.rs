@@ -5,7 +5,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgConnectOptions};
 use uuid::Uuid;
 
-const REQUIRED_TABLES: [&str; 16] = [
+const REQUIRED_TABLES: [&str; 18] = [
     "deployment_metadata",
     "creators",
     "reader_assignments",
@@ -22,6 +22,8 @@ const REQUIRED_TABLES: [&str; 16] = [
     "invoice_provider_v2_first_threshold_evidence",
     "marketplace_seller_receipts",
     "process_ownership",
+    "seller_apps",
+    "seller_app_state",
 ];
 
 const PRE_SETTLEMENT_MIGRATIONS: [&str; 13] = [
@@ -359,7 +361,27 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(applied_versions, (1..=30).collect::<Vec<_>>());
+    assert_eq!(applied_versions, (1..=31).collect::<Vec<_>>());
+
+    // Deleted state is private, so vacuum must not wait for a share of the table.
+    let vacuum_settings: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(reloptions) FROM pg_class
+         WHERE oid = 'seller_app_state'::regclass
+            OR oid = (SELECT reltoastrelid FROM pg_class
+                      WHERE oid = 'seller_app_state'::regclass)
+         ORDER BY relkind DESC, 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        vacuum_settings,
+        [
+            "autovacuum_vacuum_scale_factor=0",
+            "autovacuum_vacuum_threshold=100",
+        ]
+        .repeat(2)
+    );
 
     let proposal_recorded_at: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM information_schema.columns

@@ -9,6 +9,7 @@ mod outbox;
 mod payment_drains;
 mod payment_request_lifecycles;
 mod process_lock;
+mod seller_app_state;
 mod usdt_attempts;
 
 pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
@@ -37,3 +38,4 @@ pub use process_lock::{
     ProcessLockState, ProcessLockTiming, ProcessOwnership, clear_process_owner_if_claimed,
     release_process_ownership,
 };
+pub use seller_app_state::SellerAppStore;
