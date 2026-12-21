@@ -897,6 +897,9 @@ other authorized apps through the SDK's recovery flow.
 - No public payer inbox or proof-submission API, and no receipt issuance.
 - No spending custody, refunds, credits, or change.
 - No output aggregation and no deep-reorg repair after finality.
+- Every prepared order uses up a Bitcoin address, paid or not. Bitkit looks for payments
+  up to 1,000 addresses past the last one it knows, so after about 1,000 unpaid orders in
+  a row a seller's Bitkit no longer shows new payments. The server still observes them.
 - No retention/pruning contract.
 - Shared-state safety inherits the pinned SDK's homeserver lock contract and pending-write cooldown. The cooldown does not guarantee safety if a stale homeserver write finalizes after lock ownership is lost.
 - Live Pubky evidence uses a local static testnet, not a remote production homeserver or the complete Bitkit user-approval journey.
