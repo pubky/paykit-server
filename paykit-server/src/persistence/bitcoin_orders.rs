@@ -8,23 +8,27 @@ use time::OffsetDateTime;
 use super::PersistenceError;
 use crate::crypto::Crypto;
 
-/// The orders of every kind that are paid: one payment reached the amount within the payment
-/// window and is in a block. An outpoint is listed as timely only with the full amount, see the
-/// observer's writes.
-pub(super) const PAID_ORDERS: &str = "paid_orders AS NOT MATERIALIZED (
-    SELECT observation.invoice_id AS order_id, observation.first_observed_at
+/// The payments that alone reach the amount of an order of any kind and came within its payment
+/// window, and the orders that are paid: such a payment is in a block. An outpoint is listed as
+/// timely only with the full amount, see the observer's writes.
+pub(super) const PAID_ORDERS: &str = "timely_payments AS NOT MATERIALIZED (
+    SELECT observation.invoice_id AS order_id, observation.first_observed_at,
+           observation.confirmations
     FROM bitcoin_observations observation
     JOIN invoice_timely_amount_matched_outpoints timely
       ON timely.invoice_id = observation.invoice_id
      AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
-    WHERE observation.active AND observation.present AND observation.confirmations > 0
+    WHERE observation.active AND observation.present
     UNION ALL
-    SELECT observation.marketplace_preparation_id, observation.first_observed_at
+    SELECT observation.marketplace_preparation_id, observation.first_observed_at,
+           observation.confirmations
     FROM bitcoin_observations observation
     JOIN marketplace_timely_amount_matched_outpoints timely
       ON timely.preparation_id = observation.marketplace_preparation_id
      AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
-    WHERE observation.active AND observation.present AND observation.confirmations > 0
+    WHERE observation.active AND observation.present
+), paid_orders AS NOT MATERIALIZED (
+    SELECT order_id, first_observed_at FROM timely_payments WHERE confirmations > 0
 )";
 
 /// An order that is to be paid at a Bitcoin address.

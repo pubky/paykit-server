@@ -19,6 +19,13 @@ const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND (outbox.status IN ('queued', 'retryable')
          OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
 
+/// Which rows of `outbox` belong to an order whose payment has been seen, next to
+/// [`PAID_ORDERS`]. It needn't be in a block yet: a buyer who is asked now would pay twice.
+const PAYMENT_SEEN: &str = "EXISTS (
+    SELECT 1 FROM timely_payments
+    WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+)";
+
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
 /// deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
@@ -145,12 +152,14 @@ impl SellerRequests {
         }
     }
 
-    /// The seller's orders whose request still has to go out, oldest first.
+    /// The seller's orders whose request still has to go out, oldest first. An order that is
+    /// paid already waits, as long as its payment stands.
     pub async fn unsent(&self, creator: &CreatorPubky) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "SELECT outbox.id FROM outbox
+            "WITH {PAID_ORDERS}
+             SELECT outbox.id FROM outbox
              JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND {UNSENT}
+             WHERE creators.creator_lookup_hash = $1 AND {UNSENT} AND NOT {PAYMENT_SEEN}
              ORDER BY outbox.created_at, outbox.id"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -162,8 +171,8 @@ impl SellerRequests {
     /// Records that an order's request goes out now, and returns it. From here on it may have
     /// gone out, until [`Self::sent`] or [`Self::not_sent`] says how it ended.
     ///
-    /// `None`: it can't go out any more. The buyer could no longer accept or pay it, or a drain
-    /// has closed its lock.
+    /// `None`: it can't go out, or not any more. The order is paid, the buyer could no longer
+    /// accept or pay it, or a drain has closed its lock.
     pub async fn start(
         &self,
         creator: &CreatorPubky,
@@ -171,7 +180,8 @@ impl SellerRequests {
     ) -> Result<Option<DeliveryIntentV1>, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let row: Option<(Vec<u8>, bool, OffsetDateTime)> = sqlx::query_as(&format!(
-            "SELECT outbox.intent_envelope,
+            "WITH {PAID_ORDERS}
+             SELECT outbox.intent_envelope,
                     EXISTS (
                         SELECT 1 FROM marketplace_payment_preparations preparation
                         WHERE preparation.id = outbox.marketplace_preparation_id
@@ -188,7 +198,8 @@ impl SellerRequests {
                           AND invoice.payment_deadline > CLOCK_TIMESTAMP()
                     ),
                     CLOCK_TIMESTAMP()
-             FROM outbox WHERE outbox.id = $1 AND {UNSENT} FOR UPDATE"
+             FROM outbox
+             WHERE outbox.id = $1 AND {UNSENT} AND NOT {PAYMENT_SEEN} FOR UPDATE"
         ))
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -226,7 +237,8 @@ impl SellerRequests {
     }
 
     /// Records the request that went out for an order. If the seller canceled the order in the
-    /// meantime, its buyer has to learn that.
+    /// meantime, its buyer has to learn that. A payment that came in the meantime counts like
+    /// one that comes later.
     pub async fn sent(
         &self,
         id: Uuid,
@@ -236,6 +248,24 @@ impl SellerRequests {
         delivery: RequestDelivery,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let order: Uuid = sqlx::query_scalar(
+            "SELECT COALESCE(marketplace_preparation_id, invoice_id) FROM outbox WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        // The observer records a payment under the same lock, so one of the two notes it.
+        for order_row in [
+            "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
+            "SELECT 1 FROM invoices WHERE id = $1 FOR UPDATE",
+        ] {
+            sqlx::query(order_row)
+                .bind(order)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
         let sent = sqlx::query(
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4,
@@ -266,6 +296,7 @@ impl SellerRequests {
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        note_payment(&mut tx, order).await?;
         tx.commit().await.map_err(unavailable)
     }
 
