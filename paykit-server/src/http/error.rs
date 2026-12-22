@@ -21,6 +21,8 @@ pub enum ApiError {
     PrepareExpired,
     LifecycleTerminal,
     InvoiceActive,
+    InvoiceNotActivated,
+    PaymentDetected,
     TotalMismatch,
     ResolutionConflict,
     RecoveryRequired,
@@ -130,6 +132,16 @@ impl ApiError {
                 StatusCode::CONFLICT,
                 "invoice_active",
                 "invoice is already active",
+            ),
+            Self::InvoiceNotActivated => (
+                StatusCode::CONFLICT,
+                "invoice_not_activated",
+                "invoice is not activated",
+            ),
+            Self::PaymentDetected => (
+                StatusCode::CONFLICT,
+                "payment_detected",
+                "a payment for this invoice was already detected",
             ),
             Self::TotalMismatch => (
                 StatusCode::CONFLICT,

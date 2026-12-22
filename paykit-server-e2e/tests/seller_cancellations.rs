@@ -1,0 +1,362 @@
+//! Orders that the seller cancels after their activation.
+#![recursion_limit = "256"]
+
+use std::time::Duration;
+
+use axum::http::StatusCode;
+use orders::{
+    AMOUNT, HOUR, Payment, ask, assert_order, market, now, owed, pass_pause, pay, prepared_order,
+    receipted, references, restarted, shop_order, shop_status,
+};
+use paykit_sdk_v02::RequestStatus;
+use paykit_server::domain::locks::CreatorPubky;
+use sellers::{Buyer, World, run};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+mod common;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+/// Cancels an order, and returns when that was.
+async fn cancel(world: &World, creator: &CreatorPubky, id: Uuid) -> Value {
+    let (status, answer) = ask(world, creator, id, "cancel").await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["invoice_id"], json!(id));
+    assert_eq!(answer.as_object().unwrap().len(), 2);
+    answer["canceled_at"].clone()
+}
+
+async fn refusal(world: &World, creator: &CreatorPubky, id: Uuid, request: &str) -> Value {
+    let (status, answer) = ask(world, creator, id, request).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+    answer["error"]["code"].clone()
+}
+
+/// What the buyer's app shows of each request, by the references of their orders.
+async fn shown(buyer: &mut Buyer) -> Vec<(String, RequestStatus)> {
+    let requests = buyer.requests().await;
+    let mut shown: Vec<_> = requests
+        .into_iter()
+        .map(|request| (request.payment_reference, request.status))
+        .collect();
+    shown.sort_by(|left, right| left.0.cmp(&right.0));
+    shown
+}
+
+#[test]
+fn an_order_canceled_before_its_request_went_out_never_goes_out() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        let canceled_at = cancel(&world, creator, id).await;
+        orders.send(creator).await.unwrap();
+        restarted(&world).send(creator).await.unwrap();
+        assert_order(&world, id, "permanently_failed", None).await;
+        assert!(shown(&mut buyer).await.is_empty());
+        assert_eq!(
+            shop_status(&world, creator, id).await,
+            ["canceled", "undetected"]
+        );
+
+        // A repeat changes nothing, and the Shop can still note how the order ended.
+        assert_eq!(cancel(&world, creator, id).await, canceled_at);
+        assert_eq!(refusal(&world, creator, id, "void").await, "invoice_active");
+        let (status, _) = ask(&world, creator, id, "resolve").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancel(&world, creator, id).await, canceled_at);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_canceled_while_its_request_goes_out_is_withdrawn() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        // The app is open and up to date, so that the held message is the request.
+        orders.send(creator).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        world.dispatch.hold_back_next("POST", "/inbox");
+        let (sent, ()) = tokio::join!(orders.send(creator), async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            cancel(&world, creator, id).await;
+            assert_order(&world, id, "sending", None).await;
+            assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
+            world.dispatch.let_go();
+        });
+        sent.unwrap();
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        let canceled = ("order".to_owned(), RequestStatus::Cancelled);
+        assert_eq!(shown(&mut buyer).await, [canceled]);
+
+        // The same when nothing went out, which would be tried again otherwise.
+        let failed = shop_order(&world, creator, &buyer, "failed", HOUR).await;
+        let requests = world.setups.feeds.host().requests();
+        let unsent = requests.unsent(creator).await.unwrap()[0];
+        assert!(requests.start(creator, unsent).await.unwrap().is_some());
+        cancel(&world, creator, failed).await;
+        requests.not_sent(unsent, true).await.unwrap();
+        assert_order(&world, failed, "permanently_failed", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_canceled_request_that_still_waits_is_not_tried_again() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let waiting = shop_order(&world, creator, &stranger, "waiting", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let sent = shop_order(&world, creator, &buyer, "sent", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, sent, "sent", Some("proposed")).await;
+
+        for id in [waiting, sent] {
+            cancel(&world, creator, id).await;
+        }
+        orders.give(creator).await.unwrap();
+        for id in [waiting, sent] {
+            assert_eq!(owed(&world, id).await, None);
+            assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
+        }
+        let requests = world.setups.feeds.host().requests();
+        assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        assert!(!requests.has_work(creator).await.unwrap());
+
+        // Now both could arrive.
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let restarted = restarted(&world);
+        restarted.send(creator).await.unwrap();
+        restarted.give(creator).await.unwrap();
+        restarted.feeds().read(creator).await.unwrap();
+        for buyer in [&mut stranger, &mut buyer] {
+            let shown = shown(buyer).await;
+            assert!(
+                shown
+                    .iter()
+                    .all(|(_, status)| *status != RequestStatus::Open),
+                "{shown:?}"
+            );
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+#[ignore = "Paykit still sends a canceled request that waits, along with another message"]
+fn a_canceled_request_that_never_arrived_does_not_arrive_later() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let canceled = shop_order(&world, creator, &stranger, "canceled", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, canceled, "waiting_for_buyer", Some("proposed")).await;
+        cancel(&world, creator, canceled).await;
+        orders.give(creator).await.unwrap();
+
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert!(references(&stranger.requests().await).is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_learns_that_their_order_was_canceled() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let accepted = shop_order(&world, creator, &buyer, "accepted", HOUR).await;
+        orders.send(creator).await.unwrap();
+        // Their app tells the seller so, and the proof after it doesn't get through.
+        buyer.requests().await;
+        world.dispatch.unreachable_after("POST", "/inbox", 1);
+        pay(&world, &mut buyer, "accepted").await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, accepted, "delivered", Some("accepted")).await;
+        let delivered = shop_order(&world, creator, &buyer, "delivered", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, delivered, "delivered", Some("proposed")).await;
+
+        for id in [accepted, delivered] {
+            let canceled_at = cancel(&world, creator, id).await;
+            assert_eq!(cancel(&world, creator, id).await, canceled_at);
+        }
+        // The first message doesn't get through.
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let requests = world.setups.feeds.host().requests();
+        let mut left = Vec::new();
+        for id in [accepted, delivered] {
+            left.extend(owed(&world, id).await);
+        }
+        assert!(!left.is_empty(), "somebody hasn't heard of it yet");
+        pass_pause(&world).await;
+        assert!(requests.has_work(creator).await.unwrap());
+        restarted(&world).give(creator).await.unwrap();
+        assert!(!requests.has_work(creator).await.unwrap());
+
+        // The app that made a payment goes on showing it.
+        assert_eq!(
+            shown(&mut buyer).await,
+            [
+                ("accepted".to_owned(), RequestStatus::Paid),
+                ("delivered".to_owned(), RequestStatus::Cancelled)
+            ]
+        );
+        world.setups.feeds.close_idle(Duration::ZERO);
+        world.setups.feeds.read(creator).await.unwrap();
+        for id in [accepted, delivered] {
+            assert_eq!(owed(&world, id).await, None);
+            assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_with_a_payment_that_counts_is_not_canceled() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut ids = Vec::new();
+        for reference in ["in no block", "in a block", "too little", "gone"] {
+            ids.push(shop_order(&world, creator, &buyer, reference, HOUR).await);
+        }
+        orders.send(creator).await.unwrap();
+        let [unconfirmed, confirmed, too_little, gone] = ids[..] else {
+            unreachable!();
+        };
+        for (transaction, reference, sats, confirmations) in [
+            (1, "in no block", AMOUNT, Some(0)),
+            (2, "in a block", AMOUNT, Some(1)),
+            (3, "too little", AMOUNT - 1, Some(1)),
+            (4, "gone", AMOUNT, Some(0)),
+            (4, "gone", AMOUNT, None),
+        ] {
+            let payment = Payment(transaction, &[(reference, sats)]);
+            payment.seen(&world, confirmations, now()).await;
+        }
+        for id in [unconfirmed, confirmed] {
+            let refused = refusal(&world, creator, id, "cancel").await;
+            assert_eq!(refused, "payment_detected");
+            assert_eq!(shop_status(&world, creator, id).await[0], "proposed");
+            assert_eq!(owed(&world, id).await, None);
+        }
+        for id in [too_little, gone] {
+            cancel(&world, creator, id).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_that_crosses_the_cancellation_never_completes_the_order() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let feeds = &world.setups.feeds;
+
+        // The buyer pays before they hear of it.
+        let crossing = shop_order(&world, creator, &buyer, "crossing", HOUR).await;
+        orders.send(creator).await.unwrap();
+        buyer.requests().await;
+        let canceled_at = cancel(&world, creator, crossing).await;
+        pay(&world, &mut buyer, "crossing").await;
+        // The proof was there first, and the server saw no payment yet.
+        let proven = shop_order(&world, creator, &buyer, "proven", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "proven").await;
+        feeds.read(creator).await.unwrap();
+        assert_eq!(owed(&world, proven).await.as_deref(), Some("receipt"));
+        cancel(&world, creator, proven).await;
+
+        let payment = Payment(1, &[("crossing", AMOUNT), ("proven", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        // Whether the server hears of the proof before the buyer hears from it or after that.
+        for _ in 0..2 {
+            feeds.read(creator).await.unwrap();
+            orders.give(creator).await.unwrap();
+            restarted(&world).give(creator).await.unwrap();
+        }
+        for id in [crossing, proven] {
+            assert_eq!(owed(&world, id).await, None);
+            assert_eq!(
+                shop_status(&world, creator, id).await,
+                ["canceled", "confirmed"]
+            );
+        }
+        assert!(receipted(&mut buyer).await.is_empty());
+        assert_eq!(cancel(&world, creator, crossing).await, canceled_at);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn only_an_activated_order_of_the_seller_can_be_canceled() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let prepared = prepared_order(&world, creator, &buyer, "prepared").await;
+        assert_eq!(
+            refusal(&world, creator, prepared, "cancel").await,
+            "invoice_not_activated"
+        );
+        let (status, _) = ask(&world, creator, prepared, "void").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            refusal(&world, creator, prepared, "cancel").await,
+            "lifecycle_terminal"
+        );
+
+        let older = world.seller("older", 1).await;
+        world.add_v01_seller(&older).await;
+        let theirs = shop_order(&world, &older.creator, &buyer, "theirs", HOUR).await;
+        for (creator, id) in [(creator, Uuid::new_v4()), (creator, theirs)] {
+            let (status, _) = ask(&world, creator, id, "cancel").await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        // Requests that went out through Paykit v0.1 can't be withdrawn.
+        sqlx::query(
+            "UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = '1'
+             WHERE marketplace_preparation_id = $1",
+        )
+        .bind(theirs)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            refusal(&world, &older.creator, theirs, "cancel").await,
+            "invoice_active"
+        );
+        world.database.cleanup().await;
+    });
+}

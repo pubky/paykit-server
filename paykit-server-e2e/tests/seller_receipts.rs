@@ -4,65 +4,19 @@
 use std::{sync::Arc, time::Duration};
 
 use orders::{
-    HOUR, Payment, assert_order, lock, locks_order, market, order, pass_payment_deadlines, proof,
-    shop_order,
+    AMOUNT, HOUR, Payment, assert_order, lock, locks_order, market, now, order, owed, pass_pause,
+    pass_payment_deadlines, pay, proof, receipted, receipts, restarted, shop_order,
 };
-use paykit_server::{seller_feeds::SellerFeeds, seller_orders::SellerOrders};
-use sellers::{Buyer, World, run};
+use paykit_server::seller_orders::SellerOrders;
+use sellers::run;
 use serde_json::json;
-use time::OffsetDateTime;
 use tokio::task::JoinSet;
-use uuid::Uuid;
 
 mod common;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
-
-const AMOUNT: u64 = 100;
-
-fn now() -> OffsetDateTime {
-    OffsetDateTime::now_utc()
-}
-
-/// The buyer pays their only open request in their app, which then proves the payment of the
-/// order with this reference.
-async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
-    world.rail.set_next_proof(proof(reference));
-    buyer.pay().await;
-}
-
-/// The message IDs of the buyer's receipts, by the references of their orders.
-async fn receipts(buyer: &mut Buyer) -> Vec<(String, String)> {
-    let requests = buyer.requests().await;
-    let mut receipts: Vec<_> = requests
-        .into_iter()
-        .filter_map(|request| Some((request.payment_reference, request.receipt?.msg_id)))
-        .collect();
-    receipts.sort();
-    receipts
-}
-
-async fn receipted(buyer: &mut Buyer) -> Vec<String> {
-    let receipts = receipts(buyer).await;
-    receipts.into_iter().map(|(order, _)| order).collect()
-}
-
-async fn owed(world: &World, id: Uuid) -> Option<String> {
-    sqlx::query_scalar(
-        "SELECT owed FROM outbox WHERE COALESCE(marketplace_preparation_id, invoice_id) = $1",
-    )
-    .bind(id)
-    .fetch_one(world.database.pool())
-    .await
-    .unwrap()
-}
-
-/// The server as after a restart.
-fn restarted(world: &World) -> Arc<SellerOrders> {
-    Arc::new(SellerOrders::new(Arc::new(SellerFeeds::new(world.host()))))
-}
 
 #[test]
 fn a_proof_gets_a_receipt_once_the_order_is_paid() {
@@ -227,10 +181,7 @@ fn a_receipt_that_did_not_get_through_goes_out_again() {
         // Not at once again.
         orders.give(creator).await.unwrap();
         assert!(receipted(&mut buyer).await.is_empty());
-        sqlx::query("UPDATE outbox SET next_attempt_at = NOW()")
-            .execute(world.database.pool())
-            .await
-            .unwrap();
+        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["order"]);
         assert_eq!(owed(&world, id).await, None);

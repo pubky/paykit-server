@@ -10,8 +10,8 @@ use std::{
 use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, RequestDestination,
-    RequestDraft,
+    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
+    RequestDestination, RequestDraft,
 };
 use pubky_dispatch_client::app::AppError;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -299,14 +299,14 @@ async fn send_order(
     }
 }
 
-/// Gives a buyer what they are owed; `false` if it hasn't reached them yet. It is in the app's
-/// own records before it goes out, so a repeat gives nothing twice.
+/// Gives a buyer what they are owed; `false` if it still has to be tried again. It is in the
+/// app's own records before it goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<bool, PaykitError> {
-    if request.tried {
+    if request.tried && request.arrived {
         // What didn't get through the last time still waits in the app.
         Box::pin(paykit.flush()).await?;
     }
@@ -320,6 +320,17 @@ async fn give(
                 return Ok(true);
             }
             Kind::PaymentReceipt
+        }
+        Owed::Cancellation => {
+            match Box::pin(paykit.cancel_sent_request(&sale.record, None)).await {
+                Ok(_) | Err(PaykitError::Refused(Refusal::Cancelled)) => {}
+                Err(error) => return Err(error),
+            }
+            if !request.arrived {
+                // Sending what waits in the app would send the canceled request too.
+                return Ok(true);
+            }
+            Kind::PaymentRequestCancellation
         }
     };
     let queued = paykit.app().queued_messages(PAYKIT).await?;
