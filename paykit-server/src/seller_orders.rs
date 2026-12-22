@@ -215,19 +215,24 @@ impl SellerOrders {
     }
 
     /// Gives the seller's buyers what they are owed. What fails is tried again later.
+    ///
+    /// What that is counts only once the app is free: until then an order can be canceled, or its
+    /// payment undone.
     pub async fn give(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
-        let mut owed = self.requests.owed(creator).await?;
-        if owed.iter().any(|request| request.owed == Owed::Closing) {
-            // The proof may have come in the meantime.
-            self.feeds.read(creator).await?;
-            owed = self.requests.owed(creator).await?;
-        }
+        let owed = self.requests.owed(creator).await?;
         if owed.is_empty() {
             return Ok(());
         }
-        let requests = self.requests.clone();
+        let closes = owed.iter().any(|request| request.owed == Owed::Closing);
+        if closes {
+            // The proof may have come in the meantime.
+            self.feeds.read(creator).await?;
+        }
+        let (requests, seller) = (self.requests.clone(), creator.clone());
         let given = self.feeds.with(creator, move |paykit| {
             Box::pin(async move {
+                let mut owed = requests.owed(&seller).await?;
+                owed.retain(|request| closes || request.owed != Owed::Closing);
                 let sales = paykit.payee_activity().await?;
                 for request in owed {
                     let hash = Some(request.request_hash);

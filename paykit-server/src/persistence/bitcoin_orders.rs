@@ -34,7 +34,8 @@ pub(super) const PAID_ORDERS: &str = "timely_payments AS NOT MATERIALIZED (
 /// An order that is to be paid at a Bitcoin address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BitcoinOrder {
-    /// Nothing arrived yet, or what did is too little, too late or in no block.
+    /// Nothing arrived yet, or what did is too little, too late or in no block. An order that the
+    /// seller has canceled stays so.
     Unpaid,
     /// One payment reached the amount within the payment window and is in a block.
     Paid {
@@ -67,7 +68,13 @@ impl BitcoinOrders {
         let first_seen_at: Option<Option<OffsetDateTime>> = sqlx::query_scalar(&format!(
             "WITH {PAID_ORDERS}
              SELECT (SELECT first_observed_at FROM paid_orders
-                     WHERE order_id = COALESCE(owner.invoice_id, owner.marketplace_preparation_id))
+                     WHERE order_id = COALESCE(owner.invoice_id, owner.marketplace_preparation_id)
+                       AND NOT EXISTS (
+                           SELECT 1 FROM outbox
+                           WHERE outbox.marketplace_preparation_id = order_id
+                             AND outbox.intent_kind = 'payment_request_proposal'
+                             AND outbox.canceled_at IS NOT NULL
+                       ))
              FROM bitcoin_address_owners owner WHERE owner.bitcoin_address_lookup_hash = $1"
         ))
         .bind(address.as_bytes().as_slice())
