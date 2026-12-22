@@ -2,14 +2,17 @@
 
 use std::{sync::Arc, time::Duration};
 
+use paykit_sdk_v02::PaykitError;
 use paykit_server::{
     application::setup_status::SetupStatus,
+    seller_app::SellerAppError,
     seller_connections::seller_status,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
 };
 use pubky_dispatch_client::{
-    store::{StoreHandle, WriteBatch, client_namespace},
+    app::AppError,
+    store::{StoreError, StoreHandle, WriteBatch, client_namespace},
     transport::BoxFuture,
 };
 use sellers::{SellerWallet, World, run};
@@ -267,6 +270,39 @@ fn an_app_open_in_two_servers_answers_only_in_the_later_one() {
         // It opens the app again, which shuts out the second one.
         assert_eq!(sales(first).await.unwrap(), 0);
         assert!(matches!(sales(second).await, Err(SellerFeedError::App(_))));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_server_that_is_out_of_date_doesnt_end_the_app() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        let first = &world.setups.feeds;
+        first.read(&seller.creator).await.unwrap();
+        let second = &Arc::new(SellerFeeds::new(first.host().clone()));
+        let new_key = second.with(&seller.creator, |paykit| {
+            Box::pin(async move { Ok(paykit.app_mut().rotate().await?) })
+        });
+        assert!(new_key.await.unwrap());
+        let opened = opening(&world).await;
+
+        // The app in the first server didn't make this key, so it raises the alarm.
+        let refused = first.read(&seller.creator).await.map(|_| ());
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+        assert!(
+            matches!(
+                refused,
+                Err(SellerFeedError::App(SellerAppError::Paykit(
+                    PaykitError::Client(AppError::Store(StoreError::InUse))
+                )))
+            ),
+            "{refused:?}"
+        );
+        second.read(&seller.creator).await.unwrap();
+        assert_eq!(opening(&world).await, opened);
         world.database.cleanup().await;
     });
 }

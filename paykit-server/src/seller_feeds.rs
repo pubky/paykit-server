@@ -145,16 +145,18 @@ impl SellerFeeds {
         match &result {
             // The store takes nothing more from an app whose last write is in doubt.
             Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+            // To an app that is out of date, what a later opening did can look like an
+            // intruder's work.
             Err(error) if error.needs_reconnect() => {
-                self.host.apps().end(app.id).await?;
+                if !app.store.end().await? {
+                    return Err(in_use());
+                }
             }
             _ if app.store.is_writer().await? => {
                 app.used_at = Instant::now();
                 *seat = Some(app);
             }
-            _ => {
-                return Err(SellerAppError::from(AppError::Store(StoreError::InUse)).into());
-            }
+            _ => return Err(in_use()),
         }
         Ok(result?)
     }
@@ -436,6 +438,11 @@ fn answer(sale: &PayeeActivity) -> Option<([u8; 32], PaymentRequestLifecycleStat
         _ => return None,
     };
     Some((sale.request_hash?, state))
+}
+
+/// A later opening has taken the app over.
+fn in_use() -> SellerFeedError {
+    SellerAppError::from(AppError::Store(StoreError::InUse)).into()
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.

@@ -116,16 +116,6 @@ impl SellerApps {
         .transpose()
     }
 
-    /// Records that an app can't go on.
-    pub async fn end(&self, id: Uuid) -> Result<(), PersistenceError> {
-        sqlx::query("UPDATE seller_apps SET stage = 'ended' WHERE id = $1 AND stage = 'ready'")
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
-    }
-
     /// Records that the feed of the seller's app was read to its end.
     pub async fn mark_read(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
