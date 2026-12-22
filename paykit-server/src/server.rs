@@ -17,7 +17,6 @@ use crate::{
         },
         marketplace_lifecycle::MarketplaceLifecycleService,
         marketplace_preparation::PrepareMarketplaceService,
-        marketplace_receipt::MarketplaceReceiptService,
         marketplace_status::MarketplaceStatusService,
         payment_drain::{
             PaymentDrainCleanupToken, PaymentDrainError, PaymentDrainOperations,
@@ -37,8 +36,8 @@ use crate::{
     http::{self, auth::SignedServiceAuth},
     paykit::{
         ALLOWANCE_INTAKE_COOLDOWN, ALLOWANCE_INTAKE_PASS_DEADLINE, AllowanceIntake,
-        CreatorSessions, IntakeTurns, PaykitAdapter, SELLER_RECEIPT_READ_INTERVAL,
-        SellerReceiptReads, TransportMaintenanceError, creator_mutation_lock, sdk_error_label,
+        CreatorSessions, IntakeTurns, PaykitAdapter, TransportMaintenanceError,
+        creator_mutation_lock, sdk_error_label,
     },
     persistence::{
         CreatorStore, InvoiceStore, MarketplacePreparationStore, OutboxRetryClass, OutboxStore,
@@ -393,9 +392,6 @@ impl Server {
         let marketplace_status_service = Arc::new(MarketplaceStatusService::new(
             marketplace_preparations.clone(),
         ));
-        let marketplace_receipt_service = Arc::new(MarketplaceReceiptService::new(
-            marketplace_preparations.clone(),
-        ));
         let connection_status_service = Arc::new(ConnectionStatusService::new(
             Arc::new(invoices.clone()),
             Arc::new(sessions.clone()),
@@ -445,9 +441,6 @@ impl Server {
                 ))
                 .merge(http::marketplace_status::marketplace_status_router(
                     marketplace_status_service,
-                ))
-                .merge(http::marketplace_receipt::marketplace_receipt_router(
-                    marketplace_receipt_service,
                 ))
                 .merge(http::status::status_router(status_service))
                 .merge(http::payment_drains::payment_drains_router(
@@ -507,7 +500,7 @@ impl Server {
     }
 
     /// Registers an additional settling worker using the same `CreatorTasks`
-    /// lifecycle as Allowance intake and Seller Receipts.
+    /// lifecycle as Allowance intake.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn with_test_settling_pass<F, Fut>(mut self, pass: F) -> Self
@@ -1295,9 +1288,8 @@ async fn terminate_owned_workers_on_lock_loss(
     false
 }
 
-/// Spawns the owned workers. Allowance intake, the seller Receipt reader and
-/// the sellers' Paykit v0.2 apps run outside the abortable set, so a graceful
-/// drain deadline never drops a running SDK call.
+/// Spawns the owned workers. Allowance intake and the sellers' Paykit v0.2 apps run outside
+/// the abortable set, so a graceful drain deadline never drops a running SDK call.
 fn spawn_owned_workers(
     workers: WorkerComponents,
     runtime: Arc<Runtime>,
@@ -1319,9 +1311,6 @@ fn spawn_owned_workers(
     ));
     if workers.paykit.allowance_intake {
         settling.spawn(allowance_intake_loop(workers.clone(), runtime.clone()));
-    }
-    if workers.paykit.marketplace_seller_receipts {
-        settling.spawn(seller_receipts_loop(workers.clone(), runtime.clone()));
     }
     #[cfg(feature = "test-utils")]
     for worker in extra_settling {
@@ -1645,92 +1634,6 @@ async fn run_allowance_intake_pass(
             step,
             category,
             "Paykit Allowance intake failed"
-        );
-    }
-}
-
-/// Reads the Receipts sellers' wallets issue for Marketplace requests. Like
-/// Allowance intake it runs one task per Creator, at most `outbox_batch_size`
-/// at once, least recently started Creator first. It considers only Creators
-/// with an open Marketplace request whose seller Receipt is not stored, and
-/// reads each no more often than its spacing allows.
-async fn seller_receipts_loop(workers: Arc<WorkerComponents>, runtime: Arc<Runtime>) {
-    let reads = Arc::new(SellerReceiptReads::new(SELLER_RECEIPT_READ_INTERVAL));
-    let limit = usize::try_from(workers.outbox_batch_size).expect("validated outbox batch size");
-    let mut tasks = CreatorTasks::new_settling(limit, runtime.clone());
-    let mut turns = IntakeTurns::default();
-    let mut interval = tokio::time::interval(workers.outbox_poll_interval);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = runtime.cancelled() => break,
-            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
-            _ = interval.tick() => {}
-        }
-        if tasks.available_slots() == 0 || !runtime.may_start_worker_claim() {
-            continue;
-        }
-        let creators = tokio::select! {
-            biased;
-            _ = runtime.cancelled() => break,
-            result = workers.marketplace_preparations.creators_awaiting_seller_receipts() => result,
-        };
-        let creators = match creators {
-            Ok(creators) => creators,
-            Err(error) => {
-                tracing::warn!(
-                    stage = "seller_receipts",
-                    step = "creator_ids_load",
-                    category = error.diagnostic_label(),
-                    "Paykit seller Receipt reads unavailable"
-                );
-                continue;
-            }
-        };
-        let now = Instant::now();
-        let due = creators
-            .into_iter()
-            .filter(|creator| reads.is_due(*creator, now))
-            .collect();
-        start_creator_passes("seller_receipts", &mut tasks, &mut turns, due, |creator| {
-            seller_receipts_pass(workers.clone(), reads.clone(), runtime.clone(), creator)
-        });
-    }
-    finish_intake_passes(&mut tasks, &runtime).await;
-}
-
-/// One Creator's seller Receipt read. A busy shared state is retried on a
-/// later pass without a warning.
-async fn seller_receipts_pass(
-    workers: Arc<WorkerComponents>,
-    reads: Arc<SellerReceiptReads>,
-    runtime: Arc<Runtime>,
-    creator: Uuid,
-) {
-    if !runtime.may_start_worker_claim() {
-        return;
-    }
-    let failure = match creator_adapter(&workers, creator).await {
-        Ok(_) if !runtime.may_start_worker_claim() => None,
-        Ok(adapter) => match adapter
-            .read_seller_receipts_for_runtime(&reads, &workers.marketplace_preparations, &runtime)
-            .await
-        {
-            Ok(_)
-            | Err(
-                PaykitSdkError::ConcurrentUpdate { .. } | PaykitSdkError::SharedStateBusy { .. },
-            ) => None,
-            Err(error) => Some(("issued_receipts", sdk_error_label(&error))),
-        },
-        Err(error) => Some(("adapter_build", error.diagnostic_label())),
-    };
-    if let Some((step, category)) = failure {
-        tracing::warn!(
-            stage = "seller_receipts",
-            step,
-            category,
-            "Paykit seller Receipt read failed"
         );
     }
 }
@@ -3888,28 +3791,6 @@ mod tests {
             Vec::new(),
         );
         // Intake runs outside the abortable set.
-        assert_eq!(tasks.len(), 6);
-        assert_eq!(settling.len(), 2);
-        runtime.begin_shutdown();
-        abort_owned_workers(&mut tasks, &mut settling).await;
-    }
-
-    #[tokio::test]
-    async fn seller_receipt_reads_run_only_when_enabled() {
-        let mut server = test_server().await;
-        assert!(
-            !server.workers.paykit.marketplace_seller_receipts,
-            "seller Receipt reads are off by default"
-        );
-        server.workers.paykit.marketplace_seller_receipts = true;
-        let runtime = server.runtime.clone();
-        let (mut tasks, mut settling) = spawn_owned_workers(
-            server.workers,
-            server.runtime,
-            #[cfg(feature = "test-utils")]
-            Vec::new(),
-        );
-        // The reader runs outside the abortable set, like intake.
         assert_eq!(tasks.len(), 6);
         assert_eq!(settling.len(), 2);
         runtime.begin_shutdown();

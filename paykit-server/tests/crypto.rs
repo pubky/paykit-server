@@ -194,7 +194,6 @@ fn supported_persistence_envelopes_bind_distinct_typed_contexts() {
         EnvelopeContext::invoice(hash, row),
         EnvelopeContext::outbox_semantic_intent(hash, row),
         EnvelopeContext::marketplace_settlement_payment_record(hash, row),
-        EnvelopeContext::marketplace_seller_receipt(hash, row),
         EnvelopeContext::seller_app_state_key(hash, row, app),
         EnvelopeContext::seller_app_state_value(hash, row, app),
         EnvelopeContext::seller_app_state_value(hash, row, other_app),
