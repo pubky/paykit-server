@@ -344,6 +344,12 @@ fn a_link_connects_one_seller_once() {
 #[test]
 fn a_link_is_refused_after_five_minutes() {
     run(async |world| {
+        // Nobody waits any longer for the answer to a link that has expired.
+        let mut setup = world.begin(None).await;
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        let ended = tokio::time::timeout(WAIT / 2, world.setups.complete(&mut setup, WAIT));
+        assert_eq!(ended.await, Ok(Err(SellerSetupError::Expired)));
+
         let mut seller = world.seller("seller", 0).await;
         let mut setup = world.begin(None).await;
         world.dispatch.advance_ms(FIVE_MINUTES_MS - 1_000);

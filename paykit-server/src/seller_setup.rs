@@ -163,8 +163,12 @@ impl SellerSetups {
         setup: &mut SellerSetup,
         wait: Duration,
     ) -> Result<bool, SellerSetupError> {
+        let expired = || self.host.now_ms() >= setup.expires_at_ms;
+        if expired() {
+            return Err(SellerSetupError::Expired);
+        }
         let received = Box::pin(setup.receive(self, wait)).await?;
-        if self.host.now_ms() >= setup.expires_at_ms {
+        if expired() {
             return Err(SellerSetupError::Expired);
         }
         let Some(received) = received else {
