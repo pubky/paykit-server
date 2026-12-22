@@ -221,8 +221,8 @@ Before anything is stored, prepare checks the two people:
 
 - **The seller.** It reads the seller's Dispatch feed first, which shows whether they have
   removed the server's app. A seller who isn't connected or has to reconnect is
-  `409 creator_session_invalid`; one whose Dispatch can't be read is
-  `503 creator_session_unavailable`.
+  `409 creator_session_invalid`; one whose Dispatch can't be read, or whose app can't send
+  for now, is `503 creator_session_unavailable`.
 - **The buyer.** They need a wallet that takes Paykit requests, which their public Dispatch
   identity shows. Without one it is `409 buyer_wallet_required`; if the identity can't be
   read it is `503 dependency_unavailable`. The buyer doesn't have to have allowed the

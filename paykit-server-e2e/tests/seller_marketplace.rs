@@ -555,6 +555,41 @@ fn a_buyer_without_a_wallet_cannot_order() {
 }
 
 #[test]
+fn a_seller_whose_app_cannot_send_gets_no_new_orders_until_it_can() {
+    run(async |world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let reader = buyer.reader.to_string();
+        let refused = async |seller: &SellerWallet| {
+            let (status, answer) = shop.prepare(seller, &reader, "order-1").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            assert_eq!(
+                answer["error"]["code"],
+                error("creator_session_unavailable")
+            );
+        };
+        world.lose_account(&seller, true).await;
+        refused(&seller).await;
+        world.lose_account(&seller, false).await;
+
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let app = seller.app();
+        seller
+            .set_rights(app, vec![format!("paykit_request:{label}")])
+            .await;
+        refused(&seller).await;
+
+        // The app goes on once the seller gives it back what it asked for.
+        shop.set_up(&world, &mut seller).await;
+        let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(world.next_address().await, 1);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_seller_who_removed_the_app_gets_no_new_orders_until_they_reconnect() {
     run(async |world| {
         let (mut seller, buyer, _) = market(&world).await;

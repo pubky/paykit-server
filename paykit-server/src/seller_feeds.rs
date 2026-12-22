@@ -224,12 +224,13 @@ impl SellerFeeds {
         }))
     }
 
-    /// Reads the seller's feed to its end, finds out which of the unclear requests went out,
-    /// records the buyers' answers on their orders, and returns a wait for more.
+    /// Reads the seller's feed, finds out which of the unclear requests went out, and records
+    /// the buyers' answers on their orders. Returns whether that was all of the feed, and a wait
+    /// for more. An app that can't read to the end yet can't send yet either.
     pub async fn read(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-    ) -> Result<FeedWait, SellerFeedError> {
+    ) -> Result<(bool, FeedWait), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
@@ -238,7 +239,7 @@ impl SellerFeeds {
                 if finished {
                     feeds.host.apps().mark_read(creator).await?;
                 }
-                Ok(wait)
+                Ok((finished, wait))
             })
         })
         .await
@@ -249,7 +250,7 @@ impl SellerFeeds {
         let mut pace = WaitPace::new();
         loop {
             let pause = match self.read(creator).await {
-                Ok(wait) => {
+                Ok((_, wait)) => {
                     let (asked, started) = (wait.seconds(), Instant::now());
                     let woken = wait.wait().await;
                     pace.after_wait(woken, asked, started.elapsed())
