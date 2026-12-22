@@ -133,9 +133,12 @@ impl SellerRequests {
                           AND invoice.payment_deadline > CLOCK_TIMESTAMP()
                     ),
                     CLOCK_TIMESTAMP()
-             FROM outbox WHERE outbox.id = $1 AND {UNSENT} FOR UPDATE"
+             FROM outbox JOIN creators ON creators.id = outbox.creator_id
+             WHERE outbox.id = $1 AND creators.creator_lookup_hash = $2 AND {UNSENT}
+             FOR UPDATE OF outbox"
         ))
         .bind(id)
+        .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_optional(&mut *tx)
         .await
         .map_err(unavailable)?;

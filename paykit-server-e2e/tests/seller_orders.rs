@@ -396,6 +396,23 @@ fn a_request_with_an_answer_has_arrived() {
 }
 
 #[test]
+fn only_its_own_seller_sends_an_order() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        let other = world.seller("other", 1).await;
+        let requests = world.setups.feeds.host().requests();
+        let request = requests.unsent(&seller.creator).await.unwrap()[0];
+        let started = requests.start(&other.creator, request).await.unwrap();
+        assert!(started.is_none());
+        assert_order(&world, id, "queued", None).await;
+        let started = requests.start(&seller.creator, request).await.unwrap();
+        assert!(started.is_some());
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_app_that_can_not_list_its_requests_yet_reads_on_later() {
     run(async |world| {
         let (mut seller, mut buyer, orders) = market(&world).await;
