@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use pubky_dispatch_core::enc::pubky_id;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
@@ -59,16 +60,27 @@ impl BitcoinOrders {
         }
     }
 
-    /// The order at `address`, or `None` if no order has it.
+    /// The order at `address` that `buyer` made with `seller`, both by their identity keys, or
+    /// `None` if there is none.
     pub async fn at_address(
         &self,
         address: &str,
+        buyer: &[u8; 32],
+        seller: &[u8; 32],
     ) -> Result<Option<BitcoinOrder>, PersistenceError> {
         let address = self.crypto.bitcoin_address_lookup_hash(address.as_bytes());
+        let [buyer, seller] = [buyer, seller].map(|identity| {
+            let pubky = format!("pubky{}", pubky_id(identity));
+            self.crypto.lookup_hash(pubky.as_bytes())
+        });
         let order: Option<(bool, Option<OffsetDateTime>)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}
              SELECT paid_orders.order_id IS NOT NULL, paid_orders.block_time
              FROM bitcoin_address_owners owner
+             LEFT JOIN invoices invoice ON invoice.id = owner.invoice_id
+             LEFT JOIN marketplace_payment_preparations preparation
+                    ON preparation.id = owner.marketplace_preparation_id
+             JOIN creators ON creators.id = COALESCE(invoice.creator_id, preparation.creator_id)
              LEFT JOIN paid_orders ON paid_orders.order_id =
                        COALESCE(owner.invoice_id, owner.marketplace_preparation_id)
                    AND NOT EXISTS (
@@ -77,9 +89,13 @@ impl BitcoinOrders {
                          AND outbox.intent_kind = 'payment_request_proposal'
                          AND outbox.canceled_at IS NOT NULL
                    )
-             WHERE owner.bitcoin_address_lookup_hash = $1"
+             WHERE owner.bitcoin_address_lookup_hash = $1
+               AND COALESCE(invoice.reader_lookup_hash, preparation.reader_lookup_hash) = $2
+               AND creators.creator_lookup_hash = $3"
         ))
         .bind(address.as_bytes().as_slice())
+        .bind(buyer.as_bytes().as_slice())
+        .bind(seller.as_bytes().as_slice())
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;

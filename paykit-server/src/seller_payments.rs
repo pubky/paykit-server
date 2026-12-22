@@ -118,7 +118,10 @@ impl Rail for SellerPayments {
         Box::pin(async move {
             if is_bitcoin(&check.endpoint_id) {
                 let payload = check.payload.as_ref();
-                self.bitcoin.verify(payload, &check.proof).await
+                let (payer, payee) = (&check.payer, &check.payee);
+                self.bitcoin
+                    .verify(payload, &check.proof, payer, payee)
+                    .await
             } else {
                 Err(RailError::Unavailable(
                     "only Bitcoin proofs are checked yet".into(),

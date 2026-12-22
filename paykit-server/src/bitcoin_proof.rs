@@ -2,7 +2,8 @@
 //!
 //! A proof names the script of the address that was paid. A request's address belongs to its order
 //! alone, so the proof holds once that order is paid by the server's own records, as its status
-//! says.
+//! says. It holds only from the order's buyer and for its seller. The address doesn't show who
+//! paid, so a payment without a request, which needs that, never gets a receipt.
 
 use std::{str::FromStr, sync::Arc};
 
@@ -33,7 +34,8 @@ impl BitcoinProofs {
     }
 
     /// The time of the block with the payment of the order, in Unix milliseconds. `None` refuses
-    /// the proof. `payload` is the endpoint that the request offered.
+    /// the proof. `payload` is the endpoint that the request offered, `payer` the identity that
+    /// sent the proof, and `payee` the seller's.
     ///
     /// # Errors
     ///
@@ -43,6 +45,8 @@ impl BitcoinProofs {
         &self,
         payload: Option<&PaymentEndpointPayload>,
         proof: &Map<String, Value>,
+        payer: &[u8; 32],
+        payee: &[u8; 32],
     ) -> Result<Option<u64>, RailError> {
         let Some((address, requested)) = payload.and_then(requested_address) else {
             return Ok(None);
@@ -51,7 +55,7 @@ impl BitcoinProofs {
             return Ok(None);
         }
         let unavailable = |reason: &str| RailError::Unavailable(reason.to_owned());
-        let order = self.orders.at_address(&address).await;
+        let order = self.orders.at_address(&address, payer, payee).await;
         let unreadable = "the order can't be read";
         match order.map_err(|_| unavailable(unreadable))? {
             None => Ok(None),

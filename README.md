@@ -835,10 +835,10 @@ Receipt a seller's wallet issued for a Marketplace request, read from the
 Creator's shared SDK state (see [Seller Receipts](docs/architecture.md#seller-receipts)).
 
 Both change for a seller with a Paykit v0.2 app, which no seller has yet. The server
-checks each Bitcoin proof against its own record of the order, and sends the Receipt once
-the order is paid. An order that is paid before its request goes out isn't asked for,
-unless the payment is undone. A request that is paid in time without a proof, as from another
-wallet, is reported as `accepted`. One hour later the server takes it back, so that nobody pays
+checks each Bitcoin proof against its own record of the order, its buyer and its seller, and
+sends the Receipt once the order is paid. An order that is paid before its request goes out
+isn't asked for, unless the payment is undone. A request that is paid in time without a proof,
+as from another wallet, is reported as `accepted`. One hour later the server takes it back, so that nobody pays
 it again. It isn't reported as `canceled`, and a proof that comes later still gets its Receipt.
 
 ## Retention and data lifecycle

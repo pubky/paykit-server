@@ -13,11 +13,16 @@ const ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 const SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
 const OTHER_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
 
-/// Proofs over a database that can't be read, so only a refusal gets an answer.
-async fn proofs() -> BitcoinProofs {
+/// Checks a proof over a database that can't be read, so only a refusal gets an answer.
+async fn verify(
+    payload: Option<&PaymentEndpointPayload>,
+    proof: &Map<String, Value>,
+) -> Result<Option<u64>, RailError> {
     let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
     pool.close().await;
-    BitcoinProofs::new(&pool, Arc::new(Crypto::from_master_key(&[7; 32]).unwrap()))
+    let crypto = Arc::new(Crypto::from_master_key(&[7; 32]).unwrap());
+    let proofs = BitcoinProofs::new(&pool, crypto);
+    proofs.verify(payload, proof, &[1; 32], &[2; 32]).await
 }
 
 fn payload(address: &str) -> PaymentEndpointPayload {
@@ -31,10 +36,7 @@ fn proof() -> Map<String, Value> {
 
 #[tokio::test]
 async fn records_that_cannot_be_read_refuse_nothing() {
-    let answer = proofs()
-        .await
-        .verify(Some(&payload(ADDRESS)), &proof())
-        .await;
+    let answer = verify(Some(&payload(ADDRESS)), &proof()).await;
     assert!(
         matches!(answer, Err(RailError::Unavailable(_))),
         "{answer:?}"
@@ -43,18 +45,16 @@ async fn records_that_cannot_be_read_refuse_nothing() {
 
 #[tokio::test]
 async fn a_proof_for_another_address_is_refused() {
-    let proofs = proofs().await;
     let another = payload(OTHER_ADDRESS);
-    assert_eq!(proofs.verify(Some(&another), &proof()).await, Ok(None));
+    assert_eq!(verify(Some(&another), &proof()).await, Ok(None));
     // Nor does a proof count for a payment that no address was offered for.
-    assert_eq!(proofs.verify(None, &proof()).await, Ok(None));
+    assert_eq!(verify(None, &proof()).await, Ok(None));
     let another = payload("0x2222222222222222222222222222222222222222");
-    assert_eq!(proofs.verify(Some(&another), &proof()).await, Ok(None));
+    assert_eq!(verify(Some(&another), &proof()).await, Ok(None));
 }
 
 #[tokio::test]
 async fn a_proof_spelled_differently_is_refused() {
-    let proofs = proofs().await;
     let requested = payload(ADDRESS);
     let mut misspelled = Vec::new();
     for (field, value) in [
@@ -83,7 +83,7 @@ async fn a_proof_spelled_differently_is_refused() {
         misspelled.push(proof);
     }
     for proof in misspelled {
-        let answer = proofs.verify(Some(&requested), &proof).await;
+        let answer = verify(Some(&requested), &proof).await;
         assert_eq!(answer, Ok(None), "{proof:?}");
         assert_eq!(settlement_id(&proof), None, "{proof:?}");
     }

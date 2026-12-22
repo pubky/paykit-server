@@ -1,4 +1,5 @@
-//! A payer's Bitcoin proof for Paykit v0.2 holds exactly while the order's status says paid.
+//! A payer's Bitcoin proof for Paykit v0.2 holds exactly while the order's status says paid, and
+//! only from its buyer and for its seller.
 
 use std::str::FromStr;
 
@@ -17,7 +18,7 @@ use paykit_server::{
     },
     persistence::{
         AtomicInvoiceInput, CreatorCredentials, CreatorStore, InvoicePayloadFactory,
-        InvoicePayloads, InvoiceStore, PersistenceError, run_migrations,
+        InvoicePayloads, InvoiceStore, PersistenceError, identity_key, run_migrations,
     },
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
@@ -44,11 +45,25 @@ trait Order {
     /// What the status answer says to the Shop or to Locks.
     async fn is_paid(&self) -> bool;
 
-    /// Asks about the proof of a payment to the order's address.
+    /// Asks about the proof of a payment to the order's address, from its buyer.
     async fn check(&self) -> Result<Option<u64>, RailError> {
-        let (payload, proof) = proof_of(self.address());
-        self.proofs().verify(Some(&payload), &proof).await
+        self.check_between(&party(), &party()).await
     }
+
+    async fn check_between(
+        &self,
+        payer: &[u8; 32],
+        payee: &[u8; 32],
+    ) -> Result<Option<u64>, RailError> {
+        let (payload, proof) = proof_of(self.address());
+        let proofs = self.proofs();
+        proofs.verify(Some(&payload), &proof, payer, payee).await
+    }
+}
+
+/// The identity key of the seller of every order here, who is its buyer too.
+fn party() -> [u8; 32] {
+    identity_key(&parse_creator(CREATOR).unwrap()).unwrap()
 }
 
 /// The endpoint a request offers at `address`, and a payer's proof for it.
@@ -316,6 +331,11 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
         let answer = order.check().await;
         if paid {
             assert_eq!(answer, Ok(block_time.map(unix_ms)), "{what}");
+            let (party, another) = (&party(), &[7; 32]);
+            for (payer, payee) in [(another, party), (party, another)] {
+                let answer = order.check_between(payer, payee).await;
+                assert_eq!(answer, Ok(None), "{what}");
+            }
         } else {
             assert!(is_unsure(&answer), "{what}: {answer:?}");
         }
@@ -323,7 +343,10 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
 
     // The books were read, and nothing was ever to be paid there.
     let (payload, proof) = proof_of(UNKNOWN_ADDRESS);
-    let answer = order.proofs().verify(Some(&payload), &proof).await;
+    let answer = order
+        .proofs()
+        .verify(Some(&payload), &proof, &party(), &party())
+        .await;
     assert_eq!(answer, Ok(None));
 }
 
@@ -360,7 +383,10 @@ async fn a_proof_of_one_order_is_refused_for_another() {
 
     let (_, proof) = proof_of(order.address());
     let (another, _) = proof_of(LOCKS_ADDRESS);
-    let answer = order.proofs().verify(Some(&another), &proof).await;
+    let answer = order
+        .proofs()
+        .verify(Some(&another), &proof, &party(), &party())
+        .await;
     assert_eq!(answer, Ok(None));
     order.rig.cleanup().await;
 }
