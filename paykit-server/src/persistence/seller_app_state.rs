@@ -171,6 +171,18 @@ impl SellerAppStore {
         Ok(writer == Some(true))
     }
 
+    /// Records that the app can't go on; `false`, and nothing recorded, if a later opening has
+    /// taken it over.
+    pub async fn end(&self) -> Result<bool, PersistenceError> {
+        sqlx::query("UPDATE seller_apps SET stage = 'ended' WHERE id = $1 AND writer = $2")
+            .bind(self.seller_app_id)
+            .bind(self.writer)
+            .execute(&self.pool)
+            .await
+            .map(|ended| ended.rows_affected() == 1)
+            .map_err(|_| PersistenceError::Unavailable)
+    }
+
     fn check_namespace(&self, namespace: &str) -> Result<(), StoreError> {
         if namespace == self.namespace {
             Ok(())
