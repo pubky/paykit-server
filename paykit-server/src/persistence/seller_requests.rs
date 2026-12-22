@@ -313,7 +313,7 @@ impl SellerRequests {
              )
              UPDATE outbox SET status = 'delivered', updated_at = NOW()
              FROM answered
-             WHERE outbox.id = answered.id AND outbox.status IN ('sent', 'waiting_for_buyer')",
+             WHERE outbox.id = answered.id AND outbox.status <> 'delivered'",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)

@@ -417,14 +417,26 @@ fn a_request_with_an_answer_has_arrived() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
         let creator = &seller.creator;
-        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
-        world.dispatch.lose_answer("POST", "/inbox");
-        orders.send(creator).await.unwrap();
-        assert_order(&world, id, "sent", Some("proposed")).await;
-        let request = buyer.requests().await[0].request;
-        buyer.app.reject_request(&request, None).await.unwrap();
-        world.setups.feeds.read(creator).await.unwrap();
-        assert_order(&world, id, "delivered", Some("rejected")).await;
+        for (known, reference) in [("sent", "first"), ("permanently_failed", "second")] {
+            let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
+            world.dispatch.lose_answer("POST", "/inbox");
+            orders.send(creator).await.unwrap();
+            assert_order(&world, id, "sent", Some("proposed")).await;
+            sqlx::query("UPDATE outbox SET status = $2 WHERE marketplace_preparation_id = $1")
+                .bind(id)
+                .bind(known)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+            let requests = buyer.requests().await;
+            let request = requests
+                .iter()
+                .find(|request| request.payment_reference == reference);
+            let request = request.unwrap().request;
+            buyer.app.reject_request(&request, None).await.unwrap();
+            world.setups.feeds.read(creator).await.unwrap();
+            assert_order(&world, id, "delivered", Some("rejected")).await;
+        }
         world.database.cleanup().await;
     });
 }
