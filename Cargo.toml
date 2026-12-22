@@ -32,12 +32,12 @@ paykit-lib = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9
 paykit-sdk = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9" }
 # Paykit v0.2, beside v0.1 until the server has moved to it. The Dispatch crates are pinned to
 # the commit that Paykit release pins, so both use the same types.
-paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc2" }
-paykit-lib-v02 = { package = "paykit-lib", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc2" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "a3483273ac9b09e792c84626b4424f3a20bcf634", default-features = false, features = ["approval-inbox", "http", "tokio"] }
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "a3483273ac9b09e792c84626b4424f3a20bcf634" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "a3483273ac9b09e792c84626b4424f3a20bcf634" }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "a3483273ac9b09e792c84626b4424f3a20bcf634" }
+paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc3" }
+paykit-lib-v02 = { package = "paykit-lib", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc3" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d", default-features = false, features = ["approval-inbox", "http", "tokio"] }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d" }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "af8ce9f4391161c40e0e4d18c68c60d3dcec4f2d" }
 pubky = "=0.16.2"
 pubky-testnet = "=0.16.2"
 prometheus-client = "0.25"
