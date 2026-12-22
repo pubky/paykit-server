@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::{
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
-    persistence::{PersistenceError, SellerAppStage, SellerAppStore, SellerRequests},
+    persistence::{
+        PersistenceError, SellerAppStage, SellerAppStore, SellerRequests, UnclearRequest,
+    },
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::look_up,
@@ -410,9 +412,15 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
+        let unclear = match &read {
+            // Nothing is being sent now, because that takes the app as well.
+            Ok(_) | Err(SellerAppError::Unfinished) => requests.unclear(&creator).await?,
+            // What a removed app couldn't send is gone with it, although it has a record of it.
+            Err(_) => Vec::new(),
+        };
         // An app that the seller has removed still knows what came before that.
         let all_sent = matches!(read, Ok(true));
-        let recorded = record_news(app, &requests, &creator, all_sent).await;
+        let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
         let finished = match read {
             Ok(_) => true,
             // The wait says when it's worth reading on.
@@ -424,12 +432,13 @@ fn read_news(
     })
 }
 
-/// Records what became of the unclear requests, and what the buyers have answered since the last
+/// Records what became of the `unclear` requests, and what the buyers have answered since the last
 /// time. The app can take an answer at any use, and doesn't tell of each.
 async fn record_news(
     app: &mut OpenApp,
     requests: &SellerRequests,
     creator: &CreatorPubky,
+    unclear: Vec<UnclearRequest>,
     all_sent: bool,
 ) -> Result<(), SellerAppError> {
     let mut activity = match app.paykit.payee_activity().await {
@@ -438,8 +447,6 @@ async fn record_news(
         Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    // Nothing is being sent now, because that takes the app as well.
-    let unclear = requests.unclear(creator).await?;
     let decided = look_up(&mut app.paykit, unclear, &mut activity, all_sent).await;
     // An app that another server has opened meanwhile may know too little.
     if !app.store.is_writer().await? {
