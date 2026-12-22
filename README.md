@@ -837,13 +837,18 @@ purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum remo
 it, and longer in the write-ahead log and in backups. A deployment must therefore:
 
 - keep `PAYKIT_MASTER_KEY` out of the database and out of every database backup;
-- leave autovacuum on. The table's own settings make it run after about 100 changed
-  rows;
+- leave autovacuum on. The table's own settings make it run after about 100
+  deleted or replaced rows;
 - delete log archives and backups after a fixed, short time.
 
 These rules limit the exposure, but they are not deletion in the strict sense of
 the Pubky Dispatch specification: whoever gets both the database files and the
 master key can still read old encrypted rows.
+
+An open app keeps its whole state in memory, decrypted. Measured with up to 30 paid
+requests, that is about 35 kB for each. Extrapolated, a Creator with 1,000 paid
+requests takes about 35 MB. There is no upper limit: Paykit v0.2 keeps the record of
+every request, so the memory and the time to open an app grow with the Creator's orders.
 
 ### Backup and recovery
 
