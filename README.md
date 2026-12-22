@@ -225,8 +225,9 @@ Before anything is stored, prepare checks the two people:
   for now, is `503 creator_session_unavailable`.
 - **The buyer.** They need a wallet that takes Paykit requests, which their public Dispatch
   identity shows. Without one it is `409 buyer_wallet_required`; if the identity can't be
-  read it is `503 dependency_unavailable`. The buyer doesn't have to have allowed the
-  seller yet: such an order waits as `waiting_for_buyer`.
+  read it is `503 dependency_unavailable`. The app with which the buyer sells on this
+  server is no wallet. The buyer doesn't have to have allowed the seller yet: such an order
+  waits as `waiting_for_buyer`.
 
 The buyer's wallet doesn't show `reference`. The request carries a payment reference of its
 own, 32 hex characters that tell nothing about the order.

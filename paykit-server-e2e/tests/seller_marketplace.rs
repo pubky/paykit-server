@@ -555,6 +555,23 @@ fn a_buyer_without_a_wallet_cannot_order() {
 }
 
 #[test]
+fn a_seller_is_no_wallet_for_their_own_purchases() {
+    run(async |world| {
+        let (seller, _, _) = market(&world).await;
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        let shop = Shop::start(&world).await;
+        // The only app of this buyer is the one that sells for them.
+        let buyer = other.creator.to_string();
+        let (status, answer) = shop.prepare(&seller, &buyer, "order-1").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], error("buyer_wallet_required"));
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_seller_whose_app_cannot_send_gets_no_new_orders_until_it_can() {
     run(async |world| {
         let (mut seller, buyer, _) = market(&world).await;
