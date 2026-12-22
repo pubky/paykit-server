@@ -337,7 +337,8 @@ As soon as it renders, before its first poll, the page also posts
 the frame hidden until it arrives: an error body (`429 rate_limited`,
 `503 unavailable`, a proxy page) never sends it, so it is never shown. It is a
 separate type because a `paykit-setup-callback` without `error` means setup
-completed.
+completed. The page on screen may go on with a link for a Creator that the server
+knows. If the server can't make one, the page posts the callback with an error.
 
 Before delegation, Bitkit publishes the identity-signed Paykit Noise Key
 Authorization using `PAYKIT_AUTHORIZER_SESSION_CAPABILITIES` and

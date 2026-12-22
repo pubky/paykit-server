@@ -171,11 +171,12 @@ impl SellerApps {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(unavailable)?;
-        if app != approved.earlier {
-            return Err(PersistenceError::Conflict);
-        }
+        // A renewal, or an approval that an earlier try stored without hearing of it.
         if app == Some(approved.id) {
             return Ok(());
+        }
+        if app != approved.earlier {
+            return Err(PersistenceError::Conflict);
         }
         let usdt_address = current
             .as_ref()
@@ -264,13 +265,18 @@ impl SellerApps {
                 approval: None,
             },
         )?;
-        sqlx::query("UPDATE seller_apps SET stage = 'ready', app_envelope = $2 WHERE id = $1")
-            .bind(app.id)
-            .bind(envelope)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
+        let update =
+            sqlx::query("UPDATE seller_apps SET stage = 'ready', app_envelope = $2 WHERE id = $1")
+                .bind(app.id)
+                .bind(envelope)
+                .execute(&self.pool)
+                .await
+                .map_err(unavailable)?;
+        // Another app may have taken its place meanwhile.
+        if update.rows_affected() != 1 {
+            return Err(PersistenceError::Conflict);
+        }
+        Ok(())
     }
 
     async fn creator_row(
