@@ -28,6 +28,7 @@ mod common;
 mod sellers;
 
 const BITCOIN: &str = "btc-bitcoin-p2wpkh";
+const PAYKIT: &str = "paykit";
 const HOUR: Duration = Duration::from_secs(60 * 60);
 
 /// An order over 100 sats. Its reference names the test's order, not a real one.
@@ -449,6 +450,47 @@ fn an_order_that_ended_before_it_went_out_never_goes_out() {
         assert_order(&world, drained, "permanently_failed", None).await;
         assert_order(&world, open, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["locks-2"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn others_use_the_app_while_many_requests_go_out_again() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        for number in 0..6 {
+            shop_order(&world, creator, &stranger, &format!("order-{number}"), HOUR).await;
+        }
+        orders.send(creator).await.unwrap();
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let requests = world.setups.feeds.host().requests();
+        let waiting = requests.undelivered(creator).await.unwrap();
+        assert_eq!(waiting.len(), 6);
+
+        world.dispatch.hold_back_next("POST", "/inbox");
+        let (sent, left, ()) = tokio::join!(
+            orders.send_again(creator, waiting),
+            async {
+                while world.dispatch.held_back_now() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let left = world.setups.feeds.with(creator, |paykit| {
+                    Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
+                });
+                left.await.unwrap()
+            },
+            async {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                world.dispatch.let_go();
+            }
+        );
+        sent.unwrap();
+        assert_ne!(left, 0, "they went out in one go");
+        assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        assert_eq!(stranger.requests().await.len(), 6);
         world.database.cleanup().await;
     });
 }

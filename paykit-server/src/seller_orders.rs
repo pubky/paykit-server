@@ -185,24 +185,39 @@ impl SellerOrders {
     pub async fn send_again(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-        waiting: Vec<UndeliveredRequest>,
+        mut waiting: Vec<UndeliveredRequest>,
     ) -> Result<(), SellerFeedError> {
-        let requests = self.requests.clone();
-        let sent = self.feeds.with(creator, move |paykit| {
-            Box::pin(async move {
-                for _ in waiting.chunks(MESSAGES_PER_FLUSH) {
+        for _ in 0..waiting.len().div_ceil(MESSAGES_PER_FLUSH) {
+            let requests = self.requests.clone();
+            // Each call is a use of its own, so that the seller's feed and new orders come in
+            // between. The next one goes on after the last message that this one tried.
+            let sent = self.feeds.with(creator, move |paykit| {
+                Box::pin(async move {
                     Box::pin(paykit.flush()).await?;
-                }
-                for request in waiting {
-                    // The SDK forgets a message after 30 days.
-                    if let Some(at) = paykit.message_delivery(&request.message_id).await? {
-                        requests.set_delivery(request.id, delivery(&at)).await?;
+                    let mut left = Vec::new();
+                    for mut request in waiting {
+                        // The SDK forgets a message after 30 days.
+                        let Some(at) = paykit.message_delivery(&request.message_id).await? else {
+                            continue;
+                        };
+                        let at = delivery(&at);
+                        if at != request.delivery {
+                            requests.set_delivery(request.id, at).await?;
+                            request.delivery = at;
+                        }
+                        if matches!(
+                            at,
+                            RequestDelivery::OnItsWay | RequestDelivery::WaitingForBuyer
+                        ) {
+                            left.push(request);
+                        }
                     }
-                }
-                Ok(())
-            })
-        });
-        sent.await
+                    Ok(left)
+                })
+            });
+            waiting = sent.await?;
+        }
+        Ok(())
     }
 
     fn served(&self) -> MutexGuard<'_, HashMap<Uuid, Seller>> {
@@ -480,6 +495,7 @@ mod tests {
         let waiting = |buyer, seconds| UndeliveredRequest {
             id: Uuid::nil(),
             message_id: String::new(),
+            delivery: RequestDelivery::WaitingForBuyer,
             buyer: crate::crypto::LookupHash::from_bytes([buyer; 32]),
             sent_ago: Duration::from_secs(seconds),
         };

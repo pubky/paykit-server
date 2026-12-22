@@ -71,6 +71,7 @@ impl RequestDelivery {
 pub struct UndeliveredRequest {
     pub id: Uuid,
     pub message_id: String,
+    pub delivery: RequestDelivery,
     pub buyer: LookupHash,
     pub sent_ago: Duration,
 }
@@ -227,10 +228,11 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UndeliveredRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, String, Vec<u8>, OffsetDateTime, OffsetDateTime)> =
+        let rows: Vec<(Uuid, String, bool, Vec<u8>, OffsetDateTime, OffsetDateTime)> =
             sqlx::query_as(&format!(
                 "WITH {OPEN_REQUESTS}
-                 SELECT open_requests.id, message_id, buyer, sent_at, CLOCK_TIMESTAMP()
+                 SELECT open_requests.id, message_id, open_requests.status = 'waiting_for_buyer',
+                        buyer, sent_at, CLOCK_TIMESTAMP()
                  FROM open_requests JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
                    AND open_requests.status IN ('sent', 'waiting_for_buyer')
@@ -241,11 +243,16 @@ impl SellerRequests {
             .await
             .map_err(unavailable)?;
         rows.into_iter()
-            .map(|(id, message_id, buyer, sent_at, now)| {
+            .map(|(id, message_id, waits_for_buyer, buyer, sent_at, now)| {
                 let buyer = buyer.try_into().map_err(corrupt)?;
                 Ok(UndeliveredRequest {
                     id,
                     message_id,
+                    delivery: if waits_for_buyer {
+                        RequestDelivery::WaitingForBuyer
+                    } else {
+                        RequestDelivery::OnItsWay
+                    },
                     buyer: LookupHash::from_bytes(buyer),
                     sent_ago: (now - sent_at).try_into().unwrap_or_default(),
                 })
