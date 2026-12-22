@@ -290,8 +290,8 @@ void or prepared-state resolution and must stop; `invoice_active` means void los
 activation, so the caller must keep observing the live invoice, or that the request to
 cancel went out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
-means cancellation lost to a timely payment of the full amount; `total_mismatch`
-means the caller amount or asset differs from Paykit Server's authoritative prepared
+means cancellation lost to a timely payment of the full amount, also after a reorg if the
+buyer has their Receipt; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
 terms and requires operator attention. Exact activation and void replay still return their
 stored `200` response. Persisted-state and database-integrity faults fail with
 non-retryable `500 internal_error`, not `503 dependency_unavailable`.
@@ -833,9 +833,10 @@ Creator's shared SDK state (see [Seller Receipts](docs/architecture.md#seller-re
 
 Both change for a seller with a Paykit v0.2 app, which no seller has yet. The server
 checks each Bitcoin proof against its own record of the order, and sends the Receipt once
-the order is paid. A request that is paid in time without a proof, as from another wallet,
-is reported as `accepted`. One hour later the server takes it back, so that nobody pays it
-again. It isn't reported as `canceled`, and a proof that comes later still gets its Receipt.
+the order is paid. An order that is paid before its request goes out isn't asked for,
+unless the payment is undone. A request that is paid in time without a proof, as from another
+wallet, is reported as `accepted`. One hour later the server takes it back, so that nobody pays
+it again. It isn't reported as `canceled`, and a proof that comes later still gets its Receipt.
 
 ## Retention and data lifecycle
 

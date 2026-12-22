@@ -10,6 +10,7 @@ use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
     config::{Config, ConfigEnvironment},
+    domain::locks::CreatorPubky,
     persistence::OutboxStore,
     seller_feeds::SellerFeedError,
 };
@@ -23,6 +24,8 @@ mod common;
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+
+const PAYKIT: &str = "paykit";
 
 async fn deadline_ms(world: &World, id: Uuid) -> u64 {
     let deadline: OffsetDateTime = sqlx::query_scalar(
@@ -160,6 +163,113 @@ fn an_answer_read_before_a_crash_is_recorded_after_it() {
     });
 }
 
+/// Lets the seller's app take what is in its feed, without recording anything.
+async fn use_app(world: &World, creator: &CreatorPubky) {
+    let used = world.setups.feeds.with(creator, |paykit| {
+        Box::pin(async move {
+            sellers::read_all(paykit).await;
+            Ok(())
+        })
+    });
+    used.await.unwrap();
+}
+
+#[test]
+fn an_answer_that_no_read_reported_is_recorded() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let feeds = &world.setups.feeds;
+        feeds.read(creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        // The app takes the answer during another use, as when it sends something again.
+        use_app(&world, creator).await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_answer_from_before_the_removal_of_the_app_is_recorded() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        world.setups.feeds.read(&seller.creator).await.unwrap();
+        buyer.pay().await;
+        use_app(&world, &seller.creator).await;
+        seller.remove(seller.app()).await;
+
+        let removed = world.setups.feeds.read(&seller.creator).await;
+        assert!(matches!(removed, Err(SellerFeedError::ReconnectRequired)));
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_request_with_an_answer_has_arrived() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        world.dispatch.lose_answer("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "sent", Some("proposed")).await;
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn only_its_own_seller_sends_an_order() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        let other = world.seller("other", 1).await;
+        let requests = world.setups.feeds.host().requests();
+        let request = requests.unsent(&seller.creator).await.unwrap()[0];
+        let started = requests.start(&other.creator, request).await.unwrap();
+        assert!(started.is_none());
+        assert_order(&world, id, "queued", None).await;
+        let started = requests.start(&seller.creator, request).await.unwrap();
+        assert!(started.is_some());
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_that_can_not_list_its_requests_yet_reads_on_later() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        // An app lists its requests again under each new certificate.
+        let expires_at = world.dispatch.now_ms() + 24 * 60 * 60 * 1000;
+        seller.set_expiry(seller.app(), expires_at).await;
+        world.dispatch.unreachable("GET", "/records?collection");
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_send_with_an_unclear_end_holds_up_no_other_order() {
     run(async |world| {
@@ -215,6 +325,46 @@ fn an_order_that_ended_before_it_went_out_never_goes_out() {
         assert_order(&world, drained, "permanently_failed", None).await;
         assert_order(&world, open, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["locks-2"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn others_use_the_app_while_many_requests_go_out_again() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        for number in 0..6 {
+            shop_order(&world, creator, &stranger, &format!("order-{number}"), HOUR).await;
+        }
+        orders.send(creator).await.unwrap();
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let requests = world.setups.feeds.host().requests();
+        let waiting = requests.undelivered(creator).await.unwrap();
+        assert_eq!(waiting.len(), 6);
+
+        world.dispatch.hold_back_next("POST", "/inbox");
+        let feeds = &world.setups.feeds;
+        let (sent, left) = tokio::join!(orders.send_again(creator, waiting), async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Somebody else waits for the app before the first message is out.
+            let left = feeds.with(creator, |paykit| {
+                Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
+            });
+            let (left, ()) = tokio::join!(left, async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                world.dispatch.let_go();
+            });
+            left.unwrap()
+        });
+        sent.unwrap();
+        assert_ne!(left, 0, "they went out in one go");
+        assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        assert_eq!(stranger.requests().await.len(), 6);
         world.database.cleanup().await;
     });
 }
@@ -290,6 +440,39 @@ fn a_seller_is_served_until_no_order_is_open() {
             .expect("nobody waits for this seller")
             .unwrap()
             .unwrap();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_with_a_new_app_is_not_served_twice() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let mut served = JoinSet::new();
+        let first = shop_order(&world, &seller.creator, &buyer, "first", HOUR).await;
+        // The app's wait for news outlasts the app.
+        world.dispatch.hold_back_next("GET", "wait=");
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                wait_for(&world, first, "delivered", Some("proposed")).await;
+                while world.dispatch.held_back_now() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        seller.remove(seller.app()).await;
+        world.connect_again(&mut seller).await;
+        buyer.allow(&seller).await;
+
+        let second = shop_order(&world, &seller.creator, &buyer, "second", HOUR).await;
+        orders.new_order(&seller.creator);
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = wait_for(&world, second, "delivered", Some("proposed")) => {}
+        }
+        assert_eq!(served.len(), 1);
+        world.dispatch.let_go();
         world.database.cleanup().await;
     });
 }

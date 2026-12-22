@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
-use paykit_lib_v02::Label;
+use paykit_lib_v02::{
+    Label,
+    records::{ActivityRecord, ActivitySide},
+};
 use paykit_sdk_v02::{AppEnv, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
 use pubky_dispatch_client::{
-    app::{AppError, AppEvent, HomeserverReader, Refusal},
+    app::{AppError, AppEvent, HomeserverReader, RecordContent, Refusal},
     clock::Clock,
     store::{StoreError, StoreHandle, client_namespace},
     transport::Transport,
@@ -36,8 +39,8 @@ pub enum SellerAppError {
     Persistence(#[from] PersistenceError),
     #[error("the seller has removed the app")]
     Removed,
-    /// The app misses a key or its newest certificate, or the seller's Dispatch is moving or
-    /// lost their account. A later read goes on from there.
+    /// The app misses a key or its newest certificate, or can't use that one, or the seller's
+    /// Dispatch is moving or lost their account. A later read goes on from there.
     #[error("the app can't read its feed to the end yet")]
     Unfinished,
     #[error(transparent)]
@@ -135,13 +138,13 @@ impl SellerAppHost {
     }
 
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
-    /// the app's feed.
-    pub(crate) async fn connect(&self, id: Uuid) -> Result<(), SellerAppError> {
+    /// the app's feed. Returns when the certificate that the app has now was issued.
+    pub(crate) async fn connect(&self, id: Uuid) -> Result<u64, SellerAppError> {
         let app = self.apps.load(id).await?;
         let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
-        let read = read(&mut paykit, &mut false).await;
+        let read = read(&mut paykit).await;
         // To an app that is out of date, what a later opening did can look like an intruder's
         // work.
         if !store.is_writer().await? {
@@ -149,7 +152,7 @@ impl SellerAppHost {
         }
         read?;
         if self.apps.connected(&app, &store).await? {
-            Ok(())
+            Ok(paykit.app().cert().issued_at())
         } else {
             Err(in_use())
         }
@@ -240,6 +243,19 @@ fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     Ok(PaykitConfig::default().with_selling_label(label))
 }
 
+/// What the app has in its record `key` of a request.
+pub(crate) async fn activity(
+    paykit: &Paykit,
+    key: &[u8; 32],
+) -> Result<ActivityRecord, SellerAppError> {
+    let held = paykit.app().shared_record(key).await?;
+    let Some(RecordContent::Value(content)) = held.map(|held| held.content) else {
+        return Err(PersistenceError::CorruptOrMissing.into());
+    };
+    let record = ActivityRecord::read(&content, &paykit.identity(), ActivitySide::Payee);
+    Ok(record.map_err(PaykitError::Lib)?)
+}
+
 /// A later opening has taken the app over.
 pub(crate) fn in_use() -> SellerAppError {
     AppError::Store(StoreError::InUse).into()
@@ -250,27 +266,24 @@ fn is_not_current(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::NotCurrent)
 }
 
-/// Reads an app's feed to its end, and until the app has taken its newest certificate. Sets
-/// `news` if anything may have been in it, also when it fails.
+/// Reads an app's feed to its end, and until the app has taken its newest certificate and lists
+/// the seller's requests under it.
 ///
 /// A read first sends again what the app couldn't send earlier. Returns whether all of that got
 /// through.
-pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<bool, SellerAppError> {
+pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
     loop {
         let received = Box::pin(paykit.receive(None)).await;
-        *news |= received.as_ref().map_or(true, |summary| {
-            !summary.applied.is_empty() || !summary.report.events.is_empty()
-        });
         let app = paykit.app();
         let listed = app.own_identity().listed_cert(&app.app_id());
         // Even if the read failed, because the app can learn this from the seller's Homeserver.
         if listed.is_none() {
             return Err(SellerAppError::Removed);
         }
-        let report = match received {
-            Ok(summary) => summary.report,
+        let summary = match received {
+            Ok(summary) => summary,
             // Once the seller has removed the app, one read fails like this, and the next one
             // reports it.
             Err(error) if !refused && is_not_current(&error) => {
@@ -279,6 +292,7 @@ pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<bool, S
             }
             Err(error) => return Err(error.into()),
         };
+        let report = &summary.report;
         let has = |event: &AppEvent| report.events.contains(event);
         if has(&AppEvent::Removed) {
             return Err(SellerAppError::Removed);
@@ -293,6 +307,14 @@ pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<bool, S
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
+            // With a certificate that Paykit refuses, the app does nothing until the seller
+            // renews it.
+            if summary.records_unlisted.is_some()
+                || summary.scope_keys_awaited
+                || paykit.certificate_refused().is_some()
+            {
+                return Err(SellerAppError::Unfinished);
+            }
             let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
             return Ok(!report.events.iter().any(waits));
         }

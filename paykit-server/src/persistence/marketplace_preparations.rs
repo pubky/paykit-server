@@ -1478,16 +1478,25 @@ impl MarketplacePreparationStore {
             "voided" => return Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal),
             _ => return Err(PersistenceError::CorruptOrMissing.into()),
         }
-        // The observer records a payment under the same lock.
-        sqlx::query("SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE")
-            .bind(row.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        let (status, requested, canceled_at, detected): (
+        let (Some(activated_at), Some(payment_deadline)) = (row.activated_at, row.payment_deadline)
+        else {
+            return Err(PersistenceError::CorruptOrMissing.into());
+        };
+        // Payments of both kinds are recorded under the same lock.
+        let payment: Vec<u8> = sqlx::query_scalar(
+            "SELECT payment_record_envelope FROM marketplace_settlements
+             WHERE preparation_id = $1 FOR UPDATE",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
+        let (status, requested, canceled_at, detected, receipted): (
             String,
             bool,
             Option<OffsetDateTime>,
+            bool,
             bool,
         ) = sqlx::query_as(
             "SELECT outbox.status, outbox.request_hash IS NOT NULL, outbox.canceled_at,
@@ -1498,6 +1507,11 @@ impl MarketplacePreparationStore {
                          AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
                         WHERE observation.marketplace_preparation_id = $1
                           AND observation.active AND observation.present
+                    ),
+                    outbox.owed IS NULL AND EXISTS (
+                        SELECT 1 FROM payment_request_lifecycles lifecycle
+                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                          AND lifecycle.request_state = 'proof_submitted'
                     )
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
@@ -1511,7 +1525,22 @@ impl MarketplacePreparationStore {
         if let Some(canceled_at) = canceled_at {
             return Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)));
         }
-        if detected {
+        let creator_hash = stored_hash(&row.creator_lookup_hash)?;
+        let payment = self.decrypt_settlement_payment_record(creator_hash, row.id, payment)?;
+        let paid_in_usdt = self
+            .status_usdt(
+                &mut tx,
+                creator_hash,
+                row.id,
+                &payment,
+                activated_at,
+                payment_deadline,
+            )
+            .await?
+            .is_some_and(|(_, paid_at)| paid_at.is_some());
+        // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
+        // an order with a proof was owed.
+        if detected || paid_in_usdt || receipted {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
@@ -2060,6 +2089,8 @@ impl MarketplacePreparationStore {
         }
         if input.present && confirmations > 0 {
             super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
+        } else if !input.present {
+            super::seller_requests::forget_payment(tx, settlement.preparation_id).await?;
         }
         let projected_confirmations = if !input.present {
             0

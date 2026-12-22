@@ -12,6 +12,7 @@ use paykit_sdk_v02::RequestStatus;
 use paykit_server::domain::locks::CreatorPubky;
 use sellers::{Buyer, World, run};
 use serde_json::{Value, json};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 mod common;
@@ -315,6 +316,71 @@ fn a_payment_that_crosses_the_cancellation_never_completes_the_order() {
         }
         assert!(receipted(&mut buyer).await.is_empty());
         assert_eq!(cancel(&world, creator, crossing).await, canceled_at);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_canceled_while_its_receipt_waits_gets_none() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+
+        // Another use of the app is under way. Meanwhile the payment is gone for a moment.
+        let (done, busy) = oneshot::channel::<()>();
+        let other = world.setups.feeds.with(creator, |_| {
+            Box::pin(async move {
+                busy.await.unwrap();
+                Ok(())
+            })
+        });
+        let (other, given, ()) = tokio::join!(other, orders.give(creator), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            payment.seen(&world, None, now()).await;
+            cancel(&world, creator, id).await;
+            payment.seen(&world, Some(1), now()).await;
+            done.send(()).unwrap();
+        });
+        other.unwrap();
+        given.unwrap();
+        assert!(receipted(&mut buyer).await.is_empty());
+        assert_eq!(owed(&world, id).await, None, "the buyer has heard of it");
+        assert_eq!(
+            shop_status(&world, creator, id).await,
+            ["canceled", "confirmed"]
+        );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_with_a_receipt_is_not_canceled() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        payment.seen(&world, None, now()).await;
+        assert_eq!(
+            refusal(&world, creator, id, "cancel").await,
+            "payment_detected"
+        );
+        assert_eq!(
+            shop_status(&world, creator, id).await,
+            ["proof_submitted", "undetected"]
+        );
         world.database.cleanup().await;
     });
 }

@@ -5,14 +5,12 @@
 //! each request that went out is in its records. So after a read to the end of the feed, an
 //! order's payment reference finds its request, or shows that nothing went out.
 
-use paykit_lib_v02::records::{ActivityRecord, ActivitySide};
 use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal};
-use pubky_dispatch_client::app::RecordContent;
 use time::OffsetDateTime;
 
 use crate::{
     persistence::{PersistenceError, RequestDelivery, SentRequest, UnclearRequest},
-    seller_app::SellerAppError,
+    seller_app::{SellerAppError, activity},
 };
 
 /// Decides for each of the `unclear` orders what became of its request: the request that went
@@ -54,7 +52,9 @@ async fn recorded(
     order: &UnclearRequest,
     sale: &mut PayeeActivity,
 ) -> Result<SentRequest, SellerAppError> {
-    let message_id = message_id(paykit, &sale.record).await?;
+    let request = activity(paykit, &sale.record).await?.request;
+    let request = request.ok_or(PersistenceError::CorruptOrMissing)?;
+    let message_id = request.message().msg_id.clone();
     // The app forgets a message after 30 days, and has none of an earlier app of the seller.
     let delivery = paykit.message_delivery(&message_id).await?;
     let delivery = delivery.map_or(RequestDelivery::OnItsWay, |at| RequestDelivery::from(&at));
@@ -76,18 +76,6 @@ async fn recorded(
         proposal_expires_at: order.proposal_expires_at,
         delivery,
     })
-}
-
-/// The ID of the message that carried the request in one of the app's records.
-async fn message_id(paykit: &Paykit, record: &[u8; 32]) -> Result<String, SellerAppError> {
-    let held = paykit.app().shared_record(record).await?;
-    let Some(RecordContent::Value(content)) = held.map(|held| held.content) else {
-        return Err(PersistenceError::CorruptOrMissing.into());
-    };
-    let record = ActivityRecord::read(&content, &paykit.identity(), ActivitySide::Payee);
-    let request = record.map_err(PaykitError::Lib)?.request;
-    let request = request.ok_or(PersistenceError::CorruptOrMissing)?;
-    Ok(request.message().msg_id.clone())
 }
 
 fn time(ms: u64) -> Option<OffsetDateTime> {

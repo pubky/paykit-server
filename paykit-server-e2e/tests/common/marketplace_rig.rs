@@ -57,6 +57,7 @@ pub const FIXTURES: &str = "marketplace-payment-request-prepare-activate";
 pub const STATUS_FIXTURES: &str = "marketplace-payment-request-status";
 pub const PREPARE: &str = "/marketplace/payment-requests/prepare";
 pub const ACTIVATE: &str = "/marketplace/payment-requests/activate";
+pub const CANCEL: &str = "/marketplace/payment-requests/cancel";
 pub const STATUS: &str = "/marketplace/payment-requests/status";
 pub const RECEIPT: &str = "/marketplace/payment-requests/receipt";
 pub const VOLATILE: [(&str, &str); 4] = [

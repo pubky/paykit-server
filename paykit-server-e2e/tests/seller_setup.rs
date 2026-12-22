@@ -121,7 +121,39 @@ fn a_renewal_counts_only_once_the_app_has_read_on() {
 }
 
 #[test]
-fn a_link_waits_while_the_app_can_not_take_its_newest_certificate() {
+fn a_renewal_counts_only_once_the_app_has_its_certificate() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        let first = world.certificate(app).await;
+
+        // The app reads its feed to the end, but the Dispatch doesn't know the approved
+        // certificate yet.
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer_unpublished(&seller, &setup, app).await;
+        for _ in 0..2 {
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        assert_eq!(world.certificate(app).await, first);
+
+        // One that the seller approved later does as well.
+        world.answer(&mut seller, &setup).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        assert_ne!(world.certificate(app).await, first);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
         world.connect(&mut seller).await;
@@ -134,17 +166,20 @@ fn a_link_waits_while_the_app_can_not_take_its_newest_certificate() {
             "paykit_contacts".to_owned(),
         ];
 
-        // Right after the approval, the seller gives the app one more right, which the server
-        // doesn't know. The app reads its feed to the end, but keeps its old certificate.
         let mut setup = world.begin(Some(&seller.creator)).await;
         world.answer(&mut seller, &setup).await;
+        // Right after the approval, the seller takes two rights from the app, and it can't use
+        // the last one alone. Then they give it one more, which the server doesn't know: the
+        // app reads its feed to the end, but keeps the certificate it has.
         let more = [&rights[..], &["chat".to_owned()]].concat();
-        seller.set_rights(app_id, more).await;
-        for _ in 0..2 {
-            assert_eq!(
-                world.setups.complete(&mut setup, WAIT).await,
-                Err(SellerSetupError::Unavailable)
-            );
+        for wrong in [rights[..1].to_vec(), more] {
+            seller.set_rights(app_id, wrong).await;
+            for _ in 0..2 {
+                assert_eq!(
+                    world.setups.complete(&mut setup, WAIT).await,
+                    Err(SellerSetupError::Unavailable)
+                );
+            }
         }
 
         seller.set_rights(app_id, rights.to_vec()).await;
@@ -337,6 +372,12 @@ fn a_link_connects_one_seller_once() {
 #[test]
 fn a_link_is_refused_after_five_minutes() {
     run(async |world| {
+        // Nobody waits any longer for the answer to a link that has expired.
+        let mut setup = world.begin(None).await;
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        let ended = tokio::time::timeout(WAIT / 2, world.setups.complete(&mut setup, WAIT));
+        assert_eq!(ended.await, Ok(Err(SellerSetupError::Expired)));
+
         let mut seller = world.seller("seller", 0).await;
         let mut setup = world.begin(None).await;
         world.dispatch.advance_ms(FIVE_MINUTES_MS - 1_000);
@@ -532,6 +573,64 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         let restarted = Arc::new(SellerFeeds::new(restarted));
         assert_eq!(restarted.resume().await.unwrap(), 0);
         world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_whose_dispatch_hangs_holds_up_no_other() {
+    run(async |world| {
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            let mut seller = world.seller(name, index as u32).await;
+            let mut setup = world.begin(None).await;
+            world.answer(&mut seller, &setup).await;
+            world.dispatch.unreachable("GET", "/feed");
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        world.dispatch.hold_back_next("GET", "/feed");
+        let restarted = world.host();
+        let restarted = Arc::new(SellerFeeds::new(restarted));
+        let resumed = tokio::time::timeout(Duration::from_secs(60), restarted.resume());
+        assert_eq!(resumed.await.unwrap().unwrap(), 1);
+        let stages: Vec<_> = world.apps().await.into_iter().map(|app| app.1).collect();
+        assert_eq!(stages, ["approved", "ready"]);
+        world.dispatch.let_go();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        // The app's record, with which it joins, doesn't reach the Dispatch.
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let [(app, _)] = world.apps().await[..] else {
+            panic!("one app");
+        };
+        // No certificate lasts longer.
+        world.dispatch.advance_ms(730 * 24 * 60 * 60 * 1000);
+
+        world.begin(Some(&seller.creator)).await;
+        let app_id = world.app_id(app).await;
+        seller.remove(app_id).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(world.assert_one_working_app().await, app);
         world.database.cleanup().await;
     });
 }

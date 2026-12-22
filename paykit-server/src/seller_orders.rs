@@ -2,12 +2,12 @@
 //! their payment, and serving a seller for as long as somebody can still answer or pay one.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
-use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
+use paykit_lib_v02::{Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
@@ -29,8 +29,9 @@ use crate::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
         SellerRequests, SentRequest, UndeliveredRequest, identity_key,
     },
-    seller_app::SellerAppError,
+    seller_app::{SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
+    seller_payments::is_refused,
 };
 
 /// How often the server looks for new orders, and tries a new request again.
@@ -38,7 +39,8 @@ const SOON: Duration = Duration::from_secs(10);
 /// How often it tries a request that is older than [`YOUNG`].
 const LATER: Duration = Duration::from_secs(30);
 const YOUNG: Duration = Duration::from_secs(120);
-/// One call sends at most this many waiting messages.
+/// One call sends at most this many waiting messages. A use of an app also gives at most this
+/// many buyers what they are owed, so that others get to use it in between.
 const MESSAGES_PER_FLUSH: usize = 4;
 /// How long after an order's deadline the block with its payment can come. An order is paid in time
 /// if the server first sees the payment before that deadline, but Paykit goes by the block's time:
@@ -52,15 +54,15 @@ const PAYKIT: &str = "paykit";
 pub struct SellerOrders {
     feeds: Arc<SellerFeeds>,
     requests: SellerRequests,
-    /// The sellers being served, by the ID of their app.
-    served: Mutex<HashMap<Uuid, Seller>>,
+    served: Mutex<HashMap<CreatorPubky, Seller>>,
     /// An order of a seller who isn't served yet.
     new_seller: Notify,
 }
 
-#[derive(Clone)]
+/// A seller who is being served.
 struct Seller {
-    creator: CreatorPubky,
+    /// A seller who connects again can get another.
+    app: Uuid,
     new_order: Arc<Notify>,
 }
 
@@ -80,9 +82,8 @@ impl SellerOrders {
 
     /// Sends the seller's new order now instead of at the next look.
     pub fn new_order(&self, creator: &CreatorPubky) {
-        let served = self.served();
-        let seller = served.values().find(|seller| seller.creator == *creator);
-        seller
+        self.served()
+            .get(creator)
             .map_or(&self.new_seller, |seller| &seller.new_order)
             .notify_one();
     }
@@ -120,25 +121,33 @@ impl SellerOrders {
     ) -> Result<(), PersistenceError> {
         self.requests.expire().await?;
         for app in self.requests.apps_with_work().await? {
-            if self.served().contains_key(&app) {
+            if self.served().values().any(|seller| seller.app == app) {
                 continue;
             }
             // One seller who can't be loaded holds up nobody else.
             let Ok(stored) = self.feeds.host().apps().load(app).await else {
                 continue;
             };
-            let seller = Seller {
-                creator: stored.creator,
-                new_order: Arc::default(),
-            };
-            self.served().insert(app, seller.clone());
-            let served = Served(Arc::clone(self), app);
+            let creator = stored.creator;
+            let new_order = Arc::<Notify>::default();
+            match self.served().entry(creator.clone()) {
+                // Whoever serves them goes on with the new app.
+                Entry::Occupied(mut seller) => {
+                    seller.get_mut().app = app;
+                    continue;
+                }
+                Entry::Vacant(seller) => {
+                    let new_order = Arc::clone(&new_order);
+                    seller.insert(Seller { app, new_order });
+                }
+            }
+            let served = Served(Arc::clone(self), creator);
             sellers.spawn(async move {
-                let orders = &served.0;
+                let Served(orders, creator) = &served;
                 tokio::select! {
                     // The seller has to connect again.
-                    () = orders.feeds.follow(&seller.creator) => {}
-                    () = orders.deliver(&seller) => {}
+                    () = orders.feeds.follow(creator) => {}
+                    () = orders.deliver(creator, &new_order) => {}
                 }
             });
         }
@@ -147,13 +156,12 @@ impl SellerOrders {
 
     /// Sends the seller's requests, tries the waiting ones again, and gives the buyers what
     /// they are owed, until nothing is left to do.
-    async fn deliver(self: &Arc<Self>, seller: &Seller) {
-        let creator = &seller.creator;
+    async fn deliver(self: &Arc<Self>, creator: &CreatorPubky, new_order: &Notify) {
         let mut tried_at = Instant::now();
         loop {
             let pause = self.deliver_once(creator, &mut tried_at).await;
             tokio::select! {
-                () = seller.new_order.notified() => {}
+                () = new_order.notified() => {}
                 () = tokio::time::sleep(pause.unwrap_or(SOON)) => {}
             }
             if matches!(self.requests.has_work(creator).await, Ok(false)) {
@@ -198,40 +206,72 @@ impl SellerOrders {
     pub async fn send_again(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-        waiting: Vec<UndeliveredRequest>,
+        mut waiting: Vec<UndeliveredRequest>,
     ) -> Result<(), SellerFeedError> {
-        let requests = self.requests.clone();
-        let sent = self.feeds.with(creator, move |paykit| {
-            Box::pin(async move {
-                for _ in waiting.chunks(MESSAGES_PER_FLUSH) {
+        for _ in 0..waiting.len().div_ceil(MESSAGES_PER_FLUSH) {
+            let requests = self.requests.clone();
+            // Each call is a use of its own, so that the seller's feed and new orders come in
+            // between. The next one goes on after the last message that this one tried.
+            let sent = self.feeds.with(creator, move |paykit| {
+                Box::pin(async move {
                     Box::pin(paykit.flush()).await?;
-                }
-                for request in waiting {
-                    // The SDK forgets a message after 30 days.
-                    if let Some(at) = paykit.message_delivery(&request.message_id).await? {
-                        requests.set_delivery(request.id, (&at).into()).await?;
+                    let mut left = Vec::new();
+                    for mut request in waiting {
+                        // The SDK forgets a message after 30 days.
+                        let Some(at) = paykit.message_delivery(&request.message_id).await? else {
+                            continue;
+                        };
+                        let at = RequestDelivery::from(&at);
+                        if at != request.delivery {
+                            requests.set_delivery(request.id, at).await?;
+                            request.delivery = at;
+                        }
+                        if matches!(
+                            at,
+                            RequestDelivery::OnItsWay | RequestDelivery::WaitingForBuyer
+                        ) {
+                            left.push(request);
+                        }
                     }
-                }
-                Ok(())
-            })
-        });
-        sent.await
+                    Ok(left)
+                })
+            });
+            waiting = sent.await?;
+        }
+        Ok(())
     }
 
     /// Gives the seller's buyers what they are owed. What fails is tried again later.
+    ///
+    /// What that is counts only once the app is free: until then an order can be canceled, or its
+    /// payment undone.
     pub async fn give(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
-        let mut owed = self.requests.owed(creator).await?;
-        if owed.iter().any(|request| request.owed == Owed::Closing) {
-            // The proof may have come in the meantime.
-            self.feeds.read(creator).await?;
-            owed = self.requests.owed(creator).await?;
-        }
+        let owed = self.requests.owed(creator).await?;
         if owed.is_empty() {
             return Ok(());
         }
-        let requests = self.requests.clone();
+        let closes = owed.iter().any(|request| request.owed == Owed::Closing);
+        if closes {
+            // The proof may have come in the meantime.
+            self.feeds.read(creator).await?;
+        }
+        for _ in owed.chunks(MESSAGES_PER_FLUSH) {
+            self.give_some(creator, closes).await?;
+        }
+        Ok(())
+    }
+
+    async fn give_some(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        closes: bool,
+    ) -> Result<(), SellerFeedError> {
+        let (requests, seller) = (self.requests.clone(), creator.clone());
         let given = self.feeds.with(creator, move |paykit| {
             Box::pin(async move {
+                let mut owed = requests.owed(&seller).await?;
+                owed.retain(|request| closes || request.owed != Owed::Closing);
+                owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
                 for request in owed {
                     let hash = Some(request.request_hash);
@@ -239,7 +279,7 @@ impl SellerOrders {
                         Some(sale) => give(paykit, sale, &request).await,
                         None => Ok(false),
                     };
-                    match given.map_err(SellerAppError::from) {
+                    match given {
                         Ok(true) => requests.given(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
@@ -252,13 +292,13 @@ impl SellerOrders {
         given.await
     }
 
-    fn served(&self) -> MutexGuard<'_, HashMap<Uuid, Seller>> {
+    fn served(&self) -> MutexGuard<'_, HashMap<CreatorPubky, Seller>> {
         self.served.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Takes the seller off the list, also when serving them panicked or was stopped.
-struct Served(Arc<SellerOrders>, Uuid);
+struct Served(Arc<SellerOrders>, CreatorPubky);
 
 impl Drop for Served {
     fn drop(&mut self) {
@@ -342,40 +382,40 @@ async fn give(
     paykit: &mut Paykit,
     sale: &PayeeActivity,
     request: &OwedRequest,
-) -> Result<bool, PaykitError> {
+) -> Result<bool, SellerAppError> {
     if request.tried && request.arrived {
         // What didn't get through the last time still waits in the app.
         Box::pin(paykit.flush()).await?;
     }
-    let kind = match request.owed {
-        Owed::Receipt => {
-            match Box::pin(paykit.confirm_payment(&sale.record)).await {
-                Ok(Some(_)) => Kind::PaymentReceipt,
-                // The proof doesn't fit the order, and a request takes only one. Or the block came
-                // too late for a receipt, although the order is paid.
-                Ok(None) | Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => {
-                    return Ok(true);
-                }
-                Err(error) => return Err(error),
-            }
-        }
+    let message = match request.owed {
+        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
+            Ok(Some(receipt)) => receipt,
+            // A request takes only one proof, so one that doesn't fit the order ends it.
+            Ok(None) => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
+            // The block came too late for a receipt, although the order is paid.
+            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
+            Err(error) => return Err(error.into()),
+        },
         Owed::Cancellation | Owed::Closing => {
             let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
-            match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
-                Ok(_) | Err(PaykitError::Refused(Refusal::Cancelled)) => {}
-                Err(error) => return Err(error),
-            }
+            let message = match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
+                Ok(message) => message,
+                Err(PaykitError::Refused(Refusal::Cancelled)) => {
+                    let canceled = activity(paykit, &sale.record).await?.cancellation;
+                    let canceled = canceled.ok_or(PersistenceError::CorruptOrMissing)?;
+                    canceled.message().msg_id.clone()
+                }
+                Err(error) => return Err(error.into()),
+            };
             if !request.arrived {
                 // Sending what waits in the app would send the canceled request too.
                 return Ok(true);
             }
-            Kind::PaymentRequestCancellation
+            message
         }
     };
     let queued = paykit.app().queued_messages(PAYKIT).await?;
-    Ok(!queued
-        .iter()
-        .any(|message| message.to == sale.payer && message.kind == kind.as_str()))
+    Ok(!queued.iter().any(|queued| queued.msg_id == message))
 }
 
 /// The buyer and the request of an order.
@@ -640,6 +680,7 @@ mod tests {
         let waiting = |buyer, seconds| UndeliveredRequest {
             id: Uuid::nil(),
             message_id: String::new(),
+            delivery: RequestDelivery::WaitingForBuyer,
             buyer: crate::crypto::LookupHash::from_bytes([buyer; 32]),
             sent_ago: Duration::from_secs(seconds),
         };
