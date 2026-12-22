@@ -27,6 +27,8 @@ pub mod real_setup;
 pub mod runtime;
 /// The sellers' Paykit v0.2 apps.
 pub mod seller_app;
+/// The setup addresses and the readiness check on the sellers' Paykit v0.2 apps.
+pub mod seller_connections;
 /// Connecting a seller for Paykit v0.2.
 pub mod seller_setup;
 pub mod server;

@@ -15,6 +15,8 @@ pub(crate) enum SetupStage {
     Persistence,
     LockRelease,
     RelayAck,
+    LinkCreate,
+    SellerConnect,
 }
 
 impl SetupStage {
@@ -33,6 +35,8 @@ impl SetupStage {
             Self::Persistence => "persistence",
             Self::LockRelease => "lock_release",
             Self::RelayAck => "relay_ack",
+            Self::LinkCreate => "link_create",
+            Self::SellerConnect => "seller_connect",
         }
     }
 }
@@ -77,6 +81,8 @@ pub(crate) enum SetupFailureClass {
     CorruptState,
     AccountMismatch,
     Conflict,
+    StillConnected,
+    Expired,
     Unknown,
 }
 
@@ -102,6 +108,8 @@ impl SetupFailureClass {
             Self::CorruptState => "corrupt_state",
             Self::AccountMismatch => "account_mismatch",
             Self::Conflict => "conflict",
+            Self::StillConnected => "still_connected",
+            Self::Expired => "expired",
             Self::Unknown => "unknown",
         }
     }
