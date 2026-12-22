@@ -21,7 +21,7 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 
 use crate::{
-    bitcoin_proof::{BitcoinProofs, fits, settlement_id},
+    bitcoin_proof::{BitcoinProofs, fits, is_bitcoin, settlement_id},
     crypto::Crypto,
 };
 
@@ -56,21 +56,9 @@ pub(crate) fn is_refused(record: &ActivityRecord) -> bool {
     };
     let endpoint = &proof.payment_endpoint_identifier;
     match offered.get(endpoint) {
-        Some(payload) => is_bitcoin(endpoint) && !fits(payload, &proof.proof),
+        Some(payload) => is_bitcoin(endpoint) && !fits(endpoint, payload, &proof.proof),
         None => true,
     }
-}
-
-/// Whether an endpoint is a Bitcoin address, on any of its networks.
-fn is_bitcoin(endpoint: &PaymentEndpointIdentifier) -> bool {
-    [
-        "btc-bitcoin-",
-        "btc-testnet-",
-        "btc-signet-",
-        "btc-regtest-",
-    ]
-    .iter()
-    .any(|network| endpoint.as_str().starts_with(network))
 }
 
 impl Rail for SellerPayments {
@@ -120,7 +108,7 @@ impl Rail for SellerPayments {
                 let payload = check.payload.as_ref();
                 let (payer, payee) = (&check.payer, &check.payee);
                 self.bitcoin
-                    .verify(payload, &check.proof, payer, payee)
+                    .verify(&check.endpoint_id, payload, &check.proof, payer, payee)
                     .await
             } else {
                 Err(RailError::Unavailable(
@@ -135,7 +123,7 @@ impl Rail for SellerPayments {
         endpoint: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
-        settlement_id(proof).filter(|_| is_bitcoin(endpoint))
+        settlement_id(endpoint, proof)
     }
 
     fn settlement_answer(
@@ -144,7 +132,8 @@ impl Rail for SellerPayments {
         proof: &Map<String, Value>,
     ) -> SettlementAnswer {
         if is_bitcoin(endpoint) {
-            settlement_id(proof).map_or(SettlementAnswer::NoSettlement, SettlementAnswer::Named)
+            settlement_id(endpoint, proof)
+                .map_or(SettlementAnswer::NoSettlement, SettlementAnswer::Named)
         } else {
             SettlementAnswer::NotNow
         }

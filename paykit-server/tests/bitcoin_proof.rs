@@ -1,111 +1,135 @@
 use std::sync::Arc;
 
-use bitcoin::ScriptBuf;
-use paykit_sdk_v02::{PaymentEndpointPayload, rail::RailError};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
 use paykit_server::{
-    bitcoin_proof::{BitcoinProofs, settlement_id},
+    bitcoin_proof::{BitcoinProofs, fits, is_bitcoin, settlement_id},
     crypto::Crypto,
 };
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
-const ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
-const SCRIPT: &str = "0014751e76e8199196d454941c45d1b3a323f1433bd6";
-const OTHER_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+/// The payer and the payee. The records that say who they are can't be read here.
+const PARTIES: [[u8; 32]; 2] = [[1; 32], [2; 32]];
 
-/// Checks a proof over a database that can't be read, so only a refusal gets an answer.
-async fn verify(
-    payload: Option<&PaymentEndpointPayload>,
-    proof: &Map<String, Value>,
-) -> Result<Option<u64>, RailError> {
+/// Paykit's own examples, see the file.
+fn vectors(member: &str) -> Vec<Value> {
+    let vectors = include_str!("fixtures/bitcoin-payment-proofs.json");
+    let vectors: Value = serde_json::from_str(vectors).unwrap();
+    vectors[member].as_array().unwrap().clone()
+}
+
+fn endpoint(vector: &Value) -> PaymentEndpointIdentifier {
+    let endpoint = vector["payment_endpoint_identifier"].as_str().unwrap();
+    PaymentEndpointIdentifier::new(endpoint).unwrap()
+}
+
+fn payload(vector: &Value) -> PaymentEndpointPayload {
+    PaymentEndpointPayload::new(vector["payload"].as_str().unwrap()).unwrap()
+}
+
+fn proof(vector: &Value) -> Map<String, Value> {
+    vector["proof"].as_object().unwrap().clone()
+}
+
+/// Proofs over a database that can't be read, so only a refusal gets an answer.
+async fn proofs() -> BitcoinProofs {
     let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
     pool.close().await;
-    let crypto = Arc::new(Crypto::from_master_key(&[7; 32]).unwrap());
-    let proofs = BitcoinProofs::new(&pool, crypto);
-    proofs.verify(payload, proof, &[1; 32], &[2; 32]).await
+    BitcoinProofs::new(&pool, Arc::new(Crypto::from_master_key(&[7; 32]).unwrap()))
 }
 
-fn payload(address: &str) -> PaymentEndpointPayload {
-    PaymentEndpointPayload::new(&json!({"value": address}).to_string()).unwrap()
-}
-
-fn proof() -> Map<String, Value> {
-    let proof = json!({"type": "bitcoin-onchain-script", "script": SCRIPT});
-    proof.as_object().unwrap().clone()
-}
-
-#[tokio::test]
-async fn records_that_cannot_be_read_refuse_nothing() {
-    let answer = verify(Some(&payload(ADDRESS)), &proof()).await;
-    assert!(
-        matches!(answer, Err(RailError::Unavailable(_))),
-        "{answer:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_proof_for_another_address_is_refused() {
-    let another = payload(OTHER_ADDRESS);
-    assert_eq!(verify(Some(&another), &proof()).await, Ok(None));
-    // Nor does a proof count for a payment that no address was offered for.
-    assert_eq!(verify(None, &proof()).await, Ok(None));
-    let another = payload("0x2222222222222222222222222222222222222222");
-    assert_eq!(verify(Some(&another), &proof()).await, Ok(None));
-}
-
-#[tokio::test]
-async fn a_proof_spelled_differently_is_refused() {
-    let requested = payload(ADDRESS);
-    let mut misspelled = Vec::new();
-    for (field, value) in [
-        ("type", json!("bitcoin-onchain-txid")),
-        ("type", json!("bitcoin-onchain-txout")),
-        ("type", Value::Null),
-        ("script", json!(SCRIPT.to_uppercase())),
-        ("script", json!(format!("{SCRIPT}0"))),
-        ("script", json!("")),
-        ("script", json!(ADDRESS)),
-        ("script", Value::Null),
-        // A script that Paykit has no address type for.
-        ("script", json!("6a0401020304")),
-        ("txid", json!("AB".repeat(32))),
-        ("txid", json!("ab".repeat(31))),
-        ("txid", Value::Null),
-        ("vout", json!(0)),
-    ] {
-        let mut proof = proof();
-        proof.insert(field.to_owned(), value);
-        misspelled.push(proof);
-    }
-    for field in ["type", "script"] {
-        let mut proof = proof();
-        proof.remove(field);
-        misspelled.push(proof);
-    }
-    for proof in misspelled {
-        let answer = verify(Some(&requested), &proof).await;
-        assert_eq!(answer, Ok(None), "{proof:?}");
-        assert_eq!(settlement_id(&proof), None, "{proof:?}");
+#[test]
+fn an_endpoint_is_the_address_alone_of_the_network_and_type_it_names() {
+    let vectors = vectors("payloads");
+    let scripts: Vec<_> = vectors.iter().map(|vector| &vector["script"]).collect();
+    for vector in &vectors {
+        for script in scripts.iter().filter(|script| script.is_string()) {
+            let proof = json!({"type": "bitcoin-onchain-script", "script": script});
+            let proof = proof.as_object().unwrap();
+            let fits = fits(&endpoint(vector), &payload(vector), proof);
+            assert_eq!(fits, vector["script"] == **script, "{vector} {script}");
+        }
     }
 }
 
 #[test]
-fn every_address_type_names_a_settlement() {
-    for script in [
-        SCRIPT.to_owned(),
-        format!("0020{}", "11".repeat(32)),
-        format!("5120{}", "11".repeat(32)),
-        format!("76a914{}88ac", "11".repeat(20)),
-        format!("a914{}87", "11".repeat(20)),
-    ] {
-        let mut proof = proof();
-        proof.insert("script".to_owned(), json!(script));
-        let id = settlement_id(&proof).unwrap();
-        assert_eq!(id[0], 1);
-        assert_eq!(ScriptBuf::from(id[1..].to_vec()).to_hex_string(), script);
+fn a_proof_names_its_settlement() {
+    for vector in vectors("settlement_ids") {
+        let id = settlement_id(&endpoint(&vector), &proof(&vector));
+        let id = id.map(|id| {
+            id.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        });
+        assert_eq!(id.as_deref(), vector["settlement_id"].as_str(), "{vector}");
+    }
+}
 
-        // The transaction is a hint that may be out of date.
-        proof.insert("txid".to_owned(), json!("ab".repeat(32)));
-        assert_eq!(settlement_id(&proof), Some(id));
+#[test]
+fn a_payment_is_one_settlement_however_its_transaction_is_spelled() {
+    let vector = &vectors("settlement_ids")[0];
+    let endpoint = endpoint(vector);
+    let mut proof = proof(vector);
+    let transaction = "ab".repeat(32);
+    for txid in [
+        json!(transaction),
+        json!(transaction.to_uppercase()),
+        json!(format!("0x{transaction}")),
+        json!("no transaction"),
+        Value::Null,
+    ] {
+        proof.insert("txid".to_owned(), txid);
+        let id = settlement_id(&endpoint, &proof).unwrap();
+        proof.remove("txid");
+        assert_eq!(settlement_id(&endpoint, &proof), Some(id));
+    }
+}
+
+/// Paykit's checks 1 and 2 are on the proof alone. The others need the order's payment.
+#[tokio::test]
+async fn a_proof_is_refused_only_if_it_does_not_name_the_requested_address() {
+    let proofs = proofs().await;
+    let [payer, payee] = &PARTIES;
+    let mut refused = 0;
+    for vector in vectors("cases") {
+        let (endpoint, payload, proof) = (endpoint(&vector), payload(&vector), proof(&vector));
+        let answer = proofs
+            .verify(&endpoint, Some(&payload), &proof, payer, payee)
+            .await;
+        if vector["result"] == "refused" && matches!(vector["check"].as_u64(), Some(1 | 2)) {
+            assert_eq!(answer, Ok(None), "{vector}");
+            refused += 1;
+        } else {
+            // It isn't refused because the records can't be read either.
+            let unsure = matches!(answer, Err(RailError::Unavailable(_)));
+            assert!(unsure, "{vector}: {answer:?}");
+        }
+    }
+    assert!(refused > 0);
+}
+
+#[tokio::test]
+async fn a_proof_is_refused_if_no_address_was_offered() {
+    let vector = &vectors("cases")[0];
+    let [payer, payee] = &PARTIES;
+    let proofs = proofs().await;
+    let answer = proofs
+        .verify(&endpoint(vector), None, &proof(vector), payer, payee)
+        .await;
+    assert_eq!(answer, Ok(None));
+}
+
+#[test]
+fn only_paykits_address_types_are_bitcoin_endpoints() {
+    for (identifier, expected) in [
+        ("btc-bitcoin-p2wpkh", true),
+        ("btc-regtest-p2tr", true),
+        ("btc-bitcoin-p2wsh", false),
+        ("btc-testnet4-p2wpkh", false),
+        ("btc-lightning-bolt11", false),
+        ("usdt-arbitrum-address", false),
+    ] {
+        let endpoint = PaymentEndpointIdentifier::new(identifier).unwrap();
+        assert_eq!(is_bitcoin(&endpoint), expected, "{identifier}");
     }
 }

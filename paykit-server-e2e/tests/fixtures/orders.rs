@@ -7,7 +7,7 @@ use axum::{Extension, http::StatusCode};
 use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::Hash};
 use ed25519_dalek::SigningKey;
 use paykit_lib::{ConversionRate, PaymentConversion, PaymentRequestTerms};
-use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestView};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestDestination, RequestView};
 use paykit_server::{
     application::{
         marketplace_lifecycle::MarketplaceLifecycleService,
@@ -46,7 +46,7 @@ use crate::{
     sellers::{Buyer, SellerWallet, World},
 };
 
-pub const BITCOIN: &str = "btc-bitcoin-p2wpkh";
+pub const BITCOIN: &str = "btc-regtest-p2wpkh";
 pub const HOUR: Duration = Duration::from_secs(60 * 60);
 pub const AMOUNT: u64 = 100;
 
@@ -430,9 +430,45 @@ pub fn address(reference: &str) -> String {
 
 /// A buyer's proof that they paid the order with this reference.
 pub fn proof(reference: &str) -> Map<String, Value> {
-    let script = script(reference).to_hex_string();
+    proof_of(&script(reference))
+}
+
+fn proof_of(script: &ScriptBuf) -> Map<String, Value> {
+    let script = script.to_hex_string();
     let proof = serde_json::json!({"type": "bitcoin-onchain-script", "script": script});
     proof.as_object().unwrap().clone()
+}
+
+/// The script of the address that a buyer's app reads from an endpoint: the payload is the
+/// address alone, of the network and the type that the identifier names. `None` if the app can't
+/// pay there.
+pub fn payable_script(endpoint: &str, payload: &str) -> Option<ScriptBuf> {
+    let (network, address_type) = endpoint.strip_prefix("btc-")?.split_once('-')?;
+    let network = match network {
+        "bitcoin" => Network::Bitcoin,
+        "testnet" => Network::Testnet,
+        "signet" => Network::Signet,
+        "regtest" => Network::Regtest,
+        _ => return None,
+    };
+    let address = payload.parse::<Address<_>>().ok()?;
+    let address = address.require_network(network).ok()?;
+    (address.address_type()?.to_string() == address_type).then(|| address.script_pubkey())
+}
+
+/// The buyer's app is about to pay this request by Bitcoin: its proof will name the address that
+/// the request names. Returns that address.
+pub fn prove_payment_of(world: &World, request: &RequestView) -> String {
+    let RequestDestination::Endpoints(endpoints) = &request.destination else {
+        panic!("a request without endpoints");
+    };
+    let mut payable = endpoints
+        .iter()
+        .filter_map(|(endpoint, payload)| payable_script(endpoint.as_str(), payload.as_str()));
+    let script = payable.next().expect("an address that an app can pay");
+    world.rail.set_next_proof(proof_of(&script));
+    let address = Address::from_script(&script, Network::Regtest);
+    address.unwrap().to_string()
 }
 
 /// A transaction that pays the orders with these references this many sats each.
@@ -479,10 +515,11 @@ pub fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
 
-/// The buyer pays their only open request in their app, which then proves the payment of the
-/// order with this reference.
+/// The buyer pays their only open request in their app and proves it. It is the one of the order
+/// with this reference.
 pub async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
-    world.rail.set_next_proof(proof(reference));
+    let paid = prove_payment_of(world, &buyer.open_request().await);
+    assert_eq!(paid, address(reference));
     buyer.pay().await;
 }
 

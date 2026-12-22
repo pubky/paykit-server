@@ -142,10 +142,9 @@ async fn start_only(world: &World, creator: &CreatorPubky) {
 
 /// The seller asks a buyer for a payment that is no order of the server.
 async fn ask_elsewhere(world: &World, creator: &CreatorPubky, buyer: &Buyer, reference: &str) {
-    let payload = serde_json::json!({"value": address("elsewhere")});
     let endpoint = (
         PaymentEndpointIdentifier::new(BITCOIN).unwrap(),
-        PaymentEndpointPayload::new(&payload.to_string()).unwrap(),
+        PaymentEndpointPayload::new(&address("elsewhere")).unwrap(),
     );
     let amount = PaymentAmount {
         asset: Asset::new("btc").unwrap(),

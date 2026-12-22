@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 use common::marketplace_rig::Batch;
 use orders::{
     HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
-    pass_proposal_expiry, references, shop_order, wait_for,
+    pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
@@ -40,6 +40,19 @@ async fn deadline_ms(world: &World, id: Uuid) -> u64 {
     (deadline.unix_timestamp_nanos() / 1_000_000)
         .try_into()
         .unwrap()
+}
+
+/// The other tests rely on it to refuse what a real app can't pay.
+#[test]
+fn the_tests_buyer_reads_an_address_as_paykit_defines_it() {
+    let vectors = include_str!("../../paykit-server/tests/fixtures/bitcoin-payment-proofs.json");
+    let vectors: serde_json::Value = serde_json::from_str(vectors).unwrap();
+    for vector in vectors["payloads"].as_array().unwrap() {
+        let [endpoint, payload] =
+            ["payment_endpoint_identifier", "payload"].map(|field| vector[field].as_str().unwrap());
+        let script = payable_script(endpoint, payload).map(|script| script.to_hex_string());
+        assert_eq!(script.as_deref(), vector["script"].as_str(), "{vector}");
+    }
 }
 
 #[test]
@@ -85,8 +98,7 @@ fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
         let [endpoint] = endpoints.as_slice() else {
             panic!("one address");
         };
-        let payload = serde_json::json!({"value": address("shop")});
-        assert_eq!(endpoint.payload.as_str(), payload.to_string());
+        assert_eq!(endpoint.payload.as_str(), address("shop"));
 
         world.setups.feeds.read(creator).await.unwrap();
         assert_order(&world, shop, "delivered", Some("proof_submitted")).await;

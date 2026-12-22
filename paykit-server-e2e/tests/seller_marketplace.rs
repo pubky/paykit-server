@@ -9,11 +9,10 @@ use std::{
 use async_trait::async_trait;
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bitcoin::{Address, OutPoint, Txid, hashes::Hash};
+use bitcoin::{OutPoint, Txid, hashes::Hash};
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
 use ed25519_dalek::{Signer, SigningKey};
-use orders::{market, now, pay_with, receipted};
-use paykit_sdk_v02::{RequestStatus, RequestView};
+use orders::{market, now, pay_with, prove_payment_of, receipted};
 use paykit_server::{
     Server,
     application::create_invoice::derive_bip84_p2wpkh_address,
@@ -296,23 +295,11 @@ fn address(seller: &SellerWallet, index: i64) -> String {
     derive_bip84_p2wpkh_address(&account.xpub, account.account_index, &network, index).unwrap()
 }
 
-/// The buyer's only request that is still open.
-async fn open_request(buyer: &mut Buyer) -> RequestView {
-    let mut open = buyer.requests().await;
-    open.retain(|request| request.status == RequestStatus::Open);
-    assert_eq!(open.len(), 1);
-    open.remove(0)
-}
-
-/// The buyer pays their only open request in Bitkit.
-async fn pay(world: &World, buyer: &mut Buyer, address: &str) {
-    let script = address.parse::<Address<_>>().unwrap().assume_checked();
-    let script = script.script_pubkey().to_hex_string();
-    let proof = json!({"type": "bitcoin-onchain-script", "script": script});
-    world
-        .rail
-        .set_next_proof(proof.as_object().unwrap().clone());
+/// The buyer pays their only open request in Bitkit. Returns the address they paid.
+async fn pay(world: &World, buyer: &mut Buyer) -> String {
+    let address = prove_payment_of(world, &buyer.open_request().await);
     buyer.pay().await;
+    address
 }
 
 fn error(code: &str) -> Value {
@@ -336,15 +323,15 @@ fn a_seller_sets_up_and_sells_an_order() {
         let invoice = shop.order(&seller, &buyer, "order-1").await;
         let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
         shop.wait_for(&seller, &invoice, sent, SOON).await;
-        let request = open_request(&mut buyer).await;
+        let request = buyer.open_request().await;
         let reference = &request.payment_reference;
         assert!(reference.len() == 32 && !invoice.replace('-', "").contains(reference));
         assert_ne!(*reference, self::reference("order-1"));
 
         // The payment is found and the receipt is sent after a restart.
         let chain = shop.stop().await;
-        let address = address(&seller, 0);
-        pay(&world, &mut buyer, &address).await;
+        let address = pay(&world, &mut buyer).await;
+        assert_eq!(address, self::address(&seller, 0));
         chain.pay(&address, PRICE);
         let shop = Shop::start_on(&world, chain).await;
         let paid = json!({"request_state": "proof_submitted", "paid_asset": "BTC"});
