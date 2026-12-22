@@ -889,6 +889,22 @@ the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` (including `finalized`) and
 `eth_blockNumber`; archive history scanning is unnecessary.
 
+Removing `[usdt]` also stops the observation of open USDT invoices. To stop only new
+ones, for example before maintenance, set `new_invoices = false` in `[usdt]` and restart.
+New invoices are then answered as without `[usdt]`: they offer only Bitcoin, a lock priced
+in USDT is `400 invalid_request`, and a Marketplace request that accepts only USDT is
+`409 asset_unsupported`. Open invoices, repeated calls for them, setup and setup status go
+on as before.
+
+Before work that ends the observation of USDT invoices, turn new ones off early enough for
+the open ones to finish. An invoice can be paid until its payment window ends: at most
+`paykit.conversion_payment_window` after its creation if it converts to or from BTC, else at
+most `paykit.payment_window`. A Marketplace request prepared just before the restart can
+also be activated for another `paykit.marketplace_prepare_ttl`, and its window starts then.
+So restart with `new_invoices = false` at least `paykit.payment_window` plus
+`paykit.marketplace_prepare_ttl` ahead, and leave some hours more for proofs that arrive
+late.
+
 Setup requests the existing Bitcoin account plus `usdt-address-v1`. The user can
 skip USDT without blocking Bitcoin. Reconnect can add a previously omitted USDT
 address but cannot change an already-approved USDT address. An explicit full companion
