@@ -11,7 +11,9 @@ use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
     domain::locks::CreatorPubky,
-    persistence::{CreatorStore, OutboxRetryClass, OutboxStore, PaymentRequestLifecycleStore},
+    persistence::{
+        CreatorStore, InvoiceStore, OutboxRetryClass, OutboxStore, PaymentRequestLifecycleStore,
+    },
     seller_feeds::SellerFeedError,
     startup::{StartupError, initialize_database},
 };
@@ -650,6 +652,24 @@ fn the_older_workers_leave_a_moved_seller_alone() {
         let failed = outbox.retry_reconciliation(&claimed[0], Duration::ZERO, failed);
         assert!(failed.await.unwrap());
         assert!(!outbox.delivery_available().await.unwrap());
+        let resource = lock(&seller.creator, 'G');
+        locks_order(&world, &seller.creator, &buyer, &resource, "locks").await;
+        sqlx::query(
+            "INSERT INTO buyer_contacts (invoice_id, creator_id, reader_lookup_hash)
+             SELECT id, creator_id, reader_lookup_hash FROM invoices",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let invoices = InvoiceStore::new(pool, Arc::clone(crypto));
+        let contact = async || {
+            sqlx::query("UPDATE buyer_contacts SET next_attempt_at = NOW()")
+                .execute(pool)
+                .await
+                .unwrap();
+            invoices.claim_buyer_contact().await.unwrap()
+        };
+        assert!(contact().await.is_some());
 
         world.connect(&mut seller).await;
         // Nobody clears that failure any more.
@@ -657,6 +677,7 @@ fn the_older_workers_leave_a_moved_seller_alone() {
         assert!(creators.ready_ids().await.unwrap().is_empty());
         assert!(lifecycles.creator_ids().await.unwrap().is_empty());
         assert!(claim().await.unwrap().is_empty());
+        assert!(contact().await.is_none());
         assert_order(&world, id, "handed_off", None).await;
         world.database.cleanup().await;
     });
