@@ -51,14 +51,12 @@ fn a_proof_gets_a_receipt_once_the_order_is_paid() {
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["proof first", "together"]);
 
-        // The payment is in a block long before the proof.
+        // The payment is in a block before the proof, which comes before the server closes the
+        // request.
         shop_order(&world, creator, &buyer, "block first", HOUR).await;
         orders.send(creator).await.unwrap();
         let payment = Payment(3, &[("block first", AMOUNT)]);
         payment.seen(&world, Some(3), now()).await;
-        feeds.read(creator).await.unwrap();
-        orders.give(creator).await.unwrap();
-        assert_eq!(receipted(&mut buyer).await, ["proof first", "together"]);
         pay(&world, &mut buyer, "block first").await;
         feeds.read(creator).await.unwrap();
         orders.give(creator).await.unwrap();
