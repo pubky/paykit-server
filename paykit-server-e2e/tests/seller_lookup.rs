@@ -323,9 +323,13 @@ fn a_request_that_the_app_gave_up_is_withdrawn_or_never_went_out() {
         world.dispatch.lose_answer("POST", "/ops");
         crash_before_saving(&world, creator, sent).await;
         assert_eq!(world.dispatch.faults_left(), 0);
+        // A payment doesn't undo that.
+        let payment = Payment(1, &[("sent", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
         world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
         restarted(&world).feeds().read(creator).await.unwrap();
         assert_order(&world, sent, "permanently_failed", Some("canceled")).await;
+        assert_eq!(owed(&world, sent).await, None);
         assert_eq!(shop_status(&world, creator, sent).await[0], "canceled");
 
         let unsent = shop_order(&world, creator, &buyer, "unsent", HOUR).await;
@@ -518,6 +522,27 @@ fn an_order_that_cannot_be_recorded_holds_up_no_other() {
             .unwrap();
         orders.feeds().read(creator).await.unwrap();
         assert_order(&world, trouble, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_who_declined_before_a_crash_has_not_accepted_by_paying() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "declined", HOUR).await;
+        crash_before_saving(&world, creator, id).await;
+        reject(&mut buyer, "declined").await;
+        let payment = Payment(1, &[("declined", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        restarted(&world).feeds().read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(
+            shop_status(&world, creator, id).await,
+            ["rejected", "confirmed"]
+        );
         world.database.cleanup().await;
     });
 }

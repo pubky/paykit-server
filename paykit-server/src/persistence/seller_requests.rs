@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -97,6 +97,8 @@ pub struct SentRequest {
     pub sent_at: Option<OffsetDateTime>,
     pub proposal_expires_at: Option<OffsetDateTime>,
     pub delivery: RequestDelivery,
+    /// What the buyer has answered already, or that the request is canceled.
+    pub answer: Option<PaymentRequestLifecycleState>,
 }
 
 /// An order whose request may have gone out.
@@ -312,8 +314,14 @@ impl SellerRequests {
     }
 
     /// Records the request that went out for an order. If the seller canceled the order in the
-    /// meantime, its buyer has to learn that. If it was paid in the meantime, that counts now.
-    pub async fn sent(&self, id: Uuid, request: &SentRequest) -> Result<(), PersistenceError> {
+    /// meantime, its buyer has to learn that. If it was paid in the meantime, that counts now,
+    /// after what the buyer has answered.
+    pub async fn sent(
+        &self,
+        creator: &CreatorPubky,
+        id: Uuid,
+        request: &SentRequest,
+    ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let order: Uuid = sqlx::query_scalar(
             "SELECT COALESCE(marketplace_preparation_id, invoice_id) FROM outbox WHERE id = $1",
@@ -364,6 +372,10 @@ impl SellerRequests {
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        if let Some(answer) = request.answer {
+            let answers = [(request.request_hash, answer)];
+            self.record_answers(&mut *tx, creator, &answers).await?;
+        }
         note_payment(&mut tx, order).await?;
         tx.commit().await.map_err(unavailable)
     }
@@ -451,6 +463,15 @@ impl SellerRequests {
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
     ) -> Result<(), PersistenceError> {
+        self.record_answers(&self.pool, creator, answers).await
+    }
+
+    async fn record_answers(
+        &self,
+        database: impl PgExecutor<'_>,
+        creator: &CreatorPubky,
+        answers: &[([u8; 32], PaymentRequestLifecycleState)],
+    ) -> Result<(), PersistenceError> {
         let (requests, states): (Vec<_>, Vec<_>) = answers
             .iter()
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
@@ -483,7 +504,7 @@ impl SellerRequests {
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
         .bind(states)
-        .execute(&self.pool)
+        .execute(database)
         .await
         .map(|_| ())
         .map_err(unavailable)

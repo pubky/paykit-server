@@ -12,6 +12,7 @@ use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, PaymentRef
 use time::OffsetDateTime;
 
 use crate::{
+    domain::payment_request_lifecycle::PaymentRequestLifecycleState,
     persistence::{PersistenceError, RequestDelivery, SentRequest, UnclearRequest},
     seller_app::{SellerAppError, activity},
 };
@@ -93,7 +94,21 @@ async fn recorded(
         sent_at: sale.created_at_ms.and_then(time),
         proposal_expires_at: order.proposal_expires_at,
         delivery,
+        answer: answer(sale),
     })
+}
+
+/// How a request was answered, or that it is canceled.
+pub(crate) const fn answer(sale: &PayeeActivity) -> Option<PaymentRequestLifecycleState> {
+    match sale.status {
+        PayeeStatus::Accepted => Some(PaymentRequestLifecycleState::Accepted),
+        PayeeStatus::Rejected => Some(PaymentRequestLifecycleState::Rejected),
+        PayeeStatus::Cancelled => Some(PaymentRequestLifecycleState::Canceled),
+        PayeeStatus::ProofReceived | PayeeStatus::Receipted => {
+            Some(PaymentRequestLifecycleState::ProofSubmitted)
+        }
+        _ => None,
+    }
 }
 
 fn time(ms: u64) -> Option<OffsetDateTime> {

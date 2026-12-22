@@ -331,8 +331,9 @@ async fn send_order(
                 sent_at: None,
                 proposal_expires_at: expires_at,
                 delivery: (&sent.delivery).into(),
+                answer: None,
             };
-            Ok(requests.sent(id, &request).await?)
+            Ok(requests.sent(creator, id, &request).await?)
         }
         Err(error) => {
             if nothing_went_out(&error) {
