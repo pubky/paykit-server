@@ -31,13 +31,12 @@ use uuid::Uuid;
 
 use crate::{
     application::{
-        payment_drain::{PaymentDrainError, PaymentDrainResult},
         payment_request_status::{PaymentRequestStatusError, PaymentRequestStatusSummary},
         semantic_intent::{DeliveryIntentV1, DeliveryOperationV1, PaymentTermsV1},
     },
     config::PaykitConfig,
     domain::{
-        locks::{BundleId, CreatorPubky, PubkyLockResource},
+        locks::{BundleId, CreatorPubky},
         payment_request_lifecycle::{
             PaymentRequestLifecycleProjection,
             PaymentRequestLifecycleState as PersistedPaymentRequestLifecycleState,
@@ -46,7 +45,7 @@ use crate::{
     },
     persistence::{
         ClaimedOutbox, CreatorStore, InvoiceStore, MarketplacePreparationStore, OutboxStore,
-        PaymentDrainStore, PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget,
+        PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget,
     },
     workers::outbox::{
         Adapter, HandoffError, HandoffFailure, HandoffResult, RetryableHandoffCause,
@@ -975,41 +974,6 @@ impl PaykitAdapter {
         let health = receive_health_for_required_targets(&reports, &parsed_targets);
         Ok((required_targets, health))
     }
-
-    /// Reconciles receive and the canonical SDK reducer before atomically
-    /// snapshotting one lock's drain under the same Creator-local mutation lock.
-    pub async fn reconcile_and_create_payment_drain(
-        &self,
-        lifecycles: &PaymentRequestLifecycleStore,
-        drains: &PaymentDrainStore,
-        lock_resource: &PubkyLockResource,
-    ) -> Result<PaymentDrainResult, PaymentDrainError> {
-        if lock_resource.creator() != &self.creator {
-            return Err(PaymentDrainError::CreatorMismatch);
-        }
-        let _guard = self.mutation_lock.lock().await;
-        if let Some(replay) = drains
-            .exact_replay(lock_resource)
-            .await
-            .map_err(map_drain_persistence_error)?
-        {
-            return Ok(replay);
-        }
-        let required_targets = lifecycles
-            .required_receive_targets_for_lock(self.creator_id, lock_resource)
-            .await
-            .map_err(map_projection_persistence_error)
-            .map_err(map_lifecycle_drain_error)?;
-        let parsed_targets =
-            parse_receive_targets(&required_targets).map_err(map_lifecycle_drain_error)?;
-        self.refresh_payment_requests_locked(lifecycles, &parsed_targets)
-            .await
-            .map_err(map_lifecycle_drain_error)?;
-        drains
-            .create_after_receive(lifecycles, lock_resource, &required_targets)
-            .await
-            .map_err(map_drain_persistence_error)
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1118,64 +1082,10 @@ where
     }
 }
 
-#[cfg(test)]
-async fn replay_or_refresh_then<
-    T,
-    E,
-    Replay,
-    ReplayFuture,
-    Refresh,
-    RefreshFuture,
-    Operation,
-    OperationFuture,
->(
-    replay: Replay,
-    refresh: Refresh,
-    operation: Operation,
-) -> Result<T, E>
-where
-    Replay: FnOnce() -> ReplayFuture,
-    ReplayFuture: Future<Output = Result<Option<T>, E>>,
-    Refresh: FnOnce() -> RefreshFuture,
-    RefreshFuture: Future<Output = Result<(), E>>,
-    Operation: FnOnce() -> OperationFuture,
-    OperationFuture: Future<Output = Result<T, E>>,
-{
-    if let Some(replay) = replay().await? {
-        return Ok(replay);
-    }
-    refresh_then(refresh, operation).await
-}
-
-#[cfg(test)]
-async fn refresh_then<T, E, Refresh, RefreshFuture, Operation, OperationFuture>(
-    refresh: Refresh,
-    operation: Operation,
-) -> Result<T, E>
-where
-    Refresh: FnOnce() -> RefreshFuture,
-    RefreshFuture: Future<Output = Result<(), E>>,
-    Operation: FnOnce() -> OperationFuture,
-    OperationFuture: Future<Output = Result<T, E>>,
-{
-    refresh().await?;
-    operation().await
-}
-
 fn map_projection_persistence_error(error: PersistenceError) -> LifecycleSyncError {
     match error {
         PersistenceError::Conflict => LifecycleSyncError::Conflict,
         _ => LifecycleSyncError::Persistence,
-    }
-}
-
-fn map_lifecycle_drain_error(error: LifecycleSyncError) -> PaymentDrainError {
-    match error {
-        LifecycleSyncError::Conflict => PaymentDrainError::Conflict,
-        LifecycleSyncError::Sdk
-        | LifecycleSyncError::Persistence
-        | LifecycleSyncError::InvalidProjection
-        | LifecycleSyncError::PartialReceive => PaymentDrainError::Unavailable,
     }
 }
 
@@ -1186,13 +1096,6 @@ fn map_lifecycle_status_error(error: LifecycleSyncError) -> PaymentRequestStatus
         | LifecycleSyncError::Persistence
         | LifecycleSyncError::InvalidProjection
         | LifecycleSyncError::PartialReceive => PaymentRequestStatusError::Unavailable,
-    }
-}
-
-fn map_drain_persistence_error(error: PersistenceError) -> PaymentDrainError {
-    match error {
-        PersistenceError::Conflict => PaymentDrainError::Conflict,
-        _ => PaymentDrainError::Unavailable,
     }
 }
 
@@ -2517,18 +2420,10 @@ mod tests {
     }
 
     #[test]
-    fn drain_refresh_error_mapping_preserves_conflicts_and_degrades_malformed_records() {
+    fn refresh_error_mapping_preserves_conflicts_and_degrades_malformed_records() {
         assert_eq!(
             map_projection_persistence_error(PersistenceError::Conflict),
             LifecycleSyncError::Conflict
-        );
-        assert_eq!(
-            map_lifecycle_drain_error(LifecycleSyncError::Conflict),
-            PaymentDrainError::Conflict
-        );
-        assert_eq!(
-            map_lifecycle_drain_error(LifecycleSyncError::InvalidProjection),
-            PaymentDrainError::Unavailable
         );
         assert_eq!(
             map_lifecycle_status_error(LifecycleSyncError::Conflict),
@@ -2657,59 +2552,5 @@ mod tests {
                 PersistedPaymentRequestLifecycleState::Accepted,
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn exact_replay_precedes_and_bypasses_fresh_mutable_work() {
-        let calls = Arc::new(StdMutex::new(Vec::new()));
-        let replay_calls = calls.clone();
-        let refresh_calls = calls.clone();
-        let operation_calls = calls.clone();
-
-        let result = replay_or_refresh_then(
-            move || {
-                replay_calls.lock().unwrap().push("replay");
-                std::future::ready(Ok::<_, PaymentDrainError>(Some(7_u8)))
-            },
-            move || {
-                refresh_calls.lock().unwrap().push("refresh");
-                std::future::ready(Ok::<_, PaymentDrainError>(()))
-            },
-            move || {
-                operation_calls.lock().unwrap().push("operation");
-                std::future::ready(Ok::<_, PaymentDrainError>(9_u8))
-            },
-        )
-        .await;
-
-        assert_eq!(result, Ok(7));
-        assert_eq!(*calls.lock().unwrap(), vec!["replay"]);
-    }
-
-    #[tokio::test]
-    async fn unavailable_refresh_prevents_stale_operation_result() {
-        let calls = Arc::new(StdMutex::new(Vec::new()));
-        let replay_calls = calls.clone();
-        let refresh_calls = calls.clone();
-        let operation_calls = calls.clone();
-
-        let result = replay_or_refresh_then(
-            move || {
-                replay_calls.lock().unwrap().push("replay");
-                std::future::ready(Ok::<_, PaymentDrainError>(None))
-            },
-            move || {
-                refresh_calls.lock().unwrap().push("refresh");
-                std::future::ready(Err(PaymentDrainError::Unavailable))
-            },
-            move || {
-                operation_calls.lock().unwrap().push("operation");
-                std::future::ready(Ok::<_, PaymentDrainError>(9_u8))
-            },
-        )
-        .await;
-
-        assert_eq!(result, Err(PaymentDrainError::Unavailable));
-        assert_eq!(*calls.lock().unwrap(), vec!["replay", "refresh"]);
     }
 }

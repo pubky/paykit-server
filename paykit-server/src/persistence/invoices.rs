@@ -48,7 +48,8 @@ use crate::{
     },
 };
 
-/// What Locks is told about the request of an invoice, next to [`PAID_ORDERS`].
+/// What Locks is told about the request of an invoice, which is a row of `invoices`, next to
+/// [`PAID_ORDERS`].
 ///
 /// Locks gives access only for an accepted request, and ends a purchase for good as soon as the
 /// request has expired. So a full payment that came in time accepts the request once it is in a
@@ -57,7 +58,7 @@ use crate::{
 /// the buyer declined, or what was canceled, stays so. They may have declined a request of which
 /// the server doesn't know yet whether it went out, so that is found out first, as long as the app
 /// that was sending it goes on. Once that has ended, the payment counts.
-const REQUEST_STATE: &str = "(
+pub(super) const REQUEST_STATE: &str = "(
     SELECT CASE
         WHEN request.state = 'invalid_conflict' THEN 'invalid_conflict'
         WHEN EXISTS (

@@ -85,7 +85,8 @@ impl BitcoinOrders {
                        COALESCE(owner.invoice_id, owner.marketplace_preparation_id)
                    AND NOT EXISTS (
                        SELECT 1 FROM outbox
-                       WHERE outbox.marketplace_preparation_id = paid_orders.order_id
+                       WHERE paid_orders.order_id IN
+                             (outbox.marketplace_preparation_id, outbox.invoice_id)
                          AND outbox.intent_kind = 'payment_request_proposal'
                          AND outbox.canceled_at IS NOT NULL
                    )

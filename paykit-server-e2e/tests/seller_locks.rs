@@ -9,6 +9,7 @@ use locks_core::lock_policy::{
     VerifierType,
 };
 use orders::{market, now, pay_request, references};
+use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     domain::locks::{ReaderPubky, parse_reader},
     persistence::identity_key,
@@ -32,6 +33,10 @@ const INVOICES_V2: &str = "/v2/invoices";
 const CONNECTION: &str = "/connections/status";
 const PAYMENT_STATUS: &str = "/transactions/status";
 const PAYMENT_STATUS_V2: &str = "/v2/invoices/status";
+const REQUEST: &str = "/payment-requests/status";
+const DRAIN: &str = "/payment-request-drains";
+const DRAINED: &str = "/payment-request-drain-lookups";
+const CLEANUP: &str = "/payment-request-drain-cleanups";
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
 const PRICE: u64 = 50_000;
 /// Long enough for a few rounds of the server's workers.
@@ -93,19 +98,19 @@ fn invoice_v2(creator: &SellerWallet, lock: &str, reader: &ReaderPubky) -> Value
 }
 
 impl Locks {
-    async fn about_invoice(&self, path: &str, creator: &SellerWallet) -> (StatusCode, Value) {
-        let creator = creator.creator.to_string();
-        self.ask(path, json!({"creator": creator, "bundle_id": BUNDLE}))
-            .await
-    }
-
     /// Asks about the invoice until the answer has these values.
     async fn wait_for(&self, path: &str, creator: &SellerWallet, expected: Value) -> Value {
+        let creator = creator.creator.to_string();
+        let body = json!({"creator": creator, "bundle_id": BUNDLE});
+        self.wait_for_answer(path, body, expected).await
+    }
+
+    async fn wait_for_answer(&self, path: &str, body: Value, expected: Value) -> Value {
         let expected = expected.as_object().unwrap();
         let mut last = Value::Null;
         let there = async {
             loop {
-                let (status, answer) = self.about_invoice(path, creator).await;
+                let (status, answer) = self.ask(path, body.clone()).await;
                 last = json!([status.as_u16(), answer]);
                 let as_expected = |(field, value): (&String, &Value)| answer[field] == *value;
                 if status == StatusCode::OK && expected.iter().all(as_expected) {
@@ -306,6 +311,91 @@ fn an_invoice_needs_the_lock_that_the_creator_published() {
         let (status, answer) = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
         assert_eq!(answer["error"]["code"], "lock_not_found");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_lock_is_drained_once_its_payments_have_ended() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        requested(&mut reader).await;
+        let address = pay_request(&world, &mut reader).await;
+        let accepted = json!({"request_state": "accepted"});
+        locks.wait_for(REQUEST, &creator, accepted).await;
+
+        let asked = json!({"lock_resource": lock});
+        let (status, answer) = locks.ask(DRAINED, asked.clone()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
+        let (status, drain) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "active");
+        assert_eq!(drain["accepted_count"], 1);
+        assert_eq!(locks.ask(DRAINED, asked.clone()).await, (status, drain));
+        locks.chain.pay(&address, PRICE);
+        let completed = json!({
+            "status": "completed",
+            "accepted_count": 0,
+            "terminal_count": 1,
+            "cancellation_enqueued_count": 0,
+        });
+        let drain = locks.wait_for_answer(DRAINED, asked, completed).await;
+        let cleanup = json!({"lock_resource": lock, "cleanup_token": drain["cleanup_token"]});
+        let removed = (StatusCode::OK, json!({"status": "removed"}));
+        assert_eq!(locks.ask(CLEANUP, cleanup).await, removed);
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_reader_hears_that_a_lock_was_drained() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        requested(&mut reader).await;
+        // The server has looked for something to do and found nothing.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        assert_eq!(drain["terminal_count"], 1);
+        let withdrawn = async {
+            while reader.requests().await[0].status != RequestStatus::Cancelled {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), withdrawn)
+            .await
+            .expect("the reader still can't see it");
+        let canceled = json!({"request_state": "canceled"});
+        locks.wait_for(REQUEST, &creator, canceled).await;
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
+    run(async |world| {
+        let (mut creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        requested(&mut reader).await;
+        creator.remove(creator.app()).await;
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
         locks.stop().await;
         world.database.cleanup().await;
     });

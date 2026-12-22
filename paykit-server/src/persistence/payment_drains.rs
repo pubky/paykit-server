@@ -1,16 +1,18 @@
 //! Atomic lock-wide Payment Request drain persistence.
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::{
-    application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
-    domain::{locks::PubkyLockResource, payment_request_lifecycle::PaymentRequestLifecycleState},
-    persistence::{PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget},
+    domain::locks::PubkyLockResource,
+    persistence::{
+        PersistenceError, bitcoin_orders::PAID_ORDERS, invoices::REQUEST_STATE,
+        seller_requests::WITHDRAWAL,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -93,23 +95,6 @@ struct ExistingDrainRow {
     item_set_hash: Vec<u8>,
     status: String,
     created_at: OffsetDateTime,
-}
-
-#[derive(sqlx::FromRow)]
-struct InvoiceLifecycleRow {
-    invoice_id: Uuid,
-    request_state: Option<String>,
-    terminal_fallback: Option<String>,
-    sdk_payment_request_id: Option<String>,
-    last_event_at: Option<OffsetDateTime>,
-}
-
-struct PreparedCancellation {
-    invoice_id: Uuid,
-    payment_request_id: String,
-    outbox_id: Uuid,
-    envelope: EncryptedEnvelope,
-    insert: bool,
 }
 
 impl PaymentDrainStore {
@@ -464,28 +449,11 @@ impl PaymentDrainStore {
             .map_err(|_| PersistenceError::Unavailable)
     }
 
-    /// Creates or exactly replays one immutable lock-wide lifecycle snapshot.
+    /// Creates or exactly replays the drain of a lock. It waits for the invoices whose requests are
+    /// accepted, or whose payment has been seen, and withdraws the requests that are still open.
     pub async fn create(
         &self,
         lock_resource: &PubkyLockResource,
-    ) -> Result<PaymentDrainSnapshot, PersistenceError> {
-        self.create_inner(lock_resource, None).await
-    }
-
-    pub async fn create_after_receive(
-        &self,
-        lifecycles: &PaymentRequestLifecycleStore,
-        lock_resource: &PubkyLockResource,
-        evidence: &[RequiredReceiveTarget],
-    ) -> Result<PaymentDrainSnapshot, PersistenceError> {
-        self.create_inner(lock_resource, Some((lifecycles, evidence)))
-            .await
-    }
-
-    async fn create_inner(
-        &self,
-        lock_resource: &PubkyLockResource,
-        receive_evidence: Option<(&PaymentRequestLifecycleStore, &[RequiredReceiveTarget])>,
     ) -> Result<PaymentDrainSnapshot, PersistenceError> {
         self.reconcile_usdt_credits(lock_resource).await?;
         let canonical_lock = lock_resource.to_string();
@@ -571,61 +539,34 @@ impl PaymentDrainStore {
             return Err(PersistenceError::CorruptOrMissing);
         }
 
-        let _: Vec<Uuid> = sqlx::query_scalar(
-            "SELECT id
-             FROM invoices
-             WHERE creator_id = $1
-               AND lock_resource_lookup_hash = $2
+        // Payments are recorded under the invoice's lock, and requests go out under the other one.
+        for rows in [
+            "SELECT id FROM invoices
+             WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
                AND lock_resource_generation = $3
-             ORDER BY id
-             FOR UPDATE",
-        )
-        .bind(creator.id)
-        .bind(lock_hash.as_bytes().as_slice())
-        .bind(lock_resource_generation)
-        .fetch_all(&mut *transaction)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-
-        if let Some((lifecycles, evidence)) = receive_evidence {
-            let current = lifecycles
-                .required_receive_targets_for_lock_in_transaction(
-                    &mut transaction,
-                    creator.id,
-                    &lock_hash,
-                )
-                .await?;
-            if !PaymentRequestLifecycleStore::receive_evidence_covers(&current, evidence) {
-                return Err(PersistenceError::Unavailable);
-            }
+             ORDER BY id FOR UPDATE",
+            "SELECT outbox.id FROM outbox JOIN invoices ON invoices.id = outbox.invoice_id
+             WHERE invoices.creator_id = $1 AND lock_resource_lookup_hash = $2
+               AND lock_resource_generation = $3
+             ORDER BY outbox.id FOR UPDATE OF outbox",
+        ] {
+            sqlx::query(rows)
+                .bind(creator.id)
+                .bind(lock_hash.as_bytes().as_slice())
+                .bind(lock_resource_generation)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
         }
-
-        let rows = sqlx::query_as::<_, InvoiceLifecycleRow>(
-            "SELECT invoices.id AS invoice_id, lifecycle.request_state,
-                    CASE WHEN EXISTS (
-                        SELECT 1
-                        FROM creator_bitcoin_account_rotation_items rotation_item
-                        WHERE rotation_item.invoice_id = invoices.id
-                          AND rotation_item.classification = 'proposal_suppressed'
-                    ) THEN 'canceled'
-                    WHEN EXISTS (
-                        SELECT 1
-                        FROM outbox proposal
-                        WHERE proposal.invoice_id = invoices.id
-                          AND proposal.intent_kind = 'payment_request_proposal'
-                          AND proposal.status = 'permanently_failed'
-                          AND proposal.error_class = 'proposal_expired'
-                    ) THEN 'proposal_expired' END AS terminal_fallback,
-                    lifecycle.sdk_payment_request_id, lifecycle.last_event_at
+        let invoices: Vec<(Uuid, String, bool)> = sqlx::query_as(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT invoices.id, {REQUEST_STATE},
+                    EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id)
              FROM invoices
-             LEFT JOIN payment_request_lifecycles AS lifecycle
-               ON lifecycle.invoice_id = invoices.id
-             WHERE invoices.creator_id = $1
-               AND invoices.lock_resource_lookup_hash = $2
-               AND invoices.lock_resource_generation = $3
-             ORDER BY invoices.id, lifecycle.sdk_payment_request_id
-             FOR UPDATE OF invoices",
-        )
+             WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
+               AND lock_resource_generation = $3
+             ORDER BY id"
+        ))
         .bind(creator.id)
         .bind(lock_hash.as_bytes().as_slice())
         .bind(lock_resource_generation)
@@ -634,218 +575,28 @@ impl PaymentDrainStore {
         .map_err(|_| PersistenceError::Unavailable)?;
 
         let drain_id = Uuid::new_v4();
-        let mut accepted_count = 0_i64;
-        let mut terminal_count = 0_i64;
-        let mut cancellations = Vec::new();
+        let mut withdrawn = Vec::new();
         let mut classifications = Vec::new();
-        let mut attempts_by_invoice = BTreeMap::<Uuid, Vec<InvoiceLifecycleRow>>::new();
-        for row in rows {
-            attempts_by_invoice
-                .entry(row.invoice_id)
-                .or_default()
-                .push(row);
-        }
-        for (invoice_id, attempts) in attempts_by_invoice {
-            let parsed = attempts
-                .iter()
-                .map(|attempt| {
-                    if let Some(request_state) = attempt.request_state.as_deref() {
-                        let state = PaymentRequestLifecycleState::parse(request_state)
-                            .ok_or(PersistenceError::CorruptOrMissing)?;
-                        let payment_request_id = attempt
-                            .sdk_payment_request_id
-                            .as_deref()
-                            .ok_or(PersistenceError::CorruptOrMissing)?;
-                        let last_event_at = attempt
-                            .last_event_at
-                            .ok_or(PersistenceError::CorruptOrMissing)?;
-                        Ok((state, Some(payment_request_id), Some(last_event_at)))
-                    } else {
-                        let state = attempt
-                            .terminal_fallback
-                            .as_deref()
-                            .and_then(PaymentRequestLifecycleState::parse)
-                            .ok_or(PersistenceError::CorruptOrMissing)?;
-                        Ok((state, None, None))
-                    }
-                })
-                .collect::<Result<Vec<_>, PersistenceError>>()?;
-
-            if parsed
-                .iter()
-                .any(|(state, _, _)| *state == PaymentRequestLifecycleState::InvalidConflict)
-            {
-                return Err(PersistenceError::Conflict);
-            }
-            if parsed
-                .iter()
-                .any(|(state, _, _)| *state == PaymentRequestLifecycleState::RecoveryRequired)
-            {
-                return Err(PersistenceError::Unavailable);
-            }
-
-            let proposed_attempts = parsed
-                .iter()
-                .filter(|(state, _, _)| *state == PaymentRequestLifecycleState::Proposed)
-                .collect::<Vec<_>>();
-            let has_accepted_attempt = parsed.iter().any(|(state, _, _)| {
-                matches!(
-                    state,
-                    PaymentRequestLifecycleState::Accepted
-                        | PaymentRequestLifecycleState::ProofSubmitted
-                        | PaymentRequestLifecycleState::ActiveRecurring
-                )
-            });
-            let classification = if has_accepted_attempt {
-                accepted_count += 1;
-                "accepted"
-            } else if proposed_attempts.is_empty() {
-                let terminal = parsed
-                    .iter()
-                    .max_by_key(|(_, _, last_event_at)| *last_event_at)
-                    .ok_or(PersistenceError::CorruptOrMissing)?
-                    .0;
-                terminal_count += 1;
-                match terminal {
-                    PaymentRequestLifecycleState::Rejected => "rejected",
-                    PaymentRequestLifecycleState::Canceled => "canceled",
-                    PaymentRequestLifecycleState::ProposalExpired => "proposal_expired",
-                    _ => return Err(PersistenceError::CorruptOrMissing),
+        for (invoice_id, request_state, payment_seen) in invoices {
+            let classification = match request_state.as_str() {
+                "accepted" => "accepted",
+                "proposed" if payment_seen => "accepted",
+                "proposed" => {
+                    withdrawn.push(invoice_id);
+                    "canceled"
                 }
-            } else {
-                "cancellation_enqueued"
+                "rejected" => "rejected",
+                "canceled" => "canceled",
+                "proposal_expired" => "proposal_expired",
+                "invalid_conflict" => return Err(PersistenceError::Conflict),
+                _ => return Err(PersistenceError::CorruptOrMissing),
             };
-            if !proposed_attempts.is_empty() {
-                let proposal_rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-                    "SELECT id, intent_envelope FROM outbox
-                     WHERE creator_id = $1 AND invoice_id = $2
-                     ORDER BY created_at, id",
-                )
-                .bind(creator.id)
-                .bind(invoice_id)
-                .fetch_all(&mut *transaction)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
-                let mut proposals = Vec::new();
-                for (proposal_outbox_id, proposal_envelope) in proposal_rows {
-                    let proposal_plaintext = self
-                        .crypto
-                        .decrypt(
-                            &EnvelopeContext::outbox_semantic_intent(
-                                creator_hash,
-                                proposal_outbox_id,
-                            ),
-                            &EncryptedEnvelope::from_bytes(proposal_envelope),
-                        )
-                        .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                    let intent = DeliveryIntentV1::decode(&proposal_plaintext)
-                        .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                    if matches!(
-                        intent.operation(),
-                        crate::application::semantic_intent::DeliveryOperationV1::PaymentRequestProposal { .. }
-                    ) {
-                        proposals.push(intent);
-                    }
-                }
-                let [proposal] = proposals.as_slice() else {
-                    return Err(PersistenceError::CorruptOrMissing);
-                };
-                for (_, payment_request_id, _) in proposed_attempts {
-                    let payment_request_id =
-                        payment_request_id.ok_or(PersistenceError::CorruptOrMissing)?;
-                    let cancellation = DeliveryIntentV1::payment_request_cancellation(
-                        proposal,
-                        payment_request_id.to_owned(),
-                    )
-                    .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                    let existing: Option<(Uuid, Vec<u8>, String, bool)> = sqlx::query_as(
-                        "SELECT cancellation.id, cancellation.intent_envelope,
-                                cancellation.status,
-                                EXISTS (
-                                    SELECT 1
-                                    FROM creator_bitcoin_account_rotation_items rotation_item
-                                    WHERE rotation_item.invoice_id = $2
-                                      AND rotation_item.sdk_payment_request_id = $3
-                                      AND rotation_item.classification = 'cancellation_pending'
-                                      AND rotation_item.cancellation_outbox_id = cancellation.id
-                                ) AS rotation_owned
-                         FROM outbox cancellation
-                         WHERE cancellation.creator_id = $1
-                           AND cancellation.invoice_id = $2
-                           AND cancellation.marketplace_preparation_id IS NULL
-                           AND cancellation.intent_kind = 'payment_request_cancellation'
-                           AND cancellation.cancellation_target_payment_request_id = $3
-                         FOR UPDATE",
-                    )
-                    .bind(creator.id)
-                    .bind(invoice_id)
-                    .bind(payment_request_id)
-                    .fetch_optional(&mut *transaction)
-                    .await
-                    .map_err(|_| PersistenceError::Unavailable)?;
-                    let (outbox_id, envelope, insert) =
-                        if let Some((outbox_id, envelope, status, rotation_owned)) = existing {
-                            if !rotation_owned || status == "permanently_failed" {
-                                return Err(PersistenceError::Conflict);
-                            }
-                            let envelope = EncryptedEnvelope::from_bytes(envelope);
-                            let plaintext = self
-                                .crypto
-                                .decrypt(
-                                    &EnvelopeContext::outbox_semantic_intent(
-                                        creator_hash,
-                                        outbox_id,
-                                    ),
-                                    &envelope,
-                                )
-                                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                            let existing_intent = DeliveryIntentV1::decode(&plaintext)
-                                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                            if existing_intent != cancellation {
-                                return Err(PersistenceError::Conflict);
-                            }
-                            (outbox_id, envelope, false)
-                        } else {
-                            let outbox_id = Uuid::new_v4();
-                            let plaintext = postcard::to_allocvec(&cancellation)
-                                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                            let envelope = self
-                                .crypto
-                                .encrypt(
-                                    &EnvelopeContext::outbox_semantic_intent(
-                                        creator_hash,
-                                        outbox_id,
-                                    ),
-                                    &plaintext,
-                                )
-                                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-                            (outbox_id, envelope, true)
-                        };
-                    cancellations.push(PreparedCancellation {
-                        invoice_id,
-                        payment_request_id: payment_request_id.to_owned(),
-                        outbox_id,
-                        envelope,
-                        insert,
-                    });
-                }
-            }
             classifications.push((invoice_id, classification));
         }
-
-        cancellations.sort_by(|left, right| {
-            (
-                left.invoice_id,
-                left.payment_request_id.as_str(),
-                left.outbox_id,
-            )
-                .cmp(&(
-                    right.invoice_id,
-                    right.payment_request_id.as_str(),
-                    right.outbox_id,
-                ))
-        });
-        let cancellation_set_hash = cancellation_set_hash(&self.crypto, &cancellations);
+        let accepted = |(_, classification): &&(Uuid, &str)| *classification == "accepted";
+        let accepted_count = row_count(classifications.iter().filter(accepted).count())?;
+        let terminal_count = row_count(classifications.len())? - accepted_count;
+        let cancellation_set_hash = cancellation_rows_hash(&self.crypto, &[]);
         let item_set_hash = item_rows_hash(
             &self.crypto,
             &classifications
@@ -876,9 +627,9 @@ impl PaymentDrainStore {
                  lock_resource_generation, accepted_count, terminal_count,
                  cancellation_enqueued_count, cancellation_set_hash, item_set_hash,
                  status, completed_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-                       CASE WHEN $11 THEN 'completed' ELSE 'active' END,
-                       CASE WHEN $11 THEN transaction_timestamp() ELSE NULL END)
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $9,
+                       CASE WHEN $10 THEN 'completed' ELSE 'active' END,
+                       CASE WHEN $10 THEN transaction_timestamp() ELSE NULL END)
              RETURNING created_at",
         )
         .bind(drain_id)
@@ -888,7 +639,6 @@ impl PaymentDrainStore {
         .bind(lock_resource_generation)
         .bind(accepted_count)
         .bind(terminal_count)
-        .bind(i64::try_from(cancellations.len()).map_err(|_| PersistenceError::InvalidInput)?)
         .bind(cancellation_set_hash.as_bytes().as_slice())
         .bind(item_set_hash.as_bytes().as_slice())
         .bind(completed)
@@ -914,47 +664,14 @@ impl PaymentDrainStore {
             return Err(PersistenceError::Conflict);
         }
 
-        for cancellation in &cancellations {
-            if cancellation.insert {
-                sqlx::query(
-                    "INSERT INTO outbox (
-                         id, creator_id, invoice_id, intent_envelope, intent_kind,
-                         cancellation_target_payment_request_id, status,
-                         cancellation_drain_required
-                     ) VALUES ($1, $2, $3, $4, 'payment_request_cancellation', $5,
-                               'queued', TRUE)",
-                )
-                .bind(cancellation.outbox_id)
-                .bind(creator.id)
-                .bind(cancellation.invoice_id)
-                .bind(cancellation.envelope.as_bytes())
-                .bind(&cancellation.payment_request_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
-            } else {
-                let marked = sqlx::query(
-                    "UPDATE outbox
-                     SET cancellation_drain_required = TRUE,
-                         updated_at = clock_timestamp()
-                     WHERE id = $1 AND creator_id = $2 AND invoice_id = $3
-                       AND marketplace_preparation_id IS NULL
-                       AND intent_kind = 'payment_request_cancellation'
-                       AND cancellation_target_payment_request_id = $4
-                       AND status <> 'permanently_failed'",
-                )
-                .bind(cancellation.outbox_id)
-                .bind(creator.id)
-                .bind(cancellation.invoice_id)
-                .bind(&cancellation.payment_request_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
-                if marked.rows_affected() != 1 {
-                    return Err(PersistenceError::Conflict);
-                }
-            }
-        }
+        sqlx::query(&format!(
+            "UPDATE outbox SET {WITHDRAWAL}
+             WHERE invoice_id = ANY($1) AND intent_kind = 'payment_request_proposal'"
+        ))
+        .bind(withdrawn)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         for (invoice_id, classification) in classifications {
             sqlx::query(
                 "INSERT INTO payment_drain_items (
@@ -968,21 +685,6 @@ impl PaymentDrainStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
-        for cancellation in &cancellations {
-            sqlx::query(
-                "INSERT INTO payment_drain_cancellations (
-                     drain_id, invoice_id, sdk_payment_request_id, cancellation_outbox_id
-                 ) VALUES ($1, $2, $3, $4)",
-            )
-            .bind(drain_id)
-            .bind(cancellation.invoice_id)
-            .bind(&cancellation.payment_request_id)
-            .bind(cancellation.outbox_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        }
-
         transaction
             .commit()
             .await
@@ -992,8 +694,7 @@ impl PaymentDrainStore {
             created_at,
             accepted_count: count(accepted_count)?,
             terminal_count: count(terminal_count)?,
-            cancellation_enqueued_count: u64::try_from(cancellations.len())
-                .map_err(|_| PersistenceError::CorruptOrMissing)?,
+            cancellation_enqueued_count: 0,
             completed,
             replayed: false,
         })
@@ -1044,23 +745,6 @@ impl PaymentDrainStore {
         }
         Ok(())
     }
-}
-
-fn cancellation_set_hash(crypto: &Crypto, cancellations: &[PreparedCancellation]) -> LookupHash {
-    cancellation_rows_hash(
-        crypto,
-        &cancellations
-            .iter()
-            .map(|item| {
-                (
-                    item.invoice_id,
-                    item.payment_request_id.clone(),
-                    item.outbox_id,
-                    item.envelope.as_bytes().to_vec(),
-                )
-            })
-            .collect::<Vec<_>>(),
-    )
 }
 
 fn cancellation_rows_hash(crypto: &Crypto, rows: &[(Uuid, String, Uuid, Vec<u8>)]) -> LookupHash {
@@ -1116,6 +800,10 @@ fn snapshot(
         completed,
         replayed,
     })
+}
+
+fn row_count(rows: usize) -> Result<i64, PersistenceError> {
+    i64::try_from(rows).map_err(|_| PersistenceError::InvalidInput)
 }
 
 fn count(value: i64) -> Result<u64, PersistenceError> {

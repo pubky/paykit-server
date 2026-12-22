@@ -40,7 +40,7 @@ use crate::{
         SellerConnections, seller_connection_status, seller_invoices, seller_invoices_v2,
         seller_preparation, seller_status,
     },
-    seller_feeds::SellerFeeds,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     seller_payments::SellerPayments,
     seller_setup::SellerSetups,
@@ -365,13 +365,8 @@ impl Server {
         let payment_drain_operations: Arc<dyn PaymentDrainOperations> =
             Arc::new(ProductionPaymentDrainOperations {
                 crypto: crypto.clone(),
-                creators: creators.clone(),
-                sessions: sessions.clone(),
-                lifecycles: payment_request_lifecycles.clone(),
                 drains: payment_drains,
-                invoices: invoices.clone(),
-                usdt: usdt.clone(),
-                paykit: config.paykit.clone(),
+                orders: seller_orders.clone(),
             });
         let payment_request_status_operations: Arc<dyn PaymentRequestStatusOperations> =
             Arc::new(invoices.clone());
@@ -1743,13 +1738,8 @@ impl AdapterBuildError {
 #[derive(Clone)]
 struct ProductionPaymentDrainOperations {
     crypto: Arc<Crypto>,
-    creators: CreatorStore,
-    sessions: CreatorSessions,
-    lifecycles: PaymentRequestLifecycleStore,
     drains: PaymentDrainStore,
-    invoices: InvoiceStore,
-    usdt: Option<crate::usdt::ArbitrumVerifier>,
-    paykit: PaykitConfig,
+    orders: Arc<SellerOrders>,
 }
 
 #[async_trait]
@@ -1758,30 +1748,24 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
         &self,
         lock_resource: &PubkyLockResource,
     ) -> Result<PaymentDrainSummary, PaymentDrainError> {
-        if let Some(replay) = self
-            .drains
-            .exact_replay(lock_resource)
-            .await
-            .map_err(|_| PaymentDrainError::Unavailable)?
-        {
-            return Ok(self.summary(replay));
+        let creator = lock_resource.creator();
+        if let Some(replay) = self.lookup(lock_resource).await? {
+            return Ok(replay);
         }
-        let (creator_id, credentials) = self
-            .creators
-            .load_with_id(lock_resource.creator())
-            .await
-            .map_err(|_| PaymentDrainError::Unavailable)?;
-        if credentials.creator() != lock_resource.creator() {
-            return Err(PaymentDrainError::Unavailable);
+        // A reader's answer can still be waiting in the creator's feed. Without a working app
+        // nobody can read it, and the lock goes all the same.
+        match self.orders.feeds().read(creator).await {
+            Ok(_) | Err(SellerFeedError::ReconnectRequired) => {}
+            Err(_) => return Err(PaymentDrainError::Unavailable),
         }
-        let sessions = self.sessions.provider(lock_resource.creator());
-        let adapter = PaykitAdapter::new(creator_id, sessions, &self.paykit)
-            .map_err(|_| PaymentDrainError::Unavailable)?
-            .with_usdt(self.invoices.clone(), self.usdt.clone());
-        adapter
-            .reconcile_and_create_payment_drain(&self.lifecycles, &self.drains, lock_resource)
-            .await
-            .map(|snapshot| self.summary(snapshot))
+        let drain = self.drains.create(lock_resource).await;
+        let drain = drain.map_err(|error| match error {
+            PersistenceError::Conflict => PaymentDrainError::Conflict,
+            _ => PaymentDrainError::Unavailable,
+        })?;
+        // The readers hear of the withdrawn requests now.
+        self.orders.new_order(creator);
+        Ok(self.summary(drain))
     }
 
     async fn lookup(
