@@ -32,17 +32,21 @@ use paykit_server::{
 };
 use paykit_server_e2e::{
     auth_relay_inbox,
-    bitkit::{Account, approve_setup_link, post_approval},
+    bitkit::{Account, approve_setup_link, post_account, post_approval},
     postgres::TestDatabase,
 };
 use pubky_dispatch_client::{
+    app::Protocol as _,
     approval::ApprovalLink,
     clock::{Clock, TestClock},
     store::MemoryStore,
     testing::TestIdentity,
     transport::BoxFuture,
 };
-use pubky_dispatch_core::scopes::Permission;
+use pubky_dispatch_core::{
+    records::{AppCert, AppCertBody, Approval, ApprovalClaim, IdentityDoc},
+    scopes::Permission,
+};
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
 use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
 use url::Url;
@@ -150,7 +154,7 @@ impl World {
             .dispatch
             .signer_env(&identity, Arc::new(MemoryStore::new()))
             .unwrap();
-        env.protocols = Protocols::new(vec![Arc::new(PaykitProtocol), Arc::new(Chat)]).unwrap();
+        env.protocols = Protocols::new(vec![Arc::new(AnyRights), Arc::new(Chat)]).unwrap();
         let keyring = self.dispatch.keyring(&identity).unwrap();
         let mut signer = Box::pin(Signer::create(env, keyring, &origin))
             .await
@@ -184,6 +188,45 @@ impl World {
         )
         .await
         .unwrap();
+        self.dispatch.advance_ms(1_000);
+    }
+
+    /// Answers a link that renews `app` with a certificate that nobody has published.
+    pub async fn answer_unpublished(&self, seller: &SellerWallet, setup: &SellerSetup, app: Uuid) {
+        self.dispatch.advance_ms(1_000);
+        let key = seller.identity.key();
+        let asked = ApprovalLink::parse(setup.url()).unwrap();
+        let paykit = self.open(app).await;
+        let current = paykit.app().cert();
+        let now = self.dispatch.now_ms();
+        let body = AppCertBody::new(
+            current.identity(),
+            current.signing_key(),
+            current.bundle_key(),
+            current.scopes().to_vec(),
+            current.permissions(),
+            now,
+            now + (current.expires_at() - current.issued_at()),
+        );
+        let certificate = AppCert::issue(key, body).unwrap();
+        let mut identity = paykit.app().own_identity().body().clone();
+        identity.version += 1;
+        for app in &mut identity.apps {
+            if app.app_id == certificate.app_id() {
+                app.cert = certificate.hash();
+            }
+        }
+        let identity = IdentityDoc::sign(key, identity).unwrap();
+        let has_keys = |scope: &str| paykit_sdk_v02::PaykitProtocol::new().has_keys(scope);
+        let approval =
+            Approval::issue(key, asked.request(), certificate, identity, &has_keys).unwrap();
+        let claim = ApprovalClaim::sign(key, asked.auth(), &approval).unwrap();
+        post_account(key, &self.http, setup.url(), &seller.account)
+            .await
+            .unwrap();
+        post_approval(&self.http, setup.url(), &claim.plaintext())
+            .await
+            .unwrap();
         self.dispatch.advance_ms(1_000);
     }
 
@@ -258,10 +301,13 @@ impl World {
 
     /// The hash of the certificate that an app has taken, without a read.
     pub async fn certificate(&self, id: Uuid) -> [u8; 32] {
+        self.open(id).await.app().cert().hash()
+    }
+
+    async fn open(&self, id: Uuid) -> Paykit {
         let host = self.setups.feeds.host();
         let app = host.apps().load(id).await.unwrap();
-        let (paykit, _) = Box::pin(host.open(&app)).await.unwrap();
-        paykit.app().cert().hash()
+        Box::pin(host.open(&app)).await.unwrap().0
     }
 
     /// Moves a seller's address counter, as orders do.
@@ -378,6 +424,27 @@ impl Buyer {
 /// Reads an app's feed to its end.
 pub async fn read_all(app: &mut Paykit) {
     while Box::pin(app.receive(None)).await.unwrap().report.more {}
+}
+
+/// Paykit in the sellers' wallets, which also give an app rights that it can't use.
+struct AnyRights;
+
+impl Protocol for AnyRights {
+    fn name(&self) -> &str {
+        PaykitProtocol.name()
+    }
+
+    fn scopes(&self) -> Vec<ScopeDef> {
+        PaykitProtocol.scopes()
+    }
+
+    fn check_scopes(&self, _: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn permissions(&self, scopes: &[&str]) -> Vec<Permission> {
+        PaykitProtocol.permissions(scopes)
+    }
 }
 
 /// A protocol that the sellers' wallets know and the server doesn't.

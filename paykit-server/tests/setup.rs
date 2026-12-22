@@ -404,6 +404,38 @@ async fn a_known_creator_who_approves_a_link_for_anyone_goes_on_with_one_for_the
 }
 
 #[tokio::test]
+async fn the_page_that_goes_on_for_a_known_creator_counts_once_against_the_limits() {
+    let setup = limited_service(known_creator(), Arc::new(ManualClock::default()), 1, 2);
+    let return_to = "https://app.example/settings";
+    let flow = setup.begin(peer(), return_to, "state-1").await.unwrap();
+    let router = setup_router(setup);
+    let next = |flow: &str| {
+        format!(
+            "/setup?return_to=https%3A%2F%2Fapp.example%2Fsettings&state=state-1&creator={CREATOR}&after={flow}"
+        )
+    };
+    let get = |uri: String| {
+        let router = router.clone();
+        async move { request(router, Method::GET, &uri).await.status() }
+    };
+    // The flow hasn't ended yet, and an unknown one never does.
+    assert_eq!(
+        get(next(&flow.flow_id)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(get(next("unknown")).await, StatusCode::TOO_MANY_REQUESTS);
+
+    let complete = format!("/setup/{}/complete", flow.flow_id);
+    let ended = request(router.clone(), Method::POST, &complete).await;
+    assert_eq!(ended.status(), StatusCode::CONFLICT);
+    assert_eq!(get(next(&flow.flow_id)).await, StatusCode::OK);
+    assert_eq!(
+        get(next(&flow.flow_id)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
 async fn creator_held_route_returns_only_persisted_presence_without_setup_inputs_or_side_effects() {
     let creator = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
     let completer = Arc::new(PresenceCompleter {

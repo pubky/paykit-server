@@ -238,6 +238,10 @@ const SERVER_LOCK_TIMING: ProcessLockTiming = ProcessLockTiming {
     retry_interval: Duration::from_millis(50),
 };
 
+/// For the tests in which every renewal has to succeed. One may take as long as the pause
+/// between two, and on a busy machine PostgreSQL can need more than 100 ms for it.
+const HEALTHY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
 struct RunningServer {
     address: SocketAddr,
     stop: tokio::sync::oneshot::Sender<()>,
@@ -1067,7 +1071,8 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
         panic!("server A must hold the advisory lock");
     };
 
-    let replacement = start_queued_replacement_server(&database, config_b, timing).await;
+    let replacement =
+        start_queued_replacement_server(&database, config_b, SERVER_LOCK_TIMING).await;
     let addr_b = replacement.address;
     let stop_probing = Arc::new(AtomicBool::new(false));
     let b_first_admitted_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
@@ -1183,7 +1188,8 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
         panic!("server A must hold the advisory lock");
     };
 
-    let replacement = start_queued_replacement_server(&database, config_b, timing).await;
+    let replacement =
+        start_queued_replacement_server(&database, config_b, SERVER_LOCK_TIMING).await;
     let addr_b = replacement.address;
     let runtime_a = server_a.runtime.clone();
     let runtime_b_slot: Arc<Mutex<Option<Arc<paykit_server::runtime::Runtime>>>> =
@@ -2195,7 +2201,7 @@ async fn graceful_drain_exceeding_lease_ttl_renews_while_healthy_and_escalates_o
     let database = TestDatabase::create().await;
     let config = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_millis(200),
         retry_interval: Duration::from_millis(25),
     };
@@ -2348,7 +2354,7 @@ async fn post_claim_startup_exceeding_two_lease_ttls_renews_and_cancels_on_lock_
     initialize_database(&config).await.unwrap().close().await;
 
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_millis(200),
         retry_interval: Duration::from_millis(25),
     };

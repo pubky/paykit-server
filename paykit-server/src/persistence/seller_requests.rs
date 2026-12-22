@@ -92,6 +92,7 @@ impl RequestDelivery {
 pub struct UndeliveredRequest {
     pub id: Uuid,
     pub message_id: String,
+    pub delivery: RequestDelivery,
     pub buyer: LookupHash,
     pub sent_ago: Duration,
 }
@@ -198,10 +199,13 @@ impl SellerRequests {
                           AND invoice.payment_deadline > CLOCK_TIMESTAMP()
                     ),
                     CLOCK_TIMESTAMP()
-             FROM outbox
-             WHERE outbox.id = $1 AND {UNSENT} AND NOT {PAYMENT_SEEN} FOR UPDATE"
+             FROM outbox JOIN creators ON creators.id = outbox.creator_id
+             WHERE outbox.id = $1 AND creators.creator_lookup_hash = $2 AND {UNSENT}
+               AND NOT {PAYMENT_SEEN}
+             FOR UPDATE OF outbox"
         ))
         .bind(id)
+        .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_optional(&mut *tx)
         .await
         .map_err(unavailable)?;
@@ -323,10 +327,11 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UndeliveredRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, String, Vec<u8>, OffsetDateTime, OffsetDateTime)> =
+        let rows: Vec<(Uuid, String, bool, Vec<u8>, OffsetDateTime, OffsetDateTime)> =
             sqlx::query_as(&format!(
                 "WITH {OPEN_REQUESTS}
-                 SELECT open_requests.id, message_id, buyer, sent_at, CLOCK_TIMESTAMP()
+                 SELECT open_requests.id, message_id, open_requests.status = 'waiting_for_buyer',
+                        buyer, sent_at, CLOCK_TIMESTAMP()
                  FROM open_requests JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
                    AND open_requests.status IN ('sent', 'waiting_for_buyer')
@@ -338,11 +343,16 @@ impl SellerRequests {
             .await
             .map_err(unavailable)?;
         rows.into_iter()
-            .map(|(id, message_id, buyer, sent_at, now)| {
+            .map(|(id, message_id, waits_for_buyer, buyer, sent_at, now)| {
                 let buyer = buyer.try_into().map_err(corrupt)?;
                 Ok(UndeliveredRequest {
                     id,
                     message_id,
+                    delivery: if waits_for_buyer {
+                        RequestDelivery::WaitingForBuyer
+                    } else {
+                        RequestDelivery::OnItsWay
+                    },
                     buyer: LookupHash::from_bytes(buyer),
                     sent_ago: (now - sent_at).try_into().unwrap_or_default(),
                 })
@@ -367,10 +377,11 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Records what the buyers have answered, by the hash of each request. From a proof on,
-    /// its buyer is owed a receipt. An order that has been declined or canceled stays so, and a
-    /// payment for it gets no receipt. One that was paid without a proof can't be declined or
-    /// canceled any more, also not by the server's own [`Owed::Closing`].
+    /// Records what the buyers have answered, by the hash of each request. A request with an
+    /// answer has arrived, whatever is known of its message, and from a proof on, its buyer is
+    /// owed a receipt. An order that has been declined or canceled stays so, and a payment for
+    /// it gets no receipt. One that was paid without a proof can't be declined or canceled any
+    /// more, also not by the server's own [`Owed::Closing`].
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -392,13 +403,16 @@ impl SellerRequests {
                    AND lifecycle.request_state <> answer.state
                    AND lifecycle.request_state NOT IN ('rejected', 'canceled')
                    AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
-                 RETURNING outbox.id, lifecycle.request_state
+                 RETURNING outbox.id, lifecycle.request_state = 'proof_submitted' AS proven
              )
              UPDATE outbox
-             SET owed = 'receipt', next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
-             FROM answered
-             WHERE outbox.id = answered.id AND answered.request_state = 'proof_submitted'
-               AND outbox.canceled_at IS NULL",
+             SET status = CASE WHEN status IN ('sent', 'waiting_for_buyer') THEN 'delivered'
+                               ELSE status END,
+                 owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
+                 next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
+                 failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
+                 updated_at = NOW()
+             FROM answered WHERE outbox.id = answered.id",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
