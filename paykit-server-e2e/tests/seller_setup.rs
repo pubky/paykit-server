@@ -2,13 +2,19 @@
 
 use std::{sync::Arc, time::Duration};
 
+use paykit_sdk_v02::JoinRequest;
 use paykit_server::{
+    persistence::{ApprovedApp, PersistenceError, identity_key},
     seller_feeds::SellerFeeds,
     seller_setup::{SellerSetup, SellerSetupError},
 };
 use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::{
+    keys::AppKeys,
+    records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH},
+};
 use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
+use uuid::Uuid;
 
 #[path = "fixtures/sellers.rs"]
 mod sellers;
@@ -16,6 +22,8 @@ mod sellers;
 /// For a read that finds nothing.
 const SHORT: Duration = Duration::from_millis(300);
 const FIVE_MINUTES_MS: u64 = 5 * 60 * 1000;
+/// No certificate lasts longer.
+const TWO_YEARS_MS: u64 = 730 * 24 * 60 * 60 * 1000;
 
 #[test]
 fn one_link_connects_a_seller_with_their_account() {
@@ -152,6 +160,58 @@ fn a_renewal_counts_only_once_the_app_has_its_certificate() {
     });
 }
 
+/// An app reads nothing with an expired certificate, but it stays the seller's.
+#[test]
+fn an_app_whose_certificate_has_expired_is_renewed() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        world.dispatch.advance_ms(TWO_YEARS_MS);
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        // The Dispatch doesn't know the approved certificate yet.
+        world.answer_unpublished(&seller, &setup, app).await;
+        for _ in 0..2 {
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        world.answer(&mut seller, &setup).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+/// An app lists the seller's requests again under each new certificate.
+#[test]
+fn a_renewal_counts_only_once_the_app_has_listed_its_requests() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("GET", "/records?collection");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     run(async |world| {
@@ -170,9 +230,16 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
         world.answer(&mut seller, &setup).await;
         // Right after the approval, the seller takes two rights from the app, and it can't use
         // the last one alone. Then they give it one more, which the server doesn't know: the
-        // app reads its feed to the end, but keeps the certificate it has.
-        let more = [&rights[..], &["chat".to_owned()]].concat();
-        for wrong in [rights[..1].to_vec(), more] {
+        // app reads its feed to the end, but keeps the certificate it has. The app could use
+        // the others, but they are not what the server asked for.
+        let with = |right: &str| [&rights[..], &[right.to_owned()]].concat();
+        for wrong in [
+            rights[..1].to_vec(),
+            with("chat"),
+            with("paykit_manage_contacts"),
+            rights[2..].to_vec(),
+            [&["paykit_request:other".to_owned()], &rights[1..]].concat(),
+        ] {
             seller.set_rights(app_id, wrong).await;
             for _ in 0..2 {
                 assert_eq!(
@@ -182,7 +249,12 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
             }
         }
 
+        // With all its rights back, the app needs one more read to list its requests.
         seller.set_rights(app_id, rights.to_vec()).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
         assert_eq!(
             world.setups.complete(&mut setup, WAIT).await,
             Ok(Some(seller.creator.clone()))
@@ -577,6 +649,58 @@ fn an_accepted_approval_is_finished_after_a_failure() {
     });
 }
 
+/// The server may not hear that its first try was stored.
+#[test]
+fn an_approval_that_is_stored_already_is_accepted_again() {
+    run(async |world| {
+        let seller = world.seller("seller", 0).await;
+        let apps = world.setups.feeds.host().apps();
+        let first = approved(&seller, None);
+        for _ in 0..2 {
+            apps.accept(&first).await.unwrap();
+        }
+        let stored = apps.load(first.id).await.unwrap();
+
+        let second = approved(&seller, Some(first.id));
+        for _ in 0..2 {
+            apps.accept(&second).await.unwrap();
+        }
+        assert_eq!(apps.accept(&first).await, Err(PersistenceError::Conflict));
+        // The first one can't have joined any more.
+        assert_eq!(
+            apps.connected(&stored).await,
+            Err(PersistenceError::Conflict)
+        );
+        assert_eq!(world.apps().await, [(second.id, "approved".to_owned())]);
+        world.database.cleanup().await;
+    });
+}
+
+/// An approval of a new app in place of the `earlier` one, which nobody has signed.
+fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
+    let keys = AppKeys::generate().unwrap();
+    let auth = AuthRequest {
+        client_id: "app.paykit.server".into(),
+        client_key: [1; 32],
+        caps: String::new(),
+        secret: [2; 32],
+    };
+    let request = AppRequestBody::new(&keys, vec!["paykit_contacts".into()], &auth);
+    ApprovedApp {
+        id: Uuid::new_v4(),
+        earlier,
+        creator: seller.creator.clone(),
+        label: "label".into(),
+        bitcoin_account: stored_account(&seller.account),
+        join: JoinRequest {
+            identity: identity_key(&seller.creator).unwrap(),
+            request: AppRequest::sign(&keys, request).unwrap(),
+            keys,
+            approval: Vec::new(),
+        },
+    }
+}
+
 #[test]
 fn an_app_whose_dispatch_hangs_holds_up_no_other() {
     run(async |world| {
@@ -618,8 +742,7 @@ fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
         let [(app, _)] = world.apps().await[..] else {
             panic!("one app");
         };
-        // No certificate lasts longer.
-        world.dispatch.advance_ms(730 * 24 * 60 * 60 * 1000);
+        world.dispatch.advance_ms(TWO_YEARS_MS);
 
         world.begin(Some(&seller.creator)).await;
         let app_id = world.app_id(app).await;

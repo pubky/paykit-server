@@ -435,6 +435,45 @@ async fn the_page_that_goes_on_for_a_known_creator_counts_once_against_the_limit
     );
 }
 
+/// The page before it is visible already, so its embedder has to hear of the failure.
+#[tokio::test]
+async fn a_page_that_can_not_go_on_tells_its_embedder() {
+    let setup = limited_service(known_creator(), Arc::new(ManualClock::default()), 1, 2);
+    setup
+        .begin(peer(), "https://app.example/settings", "state-1")
+        .await
+        .unwrap();
+    let router = setup_router(setup);
+    let get = |origin: &str, after: &str| {
+        let uri = format!("/setup?return_to={origin}&state=%3C1&creator={CREATOR}{after}");
+        let router = router.clone();
+        async move { request(router, Method::GET, &uri).await }
+    };
+    let failed = get("https://app.example", "&after=flow").await;
+    assert_eq!(failed.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(failed.headers()["retry-after"], "60");
+    assert_eq!(failed.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        failed.headers()["content-security-policy"],
+        "frame-ancestors https://app.example"
+    );
+    let page = body(failed).await;
+    assert!(
+        page.contains(
+            r#"window.parent.postMessage({type:'paykit-setup-callback',state:"\u003c1",error:'setup-failed'},"https://app.example")"#
+        ),
+        "{page}"
+    );
+
+    // Nobody waits for a first page like that, and nothing goes to an origin that isn't allowed.
+    for response in [
+        get("https://app.example", "").await,
+        get("https://other.example", "&after=flow").await,
+    ] {
+        assert_eq!(response.headers()["content-type"], "application/json");
+    }
+}
+
 #[tokio::test]
 async fn creator_held_route_returns_only_persisted_presence_without_setup_inputs_or_side_effects() {
     let creator = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
