@@ -16,6 +16,7 @@ use paykit_server::{
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
         MarketplacePreparationStore, OutboxRetryClass, OutboxStore, PersistenceError,
     },
+    seller_app::SellerAppError,
     seller_feeds::SellerFeedError,
     seller_orders::SellerOrders,
 };
@@ -372,6 +373,39 @@ fn an_answer_from_before_the_removal_of_the_app_is_recorded() {
         seller.remove(seller.app()).await;
 
         let removed = world.setups.feeds.read(&seller.creator).await;
+        assert!(matches!(removed, Err(SellerFeedError::ReconnectRequired)));
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_ends_only_once_its_answers_are_recorded() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
+        buyer.pay().await;
+        use_app(&world, &creator).await;
+        seller.remove(seller.app()).await;
+
+        let change_table = async |change| {
+            let change = format!("ALTER TABLE payment_request_lifecycles {change}");
+            let changed = sqlx::query(&change).execute(world.database.pool()).await;
+            changed.unwrap();
+        };
+        change_table("ADD CONSTRAINT no_proofs CHECK (request_state <> 'proof_submitted')").await;
+        let failed = world.setups.feeds.read(&creator).await;
+        assert!(matches!(
+            failed,
+            Err(SellerFeedError::App(SellerAppError::Persistence(_)))
+        ));
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+
+        change_table("DROP CONSTRAINT no_proofs").await;
+        let removed = world.setups.feeds.read(&creator).await;
         assert!(matches!(removed, Err(SellerFeedError::ReconnectRequired)));
         assert_order(&world, id, "delivered", Some("proof_submitted")).await;
         world.database.cleanup().await;

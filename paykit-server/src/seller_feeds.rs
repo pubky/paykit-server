@@ -164,6 +164,8 @@ impl SellerFeeds {
             // To an app that is out of date, what a later opening did can look like an
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
+                // Nobody opens an app that has ended, so the answers it knows come first.
+                record_answers(&mut app, self.host.requests(), creator).await?;
                 if !app.store.end().await? {
                     return Err(in_use());
                 }
@@ -427,7 +429,7 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
-        // An app that the seller has removed still knows what came before that.
+        // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_answers(app, &requests, &creator).await;
         let finished = match read {
             Ok(()) => true,
