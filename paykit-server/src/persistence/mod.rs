@@ -1,5 +1,6 @@
 //! PostgreSQL persistence primitives.
 
+mod bitcoin_orders;
 mod creators;
 mod deployment;
 mod invoices;
@@ -14,6 +15,7 @@ mod seller_apps;
 mod seller_requests;
 mod usdt_attempts;
 
+pub use bitcoin_orders::{BitcoinOrder, BitcoinOrders};
 pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
 pub use deployment::{DeploymentStore, PersistenceError};
 pub use invoices::{

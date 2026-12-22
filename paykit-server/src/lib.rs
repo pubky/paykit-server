@@ -4,6 +4,8 @@
 pub mod application;
 /// Bitcoin output observation values and injected transport boundary.
 pub mod bitcoin;
+/// The check of a payer's Bitcoin payment proof for Paykit v0.2.
+pub mod bitcoin_proof;
 /// Bitkit's server-owned companion claim receiver protocol.
 pub mod bitkit_claim;
 /// SDK-owned normal AUTH initiation bound to the Bitkit claim query pair.

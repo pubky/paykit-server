@@ -1,0 +1,328 @@
+//! A payer's Bitcoin proof for Paykit v0.2 holds exactly while the order's status says paid.
+
+use std::str::FromStr;
+
+use bitcoin::Address;
+use common::marketplace_rig::{BOTH_RAILS, Batch, Rig, crypto, invoice_id, json, outpoint, rig};
+use paykit_sdk::PaykitIdentitySecretKey;
+use paykit_sdk_v02::{PaymentEndpointPayload, rail::RailError};
+use paykit_server::{
+    application::payment_request_status::PaymentRequestStatusOperations,
+    bitcoin::ObservedOutput,
+    bitcoin_proof::BitcoinProofs,
+    config::BitcoinNetwork,
+    domain::{
+        locks::{BundleId, CreatorPubky, parse_bundle_id, parse_creator, parse_reader},
+        receiving::BitcoinAccount,
+    },
+    persistence::{
+        AtomicInvoiceInput, CreatorCredentials, CreatorStore, InvoicePayloadFactory,
+        InvoicePayloads, InvoiceStore, PersistenceError, run_migrations,
+    },
+    workers::observer::{observe_marketplace_once_at, observe_once_at},
+};
+use paykit_server_e2e::postgres::TestDatabase;
+use serde_json::{Map, Value};
+use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
+
+mod common;
+
+const CREATOR: &str = common::marketplace_rig::CREATOR;
+const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
+const LOCKS_ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+/// An address that no order has.
+const UNKNOWN_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+
+/// An active order, of the Shop or of Locks.
+trait Order {
+    fn address(&self) -> &str;
+    /// The exact amount in satoshis.
+    fn amount(&self) -> u64;
+    fn payment_deadline(&self) -> OffsetDateTime;
+    fn proofs(&self) -> BitcoinProofs;
+    async fn observe(&self, output: ObservedOutput, at: OffsetDateTime);
+    /// What the status answer says to the Shop or to Locks.
+    async fn is_paid(&self) -> bool;
+
+    /// Asks about the proof of a payment to the order's address.
+    async fn check(&self) -> Result<Option<u64>, RailError> {
+        let (payload, proof) = proof_of(self.address());
+        self.proofs().verify(Some(&payload), &proof).await
+    }
+}
+
+/// The endpoint a request offers at `address`, and a payer's proof for it.
+fn proof_of(address: &str) -> (PaymentEndpointPayload, Map<String, Value>) {
+    let script = Address::from_str(address).unwrap().assume_checked();
+    let script = script.script_pubkey().to_hex_string();
+    let proof = serde_json::json!({"type": "bitcoin-onchain-script", "script": script});
+    let payload = serde_json::json!({"value": address}).to_string();
+    (
+        PaymentEndpointPayload::new(&payload).unwrap(),
+        proof.as_object().unwrap().clone(),
+    )
+}
+
+fn is_unsure(answer: &Result<Option<u64>, RailError>) -> bool {
+    matches!(answer, Err(RailError::Unavailable(_)))
+}
+
+fn unix_ms(at: OffsetDateTime) -> u64 {
+    u64::try_from(at.unix_timestamp_nanos() / 1_000_000).unwrap()
+}
+
+struct ShopOrder {
+    rig: Rig,
+    invoice: String,
+    address: String,
+    payment_deadline: OffsetDateTime,
+}
+
+impl ShopOrder {
+    async fn create() -> Self {
+        let rig = rig(BOTH_RAILS, true).await;
+        let assets = ["BTC", "USDT"];
+        let (_, prepared) = rig.prepare("order", "500", "USD", &assets, 1_800).await;
+        let invoice = invoice_id(&prepared);
+        let (_, activated) = rig.activate(&invoice, "500", "USD").await;
+        let deadline = json(&activated)["payment_deadline"].clone();
+        let targets = rig.store.observation_targets().await.unwrap();
+        Self {
+            address: targets[0].address().to_owned(),
+            payment_deadline: OffsetDateTime::parse(deadline.as_str().unwrap(), &Rfc3339).unwrap(),
+            invoice,
+            rig,
+        }
+    }
+}
+
+impl Order for ShopOrder {
+    fn address(&self) -> &str {
+        &self.address
+    }
+
+    fn amount(&self) -> u64 {
+        6_173
+    }
+
+    fn payment_deadline(&self) -> OffsetDateTime {
+        self.payment_deadline
+    }
+
+    fn proofs(&self) -> BitcoinProofs {
+        BitcoinProofs::new(self.rig.database.pool(), crypto())
+    }
+
+    async fn observe(&self, output: ObservedOutput, at: OffsetDateTime) {
+        let targets = self.rig.store.observation_targets_at(at).await.unwrap();
+        observe_marketplace_once_at(
+            &Batch(vec![output]),
+            &self.rig.store,
+            &BitcoinNetwork::Mainnet,
+            &targets,
+            at,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn is_paid(&self) -> bool {
+        let status = self.rig.status(&self.invoice).await;
+        let bitcoin = &status["bitcoin"];
+        bitcoin["paid_on_time"] == true && bitcoin["confirmations"] != 0
+    }
+}
+
+struct LocksOrder {
+    database: TestDatabase,
+    store: InvoiceStore,
+    creator: CreatorPubky,
+    bundle: BundleId,
+    payment_deadline: OffsetDateTime,
+}
+
+struct LocksPayloads;
+
+impl InvoicePayloadFactory for LocksPayloads {
+    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+        let reader = parse_reader(CREATOR).unwrap();
+        Ok(InvoicePayloads {
+            payment_request_intent: common::payment_intent(&reader, LOCKS_ADDRESS.to_owned()),
+        })
+    }
+}
+
+impl LocksOrder {
+    async fn create() -> Self {
+        let database = TestDatabase::create().await;
+        run_migrations(database.pool()).await.unwrap();
+        let creator = parse_creator(CREATOR).unwrap();
+        CreatorStore::new(database.pool(), crypto())
+            .create(&CreatorCredentials::new(
+                creator.clone(),
+                "session".into(),
+                PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+                Some(BitcoinAccount {
+                    xpub: "xpub".to_owned().into(),
+                    account_index: 0,
+                }),
+                None,
+            ))
+            .await
+            .unwrap();
+        let store = InvoiceStore::new(database.pool(), crypto());
+        let created = store
+            .create_atomic(AtomicInvoiceInput {
+                creator: &creator,
+                reader: &parse_reader(CREATOR).unwrap(),
+                bundle_binding: BUNDLE.as_bytes(),
+                lock_resource_binding: b"lock",
+                payment_request_binding: b"request",
+                invoice_payloads: &LocksPayloads,
+                proposal_acceptance_seconds: 60,
+                payment_window_seconds: 1_800,
+            })
+            .await
+            .unwrap();
+        // The status says nothing about an order whose request has no state yet.
+        sqlx::query(
+            "INSERT INTO payment_request_lifecycles (
+                 invoice_id, sdk_payment_request_id, request_state, state_event_id,
+                 last_stream_item_id, last_outbound_message_id, last_event_at
+             ) VALUES ($1, $2, 'accepted', $3, 1, 1, clock_timestamp())",
+        )
+        .bind(created.invoice_id())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(uuid::Uuid::new_v4().to_string())
+        .execute(database.pool())
+        .await
+        .unwrap();
+        let bundle = parse_bundle_id(BUNDLE).unwrap();
+        let status = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle).await;
+        Self {
+            payment_deadline: status.unwrap().unwrap().payment_deadline(),
+            database,
+            store,
+            creator,
+            bundle,
+        }
+    }
+}
+
+impl Order for LocksOrder {
+    fn address(&self) -> &str {
+        LOCKS_ADDRESS
+    }
+
+    fn amount(&self) -> u64 {
+        100
+    }
+
+    fn payment_deadline(&self) -> OffsetDateTime {
+        self.payment_deadline
+    }
+
+    fn proofs(&self) -> BitcoinProofs {
+        BitcoinProofs::new(self.database.pool(), crypto())
+    }
+
+    async fn observe(&self, output: ObservedOutput, at: OffsetDateTime) {
+        let targets = self.store.observation_targets_at(at).await.unwrap();
+        observe_once_at(
+            &Batch(vec![output]),
+            &self.store,
+            &BitcoinNetwork::Mainnet,
+            &targets,
+            at,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn is_paid(&self) -> bool {
+        let status =
+            PaymentRequestStatusOperations::lookup(&self.store, &self.creator, &self.bundle).await;
+        let bitcoin = status.unwrap().unwrap().bitcoin();
+        bitcoin.is_some_and(|bitcoin| bitcoin.paid_on_time && bitcoin.confirmations > 0)
+    }
+}
+
+/// Each thing that can happen to an order's payment, one after the other.
+async fn assert_proof_follows_the_status(order: &impl Order) {
+    let deadline = order.payment_deadline();
+    let in_time = deadline - Duration::minutes(10);
+    let late = deadline + Duration::minutes(10);
+    let required = order.amount();
+    let nothing = is_unsure(&order.check().await) && !order.is_paid().await;
+    assert!(nothing, "nothing arrived yet");
+
+    // The output, its amount and confirmations, or none once the chain no longer has it. Then when
+    // the server looks, and since when the order counts as paid.
+    for (what, output, sats, confirmations, at, paid) in [
+        ("too little", 1, required - 1, Some(1), in_time, None),
+        ("no block yet", 2, required, Some(0), in_time, None),
+        ("late block", 2, required, Some(1), late, Some(in_time)),
+        ("block undone", 2, required, None, late, None),
+        ("next block", 2, required, Some(1), late, Some(in_time)),
+        ("undone for good", 2, required, None, late, None),
+        ("another one late", 3, required, Some(1), late, None),
+    ] {
+        let output = ObservedOutput {
+            network: BitcoinNetwork::Mainnet,
+            address: order.address().to_owned(),
+            outpoint: outpoint(output),
+            sats,
+            confirmations: confirmations.unwrap_or(0),
+            present: confirmations.is_some(),
+        };
+        order.observe(output, at).await;
+        // Nobody sent a proof for this answer.
+        assert_eq!(order.is_paid().await, paid.is_some(), "{what}");
+        let answer = order.check().await;
+        match paid {
+            Some(first_seen) => assert_eq!(answer, Ok(Some(unix_ms(first_seen))), "{what}"),
+            None => assert!(is_unsure(&answer), "{what}: {answer:?}"),
+        }
+    }
+
+    // The books were read, and nothing was ever to be paid there.
+    let (payload, proof) = proof_of(UNKNOWN_ADDRESS);
+    let answer = order.proofs().verify(Some(&payload), &proof).await;
+    assert_eq!(answer, Ok(None));
+}
+
+#[tokio::test]
+async fn a_proof_of_a_shop_order_holds_while_its_status_says_paid() {
+    let order = ShopOrder::create().await;
+    assert_proof_follows_the_status(&order).await;
+    order.rig.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_proof_of_a_locks_order_holds_while_its_status_says_paid() {
+    let order = LocksOrder::create().await;
+    assert_proof_follows_the_status(&order).await;
+    order.database.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_proof_of_one_order_is_refused_for_another() {
+    let order = ShopOrder::create().await;
+    let paid_at = order.payment_deadline() - Duration::minutes(10);
+    let output = ObservedOutput {
+        network: BitcoinNetwork::Mainnet,
+        address: order.address().to_owned(),
+        outpoint: outpoint(1),
+        sats: order.amount(),
+        confirmations: 1,
+        present: true,
+    };
+    order.observe(output, paid_at).await;
+    assert_eq!(order.check().await, Ok(Some(unix_ms(paid_at))));
+
+    let (_, proof) = proof_of(order.address());
+    let (another, _) = proof_of(LOCKS_ADDRESS);
+    let answer = order.proofs().verify(Some(&another), &proof).await;
+    assert_eq!(answer, Ok(None));
+    order.rig.cleanup().await;
+}
