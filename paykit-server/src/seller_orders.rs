@@ -2,7 +2,7 @@
 //! for as long as somebody can still answer or pay one.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
@@ -42,15 +42,15 @@ const MESSAGES_PER_FLUSH: usize = 4;
 pub struct SellerOrders {
     feeds: Arc<SellerFeeds>,
     requests: SellerRequests,
-    /// The sellers being served, by the ID of their app.
-    served: Mutex<HashMap<Uuid, Seller>>,
+    served: Mutex<HashMap<CreatorPubky, Seller>>,
     /// An order of a seller who isn't served yet.
     new_seller: Notify,
 }
 
-#[derive(Clone)]
+/// A seller who is being served.
 struct Seller {
-    creator: CreatorPubky,
+    /// A seller who connects again can get another.
+    app: Uuid,
     new_order: Arc<Notify>,
 }
 
@@ -70,9 +70,8 @@ impl SellerOrders {
 
     /// Sends the seller's new order now instead of at the next look.
     pub fn new_order(&self, creator: &CreatorPubky) {
-        let served = self.served();
-        let seller = served.values().find(|seller| seller.creator == *creator);
-        seller
+        self.served()
+            .get(creator)
             .map_or(&self.new_seller, |seller| &seller.new_order)
             .notify_one();
     }
@@ -109,25 +108,33 @@ impl SellerOrders {
     ) -> Result<(), PersistenceError> {
         self.requests.expire().await?;
         for app in self.requests.apps_with_open().await? {
-            if self.served().contains_key(&app) {
+            if self.served().values().any(|seller| seller.app == app) {
                 continue;
             }
             // One seller who can't be loaded holds up nobody else.
             let Ok(stored) = self.feeds.host().apps().load(app).await else {
                 continue;
             };
-            let seller = Seller {
-                creator: stored.creator,
-                new_order: Arc::default(),
-            };
-            self.served().insert(app, seller.clone());
-            let served = Served(Arc::clone(self), app);
+            let creator = stored.creator;
+            let new_order = Arc::<Notify>::default();
+            match self.served().entry(creator.clone()) {
+                // Whoever serves them goes on with the new app.
+                Entry::Occupied(mut seller) => {
+                    seller.get_mut().app = app;
+                    continue;
+                }
+                Entry::Vacant(seller) => {
+                    let new_order = Arc::clone(&new_order);
+                    seller.insert(Seller { app, new_order });
+                }
+            }
+            let served = Served(Arc::clone(self), creator);
             sellers.spawn(async move {
-                let orders = &served.0;
+                let Served(orders, creator) = &served;
                 tokio::select! {
                     // The seller has to connect again.
-                    () = orders.feeds.follow(&seller.creator) => {}
-                    () = orders.deliver(&seller) => {}
+                    () = orders.feeds.follow(creator) => {}
+                    () = orders.deliver(creator, &new_order) => {}
                 }
             });
         }
@@ -135,13 +142,12 @@ impl SellerOrders {
     }
 
     /// Sends the seller's requests, and tries the waiting ones again, until no order is open.
-    async fn deliver(self: &Arc<Self>, seller: &Seller) {
-        let creator = &seller.creator;
+    async fn deliver(self: &Arc<Self>, creator: &CreatorPubky, new_order: &Notify) {
         let mut tried_at = Instant::now();
         loop {
             let pause = self.deliver_once(creator, &mut tried_at).await;
             tokio::select! {
-                () = seller.new_order.notified() => {}
+                () = new_order.notified() => {}
                 () = tokio::time::sleep(pause.unwrap_or(SOON)) => {}
             }
             if matches!(self.requests.has_open(creator).await, Ok(false)) {
@@ -220,13 +226,13 @@ impl SellerOrders {
         Ok(())
     }
 
-    fn served(&self) -> MutexGuard<'_, HashMap<Uuid, Seller>> {
+    fn served(&self) -> MutexGuard<'_, HashMap<CreatorPubky, Seller>> {
         self.served.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 /// Takes the seller off the list, also when serving them panicked or was stopped.
-struct Served(Arc<SellerOrders>, Uuid);
+struct Served(Arc<SellerOrders>, CreatorPubky);
 
 impl Drop for Served {
     fn drop(&mut self) {

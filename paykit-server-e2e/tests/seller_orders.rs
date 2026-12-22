@@ -605,6 +605,39 @@ fn a_seller_is_served_until_no_order_is_open() {
 }
 
 #[test]
+fn a_seller_with_a_new_app_is_not_served_twice() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let mut served = JoinSet::new();
+        let first = shop_order(&world, &seller.creator, &buyer, "first", HOUR).await;
+        // The app's wait for news outlasts the app.
+        world.dispatch.hold_back_next("GET", "wait=");
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                wait_for(&world, first, "delivered", Some("proposed")).await;
+                while world.dispatch.held_back_now() == 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+        seller.remove(seller.app()).await;
+        world.connect_again(&mut seller).await;
+        buyer.allow(&seller).await;
+
+        let second = shop_order(&world, &seller.creator, &buyer, "second", HOUR).await;
+        orders.new_order(&seller.creator);
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = wait_for(&world, second, "delivered", Some("proposed")) => {}
+        }
+        assert_eq!(served.len(), 1);
+        world.dispatch.let_go();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_new_order_of_a_quiet_seller_goes_out_at_once() {
     run(async |world| {
         let (seller, buyer, orders) = market(&world).await;
