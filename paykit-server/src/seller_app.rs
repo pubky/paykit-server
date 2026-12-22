@@ -107,8 +107,8 @@ impl SellerAppHost {
     }
 
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
-    /// the app's feed.
-    pub async fn connect(&self, id: Uuid) -> Result<(), SellerAppError> {
+    /// the app's feed. Returns when the certificate that the app has now was issued.
+    pub async fn connect(&self, id: Uuid) -> Result<u64, SellerAppError> {
         let app = self.apps.load(id).await?;
         let mut paykit = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
@@ -117,7 +117,7 @@ impl SellerAppHost {
         if app.join.is_some() {
             self.apps.joined(&app).await?;
         }
-        Ok(())
+        Ok(paykit.app().cert().issued_at())
     }
 
     /// Goes on with every app that still has to join, after a restart or a failure, and
@@ -142,7 +142,7 @@ impl SellerAppHost {
         let renewable = match Box::pin(self.connect(id)).await {
             // Connecting again brings the app the keys it misses. What else ends a read early
             // is no reason to refuse a link either.
-            Ok(()) | Err(SellerAppError::Unfinished) => true,
+            Ok(_) | Err(SellerAppError::Unfinished) => true,
             Err(error) if error.is_final() => false,
             Err(error) => return Err(error),
         };

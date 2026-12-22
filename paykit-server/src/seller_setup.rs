@@ -141,14 +141,18 @@ impl SellerSetups {
         if setup.connected {
             return Err(SellerSetupError::AlreadyUsed);
         }
-        if !setup.recorded && !self.record(setup, wait).await? {
+        if setup.recorded.is_none() && !self.record(setup, wait).await? {
             return Ok(None);
         }
         let connected = self.host.connect(setup.app).await;
-        connected.map_err(|error| match error.is_final() {
+        let issued_at = connected.map_err(|error| match error.is_final() {
             true => SellerSetupError::AlreadyUsed,
             false => SellerSetupError::Unavailable,
         })?;
+        // The app can read its feed to the end before a renewal is in it.
+        if Some(issued_at) < setup.recorded {
+            return Err(SellerSetupError::Unavailable);
+        }
         setup.connected = true;
         Ok(setup.approved_by.clone())
     }
@@ -168,7 +172,7 @@ impl SellerSetups {
         };
         setup.approved_by = Some(received.approved.creator.clone());
         self.host.apps().accept(&received.approved).await?;
-        setup.recorded = true;
+        setup.recorded = Some(received.issued_at);
         setup
             .acknowledge(&self.http, self.companion.as_ref(), received)
             .await;
@@ -186,7 +190,8 @@ pub struct SellerSetup {
     ended: Option<[u8; 16]>,
     /// Who approved the link, once the answers have passed their checks.
     approved_by: Option<CreatorPubky>,
-    recorded: bool,
+    /// When the certificate of the recorded approval was issued.
+    recorded: Option<u64>,
     connected: bool,
     url: Zeroizing<String>,
     link: ApprovalLink,
@@ -202,6 +207,7 @@ pub struct SellerSetup {
 /// recorded.
 struct ReceivedApproval {
     approved: ApprovedApp,
+    issued_at: u64,
     receipt: Receipt,
 }
 
@@ -269,7 +275,7 @@ impl SellerSetup {
             earlier: earlier_id,
             ended,
             approved_by: None,
-            recorded: false,
+            recorded: None,
             connected: false,
             link: ApprovalLink::parse(&url).map_err(unavailable)?,
             url,
@@ -307,7 +313,8 @@ impl SellerSetup {
             ) => return Err(SellerSetupError::InvalidApproval),
             Err(_) => return Err(SellerSetupError::Unavailable),
         };
-        let (creator, join) = self.check_approval(&delivery.claim, setups.host.now_ms())?;
+        let now_ms = setups.host.now_ms();
+        let (creator, join, issued_at) = self.check_approval(&delivery.claim, now_ms)?;
         let received = setups.companion.receive(&self.account, wait).await;
         let Some(body) = received.map_err(unavailable)? else {
             return Ok(None);
@@ -322,6 +329,7 @@ impl SellerSetup {
                 bitcoin_account,
                 join,
             },
+            issued_at,
             receipt: delivery.receipt,
         }))
     }
@@ -342,11 +350,12 @@ impl SellerSetup {
         let _ = companion.acknowledge(&self.account).await;
     }
 
+    /// Who approved, what the app joins with, and when its certificate was issued.
     fn check_approval(
         &self,
         claim: &[u8],
         now_ms: u64,
-    ) -> Result<(CreatorPubky, JoinRequest), SellerSetupError> {
+    ) -> Result<(CreatorPubky, JoinRequest, u64), SellerSetupError> {
         let claim = ApprovalClaim::from_plaintext(claim).map_err(invalid)?;
         let identity = self.approver(&claim)?;
         let creator = parse_creator(&format!("pubky{}", pubky_id(&identity))).map_err(invalid)?;
@@ -383,7 +392,7 @@ impl SellerSetup {
             request: self.link.request().clone(),
             approval: claim.json().to_vec(),
         };
-        Ok((creator, join))
+        Ok((creator, join, approved.cert.issued_at()))
     }
 
     /// Who approved the link: the seller that the certificate names, whose signature covers

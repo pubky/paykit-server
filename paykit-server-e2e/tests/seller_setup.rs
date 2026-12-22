@@ -117,6 +117,38 @@ fn a_renewal_counts_only_once_the_app_has_read_on() {
 }
 
 #[test]
+fn a_renewal_counts_only_once_the_app_has_its_certificate() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        let first = world.certificate(app).await;
+
+        // The app reads its feed to the end, but the Dispatch doesn't know the approved
+        // certificate yet.
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer_unpublished(&seller, &setup, app).await;
+        for _ in 0..2 {
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        assert_eq!(world.certificate(app).await, first);
+
+        // One that the seller approved later does as well.
+        world.answer(&mut seller, &setup).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        assert_ne!(world.certificate(app).await, first);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
