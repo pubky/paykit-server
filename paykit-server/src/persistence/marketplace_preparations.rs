@@ -1478,12 +1478,20 @@ impl MarketplacePreparationStore {
             "voided" => return Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal),
             _ => return Err(PersistenceError::CorruptOrMissing.into()),
         }
-        // The observer records a payment under the same lock.
-        sqlx::query("SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE")
-            .bind(row.id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
+        let (Some(activated_at), Some(payment_deadline)) = (row.activated_at, row.payment_deadline)
+        else {
+            return Err(PersistenceError::CorruptOrMissing.into());
+        };
+        // Payments of both kinds are recorded under the same lock.
+        let payment: Vec<u8> = sqlx::query_scalar(
+            "SELECT payment_record_envelope FROM marketplace_settlements
+             WHERE preparation_id = $1 FOR UPDATE",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
         let (status, requested, canceled_at, detected): (
             String,
             bool,
@@ -1511,7 +1519,20 @@ impl MarketplacePreparationStore {
         if let Some(canceled_at) = canceled_at {
             return Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)));
         }
-        if detected {
+        let creator_hash = stored_hash(&row.creator_lookup_hash)?;
+        let payment = self.decrypt_settlement_payment_record(creator_hash, row.id, payment)?;
+        let paid_in_usdt = self
+            .status_usdt(
+                &mut tx,
+                creator_hash,
+                row.id,
+                &payment,
+                activated_at,
+                payment_deadline,
+            )
+            .await?
+            .is_some_and(|(_, paid_at)| paid_at.is_some());
+        if detected || paid_in_usdt {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
