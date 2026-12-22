@@ -69,7 +69,13 @@ async fn begin(
         }
         None => service.begin(client, &return_to, &state).await,
     };
-    response_for_begin(started, service.bitcoin_network())
+    let goes_on = query.after.is_some() && started.is_err();
+    let response = response_for_begin(started, service.bitcoin_network());
+    // A page that was on screen already went on with this one, so its embedder waits for an end.
+    match service.allowed_origin(&return_to).filter(|_| goes_on) {
+        Some(origin) => failure_page(response, &state, &origin),
+        None => response,
+    }
 }
 
 async fn reconnect(
@@ -231,18 +237,31 @@ fn iframe_response(flow: StartedFlow, bitcoin_network: Option<&BitcoinNetwork>) 
     let shell = format!(
         "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{css}</style><main><div class=\"qr-wrap\"><button type=\"button\" class=\"qr\" data-testid=\"paykit-auth-qr\" data-url=\"{authorization_url}\" aria-label=\"Copy authorization link\">{qr_svg}</button><span class=\"qr-status\" role=\"status\"></span></div><a class=\"bitkit-btn\" href=\"{authorization_url}\"{android_href}{ios_href}>Continue with Bitkit</a></main><script>\nconst flowId={flow_id};const state={state};const targetOrigin={origin};\nwindow.parent.postMessage({{type:'paykit-setup-ready',state}},targetOrigin);\nconst bitkitButton=document.querySelector('.bitkit-btn');const userAgent=navigator.userAgent;if(bitkitButton.dataset.androidHref&&/Android/i.test(userAgent)){{bitkitButton.href=bitkitButton.dataset.androidHref;}}else if(bitkitButton.dataset.iosHref&&(/iPhone|iPad|iPod/i.test(userAgent)||(/Macintosh/i.test(userAgent)&&navigator.maxTouchPoints>1))){{bitkitButton.href=bitkitButton.dataset.iosHref;bitkitButton.target='_top';}}\nconst qr=document.querySelector('.qr');const qrStatus=document.querySelector('.qr-status');let qrStatusTimer;qr.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(qr.dataset.url);qrStatus.textContent='Copied';}}catch(_error){{qrStatus.textContent='Could not copy';}}clearTimeout(qrStatusTimer);qrStatusTimer=setTimeout(()=>{{qrStatus.textContent='';}},2000);}});\nconst retryable=new Set([408,425,429,502,503,504]);let delay=500;\nasync function poll(){{try{{const response=await fetch('/setup/'+flowId+'/complete',{{method:'POST'}});if(response.status===200){{window.parent.postMessage({{type:'paykit-setup-callback',state}},targetOrigin);return;}}if(response.status===409){{const {{creator}}=await response.json();location.replace('/setup?'+new URLSearchParams({{creator,return_to:targetOrigin,state,after:flowId}}));return;}}if(!retryable.has(response.status)){{window.parent.postMessage({{type:'paykit-setup-callback',state,error:'setup-failed'}},targetOrigin);return;}}}}catch(_error){{}}setTimeout(poll,delay);delay=Math.min(delay*2,5000);}}setTimeout(poll,delay);\n</script>"
     );
-    let mut response = Response::new(Body::from(shell));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
+    page_in(Response::new(Body::empty()), shell, &flow.origin)
+}
+
+/// Turns the answer to a setup that failed into a page that tells its embedder so.
+fn failure_page(response: Response<Body>, state: &str, origin: &str) -> Response<Body> {
+    let state = json_for_script(state);
+    let target_origin = json_for_script(origin);
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><script>window.parent.postMessage({{type:'paykit-setup-callback',state:{state},error:'setup-failed'}},{target_origin});</script>"
+    );
+    page_in(response, page, origin)
+}
+
+/// Puts a page that only `origin` can embed into a response.
+fn page_in(mut response: Response<Body>, page: String, origin: &str) -> Response<Body> {
+    *response.body_mut() = Body::from(page);
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&format!("frame-ancestors {}", flow.origin))
+        HeaderValue::from_str(&format!("frame-ancestors {origin}"))
             .expect("validated origin is a header value"),
     );
     response
