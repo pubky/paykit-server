@@ -129,16 +129,31 @@ impl SellerSetups {
     /// A seller may approve in an app that can't share an account. The link then stays open,
     /// and nothing is stored, until Bitkit shares the account or the link expires.
     ///
-    /// Once the approval is recorded, a failure ends only this call: a new app joins at
-    /// [`SellerAppHost::resume`], and a renewed one takes its certificate at its next read.
+    /// Once the approval is recorded, a failure ends only this call: the next one goes on
+    /// from there. If no call follows, a new app joins at [`SellerAppHost::resume`], and a
+    /// renewed one takes its certificate at its next read.
     pub async fn complete(
         &self,
         setup: &mut SellerSetup,
         wait: Duration,
     ) -> Result<Option<CreatorPubky>, SellerSetupError> {
-        if setup.used {
+        if setup.connected {
             return Err(SellerSetupError::AlreadyUsed);
         }
+        if !setup.recorded && !self.record(setup, wait).await? {
+            return Ok(None);
+        }
+        self.host.connect(setup.app).await.map_err(unavailable)?;
+        setup.connected = true;
+        Ok(setup.approved_by.clone())
+    }
+
+    /// Checks and records the seller's answers; `false` if one of them isn't there yet.
+    async fn record(
+        &self,
+        setup: &mut SellerSetup,
+        wait: Duration,
+    ) -> Result<bool, SellerSetupError> {
         let received = setup
             .receive(&self.http, self.companion.as_ref(), &self.network, wait)
             .await?;
@@ -146,16 +161,15 @@ impl SellerSetups {
             return Err(SellerSetupError::Expired);
         }
         let Some(received) = received else {
-            return Ok(None);
+            return Ok(false);
         };
+        setup.approved_by = Some(received.approved.creator.clone());
         self.host.apps().accept(&received.approved).await?;
-        setup.used = true;
-        let creator = received.approved.creator.clone();
+        setup.recorded = true;
         setup
             .acknowledge(&self.http, self.companion.as_ref(), received)
             .await;
-        self.host.connect(setup.app).await.map_err(unavailable)?;
-        Ok(Some(creator))
+        Ok(true)
     }
 }
 
@@ -167,7 +181,10 @@ pub struct SellerSetup {
     /// The App ID of an app that is over. It must not be one of the seller's apps any more:
     /// two apps with one label could cancel each other's requests.
     ended: Option<[u8; 16]>,
-    used: bool,
+    /// Who approved the link, once the answers have passed their checks.
+    approved_by: Option<CreatorPubky>,
+    recorded: bool,
+    connected: bool,
     url: Zeroizing<String>,
     link: ApprovalLink,
     keys: AppKeys,
@@ -248,7 +265,9 @@ impl SellerSetup {
             app,
             earlier: earlier_id,
             ended,
-            used: false,
+            approved_by: None,
+            recorded: false,
+            connected: false,
             link: ApprovalLink::parse(&url).map_err(unavailable)?,
             url,
             keys,
@@ -262,6 +281,11 @@ impl SellerSetup {
     /// The link to show to the seller. It holds the secret of this setup.
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// The seller who approved the link, also if the server then refused to connect them.
+    pub fn approved_by(&self) -> Option<&CreatorPubky> {
+        self.approved_by.as_ref()
     }
 
     /// Waits for the approval and the account, and checks both; `None` if one isn't there yet.
