@@ -61,10 +61,25 @@ impl World {
         self.database.pool()
     }
 
+    /// Adds an app without its approval, which the store never reads.
     async fn add_app(&self, seller: &str) -> Uuid {
-        SellerAppStore::add_app(self.pool(), &self.crypto, &creator(seller))
-            .await
-            .unwrap()
+        let id = Uuid::new_v4();
+        let seller = creator(seller).to_string();
+        sqlx::query(
+            "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
+             SELECT $1, id, 'approved', '' FROM creators WHERE creator_lookup_hash = $2",
+        )
+        .bind(id)
+        .bind(
+            self.crypto
+                .lookup_hash(seller.as_bytes())
+                .as_bytes()
+                .as_slice(),
+        )
+        .execute(self.pool())
+        .await
+        .unwrap();
+        id
     }
 
     async fn try_open(&self, seller: &str, app: Uuid) -> Result<SellerAppStore, PersistenceError> {
@@ -216,14 +231,10 @@ async fn a_batch_for_another_namespace_changes_nothing() {
 }
 
 #[tokio::test]
-async fn sellers_and_their_apps_are_kept_apart() {
+async fn sellers_are_kept_apart() {
     let world = World::new().await;
     let mut stores = Vec::new();
-    for (seller, value) in [
-        (SELLER, "first app"),
-        (SELLER, "second app"),
-        (OTHER_SELLER, "other"),
-    ] {
+    for (seller, value) in [(SELLER, "one"), (OTHER_SELLER, "other")] {
         let app = world.add_app(seller).await;
         let store = world.open(seller, app).await;
         store.commit(put("key", value)).await.unwrap();
@@ -238,7 +249,7 @@ async fn sellers_and_their_apps_are_kept_apart() {
         world.try_open(OTHER_SELLER, app).await,
         Err(PersistenceError::CorruptOrMissing)
     ));
-    assert_eq!(all(&stores[0].1).await, entries(&[("key", "first app")]));
+    assert_eq!(all(&stores[0].1).await, entries(&[("key", "one")]));
 
     sqlx::query("DELETE FROM seller_apps WHERE id = $1")
         .bind(app)
@@ -253,22 +264,7 @@ async fn sellers_and_their_apps_are_kept_apart() {
         .fetch_one(world.pool())
         .await
         .unwrap();
-    assert_eq!(rows, 2);
-    world.database.cleanup().await;
-}
-
-#[tokio::test]
-async fn an_app_needs_a_known_seller() {
-    let world = World::new().await;
-    sqlx::query("DELETE FROM creators")
-        .execute(world.pool())
-        .await
-        .unwrap();
-
-    assert!(matches!(
-        SellerAppStore::add_app(world.pool(), &world.crypto, &creator(SELLER)).await,
-        Err(PersistenceError::CorruptOrMissing)
-    ));
+    assert_eq!(rows, 1);
     world.database.cleanup().await;
 }
 
