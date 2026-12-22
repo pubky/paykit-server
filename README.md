@@ -953,7 +953,7 @@ unique Bitcoin address and/or the shared Arbitrum address, chain 42161, and toke
 receiving app. A payer with both options can choose either; this changes the
 payment asset, not the requested value.
 
-BTC conversions use Bitkit's feed, `https://api1.blocktank.to/api/fx/rates/btc`,
+BTC conversions use Bitkit's feed, `https://rates.bitkit.to/api/fx/rates/btc`,
 unless `[exchange_rate]` names another source. Its `url` must be `https` without
 credentials, query or fragment, and requests to it follow no redirects. `format`
 selects the response shape:
