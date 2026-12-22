@@ -26,7 +26,7 @@ use crate::{
     },
     persistence::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
-        SellerRequests, UndeliveredRequest, identity_key,
+        SellerRequests, SentRequest, UndeliveredRequest, identity_key,
     },
     seller_app::SellerAppError,
     seller_feeds::{SellerFeedError, SellerFeeds},
@@ -204,7 +204,7 @@ impl SellerOrders {
                 for request in waiting {
                     // The SDK forgets a message after 30 days.
                     if let Some(at) = paykit.message_delivery(&request.message_id).await? {
-                        requests.set_delivery(request.id, delivery(&at)).await?;
+                        requests.set_delivery(request.id, (&at).into()).await?;
                     }
                 }
                 Ok(())
@@ -262,8 +262,8 @@ impl Drop for Served {
 }
 
 /// Sends the request of one order. An order gets one request in its life, so one whose sending
-/// had an unclear end stays `sending` and isn't sent again: neither a failed store nor a server
-/// that stopped in between tells whether the request went out.
+/// had an unclear end stays `sending` until the next read of the feed finds out whether the
+/// request went out.
 async fn send_order(
     paykit: &mut Paykit,
     requests: &SellerRequests,
@@ -280,11 +280,14 @@ async fn send_order(
     match Box::pin(paykit.send_request(buyer, draft)).await {
         Ok(sent) => {
             let request = sent.request.ok_or(PersistenceError::CorruptOrMissing)?;
-            let (hash, delivery) = (request.request_hash, delivery(&sent.delivery));
-            requests
-                .sent(id, &sent.msg_id, &hash, expires_at, delivery)
-                .await?;
-            Ok(())
+            let request = SentRequest {
+                message_id: sent.msg_id,
+                request_hash: request.request_hash,
+                sent_at: None,
+                proposal_expires_at: expires_at,
+                delivery: (&sent.delivery).into(),
+            };
+            Ok(requests.sent(id, &request).await?)
         }
         // The request may have gone out, or still go out with the app's next write.
         Err(error @ PaykitError::Client(AppError::Store(_))) => Err(error.into()),
@@ -420,12 +423,14 @@ fn milliseconds(time: Option<&str>) -> Result<Option<u64>, PersistenceError> {
     milliseconds.try_into().map(Some).map_err(corrupt)
 }
 
-fn delivery(message: &MessageDelivery) -> RequestDelivery {
-    match message {
-        MessageDelivery::WaitingForAdmission { .. } => RequestDelivery::WaitingForBuyer,
-        MessageDelivery::Accepted { .. } => RequestDelivery::Delivered,
-        MessageDelivery::Failed { .. } => RequestDelivery::Failed,
-        _ => RequestDelivery::OnItsWay,
+impl From<&MessageDelivery> for RequestDelivery {
+    fn from(message: &MessageDelivery) -> Self {
+        match message {
+            MessageDelivery::WaitingForAdmission { .. } => Self::WaitingForBuyer,
+            MessageDelivery::Accepted { .. } => Self::Delivered,
+            MessageDelivery::Failed { .. } => Self::Failed,
+            _ => Self::OnItsWay,
+        }
     }
 }
 

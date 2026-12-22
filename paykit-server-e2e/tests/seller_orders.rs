@@ -140,7 +140,7 @@ fn an_answer_read_before_a_crash_is_recorded_after_it() {
 }
 
 #[test]
-fn a_send_with_an_unclear_end_is_never_repeated() {
+fn a_send_with_an_unclear_end_holds_up_no_other_order() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
         let creator = &seller.creator;
@@ -156,12 +156,18 @@ fn a_send_with_an_unclear_end_is_never_repeated() {
         assert!(matches!(sent, Err(SellerFeedError::App(_))));
         assert_order(&world, unclear, "sending", None).await;
 
-        // It holds up no other order.
         let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
         orders.send(creator).await.unwrap();
         assert_order(&world, unclear, "sending", None).await;
         assert_order(&world, next, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["next"]);
+
+        // The store took nothing of the first one, so it goes out now.
+        feeds.read(creator).await.unwrap();
+        assert_order(&world, unclear, "queued", None).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, unclear, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["next", "unclear"]);
         world.database.cleanup().await;
     });
 }

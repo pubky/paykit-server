@@ -35,6 +35,8 @@ pub mod seller_connections;
 mod seller_environment;
 /// The sellers' open apps, and reading their feeds.
 pub mod seller_feeds;
+/// Finding out what became of a request whose sending had an unclear end.
+mod seller_lookup;
 /// Sending the sellers' orders to their buyers.
 pub mod seller_orders;
 /// What Paykit asks the server about payments.

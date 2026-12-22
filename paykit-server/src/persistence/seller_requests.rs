@@ -19,8 +19,9 @@ const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND (outbox.status IN ('queued', 'retryable')
          OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
 
-/// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
-/// deadlines work.
+/// The requests that a buyer can still pay, sent or not. One that may have gone out counts also
+/// after its order was canceled, because its buyer has to learn that. `NOW()` lets the indexes on
+/// the deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
     SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
            outbox.canceled_at, outbox.paid_unproven_at, preparation.reader_lookup_hash AS buyer
@@ -42,7 +43,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
     LEFT JOIN payment_request_lifecycles lifecycle
            ON lifecycle.sdk_payment_request_id = ENCODE(open_orders.request_hash, 'hex')
     WHERE COALESCE(lifecycle.request_state, '') NOT IN ('rejected', 'canceled')
-      AND open_orders.canceled_at IS NULL
+      AND (open_orders.canceled_at IS NULL OR open_orders.status = 'sending')
 )";
 
 /// The requests whose buyer is owed something that the server can send now, next to
@@ -78,6 +79,26 @@ impl RequestDelivery {
             Self::Failed => "permanently_failed",
         }
     }
+}
+
+/// A request that went out.
+#[derive(Clone, Debug)]
+pub struct SentRequest {
+    pub message_id: String,
+    pub request_hash: [u8; 32],
+    /// `None` for one that went out just now.
+    pub sent_at: Option<OffsetDateTime>,
+    pub proposal_expires_at: Option<OffsetDateTime>,
+    pub delivery: RequestDelivery,
+}
+
+/// An order whose request may have gone out.
+#[derive(Clone, Debug)]
+pub struct UnclearRequest {
+    pub id: Uuid,
+    /// Names the order in its request, and in no other.
+    pub payment_reference: String,
+    pub proposal_expires_at: Option<OffsetDateTime>,
 }
 
 /// A request that the buyer's Dispatch hasn't taken yet.
@@ -160,7 +181,8 @@ impl SellerRequests {
     }
 
     /// Records that an order's request goes out now, and returns it. From here on it may have
-    /// gone out, until [`Self::sent`] or [`Self::not_sent`] says how it ended.
+    /// gone out, and is one of [`Self::unclear`], until [`Self::sent`] or [`Self::not_sent`] says
+    /// how it ended.
     ///
     /// `None`: it can't go out any more. The buyer could no longer accept or pay it, or a drain
     /// has closed its lock.
@@ -225,47 +247,68 @@ impl SellerRequests {
         Ok(intent)
     }
 
-    /// Records the request that went out for an order. If the seller canceled the order in the
-    /// meantime, its buyer has to learn that.
-    pub async fn sent(
+    /// The seller's orders whose request may have gone out, unless it is being sent right now.
+    pub async fn unclear(
         &self,
-        id: Uuid,
-        message_id: &str,
-        request_hash: &[u8; 32],
-        proposal_expires_at: Option<OffsetDateTime>,
-        delivery: RequestDelivery,
-    ) -> Result<(), PersistenceError> {
+        creator: &CreatorPubky,
+    ) -> Result<Vec<UnclearRequest>, PersistenceError> {
+        let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT outbox.id, outbox.intent_envelope FROM outbox
+             JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1 AND outbox.status = 'sending'",
+        )
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let unclear = rows.into_iter().filter_map(|(id, envelope)| {
+            // One that can't be read holds up no other.
+            let intent = self.open_intent(creator, id, envelope).ok()?;
+            let payment_reference = intent.proposal_payment_reference().ok()?.to_owned();
+            Some(UnclearRequest {
+                id,
+                payment_reference,
+                proposal_expires_at: intent.proposal_expires_at().ok()?,
+            })
+        });
+        Ok(unclear.collect())
+    }
+
+    /// Records the request that went out for an order. If the seller canceled the order in the
+    /// meantime, its buyer has to learn that. If it was paid in the meantime, that counts now.
+    pub async fn sent(&self, id: Uuid, request: &SentRequest) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let sent = sqlx::query(
+        let order: Option<Uuid> = sqlx::query_scalar(
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4,
                  owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
                  updated_at = NOW()
-             WHERE id = $1 AND status = 'sending'",
+             WHERE id = $1 AND status = 'sending'
+             RETURNING COALESCE(marketplace_preparation_id, invoice_id)",
         )
         .bind(id)
-        .bind(delivery.as_str())
-        .bind(message_id)
-        .bind(request_hash.as_slice())
-        .execute(&mut *tx)
+        .bind(request.delivery.as_str())
+        .bind(&request.message_id)
+        .bind(request.request_hash.as_slice())
+        .fetch_optional(&mut *tx)
         .await
         .map_err(unavailable)?;
-        if sent.rows_affected() != 1 {
-            return Err(PersistenceError::Conflict);
-        }
+        let order = order.ok_or(PersistenceError::Conflict)?;
         sqlx::query(
             "INSERT INTO payment_request_lifecycles
                  (sdk_payment_request_id, invoice_id, marketplace_preparation_id, request_state,
                   last_event_at, proposal_recorded_at, proposal_expires_at)
              SELECT ENCODE(request_hash, 'hex'), invoice_id, marketplace_preparation_id,
-                    'proposed', NOW(), NOW(), $2
+                    'proposed', NOW(), COALESCE($2, NOW()), $3
              FROM outbox WHERE id = $1",
         )
         .bind(id)
-        .bind(proposal_expires_at)
+        .bind(request.sent_at)
+        .bind(request.proposal_expires_at)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        note_payment(&mut tx, order).await?;
         tx.commit().await.map_err(unavailable)
     }
 

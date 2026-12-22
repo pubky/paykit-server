@@ -20,9 +20,10 @@ use uuid::Uuid;
 
 use crate::{
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
-    persistence::{PersistenceError, SellerAppStage, SellerAppStore},
+    persistence::{PersistenceError, SellerAppStage, SellerAppStore, SentRequest, UnclearRequest},
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
+    seller_lookup::look_up,
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -214,17 +215,27 @@ impl SellerFeeds {
         }))
     }
 
-    /// Reads the seller's feed to its end, records the buyers' answers on their orders, and
-    /// returns a wait for more.
+    /// Reads the seller's feed to its end, finds out which of the unclear requests went out,
+    /// records the buyers' answers on their orders, and returns a wait for more.
     pub async fn read(
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<FeedWait, SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let news = feeds.use_app(creator, seat, read_news).await?;
+                let requests = feeds.host.requests();
+                // Nothing is being sent now, because that takes the app as well.
+                let unclear = requests.unclear(creator).await?;
+                let read = feeds.use_app(creator, seat, |app| read_news(app, unclear));
+                let news = read.await?;
+                for (order, request) in &news.decided {
+                    match request {
+                        Some(request) => requests.sent(order.id, request).await?,
+                        None => requests.not_sent(order.id, true).await?,
+                    }
+                }
                 let answers: Vec<_> = news.activity.iter().filter_map(answer).collect();
-                feeds.host.requests().answered(creator, &answers).await?;
+                requests.answered(creator, &answers).await?;
                 if let Some(app) = seat {
                     app.unrecorded = false;
                 }
@@ -399,26 +410,34 @@ impl SellerFeeds {
 struct News {
     /// Every request that the seller ever sent, or none if every answer is on its order.
     activity: Vec<PayeeActivity>,
+    /// What became of the unclear requests.
+    decided: Vec<(UnclearRequest, Option<SentRequest>)>,
     /// Whether the feed was read to its end.
     finished: bool,
     wait: FeedWait,
 }
 
-fn read_news(app: &mut OpenApp) -> BoxFuture<'_, Result<News, SellerAppError>> {
+fn read_news(
+    app: &mut OpenApp,
+    unclear: Vec<UnclearRequest>,
+) -> BoxFuture<'_, Result<News, SellerAppError>> {
     Box::pin(async move {
-        let finished = match seller_app::read(&mut app.paykit, &mut app.unrecorded).await {
-            Ok(()) => true,
+        let paykit = &mut app.paykit;
+        let (finished, all_sent) = match seller_app::read(paykit, &mut app.unrecorded).await {
+            Ok(all_sent) => (true, all_sent),
             // The wait says when it's worth reading on.
-            Err(SellerAppError::Unfinished) => false,
+            Err(SellerAppError::Unfinished) => (false, false),
             Err(error) => return Err(error),
         };
-        let activity = if app.unrecorded {
-            app.paykit.payee_activity().await?
+        let mut activity = if app.unrecorded || (all_sent && !unclear.is_empty()) {
+            paykit.payee_activity().await?
         } else {
             Vec::new()
         };
+        let decided = look_up(paykit, unclear, &mut activity, all_sent).await?;
         Ok(News {
             activity,
+            decided,
             finished,
             wait: app.paykit.app().feed_wait(WAIT_SECONDS),
         })

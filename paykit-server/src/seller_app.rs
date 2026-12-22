@@ -252,7 +252,10 @@ fn is_not_current(error: &PaykitError) -> bool {
 
 /// Reads an app's feed to its end, and until the app has taken its newest certificate. Sets
 /// `news` if anything may have been in it, also when it fails.
-pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<(), SellerAppError> {
+///
+/// A read first sends again what the app couldn't send earlier. Returns whether all of that got
+/// through.
+pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<bool, SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
     loop {
@@ -290,7 +293,8 @@ pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<(), Sel
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
-            return Ok(());
+            let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
+            return Ok(!report.events.iter().any(waits));
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
