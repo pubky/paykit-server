@@ -362,7 +362,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=32).chain([33, 34, 35, 36, 37]).collect();
+    let expected: Vec<i64> = (1..=32).chain([33, 34, 35, 36, 37, 38]).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
@@ -1250,6 +1250,18 @@ async fn outbox_sdk_identifier_constraints_reject_unattributable_terminal_rows()
             "INSERT INTO outbox
              (creator_id, intent_envelope, intent_kind, status, sdk_event_id)
              VALUES ($1, $2, 'endpoint_publication', 'queued', 'event-id')",
+        )
+        .bind(creator_id)
+        .bind(b"encrypted-intent".as_slice())
+        .execute(pool)
+        .await,
+    );
+
+    // Nothing can be given to a buyer whose request is unknown.
+    assert_check_violation(
+        sqlx::query(
+            "INSERT INTO outbox (creator_id, intent_envelope, intent_kind, status, owed)
+             VALUES ($1, $2, 'endpoint_publication', 'queued', 'cancellation')",
         )
         .bind(creator_id)
         .bind(b"encrypted-intent".as_slice())
