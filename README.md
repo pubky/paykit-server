@@ -897,13 +897,24 @@ in USDT is `400 invalid_request`, and a Marketplace request that accepts only US
 on as before.
 
 Before work that ends the observation of USDT invoices, turn new ones off early enough for
-the open ones to finish. An invoice can be paid until its payment window ends: at most
-`paykit.conversion_payment_window` after its creation if it converts to or from BTC, else at
-most `paykit.payment_window`. A Marketplace request prepared just before the restart can
-also be activated for another `paykit.marketplace_prepare_ttl`, and its window starts then.
-So restart with `new_invoices = false` at least `paykit.payment_window` plus
-`paykit.marketplace_prepare_ttl` ahead, and leave some hours more for proofs that arrive
-late.
+the open ones to finish. How long one can still be paid depends on the call that made it:
+
+- `POST /invoices`: at most `paykit.conversion_payment_window` after its creation if it
+  converts to or from BTC, else at most `paykit.payment_window`.
+- `POST /marketplace/payment-requests/prepare`: as long, but counted from the activation,
+  which can come up to `paykit.marketplace_prepare_ttl` later.
+- `POST /v2/invoices`: until the `deadline` in the call. If the seller has no Bitcoin
+  account, nothing limits how late that is.
+
+So restart with `new_invoices = false` and keep `[usdt]` for at least `paykit.payment_window`
+plus `paykit.marketplace_prepare_ttl`. Also keep it until the latest `POST /v2/invoices`
+deadline has passed. After the restart that date no longer changes:
+
+```sql
+SELECT max(deadline) FROM invoice_provider_v2 WHERE asset = 'USDT';
+```
+
+Leave some hours more for proofs that arrive late.
 
 Setup requests the existing Bitcoin account plus `usdt-address-v1`. The user can
 skip USDT without blocking Bitcoin. Reconnect can add a previously omitted USDT
