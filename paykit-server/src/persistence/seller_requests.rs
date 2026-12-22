@@ -62,7 +62,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
 /// [`PAID_ORDERS`].
 const OWED_REQUESTS: &str = "owed_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
-           outbox.next_attempt_at, outbox.status = 'delivered' OR outbox.owed = 'receipt' AS arrived
+           outbox.next_attempt_at
     FROM outbox
     WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
       AND (outbox.owed = 'cancellation' OR EXISTS (
@@ -175,8 +175,6 @@ pub struct OwedRequest {
     pub id: Uuid,
     pub request_hash: [u8; 32],
     pub owed: Owed,
-    /// Whether the request itself has reached the buyer.
-    pub arrived: bool,
     /// Whether an earlier try failed.
     pub tried: bool,
 }
@@ -565,9 +563,9 @@ impl SellerRequests {
 
     /// The seller's requests whose buyer is owed something that can be sent now.
     pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, Vec<u8>, String, bool, i32)> = sqlx::query_as(&format!(
+        let rows: Vec<(Uuid, Vec<u8>, String, i32)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
-             SELECT owed_requests.id, request_hash, owed, arrived, failure_count
+             SELECT owed_requests.id, request_hash, owed, failure_count
              FROM owed_requests JOIN creators ON creators.id = creator_id
              WHERE creators.creator_lookup_hash = $1
              ORDER BY owed_requests.next_attempt_at, owed_requests.id"
@@ -577,12 +575,11 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         rows.into_iter()
-            .map(|(id, request_hash, owed, arrived, failures)| {
+            .map(|(id, request_hash, owed, failures)| {
                 Ok(OwedRequest {
                     id,
                     request_hash: request_hash.try_into().map_err(corrupt)?,
                     owed: Owed::parse(&owed)?,
-                    arrived,
                     tried: failures > 0,
                 })
             })

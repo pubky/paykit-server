@@ -165,7 +165,6 @@ fn a_canceled_request_that_still_waits_is_not_tried_again() {
 }
 
 #[test]
-#[ignore = "Paykit still sends a canceled request that waits, along with another message"]
 fn a_canceled_request_that_never_arrived_does_not_arrive_later() {
     run(async |world| {
         let (seller, buyer, orders) = market(&world).await;

@@ -217,7 +217,8 @@ impl SellerOrders {
                     Box::pin(paykit.flush()).await?;
                     let mut left = Vec::new();
                     for mut request in waiting {
-                        // The SDK forgets a message after 30 days.
+                        // The app forgets a message after 30 days, and a canceled request that
+                        // never went out at once.
                         let Some(at) = paykit.message_delivery(&request.message_id).await? else {
                             continue;
                         };
@@ -392,7 +393,7 @@ async fn give(
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<bool, SellerAppError> {
-    if request.tried && request.arrived {
+    if request.tried {
         // What didn't get through the last time still waits in the app.
         Box::pin(paykit.flush()).await?;
     }
@@ -407,7 +408,7 @@ async fn give(
         },
         Owed::Cancellation | Owed::Closing => {
             let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
-            let message = match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
+            match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
                 Ok(message) => message,
                 Err(PaykitError::Refused(Refusal::Cancelled)) => {
                     let canceled = activity(paykit, &sale.record).await?.cancellation;
@@ -415,14 +416,10 @@ async fn give(
                     canceled.message().msg_id.clone()
                 }
                 Err(error) => return Err(error.into()),
-            };
-            if !request.arrived {
-                // Sending what waits in the app would send the canceled request too.
-                return Ok(true);
             }
-            message
         }
     };
+    // A request that never reached the buyer is just given up, and its cancellation isn't sent.
     let queued = paykit.app().queued_messages(PAYKIT).await?;
     Ok(!queued.iter().any(|queued| queued.msg_id == message))
 }
