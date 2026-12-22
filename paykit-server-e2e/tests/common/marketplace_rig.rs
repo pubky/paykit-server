@@ -29,7 +29,7 @@ use paykit_server::{
         },
         invoice_pricing::ExchangeRates,
         marketplace_lifecycle::MarketplaceLifecycleService,
-        marketplace_preparation::PrepareMarketplaceService,
+        marketplace_preparation::{BuyerWalletUnknown, BuyerWallets, PrepareMarketplaceService},
         marketplace_status::MarketplaceStatusService,
     },
     bitcoin::{ObservationTarget, ObservedOutput},
@@ -141,6 +141,15 @@ impl AppRegistryDiscovery for ReadyRegistry {
         _reader: &ReaderPubky,
     ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
         Ok(ReaderAuthorization::Verified)
+    }
+}
+
+pub struct ReadyBuyer;
+
+#[async_trait]
+impl BuyerWallets for ReadyBuyer {
+    async fn has_wallet(&self, _buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
+        Ok(true)
     }
 }
 
@@ -267,7 +276,7 @@ pub async fn rig_for(
     let credentials: Arc<dyn CreatorReceivingProvider> = Arc::new(creators);
     let mut preparation = PrepareMarketplaceService::new(
         Arc::new(ReadySession),
-        Arc::new(ReadyRegistry),
+        Arc::new(ReadyBuyer),
         credentials,
         store.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),

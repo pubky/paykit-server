@@ -16,7 +16,6 @@ use crate::{
             SessionValidationError, SessionValidator,
         },
         marketplace_lifecycle::MarketplaceLifecycleService,
-        marketplace_preparation::PrepareMarketplaceService,
         marketplace_status::MarketplaceStatusService,
         payment_drain::{
             PaymentDrainCleanupToken, PaymentDrainError, PaymentDrainOperations,
@@ -45,7 +44,7 @@ use crate::{
     },
     runtime::{PostgresDependency, Runtime, operational_router},
     seller_app::{SellerAppEnv, SellerAppHost},
-    seller_connections::{SellerConnections, seller_status},
+    seller_connections::{SellerConnections, seller_preparation, seller_status},
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
     seller_payments::SellerPayments,
@@ -372,21 +371,13 @@ impl Server {
             .with_exchange_rates(exchange_rates.clone()),
         );
         let marketplace_preparation_service = Arc::new(
-            PrepareMarketplaceService::new(
-                session_validator.clone(),
-                Arc::new(PubkyAppRegistryDiscovery {
-                    storage: pubky.public_storage(),
-                }),
-                Arc::new(creators.clone()),
+            seller_preparation(
+                seller_feeds.clone(),
                 marketplace_preparations.clone(),
-                config.paykit.app_id.clone(),
+                &config.paykit,
                 config.deployment_invariants().bitcoin_network.clone(),
-                config.paykit.payment_window,
-                config.paykit.marketplace_prepare_ttl,
             )
-            .with_usdt(usdt.is_some())
-            .with_conversion_payment_window(config.paykit.conversion_payment_window)
-            .with_exchange_rates(exchange_rates.clone()),
+            .with_exchange_rates(exchange_rates),
         );
         let marketplace_lifecycle_service = Arc::new(MarketplaceLifecycleService::new(
             marketplace_preparations.clone(),

@@ -15,6 +15,7 @@ use super::{
     seller_app_state::SellerAppStore,
 };
 use crate::{
+    application::create_invoice::ReceivingDetails,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
     domain::{
         locks::{CreatorPubky, parse_creator},
@@ -88,6 +89,37 @@ impl SellerApps {
         let mut connection = self.pool.acquire().await.map_err(unavailable)?;
         let row = self.creator_row(&mut connection, creator, false).await?;
         row.map(|row| self.open_seller(&row)).transpose()
+    }
+
+    /// Where the money of a new order goes; `None` for a seller the server doesn't know.
+    pub async fn receiving(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<Option<ReceivingDetails>, PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let row: Option<(Uuid, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT id, creator_lookup_hash, credential_envelope, bitcoin_account_generation
+             FROM creators WHERE creator_lookup_hash = $1",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        row.map(
+            |(id, creator_lookup_hash, credential_envelope, generation)| {
+                let seller = self.open_seller(&CreatorRow {
+                    id,
+                    creator_lookup_hash,
+                    credential_envelope,
+                })?;
+                Ok(ReceivingDetails {
+                    bitcoin: seller.bitcoin_account,
+                    usdt: seller.usdt_address,
+                    bitcoin_account_generation: generation,
+                })
+            },
+        )
+        .transpose()
     }
 
     /// The seller's app and how far it is.
