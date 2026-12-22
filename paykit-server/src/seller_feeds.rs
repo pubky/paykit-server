@@ -16,17 +16,22 @@ use pubky_dispatch_client::{
     transport::BoxFuture,
 };
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::{
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
     persistence::{PersistenceError, SellerAppStage, SellerAppStore},
+    runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
 };
 
 /// How long the Dispatch holds one wait for news.
 const WAIT_SECONDS: u32 = 25;
+/// How long an app stays open after its last use.
+const IDLE: Duration = Duration::from_secs(5 * 60);
+/// How often the server looks which apps it has to join, read or close.
+const UPKEEP: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum SellerFeedError {
@@ -75,6 +80,8 @@ pub struct SellerFeeds {
     /// The sellers whose app didn't open the last time, because this version can't read its
     /// state. It isn't stored, so an earlier version still serves them.
     unreadable: StdMutex<HashSet<CreatorPubky>>,
+    /// The work under way on the apps.
+    work: Arc<TaskRegistry>,
 }
 
 impl SellerFeeds {
@@ -83,7 +90,14 @@ impl SellerFeeds {
             host,
             seats: StdMutex::default(),
             unreadable: StdMutex::default(),
+            work: Arc::default(),
         }
+    }
+
+    /// Lets the server end the work on the apps when it has lost its database to another one.
+    pub(crate) fn with_runtime(mut self, runtime: &Runtime) -> Self {
+        self.work = Arc::clone(runtime.settling_children());
+        self
     }
 
     pub fn host(&self) -> &SellerAppHost {
@@ -241,6 +255,27 @@ impl SellerFeeds {
         }
     }
 
+    /// Joins, reads and closes the sellers' apps when it's time, until this is dropped.
+    pub async fn keep_up(self: &Arc<Self>) {
+        let mut times = tokio::time::interval(UPKEEP);
+        times.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            times.tick().await;
+            self.close_idle(IDLE);
+            if self.resume().await.is_err() || self.read_quiet_sellers().await.is_err() {
+                tracing::warn!(
+                    event = "paykit_seller_upkeep_failed",
+                    "The sellers' apps can't be looked up"
+                );
+            }
+        }
+    }
+
+    /// Waits for the work under way on the apps to end. New work must have stopped before.
+    pub(crate) async fn settle(&self) {
+        self.work.wait_until_empty().await;
+    }
+
     /// Reads the feed of every seller whose last read is a day old. Between two orders nothing
     /// in it is urgent: the Dispatch keeps it, and the app only renews its keys and learns
     /// whether the seller has removed it.
@@ -286,18 +321,17 @@ impl SellerFeeds {
         }
     }
 
-    /// Closes every app that nobody has used for `idle`.
+    /// Closes every app that nobody has used for `idle`, and forgets the seats without one.
     pub fn close_idle(&self, idle: Duration) {
-        for seat in lock(&self.seats).values() {
-            // A seat that is taken is in use.
-            if let Ok(mut seat) = seat.try_lock()
-                && seat
-                    .as_ref()
-                    .is_some_and(|open| open.used_at.elapsed() >= idle)
-            {
-                *seat = None;
+        lock(&self.seats).retain(|_, seat| match Arc::get_mut(seat) {
+            Some(seat) => {
+                let open = seat.get_mut();
+                open.as_ref()
+                    .is_some_and(|open| open.used_at.elapsed() < idle)
             }
-        }
+            // Somebody uses it or waits for it.
+            None => true,
+        });
     }
 
     /// Runs `work` as the only user of the seller's app, to its end even if nobody waits.
@@ -319,12 +353,14 @@ impl SellerFeeds {
         let feeds = Arc::clone(self);
         let creator = creator.clone();
         let seat = self.seat(&creator);
-        tokio::spawn(async move {
+        let (id, under_way) = self.work.reserve();
+        let task = tokio::spawn(async move {
+            let _under_way = under_way;
             let mut seat = seat.lock_owned().await;
             work(&feeds, &creator, &mut seat).await
-        })
-        .await
-        .map_err(|_| SellerFeedError::Stopped)?
+        });
+        self.work.attach(id, task.abort_handle());
+        task.await.map_err(|_| SellerFeedError::Stopped)?
     }
 
     /// Takes the seller's app out of its seat, or loads it. It goes back once its use has

@@ -48,6 +48,10 @@ use crate::{
     },
     real_setup::RealSetupCompleter,
     runtime::{PostgresDependency, Runtime, operational_router},
+    seller_app::{SellerAppEnv, SellerAppHost},
+    seller_feeds::SellerFeeds,
+    seller_orders::SellerOrders,
+    seller_payments::SellerPayments,
     setup::{SetupCompleter, SetupLimits, SetupService, SystemClock},
     setup_orchestration::PubkyCompanionRelay,
     workers::{
@@ -106,11 +110,16 @@ pub enum ServerBuildError {
     Arbitrum,
     #[error("could not construct exchange-rate client")]
     ExchangeRates,
+    #[error("could not construct the Pubky Dispatch client")]
+    Dispatch,
 }
 
 /// Longest drain after the process lock is lost for good. Another process may already
 /// hold the lock and serve the database, so admitted work gets only this long.
 pub const LOST_PROCESS_LOCK_DRAIN_LIMIT: Duration = Duration::from_secs(5);
+
+/// How often the sellers' apps look whether the server owns the database again.
+const SELLER_APPS_RETRY: Duration = Duration::from_secs(1);
 
 /// Why a server holding the database's process lock stopped with an error.
 #[derive(Debug, Error)]
@@ -155,6 +164,7 @@ struct WorkerComponents {
     rapid_link_retry_attempts: u32,
     rapid_link_retry_interval: Duration,
     electrum_poll_interval: Duration,
+    seller_orders: Arc<SellerOrders>,
 }
 
 impl Server {
@@ -236,6 +246,11 @@ impl Server {
             Crypto::from_master_key(config.master_key().as_bytes())
                 .map_err(|_| ServerBuildError::Crypto)?,
         );
+        let seller_env = SellerAppEnv::new(config.paykit.network, &pubky, Arc::new(SellerPayments))
+            .map_err(|_| ServerBuildError::Dispatch)?;
+        let seller_apps = SellerAppHost::new(&pool, crypto.clone(), seller_env);
+        let seller_feeds = SellerFeeds::new(seller_apps).with_runtime(&runtime);
+        let seller_orders = Arc::new(SellerOrders::new(Arc::new(seller_feeds)));
         let creators = CreatorStore::new(&pool, crypto.clone());
         let invoices = InvoiceStore::new(&pool, crypto.clone());
         let outbox = OutboxStore::new(&pool, crypto.clone());
@@ -467,6 +482,7 @@ impl Server {
             rapid_link_retry_attempts: config.outbox.rapid_link_retry_attempts,
             rapid_link_retry_interval: config.outbox.rapid_link_retry_interval,
             electrum_poll_interval: config.electrum.poll_interval,
+            seller_orders,
         };
 
         Ok(Self {
@@ -478,6 +494,15 @@ impl Server {
             #[cfg(feature = "test-utils")]
             extra_settling: Vec::new(),
         })
+    }
+
+    /// Runs the sellers' Paykit v0.2 apps on another host's network, for E2E tests.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_test_sellers(mut self, sellers: SellerAppHost) -> Self {
+        let feeds = SellerFeeds::new(sellers).with_runtime(&self.runtime);
+        self.workers.seller_orders = Arc::new(SellerOrders::new(Arc::new(feeds)));
+        self
     }
 
     /// Registers an additional settling worker using the same `CreatorTasks`
@@ -1200,9 +1225,8 @@ async fn join_settling_workers(settling: &mut JoinSet<()>) -> bool {
     all_ok
 }
 
-/// Completes when the root task of Allowance intake or the seller Receipt
-/// reader ends, by returning or panicking; never, when neither runs. The
-/// ended task leaves the set.
+/// Completes when the root task of a settling worker ends, by returning or
+/// panicking; never, when none runs. The ended task leaves the set.
 async fn settling_exited(settling: &mut JoinSet<()>) {
     if settling.is_empty() {
         std::future::pending::<()>().await;
@@ -1210,10 +1234,9 @@ async fn settling_exited(settling: &mut JoinSet<()>) {
     let _ = settling.join_next().await;
 }
 
-/// Aborts the abortable owned workers, then waits for Allowance intake and the
-/// seller Receipt reader, which are never aborted during clean shutdown: their
-/// running passes are SDK calls under the shared-state lock that must settle,
-/// and they start no new one once shutdown has begun. Returns `true` only when
+/// Aborts the abortable owned workers, then waits for the settling ones, which
+/// are never aborted during clean shutdown: their running passes are SDK calls
+/// that must settle, and they start no new one once shutdown has begun. Returns `true` only when
 /// every settling root exited cleanly without panicking.
 async fn abort_owned_workers(tasks: &mut JoinSet<()>, settling: &mut JoinSet<()>) -> bool {
     tasks.abort_all();
@@ -1271,9 +1294,9 @@ async fn terminate_owned_workers_on_lock_loss(
     false
 }
 
-/// Spawns the owned workers. Allowance intake and the seller Receipt reader
-/// run outside the abortable set, so a graceful drain deadline never drops a
-/// running SDK call.
+/// Spawns the owned workers. Allowance intake, the seller Receipt reader and
+/// the sellers' Paykit v0.2 apps run outside the abortable set, so a graceful
+/// drain deadline never drops a running SDK call.
 fn spawn_owned_workers(
     workers: WorkerComponents,
     runtime: Arc<Runtime>,
@@ -1289,6 +1312,10 @@ fn spawn_owned_workers(
     ));
     tasks.spawn(shared_transport_loop(workers.clone(), runtime.clone()));
     let mut settling = JoinSet::new();
+    settling.spawn(seller_apps_loop(
+        workers.seller_orders.clone(),
+        runtime.clone(),
+    ));
     if workers.paykit.allowance_intake {
         settling.spawn(allowance_intake_loop(workers.clone(), runtime.clone()));
     }
@@ -1302,6 +1329,33 @@ fn spawn_owned_workers(
     tasks.spawn(buyer_contacts_loop(workers.clone(), runtime.clone()));
     tasks.spawn(observer_loop(workers, runtime));
     (tasks, settling)
+}
+
+/// Runs the sellers' Paykit v0.2 apps: sends their orders, follows their feeds, and joins,
+/// reads and closes the apps when it's time. Without ownership of the database it starts
+/// nothing. What is under way on an app at the end is never cut short, because it can be a
+/// request going out.
+async fn seller_apps_loop(orders: Arc<SellerOrders>, runtime: Arc<Runtime>) {
+    while !runtime.stopping() {
+        if !runtime.may_start_worker_claim() {
+            tokio::select! {
+                () = runtime.cancelled() => {}
+                () = tokio::time::sleep(SELLER_APPS_RETRY) => {}
+            }
+            continue;
+        }
+        let mut sellers = JoinSet::new();
+        tokio::select! {
+            () = runtime.admission_revoked() => {}
+            () = orders.serve(&mut sellers) => {}
+            () = orders.feeds().keep_up() => {}
+        }
+        sellers.shutdown().await;
+    }
+    tokio::select! {
+        () = runtime.force_abort_settling() => {}
+        () = orders.feeds().settle() => {}
+    }
 }
 
 async fn buyer_contacts_loop(workers: Arc<WorkerComponents>, runtime: Arc<Runtime>) {
@@ -3803,6 +3857,7 @@ mod tests {
     #[tokio::test]
     async fn production_spawn_path_owns_all_workers() {
         let server = test_server().await;
+        let runtime = server.runtime.clone();
         let (mut tasks, mut settling) = spawn_owned_workers(
             server.workers,
             server.runtime,
@@ -3810,8 +3865,10 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(tasks.len(), 6);
-        assert!(settling.is_empty());
-        abort_owned_workers(&mut tasks, &mut settling).await;
+        // The sellers' apps run outside the abortable set.
+        assert_eq!(settling.len(), 1);
+        runtime.begin_shutdown();
+        assert!(abort_owned_workers(&mut tasks, &mut settling).await);
     }
 
     #[tokio::test]
@@ -3831,7 +3888,7 @@ mod tests {
         );
         // Intake runs outside the abortable set.
         assert_eq!(tasks.len(), 6);
-        assert_eq!(settling.len(), 1);
+        assert_eq!(settling.len(), 2);
         runtime.begin_shutdown();
         abort_owned_workers(&mut tasks, &mut settling).await;
     }
@@ -3853,9 +3910,32 @@ mod tests {
         );
         // The reader runs outside the abortable set, like intake.
         assert_eq!(tasks.len(), 6);
-        assert_eq!(settling.len(), 1);
+        assert_eq!(settling.len(), 2);
         runtime.begin_shutdown();
         abort_owned_workers(&mut tasks, &mut settling).await;
+    }
+
+    #[tokio::test]
+    async fn work_on_the_sellers_apps_ends_before_the_server_does() {
+        let server = test_server().await;
+        let runtime = server.runtime.clone();
+        let (_, under_way) = runtime.settling_children().reserve();
+        let mut sellers = tokio::spawn(seller_apps_loop(
+            server.workers.seller_orders,
+            runtime.clone(),
+        ));
+        runtime.begin_shutdown();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut sellers)
+                .await
+                .is_err(),
+            "a request can be going out"
+        );
+        drop(under_way);
+        tokio::time::timeout(Duration::from_secs(5), sellers)
+            .await
+            .expect("nothing is under way any more")
+            .unwrap();
     }
 
     #[tokio::test]

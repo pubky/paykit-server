@@ -4,6 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestView};
 use paykit_server::{
+    Server,
+    config::{Config, ConfigEnvironment},
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, PubkyLockResource, ReaderPubky, parse_addressed_lock_resource},
@@ -18,7 +20,7 @@ use paykit_server::{
     seller_orders::SellerOrders,
 };
 use sellers::{Buyer, SellerWallet, World, run};
-use tokio::task::JoinSet;
+use tokio::{sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
 mod common;
@@ -496,6 +498,79 @@ fn each_sender_takes_only_the_orders_of_its_own_sellers() {
         let claimed = outbox.claim(Uuid::new_v4(), 10, HOUR).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_order(&world, theirs, "leased", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+fn config(world: &World) -> Config {
+    let source = r#"
+[http]
+listen_addr = "127.0.0.1:0"
+
+[signed_services]
+trusted_public_keys = ["pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo"]
+
+[setup]
+allowed_origins = ["https://app.example"]
+
+[paykit]
+client_id = "app.paykit.server"
+app_id = "paykit-server"
+network = "testnet"
+
+[bitcoin]
+network = "regtest"
+
+[electrum]
+endpoint = "tcp://127.0.0.1:1"
+
+[outbox]
+poll_interval = "1s"
+"#;
+    let environment = ConfigEnvironment {
+        database_url: Some(world.database.database_url().to_owned()),
+        master_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".to_owned()),
+    };
+    Config::from_toml_and_environment(source, environment).unwrap()
+}
+
+#[test]
+fn a_running_server_sends_the_orders_and_looks_after_the_apps() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let mut quiet = world.seller("quiet", 1).await;
+        world.connect(&mut quiet).await;
+        sqlx::query("UPDATE seller_apps SET read_at = read_at - INTERVAL '1 day'")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+
+        let server = Server::build(config(&world), world.database.pool().clone())
+            .await
+            .unwrap()
+            .with_test_sellers(world.host());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running = tokio::spawn(server.run_until(listener, async {
+            let _ = stopped.await;
+        }));
+        wait_for(&world, id, "delivered", Some("proposed")).await;
+        buyer.pay().await;
+        wait_for(&world, id, "delivered", Some("proof_submitted")).await;
+        let apps = world.setups.feeds.host().apps();
+        let all_read = async {
+            while !apps.unread_for_a_day().await.unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let all_read = tokio::time::timeout(Duration::from_secs(30), all_read).await;
+        all_read.expect("the quiet seller is read too");
+
+        let started = tokio::time::Instant::now();
+        stop.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
         world.database.cleanup().await;
     });
 }
