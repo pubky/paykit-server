@@ -265,11 +265,10 @@ fn an_order_with_a_payment_that_counts_is_not_canceled() {
             let payment = Payment(transaction, &[(reference, sats)]);
             payment.seen(&world, confirmations, now()).await;
         }
-        for id in [unconfirmed, confirmed] {
+        for (id, state) in [(unconfirmed, "proposed"), (confirmed, "accepted")] {
             let refused = refusal(&world, creator, id, "cancel").await;
             assert_eq!(refused, "payment_detected");
-            assert_eq!(shop_status(&world, creator, id).await[0], "proposed");
-            assert_eq!(owed(&world, id).await, None);
+            assert_eq!(shop_status(&world, creator, id).await[0], state);
         }
         for id in [too_little, gone] {
             cancel(&world, creator, id).await;

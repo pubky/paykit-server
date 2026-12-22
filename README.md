@@ -831,6 +831,12 @@ Paykit Server never issues Receipts or delivers Receipt Access. It stores only t
 Receipt a seller's wallet issued for a Marketplace request, read from the
 Creator's shared SDK state (see [Seller Receipts](docs/architecture.md#seller-receipts)).
 
+Both change for a seller with a Paykit v0.2 app, which no seller has yet. The server
+checks each Bitcoin proof against its own record of the order, and sends the Receipt once
+the order is paid. A request that is paid in time without a proof, as from another wallet,
+is reported as `accepted`. One hour later the server takes it back, so that nobody pays it
+again. It isn't reported as `canceled`, and a proof that comes later still gets its Receipt.
+
 ## Retention and data lifecycle
 
 There is no payload-retention or pruning contract, retention worker, runtime idle eviction, or SDK compaction contract. Operators must treat encrypted Creator, SDK, invoice, assignment, outbox, internal relay, and Bitcoin observation records as retained according to current database/SDK behavior. Any deletion policy requires a separate product and migration decision.

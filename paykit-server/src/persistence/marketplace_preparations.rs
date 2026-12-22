@@ -2056,6 +2056,9 @@ impl MarketplacePreparationStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
+        if input.present && confirmations > 0 {
+            super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
+        }
         let projected_confirmations = if !input.present {
             0
         } else if amount_matched {

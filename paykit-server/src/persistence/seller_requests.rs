@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -23,7 +23,7 @@ const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
 /// deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
     SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
-           outbox.canceled_at, preparation.reader_lookup_hash AS buyer
+           outbox.canceled_at, outbox.paid_unproven_at, preparation.reader_lookup_hash AS buyer
     FROM marketplace_payment_preparations preparation
     JOIN outbox ON outbox.marketplace_preparation_id = preparation.id
     WHERE preparation.payment_deadline > NOW()
@@ -31,7 +31,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
       AND outbox.status <> 'permanently_failed'
     UNION ALL
     SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
-           outbox.canceled_at, invoice.reader_lookup_hash
+           outbox.canceled_at, outbox.paid_unproven_at, invoice.reader_lookup_hash
     FROM invoices invoice JOIN outbox ON outbox.invoice_id = invoice.id
     WHERE invoice.payment_deadline > NOW()
       AND outbox.intent_kind = 'payment_request_proposal'
@@ -96,6 +96,8 @@ pub enum Owed {
     Receipt,
     /// Word that the seller has canceled their order.
     Cancellation,
+    /// The end of a request that was paid without a proof, so that nobody pays it again.
+    Closing,
 }
 
 impl Owed {
@@ -103,6 +105,7 @@ impl Owed {
         match self {
             Self::Receipt => "receipt",
             Self::Cancellation => "cancellation",
+            Self::Closing => "closing",
         }
     }
 
@@ -110,6 +113,7 @@ impl Owed {
         match text {
             "receipt" => Ok(Self::Receipt),
             "cancellation" => Ok(Self::Cancellation),
+            "closing" => Ok(Self::Closing),
             _ => Err(PersistenceError::CorruptOrMissing),
         }
     }
@@ -283,7 +287,7 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// The seller's requests that still have to arrive and can be paid.
+    /// The seller's requests that still have to arrive and be paid.
     pub async fn undelivered(
         &self,
         creator: &CreatorPubky,
@@ -295,6 +299,7 @@ impl SellerRequests {
                  FROM open_requests JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
                    AND open_requests.status IN ('sent', 'waiting_for_buyer')
+                   AND paid_unproven_at IS NULL
                  ORDER BY sent_at"
             ))
             .bind(self.hash(creator).as_bytes().as_slice())
@@ -333,7 +338,8 @@ impl SellerRequests {
 
     /// Records what the buyers have answered, by the hash of each request. From a proof on,
     /// its buyer is owed a receipt. An order that has been declined or canceled stays so, and a
-    /// payment for it gets no receipt.
+    /// payment for it gets no receipt. One that was paid without a proof can't be declined or
+    /// canceled any more, also not by the server's own [`Owed::Closing`].
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -354,6 +360,7 @@ impl SellerRequests {
                    AND lifecycle.sdk_payment_request_id = answer.request
                    AND lifecycle.request_state <> answer.state
                    AND lifecycle.request_state NOT IN ('rejected', 'canceled')
+                   AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
                  RETURNING outbox.id, lifecycle.request_state
              )
              UPDATE outbox
@@ -508,6 +515,37 @@ impl SellerRequests {
     fn hash(&self, creator: &CreatorPubky) -> LookupHash {
         self.crypto.lookup_hash(creator.to_string().as_bytes())
     }
+}
+
+/// Notes a payment for an order in a block. If the order is paid now, and its buyer has neither
+/// declined it nor sent a proof, the payment stands for their acceptance. They have an hour for
+/// the proof before the request is closed.
+pub(super) async fn note_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    order: Uuid,
+) -> Result<(), PersistenceError> {
+    sqlx::query(&format!(
+        "WITH {PAID_ORDERS}, accepted AS (
+             UPDATE payment_request_lifecycles lifecycle
+             SET request_state = 'accepted', last_event_at = NOW(), updated_at = NOW()
+             FROM outbox
+             WHERE (outbox.marketplace_preparation_id = $1 OR outbox.invoice_id = $1)
+               AND outbox.canceled_at IS NULL AND outbox.paid_unproven_at IS NULL
+               AND lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+               AND lifecycle.request_state IN ('proposed', 'proposal_expired', 'accepted')
+               AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = $1)
+             RETURNING outbox.id
+         )
+         UPDATE outbox
+         SET paid_unproven_at = NOW(), owed = 'closing',
+             next_attempt_at = NOW() + INTERVAL '1 hour', failure_count = 0, updated_at = NOW()
+         FROM accepted WHERE outbox.id = accepted.id"
+    ))
+    .bind(order)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
 }
 
 fn unavailable<E>(_: E) -> PersistenceError {

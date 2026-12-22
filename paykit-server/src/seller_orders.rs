@@ -39,6 +39,8 @@ const LATER: Duration = Duration::from_secs(30);
 const YOUNG: Duration = Duration::from_secs(120);
 /// One call sends at most this many waiting messages.
 const MESSAGES_PER_FLUSH: usize = 4;
+/// What the buyer's app gets to show for a request that was paid without a proof.
+const PAID_OUTSIDE: &str = "Paid outside Paykit";
 /// The name of Paykit's messages among an app's.
 const PAYKIT: &str = "paykit";
 
@@ -213,7 +215,12 @@ impl SellerOrders {
 
     /// Gives the seller's buyers what they are owed. What fails is tried again later.
     pub async fn give(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
-        let owed = self.requests.owed(creator).await?;
+        let mut owed = self.requests.owed(creator).await?;
+        if owed.iter().any(|request| request.owed == Owed::Closing) {
+            // The proof may have come in the meantime.
+            self.feeds.read(creator).await?;
+            owed = self.requests.owed(creator).await?;
+        }
         if owed.is_empty() {
             return Ok(());
         }
@@ -321,8 +328,9 @@ async fn give(
             }
             Kind::PaymentReceipt
         }
-        Owed::Cancellation => {
-            match Box::pin(paykit.cancel_sent_request(&sale.record, None)).await {
+        Owed::Cancellation | Owed::Closing => {
+            let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
+            match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
                 Ok(_) | Err(PaykitError::Refused(Refusal::Cancelled)) => {}
                 Err(error) => return Err(error),
             }
