@@ -27,9 +27,7 @@ use crate::{
         },
         payment_status::PaymentStatusService,
         provider_v2::ProviderV2Service,
-        setup_status::SetupStatusService,
     },
-    bitkit_setup::BitkitAuthStarter,
     config::{Config, OutboxConfig, PaykitConfig, PaykitNetwork},
     crypto::Crypto,
     domain::locks::{BundleId, CreatorPubky, PubkyLockResource, ReaderPubky},
@@ -45,12 +43,13 @@ use crate::{
         ProcessLockLoss, ProcessLockState, ProcessLockTiming, ProcessOwnership,
         release_process_ownership,
     },
-    real_setup::RealSetupCompleter,
     runtime::{PostgresDependency, Runtime, operational_router},
     seller_app::{SellerAppEnv, SellerAppHost},
+    seller_connections::{SellerConnections, seller_status},
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
     seller_payments::SellerPayments,
+    seller_setup::SellerSetups,
     setup::{SetupCompleter, SetupLimits, SetupService, SystemClock},
     setup_orchestration::PubkyCompanionRelay,
     workers::{
@@ -70,7 +69,7 @@ use locks_core::lock_policy::ContentLock;
 use paykit_lib::{
     PaykitAppRegistry, PaykitError, get_paykit_app_registry, get_paykit_noise_key_authorization,
 };
-use paykit_sdk::{PaykitSdkError, PubkyPublicKey, PubkySessionBootstrap, PubkySessionProvider};
+use paykit_sdk::{PaykitSdkError, PubkyPublicKey, PubkySessionProvider};
 use pubky::{Pubky, errors::RequestError};
 use sqlx::PgPool;
 use thiserror::Error;
@@ -78,22 +77,15 @@ use tokio::{task::JoinSet, time::MissedTickBehavior};
 use url::Url;
 use uuid::Uuid;
 
-fn setup_bootstrap(
-    pubky: Pubky,
-    client_id: &str,
-    network: PaykitNetwork,
-    auth_relay: Option<&Url>,
-) -> Result<PubkySessionBootstrap, ServerBuildError> {
-    let bootstrap =
-        PubkySessionBootstrap::with_pubky(pubky, client_id).map_err(|_| ServerBuildError::Pubky)?;
-    let relay = match (auth_relay, network) {
-        (Some(relay), _) => relay.as_str(),
-        (None, PaykitNetwork::Mainnet) => return Ok(bootstrap),
-        (None, PaykitNetwork::Testnet) => "http://127.0.0.1:15412/inbox",
+/// The AUTH relay that carries the answers to a setup link.
+fn setup_relay(network: PaykitNetwork, configured: Option<&Url>) -> Url {
+    let default = match network {
+        PaykitNetwork::Mainnet => pubky::DEFAULT_HTTP_RELAY_INBOX,
+        PaykitNetwork::Testnet => "http://127.0.0.1:15412/inbox",
     };
-    bootstrap
-        .with_auth_relay(relay)
-        .map_err(|_| ServerBuildError::Pubky)
+    configured
+        .cloned()
+        .unwrap_or_else(|| Url::parse(default).expect("the default relays are valid URLs"))
 }
 
 /// Fail-fast, secret-free construction errors.
@@ -193,7 +185,21 @@ impl Server {
         pubky: Pubky,
         electrum: Arc<dyn ElectrumPort>,
     ) -> Result<Self, ServerBuildError> {
-        Self::build_with_clients(config, pool, pubky, electrum, None).await
+        Self::build_with_clients(config, pool, pubky, electrum, None, None).await
+    }
+
+    /// Builds the production composition with the sellers' Paykit v0.2 apps on another network,
+    /// for E2E tests.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn build_with_sellers(
+        config: Config,
+        pool: PgPool,
+        sellers: SellerAppHost,
+        electrum: Arc<dyn ElectrumPort>,
+    ) -> Result<Self, ServerBuildError> {
+        let pubky = configured_pubky(config.paykit.network)?;
+        Self::build_with_clients(config, pool, pubky, electrum, Some(sellers), None).await
     }
 
     /// Builds the production composition with an injected setup completer for E2E tests.
@@ -212,7 +218,8 @@ impl Server {
             config.electrum.connect_retries,
         )
         .map_err(map_electrum_error)?;
-        Self::build_with_clients(config, pool, pubky, Arc::new(electrum), Some(completer)).await
+        let electrum = Arc::new(electrum);
+        Self::build_with_clients(config, pool, pubky, electrum, None, Some(completer)).await
     }
 
     async fn build_with_client(
@@ -227,7 +234,7 @@ impl Server {
             config.electrum.connect_retries,
         )
         .map_err(map_electrum_error)?;
-        Self::build_with_clients(config, pool, pubky, Arc::new(electrum), None).await
+        Self::build_with_clients(config, pool, pubky, Arc::new(electrum), None, None).await
     }
 
     async fn build_with_clients(
@@ -235,6 +242,7 @@ impl Server {
         pool: PgPool,
         pubky: Pubky,
         electrum: Arc<dyn ElectrumPort>,
+        custom_sellers: Option<SellerAppHost>,
         custom_setup_completer: Option<Arc<dyn SetupCompleter>>,
     ) -> Result<Self, ServerBuildError> {
         let runtime = Arc::new(Runtime::new(
@@ -245,12 +253,17 @@ impl Server {
             Crypto::from_master_key(config.master_key().as_bytes())
                 .map_err(|_| ServerBuildError::Crypto)?,
         );
-        let seller_payments = Arc::new(SellerPayments::new(&pool, crypto.clone()));
-        let seller_env = SellerAppEnv::new(config.paykit.network, &pubky, seller_payments)
-            .map_err(|_| ServerBuildError::Dispatch)?;
-        let seller_apps = SellerAppHost::new(&pool, crypto.clone(), seller_env);
-        let seller_feeds = SellerFeeds::new(seller_apps).with_runtime(&runtime);
-        let seller_orders = Arc::new(SellerOrders::new(Arc::new(seller_feeds)));
+        let sellers = match custom_sellers {
+            Some(sellers) => sellers,
+            None => {
+                let payments = Arc::new(SellerPayments::new(&pool, crypto.clone()));
+                let env = SellerAppEnv::new(config.paykit.network, &pubky, payments)
+                    .map_err(|_| ServerBuildError::Dispatch)?;
+                SellerAppHost::new(&pool, crypto.clone(), env)
+            }
+        };
+        let seller_feeds = Arc::new(SellerFeeds::new(sellers).with_runtime(&runtime));
+        let seller_orders = Arc::new(SellerOrders::new(seller_feeds.clone()));
         let creators = CreatorStore::new(&pool, crypto.clone());
         let invoices = InvoiceStore::new(&pool, crypto.clone());
         let outbox = OutboxStore::new(&pool, crypto.clone());
@@ -259,38 +272,28 @@ impl Server {
         let marketplace_preparations =
             Arc::new(MarketplacePreparationStore::new(&pool, crypto.clone()));
 
-        let bootstrap = setup_bootstrap(
-            pubky.clone(),
-            config.paykit.client_id.as_str(),
-            config.paykit.network,
-            config.setup.auth_relay.as_ref(),
-        )?;
-        let relay = Arc::new(PubkyCompanionRelay::new(pubky.client().clone()));
         let sessions = CreatorSessions::new(creators.clone(), pubky.clone(), config.paykit.clone())
             .with_runtime(runtime.clone());
-        let mut auth_starter = BitkitAuthStarter::new(bootstrap);
         let usdt = config
             .usdt
             .as_ref()
             .map(|config| crate::usdt::ArbitrumVerifier::new(config.rpc_url.clone()))
             .transpose()
             .map_err(|_| ServerBuildError::Arbitrum)?;
-        if config.usdt.is_some() {
-            auth_starter = auth_starter.with_usdt();
-        }
         let setup_completer: Arc<dyn SetupCompleter> = match custom_setup_completer {
             Some(completer) => completer,
-            None => Arc::new(
-                RealSetupCompleter::new(
-                    auth_starter,
-                    relay,
-                    creators.clone(),
-                    sessions.clone(),
-                    config.deployment_invariants().bitcoin_network.clone(),
-                )
-                .with_bitcoin_rotation(payment_request_lifecycles.clone(), config.paykit.clone())
-                .with_runtime(runtime.clone()),
-            ),
+            None => Arc::new(SellerConnections::new(SellerSetups {
+                feeds: seller_feeds.clone(),
+                client_id: config.paykit.client_id.clone(),
+                relay: setup_relay(config.paykit.network, config.setup.auth_relay.as_ref()),
+                network: config.deployment_invariants().bitcoin_network.clone(),
+                http: reqwest::Client::builder()
+                    .timeout(PUBKY_REQUEST_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|_| ServerBuildError::Pubky)?,
+                companion: Arc::new(PubkyCompanionRelay::new(pubky.client().clone())),
+            })),
         };
         let setup = SetupService::new_with_authorization_url_logging(
             config.setup.allowed_origins.clone(),
@@ -417,10 +420,7 @@ impl Server {
                 usdt: usdt.clone(),
                 paykit: config.paykit.clone(),
             });
-        let setup_status_service = Arc::new(
-            SetupStatusService::new(session_validator)
-                .with_receiving(Arc::new(creators.clone()), usdt.is_some()),
-        );
+        let setup_status_service = Arc::new(seller_status(seller_feeds));
         let signed_auth = Arc::new(SignedServiceAuth::from_config(&config));
         let business_routes = http::setup::setup_router_with_trusted_proxy_hops(
             setup,
@@ -488,15 +488,6 @@ impl Server {
             #[cfg(feature = "test-utils")]
             extra_settling: Vec::new(),
         })
-    }
-
-    /// Runs the sellers' Paykit v0.2 apps on another host's network, for E2E tests.
-    #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
-    pub fn with_test_sellers(mut self, sellers: SellerAppHost) -> Self {
-        let feeds = SellerFeeds::new(sellers).with_runtime(&self.runtime);
-        self.workers.seller_orders = Arc::new(SellerOrders::new(Arc::new(feeds)));
-        self
     }
 
     /// Registers an additional settling worker using the same `CreatorTasks`
@@ -3519,45 +3510,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn setup_auth_relay_matches_the_configured_pubky_network() {
-        for (network, expected_relay) in [
+    #[test]
+    fn setup_auth_relay_matches_the_configured_pubky_network() {
+        let configured = Url::parse("https://relay.shop.example/inbox").unwrap();
+        for (network, default) in [
             (PaykitNetwork::Testnet, "http://127.0.0.1:15412/inbox"),
             (PaykitNetwork::Mainnet, "https://httprelay.pubky.app/inbox"),
         ] {
-            let bootstrap = setup_bootstrap(
-                Pubky::testnet().unwrap(),
-                "app.paykit.server",
-                network,
-                None,
-            )
-            .unwrap();
-            let request = bootstrap
-                .start_sign_in_auth(crate::bitkit_claim::LOCAL_DEMO_CAPABILITIES)
-                .await
-                .unwrap();
-            let details = paykit_sdk::parse_pubky_auth_url(request.authorization_url()).unwrap();
-            assert_eq!(details.relay_url, expected_relay);
-        }
-    }
-
-    #[tokio::test]
-    async fn configured_setup_auth_relay_replaces_the_network_default() {
-        let configured = Url::parse("https://relay.shop.example/inbox").unwrap();
-        for network in [PaykitNetwork::Testnet, PaykitNetwork::Mainnet] {
-            let bootstrap = setup_bootstrap(
-                Pubky::testnet().unwrap(),
-                "app.paykit.server",
-                network,
-                Some(&configured),
-            )
-            .unwrap();
-            let request = bootstrap
-                .start_sign_in_auth(crate::bitkit_claim::LOCAL_DEMO_CAPABILITIES)
-                .await
-                .unwrap();
-            let details = paykit_sdk::parse_pubky_auth_url(request.authorization_url()).unwrap();
-            assert_eq!(details.relay_url, "https://relay.shop.example/inbox");
+            assert_eq!(setup_relay(network, None).as_str(), default);
+            assert_eq!(setup_relay(network, Some(&configured)), configured);
         }
     }
     use crate::config::ConfigEnvironment;
@@ -3579,6 +3540,8 @@ mod tests {
 
     #[tokio::test]
     async fn untyped_pubky_unauthorized_restore_does_not_require_setup() {
+        use crate::application::setup_status::{SetupStatus, SetupStatusService};
+
         struct UnauthorizedSession(&'static str);
 
         #[async_trait]
@@ -3612,7 +3575,7 @@ mod tests {
             );
             assert_eq!(
                 SetupStatusService::new(sessions).status(&creator).await,
-                crate::application::setup_status::SetupStatus::Unavailable
+                SetupStatus::Unavailable
             );
         }
     }

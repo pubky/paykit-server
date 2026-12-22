@@ -2,6 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use common::marketplace_rig::Batch;
 use orders::{
     HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
     pass_proposal_expiry, references, shop_order, wait_for,
@@ -9,7 +10,6 @@ use orders::{
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
-    config::{Config, ConfigEnvironment},
     domain::locks::CreatorPubky,
     persistence::{CreatorStore, OutboxStore, PaymentRequestLifecycleStore},
     seller_feeds::SellerFeedError,
@@ -649,7 +649,7 @@ fn a_server_starts_again_with_its_sellers() {
         world.connect(&mut seller).await;
         let older = world.seller("older", 1).await;
         world.add_v01_seller(&older).await;
-        let config = config(&world);
+        let config = world.config();
         initialize_database(&config).await.unwrap().close().await;
 
         // One seller's record in the place of another's is found.
@@ -667,38 +667,6 @@ fn a_server_starts_again_with_its_sellers() {
     });
 }
 
-fn config(world: &World) -> Config {
-    let source = r#"
-[http]
-listen_addr = "127.0.0.1:0"
-
-[signed_services]
-trusted_public_keys = ["pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo"]
-
-[setup]
-allowed_origins = ["https://app.example"]
-
-[paykit]
-client_id = "app.paykit.server"
-app_id = "paykit-server"
-network = "testnet"
-
-[bitcoin]
-network = "regtest"
-
-[electrum]
-endpoint = "tcp://127.0.0.1:1"
-
-[outbox]
-poll_interval = "1s"
-"#;
-    let environment = ConfigEnvironment {
-        database_url: Some(world.database.database_url().to_owned()),
-        master_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".to_owned()),
-    };
-    Config::from_toml_and_environment(source, environment).unwrap()
-}
-
 #[test]
 fn a_running_server_sends_the_orders_and_looks_after_the_apps() {
     run(async |world| {
@@ -711,10 +679,11 @@ fn a_running_server_sends_the_orders_and_looks_after_the_apps() {
             .unwrap();
         let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
 
-        let server = Server::build(config(&world), world.database.pool().clone())
+        let pool = world.database.pool().clone();
+        let chain = Arc::new(Batch(Vec::new()));
+        let server = Server::build_with_sellers(world.config(), pool, world.host(), chain)
             .await
-            .unwrap()
-            .with_test_sellers(world.host());
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let running = tokio::spawn(server.run_until(listener, async {

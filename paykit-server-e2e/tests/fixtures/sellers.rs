@@ -17,7 +17,7 @@ use paykit_sdk_v02::{
     rail::FakeRail,
 };
 use paykit_server::{
-    config::BitcoinNetwork,
+    config::{BitcoinNetwork, Config, ConfigEnvironment},
     crypto::Crypto,
     domain::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
@@ -55,6 +55,9 @@ use uuid::Uuid;
 
 /// Long enough for a local relay to answer with what is there.
 pub const WAIT: Duration = Duration::from_secs(5);
+
+/// The key that the Shop's server signs its requests with.
+pub const SHOP_KEY: [u8; 32] = [11; 32];
 
 pub struct World {
     pub database: TestDatabase,
@@ -109,6 +112,50 @@ impl World {
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
         host(pool, &self.crypto, &self.dispatch)
+    }
+
+    /// The configuration of a whole server that trusts [`SHOP_KEY`]. Nothing listens at its
+    /// Electrum address.
+    pub fn config(&self) -> Config {
+        let shop = pubky::Keypair::from_secret(&SHOP_KEY).public_key();
+        let relay = &self.setups.relay;
+        let source = format!(
+            r#"
+[http]
+listen_addr = "127.0.0.1:0"
+
+[signed_services]
+trusted_public_keys = ["{shop}"]
+
+[setup]
+allowed_origins = ["https://shop.example"]
+auth_relay = "{relay}"
+
+[paykit]
+client_id = "app.paykit.server"
+app_id = "paykit-server"
+network = "testnet"
+
+[bitcoin]
+network = "regtest"
+
+[electrum]
+endpoint = "tcp://127.0.0.1:1"
+poll_interval = "1s"
+
+[outbox]
+poll_interval = "1s"
+
+[rate_limits]
+signed_requests_per_second = 1000
+signed_burst = 5000
+"#
+        );
+        let environment = ConfigEnvironment {
+            database_url: Some(self.database.database_url().to_owned()),
+            master_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".to_owned()),
+        };
+        Config::from_toml_and_environment(&source, environment).unwrap()
     }
 
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
