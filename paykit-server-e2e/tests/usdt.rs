@@ -208,7 +208,7 @@ struct Payload {
     index: usize,
 }
 impl InvoicePayloadFactory for Payload {
-    fn for_child_index(&self, _index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(&self, _index: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
         invoice_payload(self.index, None)
     }
 }
@@ -217,7 +217,7 @@ struct QuotedPayload {
     index: usize,
 }
 impl InvoicePayloadFactory for QuotedPayload {
-    fn for_child_index(&self, index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(&self, index: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
         invoice_payload(self.index, Some(format!("quoted-btc-{index}")))
     }
 }

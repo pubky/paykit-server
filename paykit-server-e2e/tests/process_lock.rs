@@ -3118,7 +3118,11 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
         address: String,
     }
     impl InvoicePayloadFactory for TestPayloads {
-        fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+        fn for_child_index(
+            &self,
+            _child_index: i64,
+            _: &str,
+        ) -> Result<InvoicePayloads, PersistenceError> {
             Ok(InvoicePayloads {
                 payment_request_intent: common::payment_intent(&self.reader, self.address.clone()),
             })

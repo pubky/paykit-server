@@ -59,7 +59,7 @@ impl MarketplacePreparationPayloadFactory for Order<'_> {
         index: i64,
         _: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
-        InvoicePayloadFactory::for_child_index(self, index).map(|order| {
+        InvoicePayloadFactory::for_child_index(self, index, "").map(|order| {
             MarketplacePreparationPayloads {
                 payment_request_intent: order.payment_request_intent,
             }
@@ -68,7 +68,7 @@ impl MarketplacePreparationPayloadFactory for Order<'_> {
 }
 
 impl InvoicePayloadFactory for Order<'_> {
-    fn for_child_index(&self, _: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(&self, _: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent_with_reference(
                 self.0,

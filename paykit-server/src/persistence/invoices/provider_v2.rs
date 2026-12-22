@@ -329,9 +329,10 @@ impl InvoiceStore {
         {
             return Err(PersistenceError::CorruptOrMissing);
         }
+        let payment_reference = self.payment_reference(input.creator, input.bundle_binding)?;
         let mut payloads = input
             .invoice_payloads
-            .for_child_index(creator.next_child_index)?;
+            .for_child_index(creator.next_child_index, &payment_reference)?;
         payloads
             .payment_request_intent
             .set_deadlines(

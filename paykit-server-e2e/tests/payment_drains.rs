@@ -135,7 +135,11 @@ fn proposal_intent_for_reader(
 struct RacePayloads;
 
 impl InvoicePayloadFactory for RacePayloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = format!("race-address-{child_index}");
         Ok(InvoicePayloads {
             payment_request_intent: proposal_intent_for_reference(

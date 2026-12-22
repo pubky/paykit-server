@@ -290,7 +290,11 @@ impl InvoicePayloadFactory for ProviderPayloadFactory<'_> {
         self.maximum_payment_seconds
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        payment_reference: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let mut endpoints = HashMap::new();
         if let Some(account) = &self.bitcoin {
             let address = derive_bip84_p2wpkh_address(
@@ -327,7 +331,7 @@ impl InvoicePayloadFactory for ProviderPayloadFactory<'_> {
         );
         let terms = PaymentRequestTerms::builder(
             paykit_amount(self.payment)?,
-            LibPaymentReference::new(uuid::Uuid::new_v4().hyphenated().to_string())
+            LibPaymentReference::new(payment_reference)
                 .map_err(|_| PersistenceError::InvalidInput)?,
             endpoint_identifiers,
         )
@@ -451,8 +455,9 @@ mod tests {
             network: BitcoinNetwork::Regtest,
         };
 
-        let payload = factory.for_child_index(0).unwrap();
+        let payload = factory.for_child_index(0, "locks-1").unwrap();
         let terms = payload.payment_request_intent.terms().unwrap();
+        assert_eq!(terms.payment_reference, "locks-1");
         assert_eq!(terms.amount, "5.000001");
         assert_eq!(terms.asset, "usdt");
         let encoded = serde_json::to_string(&terms).unwrap();
@@ -498,7 +503,7 @@ mod tests {
             network: BitcoinNetwork::Regtest,
         };
 
-        let payload = factory.for_child_index(7).unwrap();
+        let payload = factory.for_child_index(7, "locks-1").unwrap();
         let terms = payload.payment_request_intent.terms().unwrap();
         assert_eq!(terms.amount, "5.000001");
         assert_eq!(terms.asset, "usdt");

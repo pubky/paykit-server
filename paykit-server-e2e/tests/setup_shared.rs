@@ -72,7 +72,11 @@ impl InvoicePayloadFactory for AccountPayloads<'_> {
         Some(self.generation)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = derive_bip84_p2wpkh_address(
             &account(self.account).to_string(),
             self.account,

@@ -189,7 +189,11 @@ struct Payloads {
     address: String,
 }
 impl InvoicePayloadFactory for Payloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(&self.reader, self.address.clone()),
         })

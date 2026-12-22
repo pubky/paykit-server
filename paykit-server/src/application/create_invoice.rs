@@ -228,6 +228,7 @@ pub trait IntentBuilder: Send + Sync {
         &self,
         request: &CreateInvoiceRequest,
         lock: &ContentLock,
+        payment_reference: &str,
         addresses: &ReceivingAddresses,
         rates: &[ConversionRate],
     ) -> Result<PaymentRequestTerms, CreateInvoiceError>;
@@ -269,6 +270,7 @@ impl IntentBuilder for PaykitIntentBuilder {
         &self,
         request: &CreateInvoiceRequest,
         lock: &ContentLock,
+        payment_reference: &str,
         addresses: &ReceivingAddresses,
         rates: &[ConversionRate],
     ) -> Result<PaymentRequestTerms, CreateInvoiceError> {
@@ -301,7 +303,7 @@ impl IntentBuilder for PaykitIntentBuilder {
                 asset.as_str().to_ascii_lowercase(),
             )
             .map_err(|_| CreateInvoiceError::InvalidRequest)?,
-            PaymentReference::new(uuid::Uuid::new_v4().hyphenated().to_string())
+            PaymentReference::new(payment_reference)
                 .map_err(|_| CreateInvoiceError::InvalidRequest)?,
             identifiers,
         )
@@ -371,7 +373,11 @@ impl InvoicePayloadFactory for DerivedInvoicePayloads<'_> {
             .map(|_| self.receiving.bitcoin_account_generation)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        payment_reference: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let addresses = ReceivingAddresses {
             bitcoin: self
                 .receiving
@@ -391,7 +397,13 @@ impl InvoicePayloadFactory for DerivedInvoicePayloads<'_> {
         };
         let terms = self
             .intents
-            .payment_request_terms(self.request, self.lock, &addresses, &self.rates)
+            .payment_request_terms(
+                self.request,
+                self.lock,
+                payment_reference,
+                &addresses,
+                &self.rates,
+            )
             .map_err(|error| {
                 diagnose("payment_terms_construction", error);
                 PersistenceError::CorruptOrMissing

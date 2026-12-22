@@ -47,6 +47,7 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*};
 const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
 const LOCK_RESOURCE: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy/pub/app.locks/000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG.json";
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
+const PAYMENT_REFERENCE: &str = "locks-00112233445566778899aabbccddeeff";
 
 type CapturedEvents = Vec<Vec<(String, String)>>;
 
@@ -156,7 +157,13 @@ fn capable_registry() -> paykit_lib::PaykitAppRegistry {
 fn library_payment_request_has_exact_terms_amount_and_metadata() {
     let request = request();
     let terms = PaykitIntentBuilder::new(BitcoinNetwork::Mainnet)
-        .payment_request_terms(&request, &valid_lock(), &bitcoin_receiving("address"), &[])
+        .payment_request_terms(
+            &request,
+            &valid_lock(),
+            PAYMENT_REFERENCE,
+            &bitcoin_receiving("address"),
+            &[],
+        )
         .unwrap();
     assert_eq!(terms.amount().value(), "0.00050000");
     assert_eq!(terms.amount().asset(), "btc");
@@ -185,6 +192,7 @@ fn payment_request_bound_endpoint_uses_the_configured_network() {
             .payment_request_terms(
                 &request(),
                 &valid_lock(),
+                PAYMENT_REFERENCE,
                 &bitcoin_receiving("address"),
                 &[],
             )
@@ -231,7 +239,13 @@ fn payment_request_binds_derived_bech32_p2wpkh_address() {
     let address = derive_bip84_p2wpkh_address(&xpub, 0, &BitcoinNetwork::Mainnet, 0)
         .expect("valid account xpub derives an address");
     let terms = PaykitIntentBuilder::new(BitcoinNetwork::Mainnet)
-        .payment_request_terms(&request(), &valid_lock(), &bitcoin_receiving(&address), &[])
+        .payment_request_terms(
+            &request(),
+            &valid_lock(),
+            PAYMENT_REFERENCE,
+            &bitcoin_receiving(&address),
+            &[],
+        )
         .expect("canonical library types accept endpoint");
     let (identifier, payload) = terms.payment_endpoints().unwrap().iter().next().unwrap();
     assert_eq!(identifier.as_str(), "btc-bitcoin-p2wpkh");
@@ -297,7 +311,7 @@ impl InvoicePersistence for FakeStore {
         self.created.lock().unwrap().push((
             input
                 .invoice_payloads
-                .for_child_index(0)?
+                .for_child_index(0, PAYMENT_REFERENCE)?
                 .payment_request_intent,
             input.proposal_acceptance_seconds,
             input.payment_window_seconds,
@@ -1541,7 +1555,9 @@ impl InvoicePersistence for CapturingIntentStore {
         &self,
         input: AtomicInvoiceInput<'_>,
     ) -> Result<AtomicInvoiceResult, PersistenceError> {
-        let invoice = input.invoice_payloads.for_child_index(0)?;
+        let invoice = input
+            .invoice_payloads
+            .for_child_index(0, PAYMENT_REFERENCE)?;
         self.captured
             .lock()
             .unwrap()
@@ -1594,8 +1610,9 @@ async fn new_invoice_checks_registry_and_binds_invoice_address_to_request() {
     for intent in captured.iter() {
         assert_eq!(intent.app_id(), "paykit-server");
     }
-    assert!(uuid::Uuid::parse_str(&captured[0].terms().unwrap().payment_reference).is_ok());
-    assert_eq!(captured[0].terms().unwrap().payment_endpoints.len(), 1);
+    let terms = captured[0].terms().unwrap();
+    assert_eq!(terms.payment_reference, PAYMENT_REFERENCE);
+    assert_eq!(terms.payment_endpoints.len(), 1);
 }
 
 #[test]
@@ -1604,6 +1621,7 @@ fn delivery_intent_is_closed_and_contains_complete_sdk_inputs_not_final_wire_ids
         .payment_request_terms(
             &request(),
             &valid_lock(),
+            PAYMENT_REFERENCE,
             &bitcoin_receiving("bc1qmeaningfuladdress"),
             &[],
         )
@@ -1641,6 +1659,7 @@ fn usdt_request_uses_exact_token_units_and_the_approved_address() {
         .payment_request_terms(
             &request(),
             &lock,
+            PAYMENT_REFERENCE,
             &paykit_server::application::create_invoice::ReceivingAddresses {
                 bitcoin: None,
                 usdt: Some(

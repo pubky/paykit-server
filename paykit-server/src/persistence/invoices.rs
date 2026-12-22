@@ -229,7 +229,8 @@ impl BitcoinObservationInput {
     }
 }
 
-/// Produces payloads after the creator-row lock determines the child index.
+/// Produces payloads after the creator-row lock determines the child index, with the payment
+/// reference that the reader sees.
 pub trait InvoicePayloadFactory: Send + Sync {
     /// Generation observed with the Bitcoin account used by this factory.
     /// Test and non-Bitcoin factories default to no generation fence.
@@ -242,7 +243,11 @@ pub trait InvoicePayloadFactory: Send + Sync {
         None
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError>;
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        payment_reference: &str,
+    ) -> Result<InvoicePayloads, PersistenceError>;
 }
 
 /// Secret-free identifiers returned by an atomic allocation attempt.
@@ -342,6 +347,17 @@ impl InvoiceStore {
     /// Clones share the hint; periodic polling remains necessary after restart.
     pub async fn wait_for_admission(&self) {
         self.admitted.notified().await;
+    }
+
+    /// The payment reference of a Creator's invoice for a Locks bundle.
+    fn payment_reference(
+        &self,
+        creator: &CreatorPubky,
+        bundle_binding: &[u8],
+    ) -> Result<String, PersistenceError> {
+        let bundle_id =
+            std::str::from_utf8(bundle_binding).map_err(|_| PersistenceError::InvalidInput)?;
+        Ok(self.crypto.locks_payment_reference(creator, bundle_id))
     }
 
     /// Authenticates encrypted payment records and observations against their keyed lookup hashes.
@@ -1629,9 +1645,11 @@ impl InvoiceStore {
             // above. Anything else is inconsistent state, never a reusable address.
             Some(_) => return Err(PersistenceError::CorruptOrMissing),
             None => {
+                let payment_reference =
+                    self.payment_reference(input.creator, input.bundle_binding)?;
                 let mut payloads = input
                     .invoice_payloads
-                    .for_child_index(creator.next_child_index)?;
+                    .for_child_index(creator.next_child_index, &payment_reference)?;
                 payloads
                     .payment_request_intent
                     .set_deadlines(

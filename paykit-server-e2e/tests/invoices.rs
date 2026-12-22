@@ -62,7 +62,11 @@ mod common;
 
 struct TestPayloads;
 impl InvoicePayloadFactory for TestPayloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: payment_intent(format!("test-address-{child_index}")),
         })
@@ -75,7 +79,11 @@ struct UsdtPayloads {
     reference: String,
 }
 impl InvoicePayloadFactory for UsdtPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
         let terms = PaymentRequestTerms::builder(
             PaymentAmount::new(self.amount, "usdt").unwrap(),
@@ -113,8 +121,12 @@ impl InvoicePayloadFactory for GenerationPayloads {
         Some(self.0)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
-        TestPayloads.for_child_index(child_index)
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
+        TestPayloads.for_child_index(child_index, "")
     }
 }
 
@@ -124,7 +136,11 @@ impl InvoicePayloadFactory for ReaderPayloads {
         Some(0)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(
                 &self.0,
@@ -136,7 +152,11 @@ impl InvoicePayloadFactory for ReaderPayloads {
 
 struct EmptyAddressPayloads;
 impl InvoicePayloadFactory for EmptyAddressPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: payment_intent(String::new()),
         })
@@ -148,7 +168,11 @@ struct CreatorPayloads {
 }
 
 impl InvoicePayloadFactory for CreatorPayloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = format!("{}-{child_index}", self.address_prefix);
         Ok(InvoicePayloads {
             payment_request_intent: payment_intent(address.clone()),
@@ -769,7 +793,7 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert!(status["bitcoin"].is_null());
     assert!(status["usdt_arbitrum"].is_null());
 
-    let outbox = OutboxStore::new(database.pool(), crypto);
+    let outbox = OutboxStore::new(database.pool(), crypto.clone());
     let claims = outbox
         .claim(uuid::Uuid::new_v4(), 10, Duration::from_secs(30))
         .await
@@ -777,6 +801,10 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert_eq!(claims.len(), 1);
     let intent = outbox.delivery_intent(&claims[0]).unwrap();
     let terms = intent.terms().unwrap();
+    assert_eq!(
+        terms.payment_reference,
+        crypto.locks_payment_reference(&creator(), PROVIDER_V2_BUNDLE)
+    );
     assert_eq!(terms.amount, "5.000001");
     assert_eq!(terms.asset, "usdt");
     assert_eq!(
