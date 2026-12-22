@@ -379,10 +379,13 @@ impl Server {
             )
             .with_exchange_rates(exchange_rates),
         );
-        let marketplace_lifecycle_service = Arc::new(MarketplaceLifecycleService::new(
-            marketplace_preparations.clone(),
-            config.paykit.proposal_acceptance_window,
-        ));
+        let marketplace_lifecycle_service = Arc::new(
+            MarketplaceLifecycleService::new(
+                marketplace_preparations.clone(),
+                config.paykit.proposal_acceptance_window,
+            )
+            .with_orders(seller_orders.clone()),
+        );
         let marketplace_status_service = Arc::new(MarketplaceStatusService::new(
             marketplace_preparations.clone(),
         ));
