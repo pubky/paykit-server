@@ -117,7 +117,7 @@ fn a_renewal_counts_only_once_the_app_has_read_on() {
 }
 
 #[test]
-fn a_link_waits_while_the_app_can_not_take_its_newest_certificate() {
+fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
         world.connect(&mut seller).await;
@@ -130,17 +130,20 @@ fn a_link_waits_while_the_app_can_not_take_its_newest_certificate() {
             "paykit_contacts".to_owned(),
         ];
 
-        // Right after the approval, the seller gives the app one more right, which the server
-        // doesn't know. The app reads its feed to the end, but keeps its old certificate.
         let mut setup = world.begin(Some(&seller.creator)).await;
         world.answer(&mut seller, &setup).await;
+        // Right after the approval, the seller takes two rights from the app, and it can't use
+        // the last one alone. Then they give it one more, which the server doesn't know: the
+        // app reads its feed to the end, but keeps the certificate it has.
         let more = [&rights[..], &["chat".to_owned()]].concat();
-        seller.set_rights(app_id, more).await;
-        for _ in 0..2 {
-            assert_eq!(
-                world.setups.complete(&mut setup, WAIT).await,
-                Err(SellerSetupError::Unavailable)
-            );
+        for wrong in [rights[..1].to_vec(), more] {
+            seller.set_rights(app_id, wrong).await;
+            for _ in 0..2 {
+                assert_eq!(
+                    world.setups.complete(&mut setup, WAIT).await,
+                    Err(SellerSetupError::Unavailable)
+                );
+            }
         }
 
         seller.set_rights(app_id, rights.to_vec()).await;
@@ -503,6 +506,39 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         let restarted = host(&world.database, &world.crypto, &world.dispatch);
         assert_eq!(Box::pin(restarted.resume()).await.unwrap(), 0);
         world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        // The app's record, with which it joins, doesn't reach the Dispatch.
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let [(app, _)] = world.apps().await[..] else {
+            panic!("one app");
+        };
+        // No certificate lasts longer.
+        world.dispatch.advance_ms(730 * 24 * 60 * 60 * 1000);
+
+        world.begin(Some(&seller.creator)).await;
+        let app_id = world.app_id(app).await;
+        seller.remove(app_id).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(world.assert_one_working_app().await, app);
         world.database.cleanup().await;
     });
 }

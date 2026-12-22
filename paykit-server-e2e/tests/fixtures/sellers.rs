@@ -97,7 +97,7 @@ impl World {
             .dispatch
             .signer_env(&identity, Arc::new(MemoryStore::new()))
             .unwrap();
-        env.protocols = Protocols::new(vec![Arc::new(PaykitProtocol), Arc::new(Chat)]).unwrap();
+        env.protocols = Protocols::new(vec![Arc::new(AnyRights), Arc::new(Chat)]).unwrap();
         let keyring = self.dispatch.keyring(&identity).unwrap();
         let mut signer = Box::pin(Signer::create(env, keyring, &origin))
             .await
@@ -277,6 +277,27 @@ impl SellerWallet {
             expires_at: None,
         };
         Box::pin(self.signer.renew(app_id, change)).await.unwrap();
+    }
+}
+
+/// Paykit in the sellers' wallets, which also give an app rights that it can't use.
+struct AnyRights;
+
+impl Protocol for AnyRights {
+    fn name(&self) -> &str {
+        PaykitProtocol.name()
+    }
+
+    fn scopes(&self) -> Vec<ScopeDef> {
+        PaykitProtocol.scopes()
+    }
+
+    fn check_scopes(&self, _: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn permissions(&self, scopes: &[&str]) -> Vec<Permission> {
+        PaykitProtocol.permissions(scopes)
     }
 }
 

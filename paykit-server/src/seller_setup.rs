@@ -10,7 +10,7 @@
 use std::{sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
-use paykit_lib_v02::Label;
+use paykit_lib_v02::{Label, scopes::check_certificate};
 use paykit_sdk_v02::{AppScopes, JoinRequest, PaykitProtocol};
 use pubky::{
     Capabilities, ClientId, Keypair,
@@ -159,9 +159,7 @@ impl SellerSetups {
         setup: &mut SellerSetup,
         wait: Duration,
     ) -> Result<bool, SellerSetupError> {
-        let received = setup
-            .receive(&self.http, self.companion.as_ref(), &self.network, wait)
-            .await?;
+        let received = Box::pin(setup.receive(self, wait)).await?;
         if self.host.now_ms() >= setup.expires_at_ms {
             return Err(SellerSetupError::Expired);
         }
@@ -296,12 +294,10 @@ impl SellerSetup {
     /// Waits for the approval and the account, and checks both; `None` if one isn't there yet.
     async fn receive(
         &self,
-        http: &reqwest::Client,
-        companion: &dyn CompanionRelay,
-        network: &BitcoinNetwork,
+        setups: &SellerSetups,
         wait: Duration,
     ) -> Result<Option<ReceivedApproval>, SellerSetupError> {
-        let delivery = match self.link.inbox().read(http, wait).await {
+        let delivery = match self.link.inbox().read(&setups.http, wait).await {
             Ok(Some(delivery)) => delivery,
             Ok(None) => return Ok(None),
             Err(
@@ -311,12 +307,12 @@ impl SellerSetup {
             ) => return Err(SellerSetupError::InvalidApproval),
             Err(_) => return Err(SellerSetupError::Unavailable),
         };
-        let (creator, join) = self.check_approval(&delivery.claim)?;
-        let received = companion.receive(&self.account, wait).await;
+        let (creator, join) = self.check_approval(&delivery.claim, setups.host.now_ms())?;
+        let received = setups.companion.receive(&self.account, wait).await;
         let Some(body) = received.map_err(unavailable)? else {
             return Ok(None);
         };
-        let bitcoin_account = check_account(&body, &self.account, &join.identity, network)?;
+        let bitcoin_account = check_account(&body, &self.account, &join.identity, &setups.network)?;
         Ok(Some(ReceivedApproval {
             approved: ApprovedApp {
                 id: self.app,
@@ -349,6 +345,7 @@ impl SellerSetup {
     fn check_approval(
         &self,
         claim: &[u8],
+        now_ms: u64,
     ) -> Result<(CreatorPubky, JoinRequest), SellerSetupError> {
         let claim = ApprovalClaim::from_plaintext(claim).map_err(invalid)?;
         let identity = self.approver(&claim)?;
@@ -365,8 +362,14 @@ impl SellerSetup {
             &|scope| paykit.has_keys(scope),
         )
         .map_err(invalid)?;
-        if !same_rights(approved.cert.scopes(), &self.link.request().body().scopes) {
+        // An app can't use another certificate, so nothing may be stored for one.
+        if !same_rights(approved.cert.scopes(), &self.link.request().body().scopes)
+            || check_certificate(&approved.cert).is_err()
+        {
             return Err(SellerSetupError::OtherRights);
+        }
+        if approved.cert.expired_at(now_ms) {
+            return Err(SellerSetupError::InvalidApproval);
         }
         if self
             .ended
@@ -408,8 +411,7 @@ fn rights(label: &Label) -> Result<Vec<String>, SellerSetupError> {
 }
 
 /// The SDK doesn't compare the rights with those asked for. A missing one would fail later,
-/// and the server doesn't hold one it didn't ask for. The certificate's Dispatch permissions
-/// need no check here: the SDK refuses any that its rights don't call for.
+/// and the server doesn't hold one it didn't ask for.
 fn same_rights(approved: &[String], asked: &[String]) -> bool {
     approved.len() == asked.len() && asked.iter().all(|right| approved.contains(right))
 }
@@ -454,13 +456,14 @@ mod tests {
     use std::collections::HashSet;
 
     use ed25519_dalek::{Signer as _, SigningKey};
+    use paykit_lib_v02::scopes::permissions_for;
     use pubky_dispatch_client::{
         clock::TestClock,
         testing::{
             AppSpec, ProtocolSpec, START_MS, Seeds, TestHomeserver, TestIdentity, TestSigner,
         },
     };
-    use pubky_dispatch_core::records::claim_signed_bytes;
+    use pubky_dispatch_core::{records::claim_signed_bytes, scopes::Permission};
 
     use super::*;
 
@@ -510,8 +513,18 @@ mod tests {
     }
 
     fn approval_by(signer: &TestSigner, setup: &SellerSetup, rights: &[String]) -> Vec<u8> {
+        approval_with(signer, setup, rights, &permissions_for(rights))
+    }
+
+    fn approval_with(
+        signer: &TestSigner,
+        setup: &SellerSetup,
+        rights: &[String],
+        permissions: &[Permission],
+    ) -> Vec<u8> {
         let rights: Vec<&str> = rights.iter().map(String::as_str).collect();
-        let own = signer.approve(&setup.keys, &AppSpec::new(&rights)).unwrap();
+        let app = AppSpec::new(&rights).with_permissions(permissions);
+        let own = signer.approve(&setup.keys, &app).unwrap();
         let key = signer.identity().key();
         let approved = Approval::read(
             &own.approval,
@@ -555,7 +568,7 @@ mod tests {
         assert_eq!(setup.link.request().body().scopes, asked);
         assert!(
             setup
-                .check_approval(&approval(&setup, "seller", &asked))
+                .check_approval(&approval(&setup, "seller", &asked), START_MS)
                 .is_ok()
         );
         for other in [
@@ -568,13 +581,35 @@ mod tests {
             names(&["paykit_request", "paykit_settlements", "paykit_contacts"]),
             [asked.clone(), names(&["paykit_manage_contacts"])].concat(),
         ] {
-            let checked = setup.check_approval(&approval(&setup, "seller", &other));
+            let checked = setup.check_approval(&approval(&setup, "seller", &other), START_MS);
             assert_eq!(
                 checked.err(),
                 Some(SellerSetupError::OtherRights),
                 "{other:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_certificate_that_the_app_could_not_use_is_refused() {
+        let setup = setup(Some("one"));
+        let rights = setup.link.request().body().scopes.clone();
+        let needed = permissions_for(&rights);
+        for permissions in [&needed[1..], &Permission::ALL] {
+            let approval = approval_with(&signer("seller", &rights), &setup, &rights, permissions);
+            assert_eq!(
+                setup.check_approval(&approval, START_MS).err(),
+                Some(SellerSetupError::OtherRights),
+                "{permissions:?}"
+            );
+        }
+
+        let approval = approval(&setup, "seller", &rights);
+        assert!(setup.check_approval(&approval, START_MS).is_ok());
+        assert_eq!(
+            setup.check_approval(&approval, u64::MAX).err(),
+            Some(SellerSetupError::InvalidApproval)
+        );
     }
 
     /// `json` as a claim that `name` signs for `setup`.
@@ -596,7 +631,11 @@ mod tests {
                 .json()
                 .to_vec()
         });
-        assert!(setup.check_approval(&claim(&setup, "seller", &own)).is_ok());
+        assert!(
+            setup
+                .check_approval(&claim(&setup, "seller", &own), START_MS)
+                .is_ok()
+        );
 
         let mut mixed: serde_json::Value = serde_json::from_slice(&own).unwrap();
         let other: serde_json::Value = serde_json::from_slice(&foreign).unwrap();
@@ -608,7 +647,7 @@ mod tests {
             claim(&setup, "other", &mixed),
         ] {
             assert_eq!(
-                setup.check_approval(&refused).err(),
+                setup.check_approval(&refused, START_MS).err(),
                 Some(SellerSetupError::InvalidApproval)
             );
         }
@@ -640,14 +679,14 @@ mod tests {
 
         let rights = setup.link.request().body().scopes.clone();
         let approved = approval(&setup, "seller", &rights);
-        assert!(setup.check_approval(&approved).is_ok());
+        assert!(setup.check_approval(&approved, START_MS).is_ok());
 
         let signer = signer("seller", &rights);
         let names: Vec<&str> = rights.iter().map(String::as_str).collect();
         signer.approve(&ended, &AppSpec::new(&names)).unwrap();
         let approved = approval_by(&signer, &setup, &rights);
         assert_eq!(
-            setup.check_approval(&approved).err(),
+            setup.check_approval(&approved, START_MS).err(),
             Some(SellerSetupError::StillConnected)
         );
     }
