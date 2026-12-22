@@ -508,6 +508,17 @@ fn a_send_with_an_unclear_end_is_never_repeated() {
     });
 }
 
+/// Whether Locks learns that an order without a request has expired.
+async fn has_expired(world: &World, id: Uuid) -> bool {
+    let error: Option<String> =
+        sqlx::query_scalar("SELECT error_class FROM outbox WHERE invoice_id = $1")
+            .bind(id)
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+    error.as_deref() == Some("proposal_expired")
+}
+
 #[test]
 fn an_order_that_ended_before_it_went_out_never_goes_out() {
     run(async |world| {
@@ -528,6 +539,7 @@ fn an_order_that_ended_before_it_went_out_never_goes_out() {
         orders.send(creator).await.unwrap();
         assert_order(&world, expired, "permanently_failed", None).await;
         assert_order(&world, drained, "permanently_failed", None).await;
+        assert!(has_expired(&world, drained).await);
         assert_order(&world, open, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["locks-2"]);
         world.database.cleanup().await;
@@ -930,12 +942,14 @@ fn an_order_fails_unsent_when_it_can_no_longer_go_out() {
         seller.remove(app).await;
         // Following the feed ends when it finds that out.
         world.setups.feeds.follow(&seller.creator).await;
-        let removed = shop_order(&world, &seller.creator, &buyer, "removed", HOUR).await;
+        let lock = lock(&seller.creator, 'G');
+        let removed = locks_order(&world, &seller.creator, &buyer, &lock, "removed").await;
         let sent = orders.send(&seller.creator).await;
         assert!(matches!(sent, Err(SellerFeedError::ReconnectRequired)));
         assert_order(&world, removed, "queued", None).await;
         requests.expire().await.unwrap();
         assert_order(&world, removed, "permanently_failed", None).await;
+        assert!(has_expired(&world, removed).await);
 
         world.connect_again(&mut seller).await;
         let next = shop_order(&world, &seller.creator, &buyer, "next", HOUR).await;

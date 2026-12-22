@@ -27,6 +27,10 @@ const MAYBE_SENT: &str = "outbox.intent_kind = 'payment_request_proposal'
           AND COALESCE(outbox.error_class, 'payment_request_proposal') = 'payment_request_proposal')
          OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
 
+/// The error of an order that ended before its request went out. It tells Locks that the order has
+/// expired.
+const EXPIRED: &str = "proposal_expired";
+
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
 /// deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
@@ -159,21 +163,22 @@ impl SellerRequests {
             let expires_at = intent.proposal_expires_at().ok().flatten();
             open && expires_at.is_none_or(|expires_at| now < expires_at)
         });
-        let status = if intent.is_some() {
-            "sending"
+        let (status, error) = if intent.is_some() {
+            ("sending", None)
         } else {
-            "permanently_failed"
+            ("permanently_failed", Some(EXPIRED))
         };
         // What the older sender noted about its tries is over.
         sqlx::query(
             "UPDATE outbox
              SET status = $2, lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
-                 next_attempt_at = NOW(), failure_count = 0, error_class = NULL,
+                 next_attempt_at = NOW(), failure_count = 0, error_class = $3,
                  updated_at = NOW()
              WHERE id = $1",
         )
         .bind(id)
         .bind(status)
+        .bind(error)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
@@ -332,7 +337,8 @@ impl SellerRequests {
              SET request_state = 'proposal_expired', last_event_at = NOW(), updated_at = NOW()
              WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
             &format!(
-                "UPDATE outbox SET status = 'permanently_failed', updated_at = NOW()
+                "UPDATE outbox
+                 SET status = 'permanently_failed', error_class = '{EXPIRED}', updated_at = NOW()
                  FROM seller_apps
                  WHERE seller_apps.creator_id = outbox.creator_id
                    AND (({UNSENT} AND seller_apps.stage = 'ended')
