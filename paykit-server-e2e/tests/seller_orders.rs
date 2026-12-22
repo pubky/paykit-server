@@ -11,8 +11,9 @@ use paykit_server::{
     Server,
     config::{Config, ConfigEnvironment},
     domain::locks::CreatorPubky,
-    persistence::OutboxStore,
+    persistence::{CreatorStore, OutboxStore, PaymentRequestLifecycleStore},
     seller_feeds::SellerFeedError,
+    startup::{StartupError, initialize_database},
 };
 use sellers::{Buyer, World, run};
 use time::OffsetDateTime;
@@ -606,6 +607,62 @@ fn orders_that_the_older_sender_left_can_expire() {
         end_lease(&world, begun).await;
         requests.expire().await.unwrap();
         assert_order(&world, begun, "permanently_failed", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_older_workers_leave_a_moved_seller_alone() {
+    run(async |world| {
+        let mut buyer = world.buyer("buyer").await;
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller(&seller).await;
+        buyer.allow(&seller).await;
+        let (pool, crypto) = (world.database.pool(), &world.crypto);
+        let creators = CreatorStore::new(pool, Arc::clone(crypto));
+        creators.mark_setup_complete(&seller.creator).await.unwrap();
+        let lifecycles = PaymentRequestLifecycleStore::new(pool, Arc::clone(crypto));
+        let outbox = OutboxStore::new(pool, Arc::clone(crypto));
+        let id = shop_order(&world, &seller.creator, &buyer, "older", HOUR).await;
+        sqlx::query("UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = '1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let claim = || outbox.claim_reconciliation(Uuid::new_v4(), 10, Duration::ZERO);
+        assert_eq!(creators.ready_ids().await.unwrap().len(), 1);
+        assert_eq!(lifecycles.creator_ids().await.unwrap().len(), 1);
+        assert_eq!(claim().await.unwrap().len(), 1);
+
+        world.connect(&mut seller).await;
+        assert!(creators.ready_ids().await.unwrap().is_empty());
+        assert!(lifecycles.creator_ids().await.unwrap().is_empty());
+        assert!(claim().await.unwrap().is_empty());
+        assert_order(&world, id, "handed_off", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_server_starts_again_with_its_sellers() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let older = world.seller("older", 1).await;
+        world.add_v01_seller(&older).await;
+        let config = config(&world);
+        initialize_database(&config).await.unwrap().close().await;
+
+        // One seller's record in the place of another's is found.
+        sqlx::query(
+            "UPDATE creators SET credential_envelope =
+             (SELECT credential_envelope FROM creators WHERE NOT EXISTS
+              (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = creators.id))",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let started = initialize_database(&config).await;
+        assert!(matches!(started, Err(StartupError::CreatorIntegrity)));
         world.database.cleanup().await;
     });
 }

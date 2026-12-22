@@ -17,7 +17,9 @@ use crate::{
         locks::{CreatorPubky, parse_creator},
         payment_request_lifecycle::PaymentRequestLifecycleState,
     },
-    persistence::{PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget},
+    persistence::{
+        PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget, SellerApps,
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,12 +309,18 @@ impl CreatorStore {
         Ok(PersistedCreator { id, lookup_hash })
     }
 
-    /// Lists configured creators for durable SDK transport maintenance after restart.
+    /// Lists configured creators for durable SDK transport maintenance after restart. It leaves
+    /// out the creators with a Paykit v0.2 app.
     pub async fn ready_ids(&self) -> Result<Vec<Uuid>, PersistenceError> {
-        sqlx::query_scalar("SELECT id FROM creators WHERE setup_complete ORDER BY id")
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)
+        sqlx::query_scalar(
+            "SELECT id FROM creators
+             WHERE setup_complete
+               AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = creators.id)
+             ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)
     }
 
     /// Marks setup ready only after credentials and shared app publication succeed.
@@ -861,8 +869,9 @@ impl CreatorStore {
         .fetch_all(&self.pool)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        let sellers = SellerApps::new(&self.pool, self.crypto.clone());
         for row in rows {
-            self.decrypt_credentials(&row)?;
+            sellers.open_seller(&row)?;
         }
         Ok(())
     }

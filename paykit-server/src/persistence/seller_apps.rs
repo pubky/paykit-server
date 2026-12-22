@@ -355,24 +355,32 @@ impl SellerApps {
 
     /// A seller connected on Paykit v0.1 keeps the bound account and with it the address
     /// counter, so no address is handed out twice.
-    fn open_seller(&self, row: &CreatorRow) -> Result<Seller, PersistenceError> {
-        let context = EnvelopeContext::creator_credentials(row.lookup_hash()?, row.id);
+    pub(super) fn open_seller(&self, row: &CreatorRow) -> Result<Seller, PersistenceError> {
+        let hash = row.lookup_hash()?;
+        let context = EnvelopeContext::creator_credentials(hash, row.id);
         let envelope = EncryptedEnvelope::from_bytes(row.credential_envelope.clone());
         let bytes = Zeroizing::new(self.crypto.decrypt(&context, &envelope).map_err(corrupt)?);
-        if bytes.first() == Some(&SELLER_VERSION) {
+        let (creator, seller) = if bytes.first() == Some(&SELLER_VERSION) {
             let stored: StoredSeller = postcard::from_bytes(&bytes).map_err(corrupt)?;
-            return Ok(Seller {
+            let seller = Seller {
                 label: Some(stored.label),
                 bitcoin_account: stored.bitcoin_account,
                 usdt_address: stored.usdt_address,
-            });
+            };
+            (stored.creator, seller)
+        } else {
+            let credentials = CreatorCredentials::decode(&bytes)?;
+            let seller = Seller {
+                label: None,
+                bitcoin_account: credentials.bitcoin_account().cloned(),
+                usdt_address: credentials.usdt_address().cloned(),
+            };
+            (credentials.creator().to_string(), seller)
+        };
+        if self.crypto.lookup_hash(creator.as_bytes()) != hash {
+            return Err(PersistenceError::CorruptOrMissing);
         }
-        let credentials = CreatorCredentials::decode(&bytes)?;
-        Ok(Seller {
-            label: None,
-            bitcoin_account: credentials.bitcoin_account().cloned(),
-            usdt_address: credentials.usdt_address().cloned(),
-        })
+        Ok(seller)
     }
 
     fn seal<T: Serialize>(
