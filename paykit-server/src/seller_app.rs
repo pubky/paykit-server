@@ -34,8 +34,8 @@ pub enum SellerAppError {
     Persistence(#[from] PersistenceError),
     #[error("the seller has removed the app")]
     Removed,
-    /// The app misses a key or its newest certificate, or the seller's Dispatch is moving or
-    /// lost their account. A later read goes on from there.
+    /// The app misses a key or its newest certificate, or can't use that one, or the seller's
+    /// Dispatch is moving or lost their account. A later read goes on from there.
     #[error("the app can't read its feed to the end yet")]
     Unfinished,
     #[error(transparent)]
@@ -121,15 +121,15 @@ impl SellerAppHost {
     }
 
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
-    /// the app's feed.
-    pub(crate) async fn connect(&self, id: Uuid) -> Result<(), SellerAppError> {
+    /// the app's feed. Returns when the certificate that the app has now was issued.
+    pub(crate) async fn connect(&self, id: Uuid) -> Result<u64, SellerAppError> {
         let app = self.apps.load(id).await?;
         let mut paykit = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
         read(&mut paykit).await?;
         self.apps.connected(&app).await?;
-        Ok(())
+        Ok(paykit.app().cert().issued_at())
     }
 
     /// Whether the seller's public `identity.json` still lists an app. A seller without that
@@ -260,7 +260,11 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
-            return Ok(());
+            // With one that Paykit refuses, the app does nothing until the seller renews it.
+            return match paykit.certificate_refused() {
+                Some(_) => Err(SellerAppError::Unfinished),
+                None => Ok(()),
+            };
         }
         if read_again {
             return Err(SellerAppError::Unfinished);

@@ -109,7 +109,7 @@ jobs:
         continue-on-error: true
 
       - name: Run PostgreSQL E2E tests
-        run: cargo test --locked -p paykit-server-e2e -- --test-threads=1
+        run: cargo test --locked --no-fail-fast -p paykit-server-e2e -- --test-threads=1
 
       - name: Print PostgreSQL logs after failure
         if: failure()
