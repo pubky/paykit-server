@@ -756,12 +756,11 @@ existing invoice without live registry discovery.
 Locks caller policy is code-specific, not status-class-wide. Its backend may
 retry `reader_setup_pending` and `reader_registry_malformed` only within the
 original fixed 10-minute invoice-admission deadline; retries must never extend
-that deadline. `reader_not_payable` is terminal. Marketplace UI must surface
-`Reader wallet setup needed` immediately for `reader_setup_pending`, even while
-bounded backend retries remain possible, and provide an explicit wallet-setup
-or user retry action instead of rendering generic `Paykit unavailable` or
-automatically following `503` responses. This UI mapping and retry orchestration
-are a required Marketplace-repository follow-up; they are not implemented here.
+that deadline. `reader_not_payable` is terminal. For a Marketplace order the code is
+`409` `buyer_wallet_required`: Marketplace UI must surface `Reader wallet setup needed`
+immediately and provide an explicit wallet-setup or user retry action instead of
+rendering generic `Paykit unavailable`. This UI mapping is a required
+Marketplace-repository follow-up; it is not implemented here.
 Readers resolve each Payment Request by ID through the SDK request-aware resolver.
 Bound destinations have no Payment List version and never fall back to mutable
 private or public lists. Another invoice or app cannot replace the destination.
@@ -905,8 +904,8 @@ other authorized apps through the SDK's recovery flow.
 - One Electrum endpoint; no failover pool.
 - `tcp://` Electrum has no transport authentication; use a CA-valid `ssl://` endpoint for production.
 - No configured Creator-count bound or runtime eviction.
-- One current xpub/account index per Creator. Explicit reconnect can rotate that Bitcoin
-  account after lifecycle reconciliation; no master-key or immutable-invariant rotation.
+- One xpub/account index per Creator, which can't be changed; no master-key or
+  immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
 - Marketplace orders take Bitcoin only, and Locks invoices don't work for sellers who
@@ -914,7 +913,8 @@ other authorized apps through the SDK's recovery flow.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is
   fixed when the order is prepared, and the window opens with the activation.
 - No spending custody, refunds, credits, or change.
-- No output aggregation and no deep-reorg repair after finality.
+- No output aggregation: only a single payment that reaches the amount pays an order. No
+  deep-reorg repair after finality.
 - Every prepared order uses up a Bitcoin address, paid or not. Bitkit looks for payments
   up to 1,000 addresses past the last one it knows, so after about 1,000 unpaid orders in
   a row a seller's Bitkit no longer shows new payments. The server still observes them.
@@ -934,8 +934,8 @@ the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 
 Setup requests the existing Bitcoin account plus `usdt-address-v1`. The user can
 skip USDT without blocking Bitcoin. Reconnect can add a previously omitted USDT
-address but cannot change an already-approved USDT address. An explicit full companion
-claim may rotate the Bitcoin account through the reconciliation and cutover flow above.
+address but cannot change an already-approved USDT address. The Bitcoin account cannot
+be changed.
 Signed `POST /setup/status` accepts two optional fields that answer different
 questions and return the same `{status}` response:
 
