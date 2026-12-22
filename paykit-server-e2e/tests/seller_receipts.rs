@@ -191,6 +191,35 @@ fn a_receipt_that_did_not_get_through_goes_out_again() {
 }
 
 #[test]
+fn a_receipt_that_waits_does_not_hold_up_another_order_of_the_same_buyer() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut ids = Vec::new();
+        for (transaction, reference) in [(1, "one"), (2, "two")] {
+            ids.push(shop_order(&world, creator, &buyer, reference, HOUR).await);
+            orders.send(creator).await.unwrap();
+            pay(&world, &mut buyer, reference).await;
+            let payment = Payment(transaction, &[(reference, AMOUNT)]);
+            payment.seen(&world, Some(1), now()).await;
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+
+        // Only the first of the two receipts doesn't get through.
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(receipted(&mut buyer).await.len(), 1);
+        let left = [owed(&world, ids[0]).await, owed(&world, ids[1]).await];
+        assert_eq!(left.iter().flatten().count(), 1);
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["one", "two"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_payment_that_does_not_pay_the_order_gets_no_receipt() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;

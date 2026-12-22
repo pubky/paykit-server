@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
+use paykit_lib_v02::{Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
@@ -318,34 +318,32 @@ async fn give(
         // What didn't get through the last time still waits in the app.
         Box::pin(paykit.flush()).await?;
     }
-    let kind = match request.owed {
-        Owed::Receipt => {
-            if Box::pin(paykit.confirm_payment(&sale.record))
-                .await?
-                .is_none()
-            {
-                // A request takes only one proof, so one that doesn't fit the order ends it.
-                return Ok(is_refused(&activity(paykit, &sale.record).await?));
-            }
-            Kind::PaymentReceipt
-        }
+    let message = match request.owed {
+        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await? {
+            Some(receipt) => receipt,
+            // A request takes only one proof, so one that doesn't fit the order ends it.
+            None => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
+        },
         Owed::Cancellation | Owed::Closing => {
             let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
-            match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
-                Ok(_) | Err(PaykitError::Refused(Refusal::Cancelled)) => {}
+            let message = match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
+                Ok(message) => message,
+                Err(PaykitError::Refused(Refusal::Cancelled)) => {
+                    let canceled = activity(paykit, &sale.record).await?.cancellation;
+                    let canceled = canceled.ok_or(PersistenceError::CorruptOrMissing)?;
+                    canceled.message().msg_id.clone()
+                }
                 Err(error) => return Err(error.into()),
-            }
+            };
             if !request.arrived {
                 // Sending what waits in the app would send the canceled request too.
                 return Ok(true);
             }
-            Kind::PaymentRequestCancellation
+            message
         }
     };
     let queued = paykit.app().queued_messages(PAYKIT).await?;
-    Ok(!queued
-        .iter()
-        .any(|message| message.to == sale.payer && message.kind == kind.as_str()))
+    Ok(!queued.iter().any(|queued| queued.msg_id == message))
 }
 
 /// The buyer and the request of an order.
