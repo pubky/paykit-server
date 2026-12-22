@@ -379,6 +379,23 @@ fn an_answer_from_before_the_removal_of_the_app_is_recorded() {
 }
 
 #[test]
+fn a_request_with_an_answer_has_arrived() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        world.dispatch.lose_answer("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "sent", Some("proposed")).await;
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_app_that_can_not_list_its_requests_yet_reads_on_later() {
     run(async |world| {
         let (mut seller, mut buyer, orders) = market(&world).await;

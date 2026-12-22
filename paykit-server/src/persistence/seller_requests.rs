@@ -277,7 +277,8 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Records what the buyers have answered, by the hash of each request.
+    /// Records what the buyers have answered, by the hash of each request. A request with an
+    /// answer has arrived, whatever is known of its message.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -288,14 +289,20 @@ impl SellerRequests {
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
             .unzip();
         sqlx::query(
-            "UPDATE payment_request_lifecycles lifecycle
-             SET request_state = answer.state, last_event_at = NOW(), updated_at = NOW()
-             FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
-             JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
-             JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1
-               AND lifecycle.sdk_payment_request_id = answer.request
-               AND lifecycle.request_state <> answer.state",
+            "WITH answered AS (
+                 UPDATE payment_request_lifecycles lifecycle
+                 SET request_state = answer.state, last_event_at = NOW(), updated_at = NOW()
+                 FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
+                 JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
+                 JOIN creators ON creators.id = outbox.creator_id
+                 WHERE creators.creator_lookup_hash = $1
+                   AND lifecycle.sdk_payment_request_id = answer.request
+                   AND lifecycle.request_state <> answer.state
+                 RETURNING outbox.id
+             )
+             UPDATE outbox SET status = 'delivered', updated_at = NOW()
+             FROM answered
+             WHERE outbox.id = answered.id AND outbox.status IN ('sent', 'waiting_for_buyer')",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
