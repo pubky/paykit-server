@@ -461,15 +461,17 @@ impl Buyer {
         self.app.requests().await.unwrap()
     }
 
+    /// The only request that is still open.
+    pub async fn open_request(&mut self) -> RequestView {
+        let mut open = self.requests().await;
+        open.retain(|request| request.status == RequestStatus::Open);
+        assert_eq!(open.len(), 1);
+        open.remove(0)
+    }
+
     /// Pays the only request that is still open.
     pub async fn pay(&mut self) {
-        let open = self.requests().await;
-        let mut open = open
-            .iter()
-            .filter(|request| request.status == RequestStatus::Open);
-        let (Some(request), None) = (open.next(), open.next()) else {
-            panic!("one open request");
-        };
+        let request = self.open_request().await;
         let paid = Box::pin(
             self.app
                 .pay_request(&request.request, PayOptions::default()),

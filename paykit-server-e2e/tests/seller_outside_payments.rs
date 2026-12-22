@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use orders::{
-    AMOUNT, HOUR, Payment, assert_order, lock, locks_order, market, now, owed, pass_pause,
-    pass_payment_deadlines, pass_proposal_expiry, pay, receipted, references, restarted,
-    shop_order, shop_status,
+    AMOUNT, HOUR, Payment, address, assert_order, lock, locks_order, market, now, owed, pass_pause,
+    pass_payment_deadlines, pass_proposal_expiry, pay, prove_payment_of, receipted, references,
+    restarted, shop_order, shop_status,
 };
 use paykit_sdk_v02::RequestStatus;
 use sellers::{Buyer, World, run};
@@ -295,9 +295,9 @@ fn a_proof_that_comes_after_the_closing_still_gets_its_receipt() {
 
 /// The buyer pays their only request before their app reads anything new.
 async fn pay_unread(world: &World, buyer: &mut Buyer, reference: &str) {
-    world.rail.set_next_proof(orders::proof(reference));
-    let request = buyer.app.requests().await.unwrap()[0].request;
-    let paid = Box::pin(buyer.app.pay_request(&request, Default::default())).await;
+    let request = buyer.app.requests().await.unwrap().remove(0);
+    assert_eq!(prove_payment_of(world, &request), address(reference));
+    let paid = Box::pin(buyer.app.pay_request(&request.request, Default::default())).await;
     paid.outcome.unwrap();
 }
 

@@ -5,7 +5,7 @@ use std::str::FromStr;
 use bitcoin::Address;
 use common::marketplace_rig::{BOTH_RAILS, Batch, Rig, crypto, invoice_id, json, outpoint, rig};
 use paykit_sdk::PaykitIdentitySecretKey;
-use paykit_sdk_v02::{PaymentEndpointPayload, rail::RailError};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
 use paykit_server::{
     application::payment_request_status::PaymentRequestStatusOperations,
     bitcoin::ObservedOutput,
@@ -46,19 +46,27 @@ trait Order {
 
     /// Asks about the proof of a payment to the order's address.
     async fn check(&self) -> Result<Option<u64>, RailError> {
-        let (payload, proof) = proof_of(self.address());
-        self.proofs().verify(Some(&payload), &proof).await
+        let (endpoint, payload, proof) = proof_of(self.address());
+        self.proofs()
+            .verify(&endpoint, Some(&payload), &proof)
+            .await
     }
 }
 
 /// The endpoint a request offers at `address`, and a payer's proof for it.
-fn proof_of(address: &str) -> (PaymentEndpointPayload, Map<String, Value>) {
+fn proof_of(
+    address: &str,
+) -> (
+    PaymentEndpointIdentifier,
+    PaymentEndpointPayload,
+    Map<String, Value>,
+) {
     let script = Address::from_str(address).unwrap().assume_checked();
     let script = script.script_pubkey().to_hex_string();
     let proof = serde_json::json!({"type": "bitcoin-onchain-script", "script": script});
-    let payload = serde_json::json!({"value": address}).to_string();
     (
-        PaymentEndpointPayload::new(&payload).unwrap(),
+        PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap(),
+        PaymentEndpointPayload::new(address).unwrap(),
         proof.as_object().unwrap().clone(),
     )
 }
@@ -322,8 +330,9 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
     }
 
     // The books were read, and nothing was ever to be paid there.
-    let (payload, proof) = proof_of(UNKNOWN_ADDRESS);
-    let answer = order.proofs().verify(Some(&payload), &proof).await;
+    let (endpoint, payload, proof) = proof_of(UNKNOWN_ADDRESS);
+    let proofs = order.proofs();
+    let answer = proofs.verify(&endpoint, Some(&payload), &proof).await;
     assert_eq!(answer, Ok(None));
 }
 
@@ -358,9 +367,10 @@ async fn a_proof_of_one_order_is_refused_for_another() {
     order.observe(output, paid_at).await;
     assert_eq!(order.check().await, Ok(Some(unix_ms(block_time))));
 
-    let (_, proof) = proof_of(order.address());
-    let (another, _) = proof_of(LOCKS_ADDRESS);
-    let answer = order.proofs().verify(Some(&another), &proof).await;
+    let (endpoint, _, proof) = proof_of(order.address());
+    let (_, another, _) = proof_of(LOCKS_ADDRESS);
+    let proofs = order.proofs();
+    let answer = proofs.verify(&endpoint, Some(&another), &proof).await;
     assert_eq!(answer, Ok(None));
     order.rig.cleanup().await;
 }

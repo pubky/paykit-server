@@ -4,10 +4,10 @@
 //! alone, so the proof holds once that order is paid by the server's own records, as its status
 //! says.
 
-use std::{str::FromStr, sync::Arc};
+use std::sync::Arc;
 
-use bitcoin::{Address, ScriptBuf};
-use paykit_sdk_v02::{PaymentEndpointPayload, rail::RailError};
+use bitcoin::{Address, AddressType, Network, ScriptBuf};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
 use serde_json::{Map, Value};
 use sqlx::PgPool;
 
@@ -33,7 +33,7 @@ impl BitcoinProofs {
     }
 
     /// The time of the block with the payment of the order, in Unix milliseconds. `None` refuses
-    /// the proof. `payload` is the endpoint that the request offered.
+    /// the proof. `payload` is what the request offered under the identifier that the proof names.
     ///
     /// # Errors
     ///
@@ -41,17 +41,18 @@ impl BitcoinProofs {
     /// don't say when the block was.
     pub async fn verify(
         &self,
+        endpoint: &PaymentEndpointIdentifier,
         payload: Option<&PaymentEndpointPayload>,
         proof: &Map<String, Value>,
     ) -> Result<Option<u64>, RailError> {
-        let Some((address, requested)) = payload.and_then(requested_address) else {
+        let Some(address) = payload.and_then(|payload| requested_address(endpoint, payload)) else {
             return Ok(None);
         };
-        if paid_script(proof) != Some(requested) {
+        if paid_script(endpoint, proof) != Some(address.script_pubkey()) {
             return Ok(None);
         }
         let unavailable = |reason: &str| RailError::Unavailable(reason.to_owned());
-        let order = self.orders.at_address(&address).await;
+        let order = self.orders.at_address(&address.to_string()).await;
         let unreadable = "the order can't be read";
         match order.map_err(|_| unavailable(unreadable))? {
             None => Ok(None),
@@ -66,50 +67,88 @@ impl BitcoinProofs {
     }
 }
 
-/// Whether a proof names the address in `payload`, the endpoint that the request offered.
-pub fn fits(payload: &PaymentEndpointPayload, proof: &Map<String, Value>) -> bool {
-    requested_address(payload).is_some_and(|(_, script)| paid_script(proof) == Some(script))
+/// Whether a proof names the address in `payload`, which the request offered under `endpoint`.
+pub fn fits(
+    endpoint: &PaymentEndpointIdentifier,
+    payload: &PaymentEndpointPayload,
+    proof: &Map<String, Value>,
+) -> bool {
+    requested_address(endpoint, payload)
+        .is_some_and(|address| paid_script(endpoint, proof) == Some(address.script_pubkey()))
 }
 
 /// The settlement a proof names: the address, whatever payment reached it.
-pub fn settlement_id(proof: &Map<String, Value>) -> Option<Vec<u8>> {
-    let script = paid_script(proof)?;
+pub fn settlement_id(
+    endpoint: &PaymentEndpointIdentifier,
+    proof: &Map<String, Value>,
+) -> Option<Vec<u8>> {
+    let script = paid_script(endpoint, proof)?;
     Some([&[ONCHAIN_SETTLEMENT], script.as_bytes()].concat())
 }
 
-/// The address in an endpoint of a request, as the order stores it, and its script.
-fn requested_address(payload: &PaymentEndpointPayload) -> Option<(String, ScriptBuf)> {
-    let payload: Value = serde_json::from_str(payload.as_str()).ok()?;
-    let address = payload.get("value")?.as_str()?;
-    let script = Address::from_str(address).ok()?.assume_checked();
-    Some((address.to_owned(), script.script_pubkey()))
+/// Whether an endpoint is a Bitcoin address, on any of its networks.
+pub fn is_bitcoin(endpoint: &PaymentEndpointIdentifier) -> bool {
+    named_address(endpoint).is_some()
+}
+
+/// The network and the type of the addresses that an identifier such as `btc-bitcoin-p2wpkh`
+/// stands for.
+fn named_address(endpoint: &PaymentEndpointIdentifier) -> Option<(Network, AddressType)> {
+    let (network, address_type) = endpoint.as_str().strip_prefix("btc-")?.split_once('-')?;
+    let network = match network {
+        "bitcoin" => Network::Bitcoin,
+        "testnet" => Network::Testnet,
+        "signet" => Network::Signet,
+        "regtest" => Network::Regtest,
+        _ => return None,
+    };
+    let address_type = match address_type {
+        "p2wpkh" => AddressType::P2wpkh,
+        "p2tr" => AddressType::P2tr,
+        "p2sh" => AddressType::P2sh,
+        "p2pkh" => AddressType::P2pkh,
+        _ => return None,
+    };
+    Some((network, address_type))
+}
+
+/// The address that a request offers. The payload is the address alone.
+fn requested_address(
+    endpoint: &PaymentEndpointIdentifier,
+    payload: &PaymentEndpointPayload,
+) -> Option<Address> {
+    let (network, address_type) = named_address(endpoint)?;
+    let address = payload.as_str().parse::<Address<_>>().ok()?;
+    let address = address.require_network(network).ok()?;
+    (address.address_type() == Some(address_type)).then_some(address)
 }
 
 /// The script a proof names; `None` for a proof that isn't spelled as Paykit defines it.
-fn paid_script(proof: &Map<String, Value>) -> Option<ScriptBuf> {
-    let lower_hex = |value: &Value| {
-        let text = value.as_str()?;
-        let valid = text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        valid.then(|| text.to_owned())
-    };
+fn paid_script(
+    endpoint: &PaymentEndpointIdentifier,
+    proof: &Map<String, Value>,
+) -> Option<ScriptBuf> {
+    let (network, address_type) = named_address(endpoint)?;
     if proof.get("type")?.as_str()? != PROOF_TYPE {
         return None;
     }
-    let script = ScriptBuf::from_hex(&lower_hex(proof.get("script")?)?).ok()?;
+    let script = proof.get("script")?.as_str()?;
+    let lower_hex = |digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f');
+    if !script.bytes().all(lower_hex) {
+        return None;
+    }
     // Only a hint, so nothing reads it.
     let hint = proof.get("txid");
-    if let Some(txid) = hint
-        && lower_hex(txid)?.len() != 64
-    {
-        return None;
+    if let Some(txid) = hint {
+        let txid = txid.as_str()?;
+        if txid.len() != 64 || !txid.bytes().all(lower_hex) {
+            return None;
+        }
     }
     if proof.len() != 2 + usize::from(hint.is_some()) {
         return None;
     }
-    let known = script.is_p2wpkh()
-        || script.is_p2wsh()
-        || script.is_p2tr()
-        || script.is_p2pkh()
-        || script.is_p2sh();
-    known.then_some(script)
+    let script = ScriptBuf::from_hex(script).ok()?;
+    let address = Address::from_script(&script, network).ok()?;
+    (address.address_type() == Some(address_type)).then_some(script)
 }

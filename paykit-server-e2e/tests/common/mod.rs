@@ -34,14 +34,20 @@ pub fn payment_intent_with_reference_and_note(
     reference: String,
     note: Option<&str>,
 ) -> DeliveryIntentV1 {
+    let endpoint = if address.starts_with("bcrt1") {
+        "btc-regtest-p2wpkh"
+    } else {
+        "btc-bitcoin-p2wpkh"
+    };
+    let endpoint = PaymentEndpointIdentifier::new(endpoint).unwrap();
     let mut terms = PaymentRequestTerms::builder(
         PaymentAmount::new("0.00000100", "btc").unwrap(),
         PaymentReference::new(reference).unwrap(),
-        vec![PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap()],
+        vec![endpoint.clone()],
     )
     .required_app_id(Some(app_id()))
     .payment_endpoints(Some(HashMap::from([(
-        PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap(),
+        endpoint,
         PaymentEndpointPayload::new(serde_json::json!({"value": address}).to_string()),
     )])));
     if let Some(note) = note {
