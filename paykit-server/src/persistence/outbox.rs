@@ -281,7 +281,9 @@ impl OutboxStore {
     }
 
     /// Reports durable systemic delivery failures without treating individual
-    /// Reader progress or retained terminal history as a global outage.
+    /// Reader progress or retained terminal history as a global outage. The trouble of a Creator
+    /// with a Paykit v0.2 app shows on their orders, so what failed before they moved doesn't
+    /// count.
     pub async fn delivery_available(&self) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(
             "SELECT NOT EXISTS ( \
@@ -292,6 +294,9 @@ impl OutboxStore {
                      'reader_authorization_fetch', 'link_dependency', \
                      'payment_request_proposal', \
                      'payment_request_cancellation', 'reconciliation' \
+                   ) \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id \
                    ) \
                    AND NOT (o.intent_kind = 'payment_request_cancellation' AND ( \
                        EXISTS ( \

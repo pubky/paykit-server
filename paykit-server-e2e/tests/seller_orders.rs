@@ -11,7 +11,7 @@ use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
     domain::locks::CreatorPubky,
-    persistence::{CreatorStore, OutboxStore, PaymentRequestLifecycleStore},
+    persistence::{CreatorStore, OutboxRetryClass, OutboxStore, PaymentRequestLifecycleStore},
     seller_feeds::SellerFeedError,
     startup::{StartupError, initialize_database},
 };
@@ -582,7 +582,7 @@ fn orders_that_the_older_sender_left_go_out_once() {
         let (_, mut buyer, orders) = market(&world).await;
         let (seller, outbox, [retried, stopped, begun]) = moved_seller(&world, &mut buyer).await;
         let creator = &seller.creator;
-        assert!(!outbox.delivery_available().await.unwrap());
+        assert!(outbox.delivery_available().await.unwrap());
         for _ in 0..2 {
             orders.send(creator).await.unwrap();
             for id in [retried, stopped] {
@@ -591,7 +591,6 @@ fn orders_that_the_older_sender_left_go_out_once() {
             assert_order(&world, begun, "leased", None).await;
         }
         assert_eq!(references(&buyer.requests().await), ["retried", "stopped"]);
-        assert!(outbox.delivery_available().await.unwrap());
 
         end_lease(&world, begun).await;
         orders.send(creator).await.unwrap();
@@ -642,12 +641,19 @@ fn the_older_workers_leave_a_moved_seller_alone() {
             .execute(pool)
             .await
             .unwrap();
-        let claim = || outbox.claim_reconciliation(Uuid::new_v4(), 10, Duration::ZERO);
+        let claim = || outbox.claim_reconciliation(Uuid::new_v4(), 10, HOUR);
         assert_eq!(creators.ready_ids().await.unwrap().len(), 1);
         assert_eq!(lifecycles.creator_ids().await.unwrap().len(), 1);
-        assert_eq!(claim().await.unwrap().len(), 1);
+        let claimed = claim().await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        let failed = OutboxRetryClass::Reconciliation;
+        let failed = outbox.retry_reconciliation(&claimed[0], Duration::ZERO, failed);
+        assert!(failed.await.unwrap());
+        assert!(!outbox.delivery_available().await.unwrap());
 
         world.connect(&mut seller).await;
+        // Nobody clears that failure any more.
+        assert!(outbox.delivery_available().await.unwrap());
         assert!(creators.ready_ids().await.unwrap().is_empty());
         assert!(lifecycles.creator_ids().await.unwrap().is_empty());
         assert!(claim().await.unwrap().is_empty());
