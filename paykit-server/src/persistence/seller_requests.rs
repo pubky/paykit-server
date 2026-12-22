@@ -580,6 +580,25 @@ pub(super) async fn note_payment(
     .map_err(unavailable)
 }
 
+/// Undoes [`note_payment`] when a payment is gone. If none is left that pays the order, and its
+/// request isn't closed yet, the buyer can pay or decline it again. It stays accepted.
+pub(super) async fn forget_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    order: Uuid,
+) -> Result<(), PersistenceError> {
+    sqlx::query(&format!(
+        "WITH {PAID_ORDERS}
+         UPDATE outbox SET paid_unproven_at = NULL, owed = NULL, updated_at = NOW()
+         WHERE (marketplace_preparation_id = $1 OR invoice_id = $1) AND owed = 'closing'
+           AND NOT EXISTS (SELECT 1 FROM timely_payments WHERE order_id = $1)"
+    ))
+    .bind(order)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
+}
+
 fn unavailable<E>(_: E) -> PersistenceError {
     PersistenceError::Unavailable
 }

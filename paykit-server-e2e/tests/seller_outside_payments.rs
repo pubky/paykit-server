@@ -360,15 +360,52 @@ fn a_payment_that_was_undone_closes_nothing() {
         orders.send(creator).await.unwrap();
         let payment = Payment(1, &[("order", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
+        assert_owed(&world, id, Some("closing")).await;
         payment.seen(&world, None, now()).await;
         pass_pause(&world).await;
         orders.give(creator).await.unwrap();
-        assert_owed(&world, id, Some("closing")).await;
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        assert_owed(&world, id, None).await;
         assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Open);
+        // Once it is back, the buyer has another hour for their proof.
         payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, id, Some("closing")).await;
+        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_owed(&world, id, None).await;
         assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_can_decline_an_order_again_once_its_payment_was_undone() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let arrived = shop_order(&world, creator, &buyer, "arrived", HOUR).await;
+        let waiting = shop_order(&world, creator, &stranger, "waiting", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("arrived", AMOUNT), ("waiting", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        payment.seen(&world, None, now()).await;
+
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, arrived, "delivered", Some("rejected")).await;
+        // The other one goes out after all.
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        assert_eq!(undelivered.len(), 1);
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, waiting, "delivered", Some("accepted")).await;
+        assert_eq!(shown(&mut stranger, "waiting").await, RequestStatus::Open);
         world.database.cleanup().await;
     });
 }

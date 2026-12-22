@@ -1432,6 +1432,8 @@ impl InvoiceStore {
         }
         if present && confirmations > 0 {
             super::seller_requests::note_payment(tx, invoice.id).await?;
+        } else if !present {
+            super::seller_requests::forget_payment(tx, invoice.id).await?;
         }
         if amount_matched && !invoice.provider_v2 {
             sqlx::query("UPDATE invoices SET first_amount_matched_observed_at = COALESCE(first_amount_matched_observed_at, $2),
