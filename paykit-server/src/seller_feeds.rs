@@ -32,6 +32,8 @@ const WAIT_SECONDS: u32 = 25;
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// How often the server looks which apps it has to join, read or close.
 const UPKEEP: Duration = Duration::from_secs(60);
+/// How long one app may take to join before the next one's turn.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum SellerFeedError {
@@ -164,9 +166,10 @@ impl SellerFeeds {
         Ok(result?)
     }
 
-    /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's
-    /// own [`SellerFeedError::App`], also when the seller has to connect again.
-    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
+    /// Joins with an accepted approval, or takes a renewed certificate. Returns when the
+    /// certificate that the app has now was issued. A failure is the app's own
+    /// [`SellerFeedError::App`], also when the seller has to connect again.
+    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<u64, SellerFeedError> {
         let creator = self.host.apps().load(id).await?.creator;
         self.on_seat(&creator, move |feeds, creator, seat| {
             Box::pin(async move {
@@ -185,7 +188,8 @@ impl SellerFeeds {
     pub async fn resume(self: &Arc<Self>) -> Result<usize, SellerFeedError> {
         let mut waiting = 0;
         for id in self.host.apps().not_joined().await? {
-            waiting += usize::from(self.connect(id).await.is_err());
+            let joined = tokio::time::timeout(JOIN_TIMEOUT, self.connect(id)).await;
+            waiting += usize::from(!matches!(joined, Ok(Ok(_))));
         }
         Ok(waiting)
     }
@@ -205,7 +209,7 @@ impl SellerFeeds {
         if stage == SellerAppStage::Approved {
             match self.connect(id).await {
                 // It has joined, and what else ended its read is no reason to refuse a link.
-                Ok(()) | Err(SellerFeedError::App(SellerAppError::Unfinished)) => {}
+                Ok(_) | Err(SellerFeedError::App(SellerAppError::Unfinished)) => {}
                 Err(SellerFeedError::App(error)) if error.needs_reconnect() => {}
                 Err(error) => return Err(error),
             }

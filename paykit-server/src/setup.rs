@@ -171,6 +171,8 @@ struct Flow {
     reservation: Option<OwnedSemaphorePermit>,
     expires_at: Duration,
     status: FlowStatus,
+    /// Whether the page went on with a link for the creator who is known already.
+    followed: bool,
     active_polls: Arc<AtomicUsize>,
 }
 
@@ -232,7 +234,8 @@ enum FlowStatus {
 #[derive(Clone, Copy)]
 enum SetupFor<'a> {
     Anyone,
-    Creator(&'a CreatorPubky),
+    /// With the flow whose page goes on with this setup, if there is one.
+    Creator(&'a CreatorPubky, Option<&'a str>),
     KnownCreator(&'a CreatorPubky, ReconnectScope),
 }
 
@@ -490,16 +493,19 @@ impl SetupService {
             .await
     }
 
-    /// Starts a setup that only `creator` can approve: their first one or a reconnect.
+    /// Starts a setup that only `creator` can approve: their first one or a reconnect. The page
+    /// of a flow that ended with [`PollResult::ReconnectRequired`] goes on with one, and names
+    /// that flow in `after`. It has counted against the limits already.
     pub async fn begin_for_creator(
         &self,
         peer_ip: IpAddr,
         return_to: &str,
         state: &str,
         creator: &CreatorPubky,
+        after: Option<&str>,
     ) -> Result<StartedFlow, BeginError> {
-        self.begin_for(peer_ip, return_to, state, SetupFor::Creator(creator))
-            .await
+        let who = SetupFor::Creator(creator, after);
+        self.begin_for(peer_ip, return_to, state, who).await
     }
 
     /// Starts an explicit reconnect bound to an existing creator.
@@ -539,16 +545,12 @@ impl SetupService {
         if !valid_state(state) {
             return Err(BeginError::InvalidRequest);
         }
-        if matches!(who, SetupFor::Creator(_)) && !self.permit_creator_read(peer_ip).await {
-            return Err(BeginError::RateLimited);
-        }
-        let now = self.inner.clock.now();
-        if !self.inner.setup_rate.lock().await.permit(peer_ip, now) {
+        if !self.permit_setup(peer_ip, who).await {
             return Err(BeginError::RateLimited);
         }
         {
             let mut guard = self.inner.state.lock().await;
-            cleanup_expired(&mut guard, now);
+            cleanup_expired(&mut guard, self.inner.clock.now());
         }
         let reservation = self
             .inner
@@ -559,7 +561,7 @@ impl SetupService {
         let completer = &self.inner.completer;
         let started_setup = match who {
             SetupFor::Anyone => completer.start().await,
-            SetupFor::Creator(creator) => completer.start_for(creator).await,
+            SetupFor::Creator(creator, _) => completer.start_for(creator).await,
             SetupFor::KnownCreator(creator, scope) => {
                 completer.start_reconnect(creator, scope).await
             }
@@ -584,6 +586,7 @@ impl SetupService {
                 reservation: Some(reservation),
                 expires_at: self.inner.clock.now() + FLOW_LIFETIME,
                 status: FlowStatus::Pending,
+                followed: false,
                 active_polls: Arc::new(AtomicUsize::new(0)),
             },
         );
@@ -596,6 +599,28 @@ impl SetupService {
             );
         }
         Ok(started)
+    }
+
+    /// Counts a new setup against the limits, or takes the one place that a flow which ended
+    /// for a known creator leaves for the setup after it.
+    async fn permit_setup(&self, peer_ip: IpAddr, who: SetupFor<'_>) -> bool {
+        if let SetupFor::Creator(creator, after) = who {
+            let mut guard = self.inner.state.lock().await;
+            cleanup_expired(&mut guard, self.inner.clock.now());
+            let flow = after.and_then(|flow_id| guard.flows.get_mut(flow_id));
+            if let Some(flow) = flow
+                && flow.status == FlowStatus::ReconnectRequired(creator.clone())
+                && !std::mem::replace(&mut flow.followed, true)
+            {
+                return true;
+            }
+            drop(guard);
+            if !self.permit_creator_read(peer_ip).await {
+                return false;
+            }
+        }
+        let now = self.inner.clock.now();
+        self.inner.setup_rate.lock().await.permit(peer_ip, now)
     }
 
     /// Runs real completion for precisely this flow. A completion attempt is
