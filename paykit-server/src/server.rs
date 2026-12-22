@@ -261,7 +261,7 @@ impl Server {
                 SellerAppHost::new(&pool, crypto.clone(), env)
             }
         };
-        let seller_feeds = Arc::new(SellerFeeds::new(sellers).with_runtime(&runtime));
+        let seller_feeds = Arc::new(SellerFeeds::new(sellers).with_runtime(runtime.clone()));
         let seller_orders = Arc::new(SellerOrders::new(seller_feeds.clone()));
         let creators = CreatorStore::new(&pool, crypto.clone());
         let invoices = InvoiceStore::new(&pool, crypto.clone());

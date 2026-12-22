@@ -89,6 +89,8 @@ pub struct SellerFeeds {
     unreadable: StdMutex<HashSet<CreatorPubky>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
+    /// Says whether new work may begin. Without it, it always may.
+    runtime: Option<Arc<Runtime>>,
 }
 
 impl SellerFeeds {
@@ -98,13 +100,22 @@ impl SellerFeeds {
             seats: StdMutex::default(),
             unreadable: StdMutex::default(),
             work: Arc::default(),
+            runtime: None,
         }
     }
 
-    /// Lets the server end the work on the apps when it has lost its database to another one.
-    pub(crate) fn with_runtime(mut self, runtime: &Runtime) -> Self {
+    /// Begins no work once the server stops or has lost its database to another one, and lets
+    /// it end the work under way.
+    pub(crate) fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
         self.work = Arc::clone(runtime.settling_children());
+        self.runtime = Some(runtime);
         self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_runtime_for_test(self, runtime: Arc<Runtime>) -> Self {
+        self.with_runtime(runtime)
     }
 
     pub fn host(&self) -> &SellerAppHost {
@@ -278,6 +289,12 @@ impl SellerFeeds {
                 );
             }
         }
+    }
+
+    /// Whether the server still has its database, and no other one works with it.
+    pub(crate) fn owns_database(&self) -> bool {
+        let runtime = self.runtime.as_ref();
+        runtime.is_none_or(|runtime| runtime.owns_process_lock())
     }
 
     /// Waits for the work under way on the apps to end. New work must have stopped before.
