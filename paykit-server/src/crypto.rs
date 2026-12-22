@@ -17,17 +17,24 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::domain::locks::CreatorPubky;
+
 const ENVELOPE_VERSION: u8 = 1;
 const NONCE_LENGTH: usize = 24;
 const TAG_LENGTH: usize = 16;
 const DERIVED_KEY_LENGTH: usize = 32;
 const AEAD_LABEL: &[u8] = b"paykit-server/aead/v1";
 const LOOKUP_HMAC_LABEL: &[u8] = b"paykit-server/lookup-hmac/v1";
+const PAYMENT_REFERENCE_LABEL: &[u8] = b"paykit-server/payment-reference/v1";
+/// Starts every payment reference of a Locks invoice. The seller's Bitkit recognizes Locks
+/// readers by it. A Shop reference is lowercase hex and so never starts this way.
+pub const LOCKS_REFERENCE_PREFIX: &str = "locks-";
 
 /// In-memory cryptographic material derived from a deployment master key.
 pub struct Crypto {
     aead_key: Zeroizing<[u8; DERIVED_KEY_LENGTH]>,
     lookup_hmac_key: Zeroizing<[u8; DERIVED_KEY_LENGTH]>,
+    payment_reference_key: Zeroizing<[u8; DERIVED_KEY_LENGTH]>,
 }
 
 impl fmt::Debug for Crypto {
@@ -46,14 +53,18 @@ impl Crypto {
         let hkdf = Hkdf::<Sha256>::new(None, master_key);
         let mut aead_key = Zeroizing::new([0_u8; DERIVED_KEY_LENGTH]);
         let mut lookup_hmac_key = Zeroizing::new([0_u8; DERIVED_KEY_LENGTH]);
+        let mut payment_reference_key = Zeroizing::new([0_u8; DERIVED_KEY_LENGTH]);
         hkdf.expand(AEAD_LABEL, &mut *aead_key)
             .map_err(|_| CryptoError::InvalidConfiguration)?;
         hkdf.expand(LOOKUP_HMAC_LABEL, &mut *lookup_hmac_key)
+            .map_err(|_| CryptoError::InvalidConfiguration)?;
+        hkdf.expand(PAYMENT_REFERENCE_LABEL, &mut *payment_reference_key)
             .map_err(|_| CryptoError::InvalidConfiguration)?;
 
         Ok(Self {
             aead_key,
             lookup_hmac_key,
+            payment_reference_key,
         })
     }
 
@@ -163,6 +174,32 @@ impl Crypto {
     /// Produces a keyed lookup hash scoped exclusively to seller Receipt IDs.
     pub fn seller_receipt_lookup_hash(&self, receipt_id: &[u8]) -> LookupHash {
         self.domain_separated_lookup_hash(b"paykit-server:seller-receipt:v1", receipt_id)
+    }
+
+    /// The payment reference of a Shop order: 32 hex characters.
+    ///
+    /// The buyer sees a payment reference, and some payment methods copy it into the payment,
+    /// so it tells nothing. It is computed instead of stored, so that a server with an older
+    /// database finds the order of a request again.
+    pub fn shop_payment_reference(&self, invoice_id: Uuid) -> String {
+        self.payment_reference(&format!("shop:{invoice_id}"))
+    }
+
+    /// The payment reference of a Locks invoice: [`LOCKS_REFERENCE_PREFIX`] and 32 hex
+    /// characters. It covers what Locks asks for the invoice by.
+    pub fn locks_payment_reference(&self, creator: &CreatorPubky, bundle_id: &str) -> String {
+        let hash = self.payment_reference(&format!("locks:{creator}:{bundle_id}"));
+        format!("{LOCKS_REFERENCE_PREFIX}{hash}")
+    }
+
+    fn payment_reference(&self, order: &str) -> String {
+        let mut mac =
+            match <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&*self.payment_reference_key) {
+                Ok(mac) => mac,
+                Err(_) => unreachable!("a fixed-length HMAC-SHA256 key is valid"),
+            };
+        mac.update(order.as_bytes());
+        alloy_primitives::hex::encode(&mac.finalize().into_bytes()[..16])
     }
 
     fn domain_separated_lookup_hash(&self, domain: &[u8], logical_bytes: &[u8]) -> LookupHash {

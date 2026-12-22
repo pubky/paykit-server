@@ -28,6 +28,26 @@ fn master_key() -> &'static [u8; 32] {
     b"MASTER_KEY_SENTINEL_012345678901"
 }
 
+/// Bitkit recognizes a Locks reader by the prefix, and a server with an older database finds
+/// its orders by these values. Neither may change.
+#[test]
+fn payment_references_have_a_fixed_format() {
+    let crypto = Crypto::from_master_key(&[1; 32]).unwrap();
+    let id = "5a0f7b1e-3c52-4f0e-9d8a-2b6c1e7f4a90";
+    assert_eq!(
+        crypto.locks_payment_reference(&creator(), id),
+        "locks-639767d3e38fe93aa1a384814d92aa2d"
+    );
+    assert_eq!(
+        crypto.shop_payment_reference(id.parse().unwrap()),
+        "79d379579436441da62859b592bfe7ef"
+    );
+    assert_ne!(
+        crypto.locks_payment_reference(&another_creator(), id),
+        crypto.locks_payment_reference(&creator(), id)
+    );
+}
+
 #[test]
 fn payment_drain_cleanup_tokens_are_stable_distinct_and_redacted() {
     let crypto = Crypto::from_master_key(master_key()).expect("valid master key");
