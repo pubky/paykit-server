@@ -54,6 +54,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         _child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(

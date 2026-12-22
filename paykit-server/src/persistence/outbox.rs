@@ -566,7 +566,8 @@ impl OutboxStore {
             .await
     }
 
-    /// Claims due handoffs for selected Creators, or all Creators on a periodic scan.
+    /// Claims due handoffs for selected Creators, or all Creators on a periodic scan. Creators
+    /// with a Paykit v0.2 app are left out.
     pub async fn claim_reconciliation_for_creators(
         &self,
         owner: Uuid,
@@ -580,6 +581,8 @@ impl OutboxStore {
                  SELECT id FROM outbox \
                  WHERE status = 'handed_off' \
                    AND ($4::UUID[] IS NULL OR creator_id = ANY($4)) \
+                   AND NOT EXISTS \
+                       (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = outbox.creator_id) \
                    AND sdk_outbound_message_id IS NOT NULL \
                    AND next_attempt_at <= clock_timestamp() \
                    AND (claim_token IS NULL OR lease_expires_at <= clock_timestamp()) \

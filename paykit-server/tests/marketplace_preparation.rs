@@ -15,14 +15,14 @@ use ed25519_dalek::{Signer, SigningKey};
 use paykit_server::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreateInvoiceError, CreatorReceivingProvider,
-            ReaderAuthorization, ReceivingDetails, RegistryDiscoveryError, RegistryRetryDelay,
-            SessionValidationError, SessionValidator,
+            CreateInvoiceError, CreatorReceivingProvider, ReceivingDetails, SessionValidationError,
+            SessionValidator,
         },
         invoice_pricing::ExchangeRates,
         marketplace_preparation::{
-            MarketplacePreparationPersistence, MissingSellerRails, PrepareMarketplaceError,
-            PrepareMarketplaceRequest, PrepareMarketplaceService,
+            BuyerWalletUnknown, BuyerWallets, MarketplacePreparationPersistence,
+            MissingSellerRails, PrepareMarketplaceError, PrepareMarketplaceRequest,
+            PrepareMarketplaceService,
         },
         marketplace_terms::{MarketplaceQuote, MarketplaceTerms},
         setup_status::AcceptedAsset,
@@ -30,7 +30,7 @@ use paykit_server::{
     config::{BitcoinNetwork, Config, ConfigEnvironment},
     domain::{
         invoice::CriterionAsset,
-        locks::{CreatorPubky, parse_creator, parse_reader},
+        locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     },
     http::{
         auth::{SignedServiceAuth, signature_preimage},
@@ -48,6 +48,8 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
 const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
 const REFERENCE: &str = "7cceb26d-9042-4ea6-bfcb-01bbd778d76e";
+/// The reference that the store gives an order.
+const PAYMENT_REFERENCE: &str = "00112233445566778899aabbccddeeff";
 const PATH: &str = "/marketplace/payment-requests/prepare";
 
 type CapturedEvents = Vec<Vec<(String, String)>>;
@@ -139,79 +141,25 @@ impl SessionValidator for PendingSession {
     }
 }
 
-fn capable_registry() -> paykit_lib::PaykitAppRegistry {
-    let mut registry = paykit_lib::PaykitAppRegistry::new(Some(
-        paykit_lib::derive_paykit_noise_public_key(&[8; 32]),
-    ));
-    registry
-        .register_app(
-            paykit_lib::PaykitAppId::new("bitkit").unwrap(),
-            paykit_lib::PaykitApp::new(
-                "Bitkit",
-                paykit_lib::PaykitAppCapabilities {
-                    private_payments: false,
-                    payment_requests: true,
-                    receipts: false,
-                    outgoing_payments: true,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    registry
-}
-
-struct FakeRegistries {
+struct FakeBuyers {
     calls: AtomicUsize,
 }
 
 #[async_trait]
-impl AppRegistryDiscovery for FakeRegistries {
-    async fn discover(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
+impl BuyerWallets for FakeBuyers {
+    async fn has_wallet(&self, _buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(capable_registry()))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(ReaderAuthorization::Verified)
+        Ok(true)
     }
 }
 
-struct MissingThenPresentRegistries {
-    discoveries: AtomicUsize,
-    present_after: usize,
-}
+struct Buyer(Result<bool, BuyerWalletUnknown>);
 
 #[async_trait]
-impl AppRegistryDiscovery for MissingThenPresentRegistries {
-    async fn discover(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        let attempt = self.discoveries.fetch_add(1, Ordering::SeqCst) + 1;
-        Ok((attempt > self.present_after).then(capable_registry))
+impl BuyerWallets for Buyer {
+    async fn has_wallet(&self, _buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
+        self.0
     }
-
-    async fn authorization(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
-    }
-}
-
-struct NoRegistryRetryDelay;
-
-#[async_trait]
-impl RegistryRetryDelay for NoRegistryRetryDelay {
-    async fn wait(&self, _retry_index: usize) {}
 }
 
 struct FakeCredentials {
@@ -335,7 +283,7 @@ impl MarketplacePreparationPersistence for FakeStore {
             return Err(error);
         }
         if self.preflight == MarketplacePreparationPreflight::New {
-            let payloads = input.payloads.for_child_index(0)?;
+            let payloads = input.payloads.for_child_index(0, PAYMENT_REFERENCE)?;
             *self.captured_reference.lock().unwrap() = Some(
                 payloads
                     .payment_request_intent
@@ -409,7 +357,7 @@ impl MarketplacePreparationPersistence for ConcurrentStore {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         let replayed = self.created.swap(true, Ordering::SeqCst);
         if !replayed {
-            input.payloads.for_child_index(0)?;
+            input.payloads.for_child_index(0, PAYMENT_REFERENCE)?;
         }
         Ok(bitcoin_result(&input, replayed))
     }
@@ -422,7 +370,7 @@ impl MarketplacePreparationPersistence for ConcurrentStore {
 struct Deps {
     service: Arc<PrepareMarketplaceService>,
     session: Arc<FakeSession>,
-    registries: Arc<FakeRegistries>,
+    buyers: Arc<FakeBuyers>,
     credentials: Arc<FakeCredentials>,
     store: Arc<FakeStore>,
 }
@@ -431,7 +379,7 @@ fn service(preflight: MarketplacePreparationPreflight) -> Deps {
     let session = Arc::new(FakeSession {
         calls: AtomicUsize::default(),
     });
-    let registries = Arc::new(FakeRegistries {
+    let buyers = Arc::new(FakeBuyers {
         calls: AtomicUsize::default(),
     });
     let credentials = Arc::new(FakeCredentials {
@@ -440,7 +388,7 @@ fn service(preflight: MarketplacePreparationPreflight) -> Deps {
     let store = Arc::new(FakeStore::new(preflight));
     let service = Arc::new(PrepareMarketplaceService::new(
         session.clone(),
-        registries.clone(),
+        buyers.clone(),
         credentials.clone(),
         store.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -451,7 +399,7 @@ fn service(preflight: MarketplacePreparationPreflight) -> Deps {
     Deps {
         service,
         session,
-        registries,
+        buyers,
         credentials,
         store,
     }
@@ -461,7 +409,7 @@ fn service_with_prepare_error(error: PersistenceError) -> Deps {
     let session = Arc::new(FakeSession {
         calls: AtomicUsize::default(),
     });
-    let registries = Arc::new(FakeRegistries {
+    let buyers = Arc::new(FakeBuyers {
         calls: AtomicUsize::default(),
     });
     let credentials = Arc::new(FakeCredentials {
@@ -470,7 +418,7 @@ fn service_with_prepare_error(error: PersistenceError) -> Deps {
     let store = Arc::new(FakeStore::with_prepare_error(error));
     let service = Arc::new(PrepareMarketplaceService::new(
         session.clone(),
-        registries.clone(),
+        buyers.clone(),
         credentials.clone(),
         store.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -481,7 +429,7 @@ fn service_with_prepare_error(error: PersistenceError) -> Deps {
     Deps {
         service,
         session,
-        registries,
+        buyers,
         credentials,
         store,
     }
@@ -499,7 +447,7 @@ async fn exact_replay_and_conflict_precede_mutable_dependencies() {
             .replayed()
     );
     assert_eq!(replay.session.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(replay.registries.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(replay.buyers.calls.load(Ordering::SeqCst), 0);
     assert_eq!(replay.credentials.calls.load(Ordering::SeqCst), 0);
 
     let conflict = service(MarketplacePreparationPreflight::Conflict);
@@ -512,17 +460,17 @@ async fn exact_replay_and_conflict_precede_mutable_dependencies() {
 }
 
 #[tokio::test]
-async fn new_preparation_validates_dependencies_and_builds_caller_reference() {
+async fn new_preparation_validates_dependencies_and_builds_the_request_with_its_own_reference() {
     let deps = service(MarketplacePreparationPreflight::New);
     let result = deps.service.prepare(request(86_400)).await.unwrap();
     assert!(!result.replayed());
     assert_eq!(deps.session.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(deps.registries.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(deps.buyers.calls.load(Ordering::SeqCst), 1);
     assert_eq!(deps.credentials.calls.load(Ordering::SeqCst), 1);
     assert_eq!(deps.store.prepare_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         deps.store.captured_reference.lock().unwrap().as_deref(),
-        Some(REFERENCE)
+        Some(PAYMENT_REFERENCE)
     );
     assert_eq!(
         deps.store.captured_metadata.lock().unwrap().as_ref(),
@@ -644,44 +592,36 @@ async fn changed_description_conflicts_before_mutable_dependencies() {
         Err(PrepareMarketplaceError::Conflict)
     );
     assert_eq!(deps.session.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(deps.registries.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(deps.buyers.calls.load(Ordering::SeqCst), 0);
     assert_eq!(deps.credentials.calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn registry_discovery_retries_missing_records_three_times() {
-    for (present_after, expected) in [
-        (1, Ok(())),
-        (usize::MAX, Err(PrepareMarketplaceError::ReaderSetupPending)),
+async fn an_order_needs_a_buyer_with_a_wallet() {
+    for (has_wallet, expected) in [
+        (Ok(false), PrepareMarketplaceError::BuyerWalletRequired),
+        (
+            Err(BuyerWalletUnknown),
+            PrepareMarketplaceError::Unavailable,
+        ),
     ] {
-        let session = Arc::new(FakeSession {
-            calls: AtomicUsize::default(),
-        });
-        let registries = Arc::new(MissingThenPresentRegistries {
-            discoveries: AtomicUsize::default(),
-            present_after,
-        });
-        let credentials = Arc::new(FakeCredentials {
-            calls: AtomicUsize::default(),
-        });
         let store = Arc::new(FakeStore::new(MarketplacePreparationPreflight::New));
         let service = PrepareMarketplaceService::new(
-            session,
-            registries.clone(),
-            credentials,
-            store,
+            Arc::new(FakeSession {
+                calls: AtomicUsize::default(),
+            }),
+            Arc::new(Buyer(has_wallet)),
+            Arc::new(FakeCredentials {
+                calls: AtomicUsize::default(),
+            }),
+            store.clone(),
             paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
             BitcoinNetwork::Mainnet,
             Duration::from_secs(24 * 60 * 60),
             Duration::from_secs(15 * 60),
-        )
-        .with_registry_retry_delay(Arc::new(NoRegistryRetryDelay));
-
-        assert_eq!(service.prepare(request(86_400)).await.map(|_| ()), expected);
-        assert_eq!(
-            registries.discoveries.load(Ordering::SeqCst),
-            if present_after == 1 { 2 } else { 3 }
         );
+        assert_eq!(service.prepare(request(86_400)).await, Err(expected));
+        assert_eq!(store.prepare_calls.load(Ordering::SeqCst), 0);
     }
 }
 
@@ -691,7 +631,7 @@ async fn pending_external_work_obeys_request_deadline() {
         Arc::new(PendingSession {
             entered: tokio::sync::Notify::new(),
         }),
-        Arc::new(FakeRegistries {
+        Arc::new(FakeBuyers {
             calls: AtomicUsize::default(),
         }),
         Arc::new(FakeCredentials {
@@ -719,7 +659,7 @@ async fn pending_external_route_returns_stable_dependency_timeout() {
             Arc::new(PendingSession {
                 entered: tokio::sync::Notify::new(),
             }),
-            Arc::new(FakeRegistries {
+            Arc::new(FakeBuyers {
                 calls: AtomicUsize::default(),
             }),
             Arc::new(FakeCredentials {
@@ -754,7 +694,7 @@ async fn operation_lock_wait_obeys_request_deadline() {
     let session = Arc::new(PendingSession {
         entered: tokio::sync::Notify::new(),
     });
-    let registries = Arc::new(FakeRegistries {
+    let buyers = Arc::new(FakeBuyers {
         calls: AtomicUsize::default(),
     });
     let credentials = Arc::new(FakeCredentials {
@@ -764,7 +704,7 @@ async fn operation_lock_wait_obeys_request_deadline() {
     let build = |deadline| {
         PrepareMarketplaceService::new(
             session.clone(),
-            registries.clone(),
+            buyers.clone(),
             credentials.clone(),
             store.clone(),
             paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -796,7 +736,7 @@ async fn missing_seller_bitcoin_details_is_typed_setup_pending() {
         Arc::new(FakeSession {
             calls: AtomicUsize::default(),
         }),
-        Arc::new(FakeRegistries {
+        Arc::new(FakeBuyers {
             calls: AtomicUsize::default(),
         }),
         Arc::new(MissingBitcoinCredentials),
@@ -854,7 +794,7 @@ async fn concurrent_exact_retry_runs_mutable_dependencies_once() {
     let session = Arc::new(FakeSession {
         calls: AtomicUsize::default(),
     });
-    let registries = Arc::new(FakeRegistries {
+    let buyers = Arc::new(FakeBuyers {
         calls: AtomicUsize::default(),
     });
     let credentials = Arc::new(FakeCredentials {
@@ -866,7 +806,7 @@ async fn concurrent_exact_retry_runs_mutable_dependencies_once() {
     });
     let service = Arc::new(PrepareMarketplaceService::new(
         session.clone(),
-        registries.clone(),
+        buyers.clone(),
         credentials.clone(),
         store.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -889,7 +829,7 @@ async fn concurrent_exact_retry_runs_mutable_dependencies_once() {
 
     assert_ne!(first.replayed(), second.replayed());
     assert_eq!(session.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(buyers.calls.load(Ordering::SeqCst), 1);
     assert_eq!(credentials.calls.load(Ordering::SeqCst), 1);
     assert_eq!(store.prepare_calls.load(Ordering::SeqCst), 2);
 }
@@ -1075,7 +1015,7 @@ async fn prepare_route_distinguishes_seller_setup_from_invalid_request() {
         Arc::new(FakeSession {
             calls: AtomicUsize::default(),
         }),
-        Arc::new(FakeRegistries {
+        Arc::new(FakeBuyers {
             calls: AtomicUsize::default(),
         }),
         Arc::new(MissingBitcoinCredentials),
@@ -1102,17 +1042,14 @@ async fn prepare_route_distinguishes_seller_setup_from_invalid_request() {
 }
 
 #[tokio::test]
-async fn setup_pending_emits_exact_redacted_failure_stage() {
+async fn a_buyer_without_a_wallet_is_refused_with_a_redacted_failure_stage() {
     let request_id = "d9428888-122b-4b85-bc8f-2c2e0bf7c874";
     let key = SigningKey::from_bytes(&[11; 32]);
     let service = PrepareMarketplaceService::new(
         Arc::new(FakeSession {
             calls: AtomicUsize::default(),
         }),
-        Arc::new(MissingThenPresentRegistries {
-            discoveries: AtomicUsize::default(),
-            present_after: usize::MAX,
-        }),
+        Arc::new(Buyer(Ok(false))),
         Arc::new(FakeCredentials {
             calls: AtomicUsize::default(),
         }),
@@ -1121,8 +1058,7 @@ async fn setup_pending_emits_exact_redacted_failure_stage() {
         BitcoinNetwork::Mainnet,
         Duration::from_secs(24 * 60 * 60),
         Duration::from_secs(15 * 60),
-    )
-    .with_registry_retry_delay(Arc::new(NoRegistryRetryDelay));
+    );
     let router = operational_router(
         marketplace_preparation_router(Arc::new(service)).layer(Extension(signed_auth(&key))),
         Arc::new(Runtime::new(Arc::new(ReadyDependency), 1)),
@@ -1140,7 +1076,7 @@ async fn setup_pending_emits_exact_redacted_failure_stage() {
         .await
         .unwrap();
 
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.status(), StatusCode::CONFLICT);
     assert_eq!(response.headers()["x-request-id"], request_id);
     let events: Vec<_> = capture
         .0
@@ -1155,13 +1091,10 @@ async fn setup_pending_emits_exact_redacted_failure_stage() {
         event_field(&events[0], "operation"),
         Some("marketplace_prepare")
     );
-    assert_eq!(
-        event_field(&events[0], "stage"),
-        Some("reader_app_registry_check")
-    );
+    assert_eq!(event_field(&events[0], "stage"), Some("buyer_wallet"));
     assert_eq!(
         event_field(&events[0], "category"),
-        Some("reader_setup_pending")
+        Some("buyer_wallet_required")
     );
     assert_eq!(event_field(&events[0], "request_id"), Some(request_id));
     assert!(events[0].iter().all(|(name, _)| {
@@ -1249,7 +1182,7 @@ impl MarketplacePreparationPersistence for CapturingStore {
     ) -> Result<MarketplacePreparationResult, PersistenceError> {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         self.deadlines.lock().unwrap().push(input.prepare_deadline);
-        let payloads = input.payloads.for_child_index(0)?;
+        let payloads = input.payloads.for_child_index(0, PAYMENT_REFERENCE)?;
         let terms = MarketplaceTerms::from_intent(
             &payloads.payment_request_intent,
             input.amount,
@@ -1299,7 +1232,7 @@ fn rig(bitcoin: bool, usdt: bool, usdt_enabled: bool, price: Option<&'static str
     let store = Arc::new(CapturingStore::default());
     let service = PrepareMarketplaceService::new(
         session,
-        Arc::new(FakeRegistries {
+        Arc::new(FakeBuyers {
             calls: AtomicUsize::default(),
         }),
         credentials,
@@ -1771,7 +1704,7 @@ async fn rate_provider_not_configured_means_crossing_requests_are_unavailable() 
         Arc::new(FakeSession {
             calls: AtomicUsize::default(),
         }),
-        Arc::new(FakeRegistries {
+        Arc::new(FakeBuyers {
             calls: AtomicUsize::default(),
         }),
         Arc::new(RailCredentials {

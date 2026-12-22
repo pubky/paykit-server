@@ -2,6 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use common::marketplace_rig::Batch;
 use orders::{
     HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
     pass_proposal_expiry, references, shop_order, wait_for,
@@ -9,10 +10,10 @@ use orders::{
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
-    config::{Config, ConfigEnvironment},
     domain::locks::CreatorPubky,
-    persistence::OutboxStore,
+    persistence::{CreatorStore, OutboxStore, PaymentRequestLifecycleStore},
     seller_feeds::SellerFeedError,
+    startup::{StartupError, initialize_database},
 };
 use sellers::{Buyer, World, run};
 use time::OffsetDateTime;
@@ -612,36 +613,60 @@ fn orders_that_the_older_sender_left_can_expire() {
     });
 }
 
-fn config(world: &World) -> Config {
-    let source = r#"
-[http]
-listen_addr = "127.0.0.1:0"
+#[test]
+fn the_older_workers_leave_a_moved_seller_alone() {
+    run(async |world| {
+        let mut buyer = world.buyer("buyer").await;
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller(&seller).await;
+        buyer.allow(&seller).await;
+        let (pool, crypto) = (world.database.pool(), &world.crypto);
+        let creators = CreatorStore::new(pool, Arc::clone(crypto));
+        creators.mark_setup_complete(&seller.creator).await.unwrap();
+        let lifecycles = PaymentRequestLifecycleStore::new(pool, Arc::clone(crypto));
+        let outbox = OutboxStore::new(pool, Arc::clone(crypto));
+        let id = shop_order(&world, &seller.creator, &buyer, "older", HOUR).await;
+        sqlx::query("UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = '1'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let claim = || outbox.claim_reconciliation(Uuid::new_v4(), 10, Duration::ZERO);
+        assert_eq!(creators.ready_ids().await.unwrap().len(), 1);
+        assert_eq!(lifecycles.creator_ids().await.unwrap().len(), 1);
+        assert_eq!(claim().await.unwrap().len(), 1);
 
-[signed_services]
-trusted_public_keys = ["pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo"]
+        world.connect(&mut seller).await;
+        assert!(creators.ready_ids().await.unwrap().is_empty());
+        assert!(lifecycles.creator_ids().await.unwrap().is_empty());
+        assert!(claim().await.unwrap().is_empty());
+        assert_order(&world, id, "handed_off", None).await;
+        world.database.cleanup().await;
+    });
+}
 
-[setup]
-allowed_origins = ["https://app.example"]
+#[test]
+fn a_server_starts_again_with_its_sellers() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let older = world.seller("older", 1).await;
+        world.add_v01_seller(&older).await;
+        let config = world.config();
+        initialize_database(&config).await.unwrap().close().await;
 
-[paykit]
-client_id = "app.paykit.server"
-app_id = "paykit-server"
-network = "testnet"
-
-[bitcoin]
-network = "regtest"
-
-[electrum]
-endpoint = "tcp://127.0.0.1:1"
-
-[outbox]
-poll_interval = "1s"
-"#;
-    let environment = ConfigEnvironment {
-        database_url: Some(world.database.database_url().to_owned()),
-        master_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".to_owned()),
-    };
-    Config::from_toml_and_environment(source, environment).unwrap()
+        // One seller's record in the place of another's is found.
+        sqlx::query(
+            "UPDATE creators SET credential_envelope =
+             (SELECT credential_envelope FROM creators WHERE NOT EXISTS
+              (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = creators.id))",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let started = initialize_database(&config).await;
+        assert!(matches!(started, Err(StartupError::CreatorIntegrity)));
+        world.database.cleanup().await;
+    });
 }
 
 #[test]
@@ -656,10 +681,11 @@ fn a_running_server_sends_the_orders_and_looks_after_the_apps() {
             .unwrap();
         let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
 
-        let server = Server::build(config(&world), world.database.pool().clone())
+        let pool = world.database.pool().clone();
+        let chain = Arc::new(Batch(Vec::new()));
+        let server = Server::build_with_sellers(world.config(), pool, world.host(), chain)
             .await
-            .unwrap()
-            .with_test_sellers(world.host());
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (stop, stopped) = oneshot::channel::<()>();
         let running = tokio::spawn(server.run_until(listener, async {

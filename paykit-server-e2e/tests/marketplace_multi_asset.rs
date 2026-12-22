@@ -233,6 +233,7 @@ async fn rig_seller_btc() -> Rig {
 #[tokio::test]
 async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
     let rig = rig(BOTH_RAILS, true).await;
+    let mut own_references = Vec::new();
     for (operation, asset, amount, accepted) in [
         ("dual", "USD", "500", vec!["BTC", "USDT"]),
         ("btc-only", "BTC", "50000", vec!["BTC"]),
@@ -244,8 +245,10 @@ async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
             .prepare_with_reference(&reference, operation, amount, asset, &accepted, 1_800)
             .await;
         assert_eq!(status, StatusCode::OK, "{operation}");
-        let (status, _) = rig.activate(&invoice_id(&prepared), amount, asset).await;
+        let invoice = invoice_id(&prepared);
+        let (status, _) = rig.activate(&invoice, amount, asset).await;
         assert_eq!(status, StatusCode::OK, "{operation}");
+        own_references.push(crypto().shop_payment_reference(invoice.parse().unwrap()));
     }
     let outbox = OutboxStore::new(rig.database.pool(), crypto());
     let claims = outbox
@@ -254,15 +257,21 @@ async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
         .unwrap();
     assert_eq!(claims.len(), 4);
     let mut seen = Vec::new();
+    let mut references = Vec::new();
     for claim in &claims {
         let intent = outbox.delivery_intent(claim).unwrap();
         let terms = intent.terms().unwrap();
+        references.push(terms.payment_reference.clone());
         let mut endpoints: Vec<_> = terms.payment_endpoints.keys().cloned().collect();
         endpoints.sort();
         let mut rates: Vec<_> = terms.rates.iter().map(|rate| rate.asset.clone()).collect();
         rates.sort();
         seen.push((terms.asset.clone(), endpoints, rates));
     }
+    // Each request has a reference of its own, which isn't the Shop's.
+    references.sort();
+    own_references.sort();
+    assert_eq!(references, own_references);
     seen.sort();
     assert_eq!(
         seen,

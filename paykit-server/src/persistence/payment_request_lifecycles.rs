@@ -736,12 +736,15 @@ impl PaymentRequestLifecycleStore {
         Ok(aggregate_lifecycle(attempts))
     }
 
-    /// Creator rows that currently have attributable SDK Payment Requests.
+    /// Creator rows that currently have attributable SDK Payment Requests. A creator with a
+    /// Paykit v0.2 app has none any more: the feed of the app brings the answers.
     pub async fn creator_ids(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(
             "SELECT DISTINCT creator_id
              FROM outbox
-             WHERE invoice_id IS NOT NULL OR marketplace_preparation_id IS NOT NULL
+             WHERE (invoice_id IS NOT NULL OR marketplace_preparation_id IS NOT NULL)
+               AND NOT EXISTS
+                   (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = outbox.creator_id)
              ORDER BY creator_id",
         )
         .fetch_all(&self.pool)

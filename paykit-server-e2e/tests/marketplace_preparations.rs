@@ -5,8 +5,7 @@ use paykit_sdk::{OutboundPrivateMessageStatus, PaykitIdentitySecretKey};
 use paykit_server::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreatorReceivingProvider, ReaderAuthorization,
-            RegistryDiscoveryError, SessionValidationError, SessionValidator,
+            CreatorReceivingProvider, ReaderAuthorization, SessionValidationError, SessionValidator,
         },
         marketplace_preparation::{
             PrepareMarketplaceError, PrepareMarketplaceRequest, PrepareMarketplaceService,
@@ -85,8 +84,6 @@ impl SessionValidator for ReadySession {
     }
 }
 
-struct ReadyRegistry;
-
 struct MarketplaceReconciliationAdapter {
     sent: bool,
 }
@@ -139,41 +136,6 @@ impl Adapter for MarketplaceReconciliationAdapter {
                 paykit_server::workers::outbox::RetryableHandoffCause::Transport,
             ))
         }
-    }
-}
-
-#[async_trait]
-impl AppRegistryDiscovery for ReadyRegistry {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        let mut registry = paykit_lib::PaykitAppRegistry::new(Some(
-            paykit_lib::derive_paykit_noise_public_key(&[8; 32]),
-        ));
-        registry
-            .register_app(
-                paykit_lib::PaykitAppId::new("bitkit").unwrap(),
-                paykit_lib::PaykitApp::new(
-                    "Bitkit",
-                    paykit_lib::PaykitAppCapabilities {
-                        private_payments: false,
-                        payment_requests: true,
-                        receipts: false,
-                        outgoing_payments: true,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        Ok(Some(registry))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
     }
 }
 
@@ -240,6 +202,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
@@ -261,8 +224,9 @@ impl MarketplacePreparationPayloadFactory for GenerationPayloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
-        Payloads.for_child_index(child_index)
+        Payloads.for_child_index(child_index, "")
     }
 }
 
@@ -270,6 +234,7 @@ impl MarketplacePreparationPayloadFactory for DescribedPayloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference_and_note(
@@ -315,7 +280,7 @@ async fn preparation_service(database: &TestDatabase) -> PrepareMarketplaceServi
         Arc::new(CreatorStore::new(database.pool(), crypto()));
     PrepareMarketplaceService::new(
         Arc::new(ReadySession),
-        Arc::new(ReadyRegistry),
+        Arc::new(common::marketplace_rig::ReadyBuyer),
         credentials,
         store,
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -347,7 +312,7 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
     assert_eq!(
         service
             .prepare(application_request(
-                "🛒".repeat(83),
+                "🛒".repeat(84),
                 "marketplace-payment:deadline-overflow:attempt-1",
             ))
             .await,
@@ -370,7 +335,7 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
 
     let prepared = service
         .prepare(application_request(
-            "🛒".repeat(82),
+            "🛒".repeat(83),
             "marketplace-payment:deadline-fit:attempt-1",
         ))
         .await

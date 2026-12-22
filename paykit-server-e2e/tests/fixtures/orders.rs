@@ -57,6 +57,7 @@ impl MarketplacePreparationPayloadFactory for Order<'_> {
     fn for_child_index(
         &self,
         index: i64,
+        _: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         InvoicePayloadFactory::for_child_index(self, index).map(|order| {
             MarketplacePreparationPayloads {
@@ -82,7 +83,11 @@ impl InvoicePayloadFactory for Order<'_> {
 struct RepeatedOrder<'a>(&'a ReaderPubky, &'a str, &'a str);
 
 impl MarketplacePreparationPayloadFactory for RepeatedOrder<'_> {
-    fn for_child_index(&self, _: i64) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _: i64,
+        _: &str,
+    ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
                 self.0,
@@ -97,7 +102,11 @@ impl MarketplacePreparationPayloadFactory for RepeatedOrder<'_> {
 struct UsdtOrder<'a>(&'a ReaderPubky, &'a str);
 
 impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
-    fn for_child_index(&self, _: i64) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _: i64,
+        _: &str,
+    ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         let usdt = UsdtAddress::try_from(USDT_ADDRESS.to_owned()).unwrap();
         let bitcoin = serde_json::json!({"value": address(self.1)});
         let endpoints = [(BITCOIN, bitcoin), (USDT_ENDPOINT, usdt.endpoint())];

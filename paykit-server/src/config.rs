@@ -540,9 +540,7 @@ pub struct PaykitConfig {
     /// send. Off by default. Each read is one SDK call whose work is bounded
     /// by a per-link record cap.
     pub allowance_intake: bool,
-    /// Whether the server reads the Receipts the seller's wallet issues for
-    /// Marketplace requests from the Creator's shared SDK state. Off by
-    /// default. Reads take the shared-state lock the wallet also needs.
+    /// Has no effect any more. A config file that still sets it starts the server.
     pub marketplace_seller_receipts: bool,
 }
 

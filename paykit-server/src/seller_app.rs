@@ -2,8 +2,9 @@
 //!
 //! The SDK's futures are large, so each is boxed instead of growing its caller's.
 
-use std::sync::Arc;
+use std::{fmt::Display, sync::Arc};
 
+use async_trait::async_trait;
 use paykit_lib_v02::{
     Label,
     records::{ActivityRecord, ActivitySide},
@@ -27,7 +28,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
+    application::marketplace_preparation::{BuyerWalletUnknown, BuyerWallets},
     crypto::Crypto,
+    domain::locks::ReaderPubky,
     persistence::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
     },
@@ -176,14 +179,21 @@ impl SellerAppHost {
     /// Whether the seller's public `identity.json` still lists an app. A seller without that
     /// file lists none: their Dispatch account is gone.
     pub(crate) async fn is_listed(&self, app: &SellerApp) -> Result<bool, SellerAppError> {
-        let identity = identity_key(&app.creator)?;
-        let file = self.env.homeserver.get(identity, IDENTITY_PATH.into());
+        let identity = self.identity(&app.creator).await?;
+        let app = app.keys.app_id_bytes();
+        Ok(identity.is_some_and(|identity| identity.listed_cert(&app).is_some()))
+    }
+
+    /// Somebody's public `identity.json`; `None` if they have none.
+    async fn identity(&self, pubky: &impl Display) -> Result<Option<IdentityDoc>, SellerAppError> {
+        let key = identity_key(pubky)?;
+        let file = self.env.homeserver.get(key, IDENTITY_PATH.into());
         let Some(file) = file.await.map_err(AppError::from)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let signed: SignedDoc = parse_json(&file).map_err(AppError::from)?;
-        let identity = IdentityDoc::verify(&signed, &identity).map_err(AppError::from)?;
-        Ok(identity.listed_cert(&app.keys.app_id_bytes()).is_some())
+        let identity = IdentityDoc::verify(&signed, &key).map_err(AppError::from)?;
+        Ok(Some(identity))
     }
 
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
@@ -250,6 +260,15 @@ impl SellerAppHost {
             homeserver_writer: None,
         };
         Ok((env, store))
+    }
+}
+
+#[async_trait]
+impl BuyerWallets for SellerAppHost {
+    /// A buyer with an app on their Dispatch can receive a request. Which app pays is up to them.
+    async fn has_wallet(&self, buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
+        let identity = self.identity(buyer).await.map_err(|_| BuyerWalletUnknown)?;
+        Ok(identity.is_some_and(|identity| !identity.body().apps.is_empty()))
     }
 }
 

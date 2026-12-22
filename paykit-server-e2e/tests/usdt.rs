@@ -2048,6 +2048,7 @@ impl MarketplacePreparationPayloadFactory for MarketplacePayload {
     fn for_child_index(
         &self,
         _index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: invoice_payload(2, None)?.payment_request_intent,

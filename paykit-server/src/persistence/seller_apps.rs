@@ -15,6 +15,7 @@ use super::{
     seller_app_state::SellerAppStore,
 };
 use crate::{
+    application::create_invoice::ReceivingDetails,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
     domain::{
         locks::{CreatorPubky, parse_creator},
@@ -88,6 +89,37 @@ impl SellerApps {
         let mut connection = self.pool.acquire().await.map_err(unavailable)?;
         let row = self.creator_row(&mut connection, creator, false).await?;
         row.map(|row| self.open_seller(&row)).transpose()
+    }
+
+    /// Where the money of a new order goes; `None` for a seller the server doesn't know.
+    pub async fn receiving(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<Option<ReceivingDetails>, PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let row: Option<(Uuid, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT id, creator_lookup_hash, credential_envelope, bitcoin_account_generation
+             FROM creators WHERE creator_lookup_hash = $1",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        row.map(
+            |(id, creator_lookup_hash, credential_envelope, generation)| {
+                let seller = self.open_seller(&CreatorRow {
+                    id,
+                    creator_lookup_hash,
+                    credential_envelope,
+                })?;
+                Ok(ReceivingDetails {
+                    bitcoin: seller.bitcoin_account,
+                    usdt: seller.usdt_address,
+                    bitcoin_account_generation: generation,
+                })
+            },
+        )
+        .transpose()
     }
 
     /// The seller's app and how far it is.
@@ -356,24 +388,32 @@ impl SellerApps {
 
     /// A seller connected on Paykit v0.1 keeps the bound account and with it the address
     /// counter, so no address is handed out twice.
-    fn open_seller(&self, row: &CreatorRow) -> Result<Seller, PersistenceError> {
-        let context = EnvelopeContext::creator_credentials(row.lookup_hash()?, row.id);
+    pub(super) fn open_seller(&self, row: &CreatorRow) -> Result<Seller, PersistenceError> {
+        let hash = row.lookup_hash()?;
+        let context = EnvelopeContext::creator_credentials(hash, row.id);
         let envelope = EncryptedEnvelope::from_bytes(row.credential_envelope.clone());
         let bytes = Zeroizing::new(self.crypto.decrypt(&context, &envelope).map_err(corrupt)?);
-        if bytes.first() == Some(&SELLER_VERSION) {
+        let (creator, seller) = if bytes.first() == Some(&SELLER_VERSION) {
             let stored: StoredSeller = postcard::from_bytes(&bytes).map_err(corrupt)?;
-            return Ok(Seller {
+            let seller = Seller {
                 label: Some(stored.label),
                 bitcoin_account: stored.bitcoin_account,
                 usdt_address: stored.usdt_address,
-            });
+            };
+            (stored.creator, seller)
+        } else {
+            let credentials = CreatorCredentials::decode(&bytes)?;
+            let seller = Seller {
+                label: None,
+                bitcoin_account: credentials.bitcoin_account().cloned(),
+                usdt_address: credentials.usdt_address().cloned(),
+            };
+            (credentials.creator().to_string(), seller)
+        };
+        if self.crypto.lookup_hash(creator.as_bytes()) != hash {
+            return Err(PersistenceError::CorruptOrMissing);
         }
-        let credentials = CreatorCredentials::decode(&bytes)?;
-        Ok(Seller {
-            label: None,
-            bitcoin_account: credentials.bitcoin_account().cloned(),
-            usdt_address: credentials.usdt_address().cloned(),
-        })
+        Ok(seller)
     }
 
     fn seal<T: Serialize>(

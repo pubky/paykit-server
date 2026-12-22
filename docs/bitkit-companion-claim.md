@@ -1,5 +1,11 @@
 # Bitkit companion claim contract
 
+The setup page connects sellers with Paykit v0.2 and asks for one claim only, next to the
+Dispatch approval: `x-bitkit-claim=watch-only-account-v1`, the 84-byte payload below, at the
+first setup and at every reconnect. Signature, encryption and relay channel are as described
+here. Everything about `paykit-access-v1` and `usdt-address-v1` belongs to the setup of
+Paykit v0.1, which only the local demo's helper still uses.
+
 Initial setup requests Paykit access and a new watch-only BIP84 account. Enabling USDT additionally requests optional `usdt-address-v1`. Reconnect retains the Bitcoin account and can add optional USDT receiving details.
 The SDK companion API signs and encrypts the application payload. The request
 requires the exact `/pub/paykit/:rw` capability.
