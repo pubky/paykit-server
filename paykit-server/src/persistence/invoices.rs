@@ -42,8 +42,61 @@ use crate::{
         payment::BitcoinOutpoint,
         payment_request_lifecycle::PaymentRequestLifecycleState,
     },
-    persistence::{PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget},
+    persistence::{
+        PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget,
+        bitcoin_orders::PAID_ORDERS,
+    },
 };
+
+/// What Locks is told about the request of an invoice, next to [`PAID_ORDERS`].
+///
+/// Locks gives access only for an accepted request, and ends a purchase for good as soon as the
+/// request has expired. So a full payment that came in time accepts the request once it is in a
+/// block, with or without a proof, and until then keeps it open. Without one the request stays
+/// open until the payment deadline, because a payment that began in time may still show up. What
+/// the buyer declined, or what was canceled, stays so. They may have declined a request of which
+/// the server doesn't know yet whether it went out, so that is found out first, as long as the app
+/// that was sending it goes on. Once that has ended, the payment counts.
+const REQUEST_STATE: &str = "(
+    SELECT CASE
+        WHEN request.state = 'invalid_conflict' THEN 'invalid_conflict'
+        WHEN EXISTS (
+            SELECT 1 FROM outbox
+            WHERE outbox.invoice_id = invoices.id AND outbox.canceled_at IS NOT NULL
+        ) OR EXISTS (
+            SELECT 1 FROM creator_bitcoin_account_rotation_items item
+            WHERE item.invoice_id = invoices.id AND item.classification = 'proposal_suppressed'
+        ) THEN 'canceled'
+        WHEN request.state IN ('rejected', 'canceled') THEN request.state
+        WHEN request.state IN ('accepted', 'proof_submitted', 'active_recurring')
+          OR EXISTS (SELECT 1 FROM paid_orders WHERE order_id = invoices.id) AND NOT EXISTS (
+              SELECT 1 FROM outbox JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
+              WHERE outbox.invoice_id = invoices.id AND outbox.status = 'sending'
+                AND seller_apps.stage <> 'ended' AND seller_apps.created_at <= outbox.updated_at
+          ) THEN 'accepted'
+        WHEN EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id) THEN 'proposed'
+        WHEN invoices.payment_deadline <= NOW() OR EXISTS (
+            SELECT 1 FROM outbox
+            WHERE outbox.invoice_id = invoices.id AND outbox.status = 'permanently_failed'
+              AND outbox.intent_kind = 'payment_request_proposal'
+        ) THEN 'proposal_expired'
+        ELSE 'proposed'
+    END
+    FROM (SELECT (
+        SELECT request_state FROM payment_request_lifecycles
+        WHERE invoice_id = invoices.id
+        ORDER BY CASE request_state
+            WHEN 'invalid_conflict' THEN 9
+            WHEN 'proof_submitted' THEN 7
+            WHEN 'active_recurring' THEN 6
+            WHEN 'accepted' THEN 5
+            WHEN 'proposed' THEN 4
+            WHEN 'recovery_required' THEN -1
+            ELSE 0
+        END DESC, last_event_at DESC, request_state DESC
+        LIMIT 1
+    ) AS state) AS request
+)";
 
 /// Opaque inputs for one transactional invoice-allocation operation.
 ///
@@ -990,65 +1043,18 @@ impl InvoiceStore {
         transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         invoice_id: Uuid,
     ) -> Result<Option<PaymentRequestStatusSummary>, PersistenceError> {
-        self.payment_request_status_by_invoice_with_fallback(transaction, invoice_id, None)
-            .await
-    }
-
-    async fn payment_request_status_by_invoice_with_fallback(
-        &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        invoice_id: Uuid,
-        request_state_fallback: Option<PaymentRequestLifecycleState>,
-    ) -> Result<Option<PaymentRequestStatusSummary>, PersistenceError> {
-        let row = sqlx::query_as::<_, PaymentRequestStatusRow>(
-            "SELECT COALESCE(
-                        lifecycle.request_state,
-                        CASE WHEN EXISTS (
-                            SELECT 1
-                            FROM creator_bitcoin_account_rotation_items rotation_item
-                            WHERE rotation_item.invoice_id = invoices.id
-                              AND rotation_item.classification = 'proposal_suppressed'
-                        ) THEN 'canceled'
-                        WHEN EXISTS (
-                            SELECT 1
-                            FROM outbox proposal
-                            WHERE proposal.invoice_id = invoices.id
-                              AND proposal.intent_kind = 'payment_request_proposal'
-                              AND proposal.status = 'permanently_failed'
-                              AND proposal.error_class = 'proposal_expired'
-                        ) THEN 'proposal_expired' END
-                    ) AS request_state,
+        let row = sqlx::query_as::<_, PaymentRequestStatusRow>(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT {REQUEST_STATE} AS request_state,
                     invoices.payment_status,
                     invoices.confirmation_count, invoices.amount_matched,
                     invoices.invoice_created_at, invoices.payment_deadline,
                     invoices.payment_expired_at,
-                    EXISTS(SELECT 1 FROM bitcoin_observations observation
-                           JOIN invoice_timely_amount_matched_outpoints timely
-                             ON timely.invoice_id = observation.invoice_id
-                            AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
-                           WHERE observation.invoice_id = invoices.id AND observation.active AND observation.present) AS bitcoin_timely
-             FROM invoices
-             JOIN creators ON creators.id = invoices.creator_id
-             LEFT JOIN LATERAL (
-                 SELECT request_state
-                 FROM payment_request_lifecycles
-                 WHERE invoice_id = invoices.id
-                 ORDER BY CASE request_state
-                     WHEN 'invalid_conflict' THEN 9
-                     WHEN 'recovery_required' THEN 8
-                     WHEN 'proof_submitted' THEN 7
-                     WHEN 'active_recurring' THEN 6
-                     WHEN 'accepted' THEN 5
-                     WHEN 'proposed' THEN 4
-                     WHEN 'proposal_expired' THEN 0
-                     WHEN 'rejected' THEN 0
-                     WHEN 'canceled' THEN 0
-                     ELSE -1
-                 END DESC, last_event_at DESC, request_state DESC
-                 LIMIT 1
-             ) AS lifecycle ON TRUE
-             WHERE invoices.id = $1",
-        )
+                    EXISTS (
+                        SELECT 1 FROM timely_payments WHERE order_id = invoices.id
+                    ) AS bitcoin_timely
+             FROM invoices WHERE invoices.id = $1"
+        ))
         .bind(invoice_id)
         .fetch_optional(&mut **transaction)
         .await
@@ -1057,7 +1063,7 @@ impl InvoiceStore {
             return Ok(None);
         };
         let usdt = self.usdt_payment_status(transaction, invoice_id).await?;
-        row.into_summary(usdt, request_state_fallback).map(Some)
+        row.into_summary(usdt).map(Some)
     }
 
     /// Records one direct, invoice-address-specific output observation. The
@@ -2079,7 +2085,7 @@ impl TryFrom<PaymentStatusRow> for PersistedPaymentStatus {
 
 #[derive(sqlx::FromRow)]
 struct PaymentRequestStatusRow {
-    request_state: Option<String>,
+    request_state: String,
     payment_status: String,
     confirmation_count: i32,
     amount_matched: bool,
@@ -2093,14 +2099,9 @@ impl PaymentRequestStatusRow {
     fn into_summary(
         self,
         usdt: Option<UsdtPaymentStatus>,
-        request_state_fallback: Option<PaymentRequestLifecycleState>,
     ) -> Result<PaymentRequestStatusSummary, PersistenceError> {
         let row = self;
-        let request_state = row
-            .request_state
-            .as_deref()
-            .and_then(PaymentRequestLifecycleState::parse)
-            .or(request_state_fallback)
+        let request_state = PaymentRequestLifecycleState::parse(&row.request_state)
             .ok_or(PersistenceError::CorruptOrMissing)?;
         let payment_state = if row.payment_expired_at.is_some() {
             PaymentState::Expired

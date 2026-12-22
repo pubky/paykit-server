@@ -91,7 +91,7 @@ struct ProviderStatusRow {
     asset: String,
     minimum_confirmations: i16,
     payment_expired_at: Option<OffsetDateTime>,
-    request_state: Option<String>,
+    request_state: String,
     current_observed_at: Option<OffsetDateTime>,
     current_status: Option<String>,
     current_observation_id: Option<Uuid>,
@@ -517,24 +517,12 @@ impl InvoiceStore {
     ) -> Result<Option<ProviderV2Status>, PersistenceError> {
         let creator_hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
         let bundle_hash = self.crypto.lookup_hash(bundle_id.to_string().as_bytes());
-        let row = sqlx::query_as::<_, ProviderStatusRow>(
-            "SELECT invoices.id AS invoice_id, creators.creator_lookup_hash,
+        let row = sqlx::query_as::<_, ProviderStatusRow>(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT invoices.id AS invoice_id, creators.creator_lookup_hash,
                     invoices.invoice_created_at, provider.proposal_expires_at, provider.deadline,
                     provider.asset, provider.minimum_confirmations, invoices.payment_expired_at,
-                    (SELECT request_state FROM payment_request_lifecycles lifecycle
-                     WHERE lifecycle.invoice_id = invoices.id
-                     ORDER BY CASE request_state
-                         WHEN 'invalid_conflict' THEN 9
-                         WHEN 'recovery_required' THEN 8
-                         WHEN 'proof_submitted' THEN 7
-                         WHEN 'active_recurring' THEN 6
-                         WHEN 'accepted' THEN 5
-                         WHEN 'proposed' THEN 4
-                         ELSE 0 END DESC,
-                         lifecycle.last_event_at DESC,
-                         lifecycle.request_state DESC,
-                         lifecycle.sdk_payment_request_id DESC
-                     LIMIT 1) AS request_state,
+                    {REQUEST_STATE} AS request_state,
                     current.observed_at AS current_observed_at, current.status AS current_status,
                     current.observation_id AS current_observation_id,
                     current.confirmations AS current_confirmations,
@@ -550,14 +538,21 @@ impl InvoiceStore {
              LEFT JOIN invoice_provider_v2_current_sample current ON current.invoice_id = invoices.id
              LEFT JOIN invoice_provider_v2_first_threshold_evidence first_evidence ON first_evidence.invoice_id = invoices.id
              WHERE creators.creator_lookup_hash = $1 AND invoices.bundle_lookup_hash = $2",
-        ).bind(creator_hash.as_bytes().as_slice()).bind(bundle_hash.as_bytes().as_slice())
-        .fetch_optional(&self.pool).await.map_err(|_| PersistenceError::Unavailable)?;
+        ))
+        .bind(creator_hash.as_bytes().as_slice())
+        .bind(bundle_hash.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         let Some(row) = row else {
             return Ok(None);
         };
         if lookup_hash(&row.creator_lookup_hash)? != creator_hash {
             return Err(PersistenceError::CorruptOrMissing);
         }
+        let request_state = PaymentRequestLifecycleState::parse(&row.request_state)
+            .filter(|state| *state != PaymentRequestLifecycleState::InvalidConflict)
+            .ok_or(PersistenceError::CorruptOrMissing)?;
         let current = self
             .decode_provider_sample(
                 row.invoice_id,
@@ -580,16 +575,9 @@ impl InvoiceStore {
                 row.first_amount_matched,
             )
             .await?;
-        let request_state = row.request_state.as_deref().unwrap_or("proposed");
-        let request_state = PaymentRequestLifecycleState::parse(request_state)
-            .filter(|state| {
-                !matches!(
-                    state,
-                    PaymentRequestLifecycleState::RecoveryRequired
-                        | PaymentRequestLifecycleState::InvalidConflict
-                )
-            })
-            .ok_or(PersistenceError::CorruptOrMissing)?;
+        // Locks ends a purchase for good if it sees a payment before the request is accepted.
+        let open = request_state == PaymentRequestLifecycleState::Proposed;
+        let (current, first) = if open { (None, None) } else { (current, first) };
         let asset = match row.asset.as_str() {
             "BTC" => ProviderV2Asset::Btc,
             "USDT" => ProviderV2Asset::Usdt,
@@ -602,11 +590,7 @@ impl InvoiceStore {
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
             let rail_status = self
-                .payment_request_status_by_invoice_with_fallback(
-                    &mut status_tx,
-                    row.invoice_id,
-                    Some(request_state),
-                )
+                .payment_request_status_by_invoice(&mut status_tx, row.invoice_id)
                 .await?;
             status_tx
                 .commit()

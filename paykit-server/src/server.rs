@@ -17,14 +17,12 @@ use crate::{
             PaymentDrainCleanupToken, PaymentDrainError, PaymentDrainOperations,
             PaymentDrainSummary,
         },
-        payment_request_status::{
-            PaymentRequestStatusError, PaymentRequestStatusOperations, PaymentRequestStatusSummary,
-        },
+        payment_request_status::PaymentRequestStatusOperations,
         payment_status::PaymentStatusService,
     },
     config::{Config, OutboxConfig, PaykitConfig, PaykitNetwork},
     crypto::Crypto,
-    domain::locks::{BundleId, CreatorPubky, PubkyLockResource},
+    domain::locks::PubkyLockResource,
     http::{self, auth::SignedServiceAuth},
     paykit::{
         ALLOWANCE_INTAKE_COOLDOWN, ALLOWANCE_INTAKE_PASS_DEADLINE, AllowanceIntake,
@@ -376,14 +374,7 @@ impl Server {
                 paykit: config.paykit.clone(),
             });
         let payment_request_status_operations: Arc<dyn PaymentRequestStatusOperations> =
-            Arc::new(ProductionPaymentRequestStatusOperations {
-                creators: creators.clone(),
-                sessions: sessions.clone(),
-                lifecycles: payment_request_lifecycles.clone(),
-                statuses: invoices.clone(),
-                usdt: usdt.clone(),
-                paykit: config.paykit.clone(),
-            });
+            Arc::new(invoices.clone());
         let setup_status_service = Arc::new(seller_status(seller_feeds));
         let signed_auth = Arc::new(SignedServiceAuth::from_config(&config));
         let business_routes = http::setup::setup_router_with_trusted_proxy_hops(
@@ -1826,76 +1817,6 @@ impl ProductionPaymentDrainOperations {
             snapshot,
             PaymentDrainCleanupToken::from_bytes(*token.as_bytes()),
         )
-    }
-}
-
-#[derive(Clone)]
-struct ProductionPaymentRequestStatusOperations {
-    creators: CreatorStore,
-    sessions: CreatorSessions,
-    lifecycles: PaymentRequestLifecycleStore,
-    statuses: InvoiceStore,
-    usdt: Option<crate::usdt::ArbitrumVerifier>,
-    paykit: PaykitConfig,
-}
-
-#[async_trait]
-impl PaymentRequestStatusOperations for ProductionPaymentRequestStatusOperations {
-    async fn lookup(
-        &self,
-        creator: &CreatorPubky,
-        bundle_id: &BundleId,
-    ) -> Result<Option<PaymentRequestStatusSummary>, PaymentRequestStatusError> {
-        if !self
-            .statuses
-            .invoice_exists(creator, bundle_id)
-            .await
-            .map_err(|error| {
-                crate::diagnostics::failure(
-                    "payment_request_status",
-                    "invoice_existence_check",
-                    error.diagnostic_label(),
-                );
-                PaymentRequestStatusError::Unavailable
-            })?
-        {
-            return Ok(None);
-        }
-        let (creator_id, credentials) =
-            self.creators.load_with_id(creator).await.map_err(|error| {
-                crate::diagnostics::failure(
-                    "payment_request_status",
-                    "creator_credentials_load",
-                    error.diagnostic_label(),
-                );
-                PaymentRequestStatusError::Unavailable
-            })?;
-        if credentials.creator() != creator {
-            crate::diagnostics::failure(
-                "payment_request_status",
-                "creator_credentials_check",
-                "creator_mismatch",
-            );
-            return Err(PaymentRequestStatusError::Unavailable);
-        }
-        let sessions = self.sessions.provider(creator);
-        let adapter = PaykitAdapter::new(creator_id, sessions, &self.paykit)
-            .map_err(|_| {
-                crate::diagnostics::failure(
-                    "payment_request_status",
-                    "paykit_adapter_construction",
-                    "invalid_configuration",
-                );
-                PaymentRequestStatusError::Unavailable
-            })?
-            .with_usdt(self.statuses.clone(), self.usdt.clone());
-        adapter
-            .reconcile_and_lookup_payment_request_status(
-                &self.lifecycles,
-                &self.statuses,
-                bundle_id,
-            )
-            .await
     }
 }
 
