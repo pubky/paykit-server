@@ -837,8 +837,8 @@ purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum remo
 it, and longer in the write-ahead log and in backups. A deployment must therefore:
 
 - keep `PAYKIT_MASTER_KEY` out of the database and out of every database backup;
-- leave autovacuum on. The table's own settings make it run after about 100 changed
-  rows;
+- leave autovacuum on. The table's own settings make it run after about 100
+  deleted or replaced rows;
 - delete log archives and backups after a fixed, short time.
 
 These rules limit the exposure, but they are not deletion in the strict sense of
