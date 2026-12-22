@@ -1,0 +1,327 @@
+//! Sellers for tests: the real server side and the real Dispatch signer, with a local relay,
+//! PostgreSQL and a scripted Dispatch.
+#![allow(dead_code)]
+
+use std::{future::Future, sync::Arc, time::Duration};
+
+use bitcoin::{
+    Network,
+    bip32::{ChildNumber, Xpriv, Xpub},
+    secp256k1::Secp256k1,
+};
+use http_relay::HttpRelay;
+use paykit_lib_v02::signer::PaykitProtocol;
+use paykit_sdk::PaykitIdentitySecretKey;
+use paykit_sdk_v02::{Timer, rail::FakeRail};
+use paykit_server::{
+    config::BitcoinNetwork,
+    crypto::Crypto,
+    domain::{
+        locks::{CreatorPubky, parse_creator},
+        receiving::BitcoinAccount,
+    },
+    persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
+    seller_app::{SellerAppEnv, SellerAppHost},
+    seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
+    setup_orchestration::PubkyCompanionRelay,
+};
+use paykit_server_e2e::{
+    auth_relay_inbox,
+    bitkit::{Account, approve_setup_link, post_approval},
+    postgres::TestDatabase,
+};
+use pubky_dispatch_client::{
+    approval::ApprovalLink,
+    clock::{Clock, TestClock},
+    store::MemoryStore,
+    testing::TestIdentity,
+    transport::BoxFuture,
+};
+use pubky_dispatch_harness::{Backend, World as DispatchWorld};
+use pubky_dispatch_signer::{Protocols, Signer, UserConfirmed};
+use url::Url;
+use uuid::Uuid;
+
+/// Long enough for a local relay to answer with what is there.
+pub const WAIT: Duration = Duration::from_secs(5);
+
+pub struct World {
+    pub database: TestDatabase,
+    pub crypto: Arc<Crypto>,
+    pub dispatch: DispatchWorld,
+    pub http: reqwest::Client,
+    pub setups: SellerSetups,
+    _relay: HttpRelay,
+}
+
+impl World {
+    pub async fn new() -> Self {
+        let database = TestDatabase::create().await;
+        run_migrations(database.pool()).await.unwrap();
+        let crypto = Arc::new(Crypto::from_master_key(&[1; 32]).unwrap());
+        let dispatch = DispatchWorld::start(Backend::Scripted).unwrap().unwrap();
+        let relay = HttpRelay::builder().http_port(0).run().await.unwrap();
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let setups = SellerSetups {
+            host: host(&database, &crypto, &dispatch),
+            client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
+            relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
+            network: BitcoinNetwork::Regtest,
+            http: http.clone(),
+            companion: Arc::new(PubkyCompanionRelay::new(
+                pubky::PubkyHttpClient::new().unwrap(),
+            )),
+        };
+        Self {
+            database,
+            crypto,
+            dispatch,
+            http,
+            setups,
+            _relay: relay,
+        }
+    }
+
+    pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
+        let identity = self.dispatch.identity(name).unwrap();
+        let origin = format!("https://{name}.public.test");
+        self.dispatch
+            .add_dispatch(&origin, &[&identity])
+            .await
+            .unwrap();
+        let mut env = self
+            .dispatch
+            .signer_env(&identity, Arc::new(MemoryStore::new()))
+            .unwrap();
+        env.protocols = Protocols::new(vec![Arc::new(PaykitProtocol)]).unwrap();
+        let keyring = self.dispatch.keyring(&identity).unwrap();
+        let mut signer = Box::pin(Signer::create(env, keyring, &origin))
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        SellerWallet {
+            creator: parse_creator(&format!("pubky{}", identity.key().id())).unwrap(),
+            identity,
+            signer,
+            account: account(account_index),
+        }
+    }
+
+    pub async fn begin(&self, creator: Option<&CreatorPubky>) -> SellerSetup {
+        self.setups.begin(creator).await.unwrap()
+    }
+
+    /// The seller approves the link, and the server picks the approval up.
+    pub async fn approve(
+        &self,
+        seller: &mut SellerWallet,
+        setup: &mut SellerSetup,
+    ) -> Result<Option<CreatorPubky>, SellerSetupError> {
+        self.answer(seller, setup).await;
+        self.setups.complete(setup, WAIT).await
+    }
+
+    /// The seller approves the link and shares the account. The server hasn't looked yet.
+    pub async fn answer(&self, seller: &mut SellerWallet, setup: &SellerSetup) {
+        approve_setup_link(
+            &mut seller.signer,
+            seller.identity.key(),
+            &self.http,
+            setup.url(),
+            &seller.account,
+        )
+        .await
+        .unwrap();
+        self.dispatch.advance_ms(1_000);
+    }
+
+    /// The seller approves the link in an app that shares no account.
+    pub async fn approve_only(&self, seller: &mut SellerWallet, setup: &SellerSetup) {
+        let asked = ApprovalLink::parse(setup.url()).unwrap();
+        let review = seller
+            .signer
+            .review(asked.request().signed(), asked.auth())
+            .unwrap();
+        let answer = Box::pin(seller.signer.approve(review)).await.unwrap();
+        post_approval(&self.http, setup.url(), &answer.claim)
+            .await
+            .unwrap();
+    }
+
+    /// Connects a seller with a link for whoever approves it.
+    pub async fn connect(&self, seller: &mut SellerWallet) {
+        let mut setup = self.begin(None).await;
+        let connected = self.approve(seller, &mut setup).await.unwrap();
+        assert_eq!(connected.as_ref(), Some(&seller.creator));
+    }
+
+    /// The server's record of a seller, as a restarted server reads it.
+    pub async fn stored(&self, creator: &CreatorPubky) -> Option<Seller> {
+        host(&self.database, &self.crypto, &self.dispatch)
+            .apps()
+            .seller(creator)
+            .await
+            .unwrap()
+    }
+
+    /// Every stored app with its stage.
+    pub async fn apps(&self) -> Vec<(Uuid, String)> {
+        sqlx::query_as("SELECT id, stage FROM seller_apps ORDER BY created_at")
+            .fetch_all(self.database.pool())
+            .await
+            .unwrap()
+    }
+
+    /// The only app, which has to be in use, opened and read by a restarted server.
+    pub async fn assert_one_working_app(&self) -> Uuid {
+        let apps = self.apps().await;
+        let [(id, stage)] = apps.as_slice() else {
+            panic!("one app, not {apps:?}");
+        };
+        assert_eq!(stage, "ready");
+        let host = host(&self.database, &self.crypto, &self.dispatch);
+        let app = host.apps().load(*id).await.unwrap();
+        assert!(app.join.is_none(), "a joined app's approval is forgotten");
+        let mut paykit = Box::pin(host.open(&app)).await.unwrap();
+        let summary = Box::pin(paykit.receive(None)).await.unwrap();
+        assert!(summary.certificate_refused.is_none());
+        *id
+    }
+
+    pub async fn app_id(&self, id: Uuid) -> [u8; 16] {
+        let app = self.setups.host.apps().load(id).await.unwrap();
+        app.keys.app_id_bytes()
+    }
+
+    /// The hash of the certificate that an app has taken, without a read.
+    pub async fn certificate(&self, id: Uuid) -> [u8; 32] {
+        let host = &self.setups.host;
+        let app = host.apps().load(id).await.unwrap();
+        let paykit = Box::pin(host.open(&app)).await.unwrap();
+        paykit.app().cert().hash()
+    }
+
+    /// Moves a seller's address counter, as orders do.
+    pub async fn set_next_address(&self, next: i64) {
+        sqlx::query("UPDATE creators SET next_child_index = $1")
+            .bind(next)
+            .execute(self.database.pool())
+            .await
+            .unwrap();
+    }
+
+    pub async fn next_address(&self) -> i64 {
+        sqlx::query_scalar("SELECT next_child_index FROM creators")
+            .fetch_one(self.database.pool())
+            .await
+            .unwrap()
+    }
+
+    /// Adds a seller as Paykit v0.1 connected them.
+    pub async fn add_v01_seller(&self, seller: &SellerWallet) {
+        CreatorStore::new(self.database.pool(), Arc::clone(&self.crypto))
+            .create(&CreatorCredentials::new(
+                seller.creator.clone(),
+                "session".into(),
+                PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
+                Some(stored_account(&seller.account)),
+                None,
+            ))
+            .await
+            .unwrap();
+    }
+}
+
+/// A seller's Bitkit.
+pub struct SellerWallet {
+    pub creator: CreatorPubky,
+    pub identity: TestIdentity,
+    pub signer: Signer,
+    pub account: Account,
+}
+
+impl SellerWallet {
+    /// The only app that the seller has approved.
+    pub fn app(&self) -> [u8; 16] {
+        let [app] = self.signer.apps().unwrap().try_into().unwrap();
+        app.app_id
+    }
+
+    /// Removes a shop's app from the seller's apps.
+    pub async fn remove(&mut self, app_id: [u8; 16]) {
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        Box::pin(self.signer.revoke(app_id, None, confirmed))
+            .await
+            .unwrap();
+    }
+}
+
+pub fn host(
+    database: &TestDatabase,
+    crypto: &Arc<Crypto>,
+    dispatch: &DispatchWorld,
+) -> SellerAppHost {
+    let clock = Arc::clone(dispatch.clock());
+    SellerAppHost::new(
+        database.pool(),
+        Arc::clone(crypto),
+        SellerAppEnv {
+            transport: dispatch.transport(),
+            homeserver: Arc::clone(dispatch.files()) as _,
+            rail: Arc::new(FakeRail::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)),
+            timer: Arc::new(TestTimer(Arc::clone(&clock))),
+            clock,
+        },
+    )
+}
+
+pub struct TestTimer(Arc<TestClock>);
+
+impl Timer for TestTimer {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.advance_ms(ms);
+        Box::pin(async {})
+    }
+}
+
+pub fn account(index: u32) -> Account {
+    let secp = Secp256k1::new();
+    let path = [84, 1, index].map(|i| ChildNumber::from_hardened_idx(i).unwrap());
+    let key = Xpriv::new_master(Network::Regtest, &[42; 32])
+        .unwrap()
+        .derive_priv(&secp, &path)
+        .unwrap();
+    Account {
+        index,
+        xpub: Xpub::from_priv(&secp, &key).encode(),
+    }
+}
+
+pub fn stored_account(account: &Account) -> BitcoinAccount {
+    BitcoinAccount {
+        xpub: Xpub::decode(&account.xpub).unwrap().to_string().into(),
+        account_index: account.index,
+    }
+}
+
+/// Runs `test` on a runtime with several threads, as the server's, whose stacks hold the SDK's
+/// futures in a debug build.
+pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(16 << 20)
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async { test(World::new().await).await });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

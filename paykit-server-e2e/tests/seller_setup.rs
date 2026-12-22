@@ -1,0 +1,507 @@
+//! Connecting sellers for Paykit v0.2.
+
+use std::time::Duration;
+
+use paykit_server::seller_setup::{SellerSetup, SellerSetupError};
+use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
+use sellers::{SellerWallet, WAIT, World, account, host, run, stored_account};
+
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+/// For a read that finds nothing.
+const SHORT: Duration = Duration::from_millis(300);
+const FIVE_MINUTES_MS: u64 = 5 * 60 * 1000;
+
+#[test]
+fn one_link_connects_a_seller_with_their_account() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 3).await;
+        let mut setup = world.begin(None).await;
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        assert_eq!(world.stored(&seller.creator).await, None);
+
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        let stored = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(
+            stored.bitcoin_account,
+            Some(stored_account(&seller.account))
+        );
+        assert_eq!(stored.label.unwrap().len(), 16);
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_reconnect_renews_the_app_and_changes_nothing_else() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        world.set_next_address(5).await;
+        let before = world.stored(&seller.creator).await;
+        let app = world.assert_one_working_app().await;
+        let first = world.certificate(app).await;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+
+        assert_eq!(world.stored(&seller.creator).await, before);
+        assert_eq!(world.next_address().await, 5);
+        let renewed = world.certificate(app).await;
+        assert_ne!(renewed, first);
+        assert_eq!(world.assert_one_working_app().await, app);
+        assert_eq!(world.certificate(app).await, renewed);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_renewal_reaches_the_app_at_a_later_read() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        let first = world.certificate(app).await;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("GET", "/feed");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(world.certificate(app).await, first);
+
+        assert_eq!(world.assert_one_working_app().await, app);
+        assert_ne!(world.certificate(app).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_removed_the_app_gets_a_new_one_with_the_same_label() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        world.set_next_address(5).await;
+        let before = world.stored(&seller.creator).await;
+        let first = world.assert_one_working_app().await;
+        let removed = world.app_id(first).await;
+        seller.remove(removed).await;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        let second = world.assert_one_working_app().await;
+        assert_ne!(second, first);
+        assert_ne!(world.app_id(second).await, removed);
+        assert_eq!(world.stored(&seller.creator).await, before);
+        assert_eq!(world.next_address().await, 5);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_approval_for_another_link_is_refused() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let approved = world.begin(None).await;
+        let mut other = world.begin(None).await;
+        let answer = approve_setup_link(
+            &mut seller.signer,
+            seller.identity.key(),
+            &world.http,
+            approved.url(),
+            &seller.account,
+        )
+        .await
+        .unwrap();
+
+        post_account(
+            seller.identity.key(),
+            &world.http,
+            other.url(),
+            &seller.account,
+        )
+        .await
+        .unwrap();
+        post_approval(&world.http, other.url(), &answer.claim)
+            .await
+            .unwrap();
+        assert_eq!(
+            world.setups.complete(&mut other, WAIT).await,
+            Err(SellerSetupError::InvalidApproval)
+        );
+        assert_eq!(world.stored(&seller.creator).await, None);
+        assert_eq!(world.apps().await, []);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn only_the_named_seller_can_approve_their_link() {
+    run(async |world| {
+        let seller = world.seller("seller", 0).await;
+        let mut other = world.seller("other", 1).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        assert_eq!(
+            world.approve(&mut other, &mut setup).await,
+            Err(SellerSetupError::OtherSeller)
+        );
+        assert_eq!(world.stored(&seller.creator).await, None);
+        assert_eq!(world.stored(&other.creator).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_link_connects_one_seller_once() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let mut other = world.seller("other", 1).await;
+        let mut setup = world.begin(None).await;
+        let answer = approve_setup_link(
+            &mut seller.signer,
+            seller.identity.key(),
+            &world.http,
+            setup.url(),
+            &seller.account,
+        )
+        .await
+        .unwrap();
+        world.dispatch.advance_ms(1_000);
+        world
+            .setups
+            .complete(&mut setup, WAIT)
+            .await
+            .unwrap()
+            .unwrap();
+        let app = world.assert_one_working_app().await;
+
+        post_account(
+            seller.identity.key(),
+            &world.http,
+            setup.url(),
+            &seller.account,
+        )
+        .await
+        .unwrap();
+        post_approval(&world.http, setup.url(), &answer.claim)
+            .await
+            .unwrap();
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::AlreadyUsed)
+        );
+        assert_eq!(world.assert_one_working_app().await, app);
+
+        // The refused answers are still on the relay; the next seller's replace them.
+        assert_eq!(
+            world.approve(&mut other, &mut setup).await,
+            Err(SellerSetupError::AlreadyUsed)
+        );
+        assert_eq!(world.stored(&other.creator).await, None);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_link_is_refused_after_five_minutes() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let mut setup = world.begin(None).await;
+        world.dispatch.advance_ms(FIVE_MINUTES_MS - 1_000);
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::Expired)
+        );
+        assert_eq!(world.stored(&seller.creator).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_approval_without_an_account_waits_for_it() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        // An app that knows nothing of accounts approves the link.
+        let mut setup = world.begin(None).await;
+        world.approve_only(&mut seller, &setup).await;
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        assert_eq!(world.stored(&seller.creator).await, None);
+        assert_eq!(world.apps().await, []);
+
+        // The seller opens the same link in Bitkit, which shares the account.
+        let key = seller.identity.key();
+        post_account(key, &world.http, setup.url(), &seller.account)
+            .await
+            .unwrap();
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        world.assert_one_working_app().await;
+
+        // Without an account the link ends, and the seller stays unknown.
+        let mut other = world.seller("other", 1).await;
+        let mut setup = world.begin(None).await;
+        world.approve_only(&mut other, &setup).await;
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        assert_eq!(
+            world.setups.complete(&mut setup, SHORT).await,
+            Err(SellerSetupError::Expired)
+        );
+        assert_eq!(world.stored(&other.creator).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_reconnect_without_the_account_changes_nothing() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let before = world.stored(&seller.creator).await;
+        let app = world.assert_one_working_app().await;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        assert_eq!(
+            world.setups.complete(&mut setup, SHORT).await,
+            Err(SellerSetupError::Expired)
+        );
+
+        // Another account is refused as well.
+        let bound = std::mem::replace(&mut seller.account, account(1));
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::OtherBinding)
+        );
+        seller.account = bound;
+        assert_eq!(world.stored(&seller.creator).await, before);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_account_has_to_come_from_the_seller_who_approves() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let other = world.seller("other", 1).await;
+        let mut setup = world.begin(None).await;
+        world.approve_only(&mut seller, &setup).await;
+        let key = other.identity.key();
+        post_account(key, &world.http, setup.url(), &other.account)
+            .await
+            .unwrap();
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::InvalidAccount)
+        );
+        assert_eq!(world.stored(&seller.creator).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_from_v01_keeps_the_account_and_the_address_counter() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller(&seller).await;
+        world.set_next_address(7).await;
+
+        seller.account = account(1);
+        let mut setup = world.begin(None).await;
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::OtherBinding)
+        );
+        assert_eq!(world.apps().await, []);
+
+        seller.account = account(0);
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        let stored = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(0))));
+        assert!(stored.label.is_some());
+        assert_eq!(world.next_address().await, 7);
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_connected_seller_keeps_their_label() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let before = world.stored(&seller.creator).await;
+        let app = world.assert_one_working_app().await;
+
+        // A link for whoever approves it has a label of its own.
+        let mut setup = world.begin(None).await;
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::OtherBinding)
+        );
+        // So that the server can lead them to a reconnect.
+        assert_eq!(setup.approved_by(), Some(&seller.creator));
+        assert_eq!(world.stored(&seller.creator).await, before);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_second_call_goes_on_after_a_failure() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("GET", "/feed");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        // The approval is recorded, so it no longer matters when the link expires.
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        world.assert_one_working_app().await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::AlreadyUsed)
+        );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_accepted_approval_is_finished_after_a_failure() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        // The new app's first read doesn't reach the Dispatch.
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("GET", "/feed");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(world.apps().await.len(), 1);
+        let restarted = host(&world.database, &world.crypto, &world.dispatch);
+        assert_eq!(Box::pin(restarted.resume()).await.unwrap(), 0);
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_joins_before_it_is_renewed() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        // The app's record, with which it joins, doesn't reach the Dispatch.
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let [(app, stage)] = world.apps().await.try_into().unwrap();
+        assert_eq!(stage, "approved");
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_can_remove_an_app_that_was_about_to_join() {
+    removed_before_it_joins(async |world, seller, setup| {
+        world.dispatch.unreachable("POST", "/ops");
+        let failed = world.setups.complete(setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.dispatch.faults_left(), 0);
+        seller.remove(seller.app()).await;
+    });
+}
+
+#[test]
+fn a_seller_can_remove_an_app_before_the_server_knows_it() {
+    removed_before_it_joins(async |world, seller, setup| {
+        seller.remove(seller.app()).await;
+        let failed = world.setups.complete(setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+    });
+}
+
+fn removed_before_it_joins(
+    remove: impl AsyncFnOnce(&World, &mut SellerWallet, &mut SellerSetup) + Send + 'static,
+) {
+    run(async move |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        remove(&world, &mut seller, &mut setup).await;
+        let label = world.stored(&seller.creator).await.unwrap().label;
+        let first = world.apps().await[0].0;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(world.assert_one_working_app().await, first);
+        let stored = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(stored.label, label);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_approval_that_the_server_missed_does_not_stop_the_next_one() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        for creator in [None, Some(seller.creator.clone())] {
+            // The server stops before it picks this one up, and forgets the link.
+            let missed = world.begin(creator.as_ref()).await;
+            world.answer(&mut seller, &missed).await;
+            drop(missed);
+
+            let mut setup = world.begin(creator.as_ref()).await;
+            assert_eq!(
+                world.approve(&mut seller, &mut setup).await,
+                Ok(Some(seller.creator.clone()))
+            );
+            world.assert_one_working_app().await;
+        }
+        world.database.cleanup().await;
+    });
+}

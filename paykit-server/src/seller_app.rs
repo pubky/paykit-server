@@ -12,7 +12,7 @@ use pubky_dispatch_client::{
     store::{StoreHandle, client_namespace},
     transport::Transport,
 };
-use pubky_dispatch_core::keys::AppKeys;
+use pubky_dispatch_core::{http::ErrorCode, keys::AppKeys};
 use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
@@ -174,7 +174,11 @@ impl SellerAppHost {
             Arc::clone(&self.env.rail),
             Arc::clone(&self.env.timer),
         );
-        Ok(paykit.await?)
+        match paykit.await {
+            // What the app saved before it asked opens, and the next read finds out why.
+            Err(error) if is_not_current(&error) => Box::pin(self.open(app)).await,
+            joined => Ok(joined?),
+        }
     }
 
     async fn app_env(&self, app: &SellerApp) -> Result<AppEnv, SellerAppError> {
@@ -202,10 +206,25 @@ fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     Ok(PaykitConfig::default().with_selling_label(label))
 }
 
+/// Whether the Dispatch no longer takes the app, or its certificate.
+fn is_not_current(error: &PaykitError) -> bool {
+    error.code() == Some(ErrorCode::NotCurrent)
+}
+
 /// Reads an app's feed to its end.
 async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+    let mut refused = false;
     loop {
-        let report = Box::pin(paykit.receive(None)).await?.report;
+        let report = match Box::pin(paykit.receive(None)).await {
+            Ok(summary) => summary.report,
+            // Once the seller has removed the app, one read fails like this, and the next one
+            // reports it.
+            Err(error) if !refused && is_not_current(&error) => {
+                refused = true;
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if report
             .events
             .iter()
