@@ -845,8 +845,10 @@ These rules limit the exposure, but they are not deletion in the strict sense of
 the Pubky Dispatch specification: whoever gets both the database files and the
 master key can still read old encrypted rows.
 
-An open app keeps its whole state in memory, decrypted: about 35 kB for each payment
-request it has sent and got a proof for, so about 35 MB after 1,000 of them.
+An open app keeps its whole state in memory, decrypted. Measured with up to 30 paid
+requests, that is about 35 kB for each. Extrapolated, a Creator with 1,000 paid
+requests takes about 35 MB. There is no upper limit: Paykit v0.2 keeps the record of
+every request, so the memory and the time to open an app grow with the Creator's orders.
 
 ### Backup and recovery
 
