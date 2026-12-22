@@ -326,7 +326,8 @@ impl OutboxStore {
     }
 
     /// Claims eligible Payment Request intents under a fresh lease fence.
-    /// [`crate::seller_orders`] sends those of sellers with a Paykit v0.2 app.
+    /// [`crate::seller_orders`] sends those of sellers with a Paykit v0.2 app, also the ones
+    /// begun here once their lease has ended.
     pub async fn claim(
         &self,
         owner: Uuid,
