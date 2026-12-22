@@ -455,9 +455,16 @@ async fn record_news(
     // An answer counts only once its request is on its order.
     let mut more = false;
     for (order, request) in decided.iter().flatten() {
-        match request {
-            Some(request) => requests.sent(order.id, request).await?,
-            None => requests.not_sent(order.id, true).await?,
+        let recorded = match request {
+            Some(request) => requests.sent(order.id, request).await,
+            None => requests.not_sent(order.id, true).await,
+        };
+        // Trouble with one order holds up neither the others nor the answers.
+        if recorded.is_err() {
+            tracing::warn!(
+                event = "paykit_unclear_request_not_recorded",
+                "What became of an order's request can't be recorded"
+            );
         }
         more = true;
     }

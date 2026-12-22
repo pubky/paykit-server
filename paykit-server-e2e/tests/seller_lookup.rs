@@ -480,3 +480,44 @@ fn an_order_takes_no_request_that_may_not_be_its_own() {
         world.database.cleanup().await;
     });
 }
+
+#[test]
+fn an_order_that_cannot_be_recorded_holds_up_no_other() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let answered = shop_order(&world, creator, &buyer, "answered", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let mut unclear = Vec::new();
+        for reference in ["first", "second", "third"] {
+            let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
+            crash_before_saving(&world, creator, id).await;
+            reject(&mut buyer, reference).await;
+            unclear.push(id);
+        }
+        reject(&mut buyer, "answered").await;
+        let trouble = unclear.remove(1);
+        sqlx::query(&format!(
+            "ALTER TABLE outbox ADD CONSTRAINT trouble
+             CHECK (status = 'sending' OR marketplace_preparation_id <> '{trouble}')"
+        ))
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let orders = restarted(&world);
+        orders.feeds().read(creator).await.unwrap();
+        assert_order(&world, trouble, "sending", None).await;
+        for id in unclear.into_iter().chain([answered]) {
+            assert_order(&world, id, "delivered", Some("rejected")).await;
+        }
+
+        // The app has nothing new to tell by then.
+        sqlx::query("ALTER TABLE outbox DROP CONSTRAINT trouble")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        orders.feeds().read(creator).await.unwrap();
+        assert_order(&world, trouble, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
