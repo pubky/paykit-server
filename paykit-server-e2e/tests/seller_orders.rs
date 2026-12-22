@@ -505,22 +505,21 @@ fn others_use_the_app_while_many_requests_go_out_again() {
         assert_eq!(waiting.len(), 6);
 
         world.dispatch.hold_back_next("POST", "/inbox");
-        let (sent, left, ()) = tokio::join!(
-            orders.send_again(creator, waiting),
-            async {
-                while world.dispatch.held_back_now() == 0 {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                let left = world.setups.feeds.with(creator, |paykit| {
-                    Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
-                });
-                left.await.unwrap()
-            },
-            async {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-                world.dispatch.let_go();
+        let feeds = &world.setups.feeds;
+        let (sent, left) = tokio::join!(orders.send_again(creator, waiting), async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-        );
+            // Somebody else waits for the app before the first message is out.
+            let left = feeds.with(creator, |paykit| {
+                Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
+            });
+            let (left, ()) = tokio::join!(left, async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                world.dispatch.let_go();
+            });
+            left.unwrap()
+        });
         sent.unwrap();
         assert_ne!(left, 0, "they went out in one go");
         assert!(requests.undelivered(creator).await.unwrap().is_empty());
