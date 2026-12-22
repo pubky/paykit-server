@@ -28,8 +28,19 @@ fn production_log_filter() -> EnvFilter {
     EnvFilter::new(format!("off,{APPLICATION_LOG_TARGET}=info"))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Paykit's calls nest deep: in a debug build they need about 2 MiB of a thread's stack
+/// alone, all that a worker thread has by default.
+const THREAD_STACK_BYTES: usize = 8 << 20;
+
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK_BYTES)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(production_log_filter())
