@@ -240,6 +240,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
@@ -261,8 +262,9 @@ impl MarketplacePreparationPayloadFactory for GenerationPayloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
-        Payloads.for_child_index(child_index)
+        Payloads.for_child_index(child_index, "")
     }
 }
 
@@ -270,6 +272,7 @@ impl MarketplacePreparationPayloadFactory for DescribedPayloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference_and_note(
@@ -347,7 +350,7 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
     assert_eq!(
         service
             .prepare(application_request(
-                "🛒".repeat(83),
+                "🛒".repeat(84),
                 "marketplace-payment:deadline-overflow:attempt-1",
             ))
             .await,
@@ -370,7 +373,7 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
 
     let prepared = service
         .prepare(application_request(
-            "🛒".repeat(82),
+            "🛒".repeat(83),
             "marketplace-payment:deadline-fit:attempt-1",
         ))
         .await

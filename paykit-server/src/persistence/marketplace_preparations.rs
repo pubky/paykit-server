@@ -94,7 +94,8 @@ pub struct MarketplacePreparationPayloads {
     pub payment_request_intent: DeliveryIntentV1,
 }
 
-/// Derives immutable proposal material from a transaction-reserved child index.
+/// Derives immutable proposal material from a transaction-reserved child index and the payment
+/// reference that the buyer sees.
 pub trait MarketplacePreparationPayloadFactory: Send + Sync {
     /// Generation observed with a Bitcoin endpoint, or `None` for non-Bitcoin terms.
     fn expected_bitcoin_account_generation(&self) -> Option<i64> {
@@ -104,6 +105,7 @@ pub trait MarketplacePreparationPayloadFactory: Send + Sync {
     fn for_child_index(
         &self,
         child_index: i64,
+        payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError>;
 }
 
@@ -1078,19 +1080,23 @@ impl MarketplacePreparationStore {
         let prepared_at = prepare_expires_at
             .checked_sub(ttl)
             .ok_or(PersistenceError::InvalidInput)?;
-        let payloads = input.payloads.for_child_index(creator.next_child_index)?;
+        let invoice_id = Uuid::new_v4();
+        let payloads = input.payloads.for_child_index(
+            creator.next_child_index,
+            &self.crypto.shop_payment_reference(invoice_id),
+        )?;
         let terms = MarketplaceTerms::from_intent(
             &payloads.payment_request_intent,
             input.amount,
             input.asset,
         )?;
-        let quote = validate_intent(
+        let quote = self.validate_intent(
+            invoice_id,
             &payloads.payment_request_intent,
             input.reader,
             input.reference,
             &terms,
         )?;
-        let invoice_id = Uuid::new_v4();
         let envelope = PreparationEnvelope {
             version: 2,
             operation_id: input.operation_id.to_owned(),
@@ -1286,7 +1292,8 @@ impl MarketplacePreparationStore {
                     .map_err(|_| PersistenceError::InvalidInput)?,
             )
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let quote = validate_intent(
+        let quote = self.validate_intent(
+            row.id,
             &envelope.payment_request_intent,
             &parse_reader(&envelope.reader).map_err(|_| PersistenceError::CorruptOrMissing)?,
             &envelope.reference,
@@ -1783,7 +1790,8 @@ impl MarketplacePreparationStore {
         {
             return Err(PersistenceError::CorruptOrMissing);
         }
-        validate_intent(
+        self.validate_intent(
+            row.id,
             &envelope.payment_request_intent,
             &parse_reader(&envelope.reader).map_err(|_| PersistenceError::CorruptOrMissing)?,
             &envelope.reference,
@@ -2622,7 +2630,8 @@ impl MarketplacePreparationStore {
         {
             return Err(PersistenceError::CorruptOrMissing);
         }
-        let quote = validate_intent(
+        let quote = self.validate_intent(
+            row.id,
             &envelope.payment_request_intent,
             input.reader,
             input.reference,
@@ -2636,6 +2645,30 @@ impl MarketplacePreparationStore {
             prepare_expires_at: row.prepare_expires_at,
             replayed: true,
         })
+    }
+
+    /// `reference` is the Shop's own, which the requests of orders from before Paykit v0.2 carry.
+    fn validate_intent(
+        &self,
+        invoice_id: Uuid,
+        intent: &DeliveryIntentV1,
+        reader: &ReaderPubky,
+        reference: &str,
+        terms: &MarketplaceTerms,
+    ) -> Result<MarketplaceQuote, PersistenceError> {
+        intent
+            .validate()
+            .map_err(|_| PersistenceError::InvalidInput)?;
+        if parse_reader(intent.reader_pubky()).ok().as_ref() != Some(reader) {
+            return Err(PersistenceError::InvalidInput);
+        }
+        let asked = intent.terms().map_err(|_| PersistenceError::InvalidInput)?;
+        if asked.payment_reference != self.crypto.shop_payment_reference(invoice_id)
+            && asked.payment_reference != reference
+        {
+            return Err(PersistenceError::InvalidInput);
+        }
+        MarketplaceQuote::from_intent(intent, terms)
     }
 }
 
@@ -2687,29 +2720,6 @@ fn parse_business_outcome(value: &str) -> Result<&'static str, PersistenceError>
         "abandoned" => Ok("abandoned"),
         _ => Err(PersistenceError::CorruptOrMissing),
     }
-}
-
-fn validate_intent(
-    intent: &DeliveryIntentV1,
-    reader: &ReaderPubky,
-    reference: &str,
-    terms: &MarketplaceTerms,
-) -> Result<MarketplaceQuote, PersistenceError> {
-    intent
-        .validate()
-        .map_err(|_| PersistenceError::InvalidInput)?;
-    if parse_reader(intent.reader_pubky()).ok().as_ref() != Some(reader) {
-        return Err(PersistenceError::InvalidInput);
-    }
-    if intent
-        .terms()
-        .map_err(|_| PersistenceError::InvalidInput)?
-        .payment_reference
-        != reference
-    {
-        return Err(PersistenceError::InvalidInput);
-    }
-    MarketplaceQuote::from_intent(intent, terms)
 }
 
 fn stored_hash(bytes: &[u8]) -> Result<LookupHash, PersistenceError> {

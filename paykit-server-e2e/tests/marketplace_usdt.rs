@@ -6,8 +6,13 @@ use std::sync::atomic::Ordering;
 
 use axum::http::StatusCode;
 use paykit_server::{
-    bitcoin::ObservedOutput, config::BitcoinNetwork, crypto::Crypto, persistence::InvoiceStore,
-    usdt::ArbitrumVerifier, workers::observer::observe_marketplace_once_at,
+    application::{marketplace_terms::MarketplaceTerms, semantic_intent::DeliveryOperationV1},
+    bitcoin::ObservedOutput,
+    config::BitcoinNetwork,
+    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
+    persistence::InvoiceStore,
+    usdt::ArbitrumVerifier,
+    workers::observer::observe_marketplace_once_at,
 };
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -45,6 +50,45 @@ fn reference(index: usize) -> String {
         .to_owned()
 }
 
+/// Lets the request of a prepared order carry the Shop's own reference, as it did before
+/// Paykit v0.2. The signed proof fixtures belong to such requests.
+async fn carry_shop_reference(rig: &Rig, invoice: &str, reference: String) {
+    // The fields of a stored preparation, and within it those of its request.
+    type Request = (u8, String, String, DeliveryOperationV1);
+    type Preparation = (
+        (u8, String, Vec<u8>, String, String, MarketplaceTerms),
+        (u64, u64, OffsetDateTime, OffsetDateTime, i64),
+        Request,
+    );
+    let invoice = Uuid::parse_str(invoice).unwrap();
+    let stored: Vec<u8> = sqlx::query_scalar(
+        "SELECT preparation_envelope FROM marketplace_payment_preparations WHERE id = $1",
+    )
+    .bind(invoice)
+    .fetch_one(rig.database.pool())
+    .await
+    .unwrap();
+    let crypto = crypto();
+    let creator = crypto.lookup_hash(creator().to_string().as_bytes());
+    let context = EnvelopeContext::marketplace_preparation(creator, invoice);
+    let stored = crypto.decrypt(&context, &EncryptedEnvelope::from_bytes(stored));
+    let (order, times, mut request): Preparation = postcard::from_bytes(&stored.unwrap()).unwrap();
+    let DeliveryOperationV1::PaymentRequestProposal { terms } = &mut request.3 else {
+        panic!("a payment request");
+    };
+    terms.payment_reference = reference;
+    let preparation = postcard::to_allocvec(&(order, times, request)).unwrap();
+    let preparation = crypto.encrypt(&context, &preparation).unwrap();
+    sqlx::query(
+        "UPDATE marketplace_payment_preparations SET preparation_envelope = $2 WHERE id = $1",
+    )
+    .bind(invoice)
+    .bind(preparation.as_bytes())
+    .execute(rig.database.pool())
+    .await
+    .unwrap();
+}
+
 /// Prepares and activates a request whose reference and request id match proof fixture
 /// `index`, and records the SDK lifecycle attribution the background worker would.
 async fn offered(rig: &Rig, index: usize, accepted: &[&str]) -> Offered {
@@ -69,6 +113,7 @@ async fn offered_with_window(rig: &Rig, index: usize, accepted: &[&str], window:
         String::from_utf8_lossy(&prepared)
     );
     let invoice = invoice_id(&prepared);
+    carry_shop_reference(rig, &invoice, reference(index)).await;
     let (status, activated) = rig.activate(&invoice, AMOUNT, "USD").await;
     assert_eq!(
         status,

@@ -48,6 +48,8 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*};
 
 const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
 const REFERENCE: &str = "7cceb26d-9042-4ea6-bfcb-01bbd778d76e";
+/// The reference that the store gives an order.
+const PAYMENT_REFERENCE: &str = "00112233445566778899aabbccddeeff";
 const PATH: &str = "/marketplace/payment-requests/prepare";
 
 type CapturedEvents = Vec<Vec<(String, String)>>;
@@ -335,7 +337,7 @@ impl MarketplacePreparationPersistence for FakeStore {
             return Err(error);
         }
         if self.preflight == MarketplacePreparationPreflight::New {
-            let payloads = input.payloads.for_child_index(0)?;
+            let payloads = input.payloads.for_child_index(0, PAYMENT_REFERENCE)?;
             *self.captured_reference.lock().unwrap() = Some(
                 payloads
                     .payment_request_intent
@@ -409,7 +411,7 @@ impl MarketplacePreparationPersistence for ConcurrentStore {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         let replayed = self.created.swap(true, Ordering::SeqCst);
         if !replayed {
-            input.payloads.for_child_index(0)?;
+            input.payloads.for_child_index(0, PAYMENT_REFERENCE)?;
         }
         Ok(bitcoin_result(&input, replayed))
     }
@@ -512,7 +514,7 @@ async fn exact_replay_and_conflict_precede_mutable_dependencies() {
 }
 
 #[tokio::test]
-async fn new_preparation_validates_dependencies_and_builds_caller_reference() {
+async fn new_preparation_validates_dependencies_and_builds_the_request_with_its_own_reference() {
     let deps = service(MarketplacePreparationPreflight::New);
     let result = deps.service.prepare(request(86_400)).await.unwrap();
     assert!(!result.replayed());
@@ -522,7 +524,7 @@ async fn new_preparation_validates_dependencies_and_builds_caller_reference() {
     assert_eq!(deps.store.prepare_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         deps.store.captured_reference.lock().unwrap().as_deref(),
-        Some(REFERENCE)
+        Some(PAYMENT_REFERENCE)
     );
     assert_eq!(
         deps.store.captured_metadata.lock().unwrap().as_ref(),
@@ -1249,7 +1251,7 @@ impl MarketplacePreparationPersistence for CapturingStore {
     ) -> Result<MarketplacePreparationResult, PersistenceError> {
         self.prepare_calls.fetch_add(1, Ordering::SeqCst);
         self.deadlines.lock().unwrap().push(input.prepare_deadline);
-        let payloads = input.payloads.for_child_index(0)?;
+        let payloads = input.payloads.for_child_index(0, PAYMENT_REFERENCE)?;
         let terms = MarketplaceTerms::from_intent(
             &payloads.payment_request_intent,
             input.amount,

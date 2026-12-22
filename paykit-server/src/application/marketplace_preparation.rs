@@ -445,7 +445,6 @@ impl PrepareMarketplaceService {
         })?;
         let payloads = MarketplacePayloads {
             reader: &request.reader,
-            reference: &request.reference,
             terms: &terms,
             rates,
             description: request.description.as_deref(),
@@ -533,6 +532,7 @@ impl MarketplacePreparationPayloadFactory for ReplayOnlyPayloads {
     fn for_child_index(
         &self,
         _child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Err(PersistenceError::CorruptOrMissing)
     }
@@ -540,7 +540,6 @@ impl MarketplacePreparationPayloadFactory for ReplayOnlyPayloads {
 
 struct MarketplacePayloads<'a> {
     reader: &'a ReaderPubky,
-    reference: &'a str,
     terms: &'a MarketplaceTerms,
     rates: Vec<ConversionRate>,
     description: Option<&'a str>,
@@ -559,6 +558,7 @@ impl MarketplacePreparationPayloadFactory for MarketplacePayloads<'_> {
     fn for_child_index(
         &self,
         child_index: i64,
+        payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         let mut endpoints = HashMap::new();
         if let Some(bitcoin) = &self.bitcoin {
@@ -591,8 +591,7 @@ impl MarketplacePreparationPayloadFactory for MarketplacePayloads<'_> {
                 asset.as_str().to_ascii_lowercase(),
             )
             .map_err(|_| PersistenceError::InvalidInput)?,
-            PaymentReference::new(self.reference.to_owned())
-                .map_err(|_| PersistenceError::InvalidInput)?,
+            PaymentReference::new(payment_reference).map_err(|_| PersistenceError::InvalidInput)?,
             identifiers,
         )
         .required_app_id(Some(self.app_id.clone()))
