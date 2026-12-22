@@ -332,7 +332,7 @@ fn an_order_that_ended_before_it_went_out_never_goes_out() {
 #[test]
 fn others_use_the_app_while_many_requests_go_out_again() {
     run(async |world| {
-        let (seller, _, orders) = market(&world).await;
+        let (seller, buyer, orders) = market(&world).await;
         let creator = &seller.creator;
         let mut stranger = world.buyer("stranger").await;
         for number in 0..6 {
@@ -347,10 +347,11 @@ fn others_use_the_app_while_many_requests_go_out_again() {
 
         world.dispatch.hold_back_next("POST", "/inbox");
         let feeds = &world.setups.feeds;
-        let (sent, left) = tokio::join!(orders.send_again(creator, waiting), async {
+        let (sent, (new, left)) = tokio::join!(orders.send_again(creator, waiting), async {
             while world.dispatch.held_back_now() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+            let new = shop_order(&world, creator, &buyer, "new", HOUR).await;
             // Somebody else waits for the app before the first message is out.
             let left = feeds.with(creator, |paykit| {
                 Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
@@ -359,10 +360,11 @@ fn others_use_the_app_while_many_requests_go_out_again() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 world.dispatch.let_go();
             });
-            left.unwrap()
+            (new, left.unwrap())
         });
         sent.unwrap();
         assert_ne!(left, 0, "they went out in one go");
+        assert_order(&world, new, "delivered", Some("proposed")).await;
         assert!(requests.undelivered(creator).await.unwrap().is_empty());
         assert_eq!(stranger.requests().await.len(), 6);
         world.database.cleanup().await;

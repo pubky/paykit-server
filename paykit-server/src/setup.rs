@@ -458,6 +458,11 @@ impl SetupService {
         self.bitcoin_network.as_ref()
     }
 
+    /// The origin of `return_to`, if its pages may embed a setup.
+    pub fn allowed_origin(&self, return_to: &str) -> Option<String> {
+        validated_origin(return_to, &self.inner.allowed_origins)
+    }
+
     pub async fn creator_held(
         &self,
         peer_ip: IpAddr,
@@ -540,7 +545,8 @@ impl SetupService {
         state: &str,
         who: SetupFor<'_>,
     ) -> Result<StartedFlow, BeginError> {
-        let origin = validated_origin(return_to, &self.inner.allowed_origins)
+        let origin = self
+            .allowed_origin(return_to)
             .ok_or(BeginError::InvalidRequest)?;
         if !valid_state(state) {
             return Err(BeginError::InvalidRequest);
