@@ -55,14 +55,19 @@ async fn begin(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response<Body> {
-    let Some((return_to, state, None, _)) = parse_setup_query(query.as_deref(), false) else {
+    let Some((return_to, state, creator, _)) = parse_setup_query(query.as_deref(), false) else {
         return invalid_request();
     };
     let client = client_ip(peer, &headers, trusted_proxy_hops);
-    response_for_begin(
-        service.begin(client, &return_to, &state).await,
-        service.bitcoin_network(),
-    )
+    let started = match creator {
+        Some(creator) => {
+            service
+                .begin_for_creator(client, &return_to, &state, &creator)
+                .await
+        }
+        None => service.begin(client, &return_to, &state).await,
+    };
+    response_for_begin(started, service.bitcoin_network())
 }
 
 async fn reconnect(
@@ -154,9 +159,7 @@ fn parse_setup_query(
         match key.as_ref() {
             "return_to" if return_to.is_none() => return_to = Some(value.into_owned()),
             "state" if state.is_none() => state = Some(value.into_owned()),
-            "creator" if reconnect && creator.is_none() => {
-                creator = Some(parse_creator(&value).ok()?)
-            }
+            "creator" if creator.is_none() => creator = Some(parse_creator(&value).ok()?),
             // `asset=USDT` asks Bitkit for the USDT address alone.
             "asset" if reconnect && scope.is_none() && value == "USDT" => {
                 scope = Some(ReconnectScope::UsdtOnly)
@@ -202,8 +205,9 @@ fn iframe_response(flow: StartedFlow, bitcoin_network: Option<&BitcoinNetwork>) 
     // It is a separate type because a `paykit-setup-callback` without `error` means setup completed.
     // A QR click copies its `data-url`. `writeText` runs before any await: Safari rejects the write
     // once the click's activation is gone. Embedded, Chromium also needs `allow="clipboard-write"`.
+    // A 409 names a known creator who approved a link for anyone: the page goes on with a link for them.
     let shell = format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{css}</style><main><div class=\"qr-wrap\"><button type=\"button\" class=\"qr\" data-testid=\"paykit-auth-qr\" data-url=\"{authorization_url}\" aria-label=\"Copy authorization link\">{qr_svg}</button><span class=\"qr-status\" role=\"status\"></span></div><a class=\"bitkit-btn\" href=\"{authorization_url}\"{android_href}{ios_href}>Continue with Bitkit</a></main><script>\nconst flowId={flow_id};const state={state};const targetOrigin={origin};\nwindow.parent.postMessage({{type:'paykit-setup-ready',state}},targetOrigin);\nconst bitkitButton=document.querySelector('.bitkit-btn');const userAgent=navigator.userAgent;if(bitkitButton.dataset.androidHref&&/Android/i.test(userAgent)){{bitkitButton.href=bitkitButton.dataset.androidHref;}}else if(bitkitButton.dataset.iosHref&&(/iPhone|iPad|iPod/i.test(userAgent)||(/Macintosh/i.test(userAgent)&&navigator.maxTouchPoints>1))){{bitkitButton.href=bitkitButton.dataset.iosHref;bitkitButton.target='_top';}}\nconst qr=document.querySelector('.qr');const qrStatus=document.querySelector('.qr-status');let qrStatusTimer;qr.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(qr.dataset.url);qrStatus.textContent='Copied';}}catch(_error){{qrStatus.textContent='Could not copy';}}clearTimeout(qrStatusTimer);qrStatusTimer=setTimeout(()=>{{qrStatus.textContent='';}},2000);}});\nconst retryable=new Set([408,425,429,502,503,504]);let delay=500;\nasync function poll(){{try{{const response=await fetch('/setup/'+flowId+'/complete',{{method:'POST'}});if(response.status===200){{window.parent.postMessage({{type:'paykit-setup-callback',state}},targetOrigin);return;}}if(!retryable.has(response.status)){{window.parent.postMessage({{type:'paykit-setup-callback',state,error:'setup-failed'}},targetOrigin);return;}}}}catch(_error){{}}setTimeout(poll,delay);delay=Math.min(delay*2,5000);}}setTimeout(poll,delay);\n</script>"
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{css}</style><main><div class=\"qr-wrap\"><button type=\"button\" class=\"qr\" data-testid=\"paykit-auth-qr\" data-url=\"{authorization_url}\" aria-label=\"Copy authorization link\">{qr_svg}</button><span class=\"qr-status\" role=\"status\"></span></div><a class=\"bitkit-btn\" href=\"{authorization_url}\"{android_href}{ios_href}>Continue with Bitkit</a></main><script>\nconst flowId={flow_id};const state={state};const targetOrigin={origin};\nwindow.parent.postMessage({{type:'paykit-setup-ready',state}},targetOrigin);\nconst bitkitButton=document.querySelector('.bitkit-btn');const userAgent=navigator.userAgent;if(bitkitButton.dataset.androidHref&&/Android/i.test(userAgent)){{bitkitButton.href=bitkitButton.dataset.androidHref;}}else if(bitkitButton.dataset.iosHref&&(/iPhone|iPad|iPod/i.test(userAgent)||(/Macintosh/i.test(userAgent)&&navigator.maxTouchPoints>1))){{bitkitButton.href=bitkitButton.dataset.iosHref;bitkitButton.target='_top';}}\nconst qr=document.querySelector('.qr');const qrStatus=document.querySelector('.qr-status');let qrStatusTimer;qr.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(qr.dataset.url);qrStatus.textContent='Copied';}}catch(_error){{qrStatus.textContent='Could not copy';}}clearTimeout(qrStatusTimer);qrStatusTimer=setTimeout(()=>{{qrStatus.textContent='';}},2000);}});\nconst retryable=new Set([408,425,429,502,503,504]);let delay=500;\nasync function poll(){{try{{const response=await fetch('/setup/'+flowId+'/complete',{{method:'POST'}});if(response.status===200){{window.parent.postMessage({{type:'paykit-setup-callback',state}},targetOrigin);return;}}if(response.status===409){{const {{creator}}=await response.json();location.replace('/setup?'+new URLSearchParams({{creator,return_to:targetOrigin,state}}));return;}}if(!retryable.has(response.status)){{window.parent.postMessage({{type:'paykit-setup-callback',state,error:'setup-failed'}},targetOrigin);return;}}}}catch(_error){{}}setTimeout(poll,delay);delay=Math.min(delay*2,5000);}}setTimeout(poll,delay);\n</script>"
     );
     let mut response = Response::new(Body::from(shell));
     *response.status_mut() = StatusCode::OK;
@@ -361,6 +365,10 @@ fn json_for_script(value: &str) -> String {
 fn response_for_poll(result: PollResult) -> Response<Body> {
     match result {
         PollResult::Complete => safe_response(StatusCode::OK, json!({"status":"complete"})),
+        PollResult::ReconnectRequired(creator) => safe_response(
+            StatusCode::CONFLICT,
+            json!({"error":"reconnect_required","creator":creator.to_string()}),
+        ),
         PollResult::PendingTimeout => {
             safe_response(StatusCode::REQUEST_TIMEOUT, json!({"status":"pending"}))
         }

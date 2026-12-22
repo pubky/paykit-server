@@ -154,11 +154,46 @@ impl SetupCompleter for PresenceCompleter {
         _creator: &paykit_server::domain::locks::CreatorPubky,
     ) -> Result<bool, Completion> {
         self.presence_calls.fetch_add(1, Ordering::SeqCst);
-        self.result
+        self.result.clone()
     }
 
     async fn complete(&self, _: Box<dyn SetupAttempt>) -> Completion {
         Completion::DurableSuccess
+    }
+}
+
+/// Starts setups for anyone and for the creator it knows.
+struct KnownCreatorCompleter(paykit_server::domain::locks::CreatorPubky);
+
+#[async_trait]
+impl SetupCompleter for KnownCreatorCompleter {
+    async fn start(&self) -> Result<StartedSetup, Completion> {
+        Ok(StartedSetup::new(
+            "pubkyauth://signin_grant?for=anyone".to_owned(),
+            Box::new(MockAttempt),
+        ))
+    }
+
+    async fn start_for(
+        &self,
+        creator: &paykit_server::domain::locks::CreatorPubky,
+    ) -> Result<StartedSetup, Completion> {
+        assert_eq!(creator, &self.0);
+        Ok(StartedSetup::new(
+            "pubkyauth://signin_grant?for=creator".to_owned(),
+            Box::new(MockAttempt),
+        ))
+    }
+
+    async fn creator_held(
+        &self,
+        _creator: &paykit_server::domain::locks::CreatorPubky,
+    ) -> Result<bool, Completion> {
+        Ok(true)
+    }
+
+    async fn complete(&self, _: Box<dyn SetupAttempt>) -> Completion {
+        Completion::ReconnectRequired(self.0.clone())
     }
 }
 
@@ -247,6 +282,125 @@ async fn reconnect_route_requires_one_explicit_canonical_creator() {
     )
     .unwrap();
     assert!(body.contains("x-bitkit-claim=paykit-access-v1.usdt-address-v1"));
+}
+
+const CREATOR: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
+const SETUP_QUERY: &str = "return_to=https%3A%2F%2Fapp.example%2Fsettings&state=state-1";
+
+fn known_creator() -> Arc<KnownCreatorCompleter> {
+    let creator = paykit_server::domain::locks::parse_creator(CREATOR).unwrap();
+    Arc::new(KnownCreatorCompleter(creator))
+}
+
+#[tokio::test]
+async fn setup_takes_the_creator_who_has_to_approve_it() {
+    let router = setup_router(service(known_creator(), Arc::new(ManualClock::default())));
+    for uri in [
+        format!("/setup?{SETUP_QUERY}&creator=invalid"),
+        format!("/setup?{SETUP_QUERY}&creator={}", &CREATOR["pubky".len()..]),
+        format!("/setup?{SETUP_QUERY}&creator={CREATOR}&creator={CREATOR}"),
+        format!("/setup?{SETUP_QUERY}&creator={CREATOR}&asset=USDT"),
+        format!("/setup?creator={CREATOR}"),
+    ] {
+        let response = request(router.clone(), Method::GET, &uri).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+    for (query, link) in [
+        (SETUP_QUERY.to_owned(), "for=anyone"),
+        (format!("creator={CREATOR}&{SETUP_QUERY}"), "for=creator"),
+    ] {
+        let response = request(router.clone(), Method::GET, &format!("/setup?{query}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "frame-ancestors https://app.example"
+        );
+        let shell = body(response).await;
+        assert!(shell.contains(link));
+        assert!(!shell.contains(CREATOR));
+    }
+}
+
+#[tokio::test]
+async fn a_setup_for_a_creator_counts_against_both_budgets() {
+    let service = |setup_per_ip_per_minute, creator_held_per_ip_per_minute| {
+        setup_router(SetupService::with_poll_timeout(
+            vec!["https://app.example".to_owned()],
+            known_creator(),
+            Arc::new(ManualClock::default()),
+            SetupLimits {
+                max_polls_per_flow: 2,
+                max_polls: 4,
+                setup_per_ip_per_minute,
+                creator_held_per_ip_per_minute,
+                max_pending_setup_flows: 100,
+            },
+            Duration::ZERO,
+        ))
+    };
+    let anyone = format!("/setup?{SETUP_QUERY}");
+    let creator = format!("/setup?{SETUP_QUERY}&creator={CREATOR}");
+    let held = format!("/setup/creator-held?creator={CREATOR}");
+    let refused = format!("/setup?return_to=https://other.example&state=s&creator={CREATOR}");
+    use StatusCode as Status;
+    for (router, requests) in [
+        (
+            service(100, 2),
+            [
+                (&refused, Status::BAD_REQUEST),
+                (&held, Status::OK),
+                (&creator, Status::OK),
+                (&creator, Status::TOO_MANY_REQUESTS),
+                (&held, Status::TOO_MANY_REQUESTS),
+                (&anyone, Status::OK),
+            ],
+        ),
+        (
+            service(2, 100),
+            [
+                (&refused, Status::BAD_REQUEST),
+                (&creator, Status::OK),
+                (&anyone, Status::OK),
+                (&creator, Status::TOO_MANY_REQUESTS),
+                (&anyone, Status::TOO_MANY_REQUESTS),
+                (&held, Status::OK),
+            ],
+        ),
+    ] {
+        for (uri, status) in requests {
+            let response = request(router.clone(), Method::GET, uri).await;
+            assert_eq!(response.status(), status, "{uri}");
+            if status == Status::TOO_MANY_REQUESTS {
+                assert_eq!(response.headers()["retry-after"], "60");
+                assert_eq!(body(response).await, r#"{"error":"rate_limited"}"#);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_known_creator_who_approves_a_link_for_anyone_goes_on_with_one_for_them() {
+    let setup = service(known_creator(), Arc::new(ManualClock::default()));
+    let flow = setup
+        .begin(peer(), "https://app.example/settings", "state-1")
+        .await
+        .unwrap();
+    let router = setup_router(setup);
+    // The page may ask again, for example after its browser was in the background.
+    for _ in 0..2 {
+        let response = request(
+            router.clone(),
+            Method::POST,
+            &format!("/setup/{}/complete", flow.flow_id),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body(response).await).unwrap(),
+            serde_json::json!({"error": "reconnect_required", "creator": CREATOR})
+        );
+    }
 }
 
 #[tokio::test]
@@ -1595,7 +1749,15 @@ async fn valid_setup_preserves_polling_and_secret_free_callback_shell() {
         .split_once("<script>")
         .expect("setup shell contains polling script")
         .1;
-    for forbidden in ["pubkyauth://", "response.json", "response.text", "console."] {
+    // The only answer the page reads names the creator that the next setup is for.
+    assert_eq!(
+        script
+            .matches("if(response.status===409){const {creator}=await response.json();")
+            .count(),
+        1
+    );
+    assert_eq!(script.matches("response.json").count(), 1);
+    for forbidden in ["pubkyauth://", "response.text", "console."] {
         assert!(
             !script.contains(forbidden),
             "setup script contained forbidden value {forbidden}"

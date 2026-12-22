@@ -58,6 +58,10 @@ pub trait SetupCompleter: Send + Sync {
     /// Starts one normal Pubky AUTH request. The returned attempt is retained
     /// within one in-memory flow, not in a process-global completer.
     async fn start(&self) -> Result<StartedSetup, Completion>;
+    /// Starts a setup that only `creator` can approve, whether or not they are known.
+    async fn start_for(&self, _creator: &CreatorPubky) -> Result<StartedSetup, Completion> {
+        Err(Completion::DefinitiveFailure)
+    }
     /// Starts reauthentication bound to an already configured creator.
     async fn start_reconnect(
         &self,
@@ -84,9 +88,12 @@ pub enum ReconnectScope {
     UsdtOnly,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
     DurableSuccess,
+    /// This creator is known already and approved a link that names nobody. Only a link for
+    /// them can connect them again.
+    ReconnectRequired(CreatorPubky),
     DefinitiveFailure,
     TransientOverload,
     TransientUnavailable,
@@ -212,12 +219,21 @@ impl Drop for CompletionLease {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum FlowStatus {
     Pending,
     Completing,
     Completed,
+    ReconnectRequired(CreatorPubky),
     Failed,
+}
+
+/// Who a new setup is for.
+#[derive(Clone, Copy)]
+enum SetupFor<'a> {
+    Anyone,
+    Creator(&'a CreatorPubky),
+    KnownCreator(&'a CreatorPubky, ReconnectScope),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -321,9 +337,10 @@ impl core::fmt::Debug for StartedFlow {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PollResult {
     Complete,
+    ReconnectRequired(CreatorPubky),
     PendingTimeout,
     Unknown,
     Expired,
@@ -443,14 +460,7 @@ impl SetupService {
         peer_ip: IpAddr,
         creator: &CreatorPubky,
     ) -> Result<bool, CreatorHeldError> {
-        let now = self.inner.clock.now();
-        if !self
-            .inner
-            .creator_held_rate
-            .lock()
-            .await
-            .permit(peer_ip, now)
-        {
+        if !self.permit_creator_read(peer_ip).await {
             return Err(CreatorHeldError::RateLimited);
         }
         self.inner
@@ -460,13 +470,35 @@ impl SetupService {
             .map_err(|_| CreatorHeldError::Unavailable)
     }
 
+    /// Counts a request whose answer shows whether a creator is known.
+    async fn permit_creator_read(&self, peer_ip: IpAddr) -> bool {
+        let now = self.inner.clock.now();
+        self.inner
+            .creator_held_rate
+            .lock()
+            .await
+            .permit(peer_ip, now)
+    }
+
     pub async fn begin(
         &self,
         peer_ip: IpAddr,
         return_to: &str,
         state: &str,
     ) -> Result<StartedFlow, BeginError> {
-        self.begin_for_creator(peer_ip, return_to, state, None)
+        self.begin_for(peer_ip, return_to, state, SetupFor::Anyone)
+            .await
+    }
+
+    /// Starts a setup that only `creator` can approve: their first one or a reconnect.
+    pub async fn begin_for_creator(
+        &self,
+        peer_ip: IpAddr,
+        return_to: &str,
+        state: &str,
+        creator: &CreatorPubky,
+    ) -> Result<StartedFlow, BeginError> {
+        self.begin_for(peer_ip, return_to, state, SetupFor::Creator(creator))
             .await
     }
 
@@ -491,21 +523,24 @@ impl SetupService {
         creator: &CreatorPubky,
         scope: ReconnectScope,
     ) -> Result<StartedFlow, BeginError> {
-        self.begin_for_creator(peer_ip, return_to, state, Some((creator, scope)))
-            .await
+        let who = SetupFor::KnownCreator(creator, scope);
+        self.begin_for(peer_ip, return_to, state, who).await
     }
 
-    async fn begin_for_creator(
+    async fn begin_for(
         &self,
         peer_ip: IpAddr,
         return_to: &str,
         state: &str,
-        creator: Option<(&CreatorPubky, ReconnectScope)>,
+        who: SetupFor<'_>,
     ) -> Result<StartedFlow, BeginError> {
         let origin = validated_origin(return_to, &self.inner.allowed_origins)
             .ok_or(BeginError::InvalidRequest)?;
         if !valid_state(state) {
             return Err(BeginError::InvalidRequest);
+        }
+        if matches!(who, SetupFor::Creator(_)) && !self.permit_creator_read(peer_ip).await {
+            return Err(BeginError::RateLimited);
         }
         let now = self.inner.clock.now();
         if !self.inner.setup_rate.lock().await.permit(peer_ip, now) {
@@ -521,9 +556,13 @@ impl SetupService {
             .clone()
             .try_acquire_owned()
             .map_err(|_| BeginError::Unavailable)?;
-        let started_setup = match creator {
-            Some((creator, scope)) => self.inner.completer.start_reconnect(creator, scope).await,
-            None => self.inner.completer.start().await,
+        let completer = &self.inner.completer;
+        let started_setup = match who {
+            SetupFor::Anyone => completer.start().await,
+            SetupFor::Creator(creator) => completer.start_for(creator).await,
+            SetupFor::KnownCreator(creator, scope) => {
+                completer.start_reconnect(creator, scope).await
+            }
         }
         .map_err(|error| match error {
             Completion::DefinitiveFailure => BeginError::InvalidRequest,
@@ -580,8 +619,11 @@ impl SetupService {
             let Some(flow) = guard.flows.get_mut(flow_id) else {
                 return expired_or_unknown(&guard, flow_id);
             };
-            match flow.status {
+            match &flow.status {
                 FlowStatus::Completed => return PollResult::Complete,
+                FlowStatus::ReconnectRequired(creator) => {
+                    return PollResult::ReconnectRequired(creator.clone());
+                }
                 FlowStatus::Failed => return PollResult::Failed,
                 FlowStatus::Completing => return PollResult::PendingTimeout,
                 FlowStatus::Pending => {}
@@ -616,6 +658,10 @@ impl SetupService {
                     Completion::DurableSuccess => {
                         flow.status = FlowStatus::Completed;
                         PollResult::Complete
+                    }
+                    Completion::ReconnectRequired(creator) => {
+                        flow.status = FlowStatus::ReconnectRequired(creator.clone());
+                        PollResult::ReconnectRequired(creator)
                     }
                     // One-shot auth requests cannot safely be replayed after any
                     // completion failure. Fail closed rather than falsely retaining
@@ -689,6 +735,10 @@ impl SetupService {
                 ..
             }) => PollResult::Complete,
             Some(Flow {
+                status: FlowStatus::ReconnectRequired(creator),
+                ..
+            }) => PollResult::ReconnectRequired(creator.clone()),
+            Some(Flow {
                 status: FlowStatus::Failed,
                 ..
             }) => PollResult::Failed,
@@ -702,9 +752,12 @@ impl SetupService {
         let Some(flow) = guard.flows.get(flow_id) else {
             return Err(expired_or_unknown(&guard, flow_id));
         };
-        match flow.status {
+        match &flow.status {
             FlowStatus::Failed => return Err(PollResult::Failed),
             FlowStatus::Completed => return Err(PollResult::Complete),
+            FlowStatus::ReconnectRequired(creator) => {
+                return Err(PollResult::ReconnectRequired(creator.clone()));
+            }
             FlowStatus::Pending | FlowStatus::Completing => {}
         }
         let flow_polls = flow.active_polls.clone();
