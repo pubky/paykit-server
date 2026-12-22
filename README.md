@@ -60,7 +60,11 @@ payment-method tolerance, as paying the request
 Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
 The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
-`paykit-sdk-v02` (`v0.2.0-rc2`). Until that is finished, v0.1 serves every request.
+`paykit-sdk-v02` (`v0.2.0-rc3`). Setup and Marketplace orders run on v0.2: each seller
+has an app of their own on their Dispatch, and new orders need a seller who connected
+that way. Locks invoices, their status and drain routes still run on v0.1. They are
+refused for sellers who connected with v0.2, and the local Locks demo can't connect a
+seller until Locks invoices have moved too.
 
 Shared-state recovery requires Homeserver `0.16.2` or newer with the required GCS
 behavior on every serving instance. Drain older writes and coordinate all
@@ -208,6 +212,23 @@ that offers only USDT has no Bitcoin address: its settlement is never an Electru
 Fixtures captured from the real services over PostgreSQL are under
 `docs/fixtures/marketplace-payment-request-prepare-activate/`.
 
+Marketplace orders are paid in Bitcoin only for now: USDT isn't offered even if the
+deployment has `[usdt]`, and a filter that asks only for USDT is `409 asset_unsupported`.
+
+Before anything is stored, prepare checks the two people:
+
+- **The seller.** It reads the seller's Dispatch feed first, which shows whether they have
+  removed the server's app. A seller who isn't connected or has to reconnect is
+  `409 creator_session_invalid`; one whose Dispatch can't be read is
+  `503 creator_session_unavailable`.
+- **The buyer.** They need a wallet that takes Paykit requests, which their public Dispatch
+  identity shows. Without one it is `409 buyer_wallet_required`; if the identity can't be
+  read it is `503 dependency_unavailable`. The buyer doesn't have to have allowed the
+  seller yet: such an order waits as `waiting_for_buyer`.
+
+The buyer's wallet doesn't show `reference`. The request carries a payment reference of its
+own, 32 hex characters that tell nothing about the order.
+
 Marketplace preparation reserves invoice identity and private payment material but
 does not create an active invoice or enqueue publication. Its Creator-scoped
 `operation_id` exactly replays the stored preparation when the closed request is
@@ -235,7 +256,10 @@ and active Bitcoin txid/amount/confirmations. A 0-confirmation replacement may c
 the active outpoint, while immutable per-outpoint amount and first-observation evidence
 continues to determine `amount_matched` and `paid_on_time`. When an active output is
 missing after a reorg, its Bitcoin object remains as evidence, but confirmations are
-zero and `amount_matched` and `paid_on_time` are false. `request_state: null` means no
+zero and `amount_matched` and `paid_on_time` are false. `proposal_delivery_state` is
+`pending` until the request is with the buyer, `waiting_for_buyer` as long as the buyer
+hasn't allowed the seller, then `delivered`, or `failed` if it never went out. A payment is
+reported in each of these states. `request_state: null` means no
 SDK lifecycle has been projected yet; `proposed` means proposal is projected but
 acceptance is not. Neither lag state means rejection or expiry. `payment_state` becomes
 `expired` after the inclusive payment deadline passes without the current active
@@ -280,7 +304,14 @@ terms and requires operator attention. Exact activation and void replay still re
 stored `200` response. Persisted-state and database-integrity faults fail with
 non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 
-`POST /setup/status` is the readiness check for an authenticated Creator. Its closed body is `{"creator":"pubky..."}` with optional `asset: "BTC"`, `"USD"`, or `"USDT"` to check whether approved receiving details can accept that denomination, and optional `accepted_asset: "BTC"` or `"USDT"` to check whether the Creator has approved receiving details for that payment asset (see [Direct USDT0 invoices](#direct-usdt0-invoices)). Every signed route verifies Ed25519 over `b"paykit-http-signature-v1\0" + uppercase_method + b"\0" + exact_query_free_path + b"\0" + exact_raw_body`; there is no body-only fallback. It returns exactly one coarse state: `ready` when the persisted session, delegated key, App Registry entry, and hosted state are usable; `setup_required` when authority is absent or confirmed invalid; and `unavailable` for validation timeouts and storage, rate-limit, server, DNS, or transport failures. Reading the hosted state takes the Creator's shared-state write lock, which Bitkit, the outbox workers and concurrent status checks also hold, including during uncertain-write reconciliation; when that lock is busy and this process read the Creator's hosted state within the last 10 minutes, that read stands and the other checks decide the answer, so a busy lock alone never turns a ready Creator `unavailable`. Untyped Pubky 401 responses are also `unavailable`: they cannot distinguish revoked grants from recoverable PoP failures. A revoked grant reported this way requires explicit reconnect. Callers must not convert `unavailable` into a new authorization flow.
+`POST /setup/status` is the readiness check for an authenticated Creator. Its closed body is `{"creator":"pubky..."}` with optional `asset: "BTC"`, `"USD"`, or `"USDT"` to check whether approved receiving details can accept that denomination, and optional `accepted_asset: "BTC"` or `"USDT"` to check whether the Creator has approved receiving details for that payment asset (see [Direct USDT0 invoices](#direct-usdt0-invoices)). Every signed route verifies Ed25519 over `b"paykit-http-signature-v1\0" + uppercase_method + b"\0" + exact_query_free_path + b"\0" + exact_raw_body`; there is no body-only fallback. It returns one coarse state from what the server has stored, and reads nothing over the network:
+
+- `ready`: the seller's app is connected and the server holds receiving details for what was asked.
+- `setup_required`: the seller is unknown, or has to connect again and the question named an asset. USDT isn't offered yet, so a question for it gets this answer too.
+- `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
+- `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
+
+A seller's feed is read often while they have open orders and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
 
 ### Setup iframe
 
@@ -300,7 +331,9 @@ while adding credentials would create a new cross-service deployment secret.
 Pubky App caches a held answer for 2 minutes, an absent answer for 15 seconds,
 coalesces concurrent checks for the same Creator, and does not cache failures.
 
-`GET /setup` is the production Bitkit setup surface. On desktop it renders the
+`GET /setup` is the production Bitkit setup surface. With `creator=pubky...` only that
+Creator can approve. If a Creator whom the server already knows approves a link without it,
+the page goes on with a link for them. On desktop it renders the
 normal secret-bearing Pubky Auth request as a QR code; on touch devices it
 offers the same request through a `Continue with Bitkit` deep link. On Android
 the link becomes an intent URL naming the Bitkit build for `bitcoin.network`
@@ -332,61 +365,31 @@ the frame hidden until it arrives: an error body (`429 rate_limited`,
 separate type because a `paykit-setup-callback` without `error` means setup
 completed.
 
-Before delegation, Bitkit publishes the identity-signed Paykit Noise Key
-Authorization using `PAYKIT_AUTHORIZER_SESSION_CAPABILITIES` and
-`publish_paykit_noise_key_authorization()`, before publishing private app
-capabilities. That owner-only scope includes
-`/pub/paykit-authority/v0/current-key.json:rw`; it must never be granted to Server.
-The App Registry remains discovery metadata, not key authority.
+The link asks the Creator for two things at once, and Bitkit signs both answers over the
+secret of exactly this link:
 
-An existing Creator without signed key authorization is not ready until its
-authorizer publishes that record. Reconnect refreshes delegated credentials and
-may explicitly rotate the Bitcoin account while preserving historical invoices;
-signed authorization does not require a
-database reset.
+- **A Dispatch approval.** It makes the server one of the Creator's apps, which may sell under
+  one label: send and cancel payment requests, receive the answers and send receipts. Paykit
+  requires two more rights for that: to mark the payments that the Creator's selling apps
+  have credited (`paykit_settlements`), and to read whom the Creator keeps and has blocked on
+  their Dispatch (`paykit_contacts`). The server can't change those lists or pay, and never
+  receives the Creator's identity key or Bitcoin spending keys.
+- **The watch-only Bitcoin account** (`x-bitkit-claim=watch-only-account-v1`), a BIP84
+  account xpub for `bitcoin.network`. Orders get their addresses from it. See the
+  [companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
 
-Bitkit authorizes only `/pub/paykit/:rw` for Server. With USDT disabled, the server requests two independent
-permissions as `x-bitkit-claim=paykit-access-v1.watch-only-account-v1` and Bitkit
-returns a signed, encrypted companion claim. Its 124-byte payload contains the BIP84
-account index, address kind, serialized xpub, Paykit key generation, and 32-byte
-Paykit identity secret; the signature adds 64 bytes. The server verifies the
-delegated key and generation against the Creator's signed Noise key authorization,
-persists credentials, then
-publishes only the `paykit-server` app entry through the SDK. Other apps and
-shared history remain intact. Failed publication leaves a new Creator's setup
-incomplete and retryable. A reconnect stores the replacement credentials and keeps
-the Creator's prior readiness, so a failed reconnect neither makes a never-ready
-Creator ready nor removes a ready one from status checks and workers, including
-after a Bitcoin account cutover. Reauthorization preserves an omitted or identical account. A different
-valid BIP84 account triggers atomic generation cutover and durable asynchronous
-cancellation of unaccepted old-account requests. The delegated Paykit key must be
-the same or a newer generation. The server never receives the Pubky root secret or
-Bitcoin spending keys.
+A link can be approved for five minutes. If it was approved in an app that can't share an
+account, it stays open until Bitkit shares one or it expires. A pending setup lives in
+memory, so after a restart the Creator scans a new link. Once an approval is stored, the
+server finishes joining by itself, also after a restart.
 
-This Bitcoin setup requires both permissions. With `[usdt]` enabled, setup additionally requests optional `usdt-address-v1` and uses the JSON claim described below. The exact received list order binds the
-SDK signature and relay channel; the 124-byte payload always puts watch-only
-account bytes before Paykit key material regardless of list order. Empty,
-duplicate, unknown, or one-only selections fail setup.
-Reconnect uses `GET /setup/reconnect?creator=pubky...&return_to=...&state=...`.
-The server requires an existing Creator and requests
-`paykit-access-v1.watch-only-account-v1`, adding optional `usdt-address-v1` when
-enabled. With `asset=USDT` (only when `[usdt]` is configured) it requests
-`paykit-access-v1.usdt-address-v1` alone: Bitkit prepares no Bitcoin account, a
-reply carrying one fails, and the Bitcoin account and its pending requests stay
-unchanged. The AUTH identity must match that exact Creator. A signed 41-byte
-Paykit-only response omits Bitcoin rotation; a signed 124-byte response explicitly
-supplies the account. Changed account material must be valid BIP84 for the configured
-network; Bitcoin receiving cannot be removed.
-Initial setup cannot replace an existing binding; use reconnect even when retrying
-publication after credentials were stored. Client IDs and display names are never
-used to infer account bindings. Rejected
-or abandoned approval leaves existing credentials, pending invoices, assignments,
-and allocation indexes intact. Successful reauthorization can refresh the session,
-rotate the Paykit key, or rotate the Bitcoin account. Rotation cancels each whole
-unaccepted mixed request, preserves accepted old-address monitoring under original
-deadline/finality rules, voids unpublished Bitcoin Marketplace preparations, and
-requires a new bundle/operation ID for replacement issuance. See the
-[companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
+`GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for both
+again. The approval renews the same app, so open requests stay payable. A Creator who removed
+the app gets a new one, and the server can still answer for the requests of the old one. A
+Creator from Paykit v0.1 connects the same way and keeps their Bitcoin account and address
+counter. A Creator's Bitcoin account can't be changed: an approval with another one fails and
+leaves everything as it was. `asset=USDT` is refused. A rejected or abandoned approval stores
+nothing.
 
 The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
 example is built and installed only by `Dockerfile.local`; it is not a normal
@@ -397,7 +400,8 @@ companion-approval operation, and returns only a coarse result. It accepts no
 URL, secret, or xpub through argv or `postMessage` and never writes those values
 to output. It does not accept a Paykit Server URL or perform a helper-to-server
 exchange. See [`docs/local-locks-demo.md`](docs/local-locks-demo.md) for the
-local-only logging and trust boundary.
+local-only logging and trust boundary. The helper still approves the older way, so the
+demo can't connect a Creator to this version.
 
 The composed PostgreSQL tests cover two independent Creators across restart and
 ephemeral Pubky AUTH/shared-state integration. Separate external adapter tests
@@ -715,6 +719,8 @@ Payment Request proposal creation is idempotent; transport delivery remains at l
 
 The invoice API returns after durable intent commit. It does not wait for Encrypted Link establishment or remote delivery.
 
+The rest of this section is about Locks invoices. For Marketplace orders see `prepare` above.
+
 Requests address the Reader identity, not a receiver folder. The Reader's App
 Registry must advertise a Noise key and at least one app with `payment_requests`
 and `outgoing_payments` enabled. Private Payment List sharing (`private_payments`)
@@ -809,7 +815,7 @@ response fixtures for Locks are published under
 
 ## Payer, proof, and receipt exclusions
 
-The server receives and durably projects Paykit Payment Request acceptance, rejection, proof, and cancellation records from the identity's shared SDK state. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
+The server receives and durably projects Paykit Payment Request acceptance, rejection, proof, and cancellation records, for Marketplace orders from the seller's Dispatch feed and for Locks invoices from the identity's shared SDK state. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
 
 Paykit Server sends Receipts only for a seller with a Paykit v0.2 app. It checks each
 Bitcoin proof against its own record of the order, and sends the Receipt once
@@ -825,7 +831,7 @@ There is no payload-retention or pruning contract, retention worker, runtime idl
 ### Seller app state
 
 `seller_apps` and `seller_app_state` hold the state of each seller's Paykit v0.2
-app. The server does not write them yet. Every key and value is encrypted with the
+app. Every key and value is encrypted with the
 deployment master key and bound to its row, app and Creator.
 
 This state contains private keys and messages, and Paykit deletes parts of it on
@@ -895,7 +901,11 @@ other authorized apps through the SDK's recovery flow.
 - One current xpub/account index per Creator. Explicit reconnect can rotate that Bitcoin
   account after lifecycle reconciliation; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
-- No public payer inbox or proof-submission API, and no receipt issuance.
+- No public payer inbox or proof-submission API.
+- Marketplace orders take Bitcoin only, and Locks invoices don't work for sellers who
+  connected with Paykit v0.2.
+- The rate of a converted order can be up to 15 minutes older than its payment window: it is
+  fixed when the order is prepared, and the window opens with the activation.
 - No spending custody, refunds, credits, or change.
 - No output aggregation and no deep-reorg repair after finality.
 - Every prepared order uses up a Bitcoin address, paid or not. Bitkit looks for payments
