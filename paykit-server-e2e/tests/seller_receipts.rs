@@ -220,6 +220,44 @@ fn a_receipt_that_waits_does_not_hold_up_another_order_of_the_same_buyer() {
 }
 
 #[test]
+fn others_use_the_app_while_many_receipts_go_out() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let references: Vec<_> = (0..6).map(|number| format!("order-{number}")).collect();
+        for reference in &references {
+            shop_order(&world, creator, &buyer, reference, HOUR).await;
+            orders.send(creator).await.unwrap();
+            pay(&world, &mut buyer, reference).await;
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+        let outputs: Vec<_> = references.iter().map(|it| (it.as_str(), AMOUNT)).collect();
+        Payment(1, &outputs).seen(&world, Some(1), now()).await;
+
+        world.dispatch.hold_back_next("POST", "/inbox");
+        let requests = world.setups.feeds.host().requests();
+        let feeds = &world.setups.feeds;
+        let (given, left) = tokio::join!(orders.give(creator), async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // Somebody else waits for the app before the first receipt is out.
+            let other = feeds.with(creator, |_| Box::pin(async { Ok(()) }));
+            let (other, ()) = tokio::join!(other, async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                world.dispatch.let_go();
+            });
+            other.unwrap();
+            requests.owed(creator).await.unwrap().len()
+        });
+        given.unwrap();
+        assert_ne!(left, 0, "they went out in one go");
+        assert_eq!(receipted(&mut buyer).await, references);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_payment_that_does_not_pay_the_order_gets_no_receipt() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;

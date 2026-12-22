@@ -56,7 +56,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
 /// [`PAID_ORDERS`].
 const OWED_REQUESTS: &str = "owed_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
-           outbox.status = 'delivered' OR outbox.owed = 'receipt' AS arrived
+           outbox.next_attempt_at, outbox.status = 'delivered' OR outbox.owed = 'receipt' AS arrived
     FROM outbox
     WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
       AND (outbox.owed = 'cancellation' OR EXISTS (
@@ -446,7 +446,8 @@ impl SellerRequests {
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT owed_requests.id, request_hash, owed, arrived, failure_count
              FROM owed_requests JOIN creators ON creators.id = creator_id
-             WHERE creators.creator_lookup_hash = $1"
+             WHERE creators.creator_lookup_hash = $1
+             ORDER BY owed_requests.next_attempt_at, owed_requests.id"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)

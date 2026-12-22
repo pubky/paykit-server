@@ -38,7 +38,8 @@ const SOON: Duration = Duration::from_secs(10);
 /// How often it tries a request that is older than [`YOUNG`].
 const LATER: Duration = Duration::from_secs(30);
 const YOUNG: Duration = Duration::from_secs(120);
-/// One call sends at most this many waiting messages.
+/// One call sends at most this many waiting messages. A use of an app also gives at most this
+/// many buyers what they are owed, so that others get to use it in between.
 const MESSAGES_PER_FLUSH: usize = 4;
 /// What the buyer's app gets to show for a request that was paid without a proof.
 const PAID_OUTSIDE: &str = "Paid outside Paykit";
@@ -228,11 +229,23 @@ impl SellerOrders {
             // The proof may have come in the meantime.
             self.feeds.read(creator).await?;
         }
+        for _ in owed.chunks(MESSAGES_PER_FLUSH) {
+            self.give_some(creator, closes).await?;
+        }
+        Ok(())
+    }
+
+    async fn give_some(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        closes: bool,
+    ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
         let given = self.feeds.with(creator, move |paykit| {
             Box::pin(async move {
                 let mut owed = requests.owed(&seller).await?;
                 owed.retain(|request| closes || request.owed != Owed::Closing);
+                owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
                 for request in owed {
                     let hash = Some(request.request_hash);
