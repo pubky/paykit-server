@@ -6,7 +6,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{PersistenceError, bitcoin_orders::PAID_ORDERS};
+use super::{PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key};
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
@@ -103,8 +103,12 @@ pub struct SentRequest {
 #[derive(Clone, Debug)]
 pub struct UnclearRequest {
     pub id: Uuid,
-    /// Names the order in its request, and in no other.
+    /// The identity key of the buyer.
+    pub buyer: [u8; 32],
     pub payment_reference: String,
+    /// The requests of the seller's other orders with this reference. An order that is activated
+    /// now has a reference of its own.
+    pub others: Vec<Vec<u8>>,
     pub proposal_expires_at: Option<OffsetDateTime>,
 }
 
@@ -267,26 +271,44 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UnclearRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-            "SELECT outbox.id, outbox.intent_envelope FROM outbox
-             JOIN creators ON creators.id = outbox.creator_id
+        let rows: Vec<(Uuid, Vec<u8>, Vec<Vec<u8>>)> = sqlx::query_as(
+            "SELECT outbox.id, outbox.intent_envelope, ARRAY(
+                 SELECT other.request_hash FROM outbox other
+                 WHERE other.creator_id = outbox.creator_id
+                   AND other.proposal_lookup_hash = outbox.proposal_lookup_hash
+                   AND other.request_hash IS NOT NULL
+             )
+             FROM outbox JOIN creators ON creators.id = outbox.creator_id
              WHERE creators.creator_lookup_hash = $1 AND outbox.status = 'sending'",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;
-        let unclear = rows.into_iter().filter_map(|(id, envelope)| {
-            // One that can't be read holds up no other.
-            let intent = self.open_intent(creator, id, envelope).ok()?;
-            let payment_reference = intent.proposal_payment_reference().ok()?.to_owned();
-            Some(UnclearRequest {
-                id,
-                payment_reference,
-                proposal_expires_at: intent.proposal_expires_at().ok()?,
-            })
-        });
-        Ok(unclear.collect())
+        let mut unclear = Vec::new();
+        for (id, envelope, others) in rows {
+            let request = self.open_intent(creator, id, envelope).and_then(|intent| {
+                Ok(UnclearRequest {
+                    id,
+                    buyer: identity_key(&intent.reader_pubky())?,
+                    payment_reference: intent
+                        .proposal_payment_reference()
+                        .map_err(corrupt)?
+                        .to_owned(),
+                    others,
+                    proposal_expires_at: intent.proposal_expires_at().map_err(corrupt)?,
+                })
+            });
+            match request {
+                Ok(request) => unclear.push(request),
+                // One that can't be read holds up no other.
+                Err(_) => tracing::warn!(
+                    event = "paykit_unclear_order_unreadable",
+                    "An order whose request may have gone out can't be read"
+                ),
+            }
+        }
+        Ok(unclear)
     }
 
     /// Records the request that went out for an order. If the seller canceled the order in the

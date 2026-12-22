@@ -78,6 +78,21 @@ impl InvoicePayloadFactory for Order<'_> {
     }
 }
 
+/// An order over 100 sats with the reference of another one, and an address of its own.
+struct RepeatedOrder<'a>(&'a ReaderPubky, &'a str, &'a str);
+
+impl MarketplacePreparationPayloadFactory for RepeatedOrder<'_> {
+    fn for_child_index(&self, _: i64) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+        Ok(MarketplacePreparationPayloads {
+            payment_request_intent: common::payment_intent_with_reference(
+                self.0,
+                address(self.2),
+                self.1.to_owned(),
+            ),
+        })
+    }
+}
+
 /// The same order over 5 USDT, which can be paid with 100 sats too.
 struct UsdtOrder<'a>(&'a ReaderPubky, &'a str);
 
@@ -139,7 +154,39 @@ pub async fn prepared_order(
     reference: &str,
 ) -> Uuid {
     let order = Order(&buyer.reader, reference);
-    prepare(world, creator, buyer, reference, SATS, &order).await
+    prepare(world, creator, buyer, reference, reference, SATS, &order).await
+}
+
+/// Activates a Shop order with the reference of an earlier one, as from before every order had to
+/// have its own. `name` tells the two apart.
+pub async fn repeated_order(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    reference: &str,
+    name: &str,
+) -> Uuid {
+    let order = RepeatedOrder(&buyer.reader, reference, name);
+    let id = prepare(world, creator, buyer, reference, name, SATS, &order).await;
+    let reference = world
+        .crypto
+        .payment_request_proposal_lookup_hash(reference.as_bytes());
+    let earlier: Vec<Uuid> = sqlx::query_scalar(
+        "UPDATE outbox SET proposal_lookup_hash = SHA256(proposal_lookup_hash)
+         WHERE proposal_lookup_hash = $1 RETURNING id",
+    )
+    .bind(reference.as_bytes().as_slice())
+    .fetch_all(world.database.pool())
+    .await
+    .unwrap();
+    activate(world, creator, id, SATS, HOUR).await;
+    sqlx::query("UPDATE outbox SET proposal_lookup_hash = $1 WHERE id = ANY($2)")
+        .bind(reference.as_bytes().as_slice())
+        .bind(earlier)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+    id
 }
 
 /// Activates a Shop order that can be accepted for `window`.
@@ -162,7 +209,7 @@ pub async fn usdt_order(
     reference: &str,
 ) -> Uuid {
     let order = UsdtOrder(&buyer.reader, reference);
-    let id = prepare(world, creator, buyer, reference, DOLLARS, &order).await;
+    let id = prepare(world, creator, buyer, reference, reference, DOLLARS, &order).await;
     activate(world, creator, id, DOLLARS, HOUR).await
 }
 
@@ -171,6 +218,7 @@ async fn prepare(
     creator: &CreatorPubky,
     buyer: &Buyer,
     reference: &str,
+    operation_id: &str,
     (amount, asset): Price,
     payloads: &dyn MarketplacePreparationPayloadFactory,
 ) -> Uuid {
@@ -179,8 +227,8 @@ async fn prepare(
             creator,
             reader: &buyer.reader,
             reference,
-            operation_id: reference,
-            request_binding: reference.as_bytes(),
+            operation_id,
+            request_binding: operation_id.as_bytes(),
             amount,
             asset,
             payment_window_seconds: 60 * 60,

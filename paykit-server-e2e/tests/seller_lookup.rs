@@ -5,12 +5,17 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, market, now, owed, pass_payment_deadlines, pay,
-    receipted, references, restarted, shop_order, shop_status,
+    AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, market, now, owed,
+    pass_payment_deadlines, pay, receipted, references, repeated_order, restarted, shop_order,
+    shop_status,
 };
-use paykit_sdk_v02::RequestStatus;
+use paykit_sdk_v02::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, RequestDestination, RequestDraft, RequestStatus,
+};
 use paykit_server::{
-    domain::locks::CreatorPubky, seller_feeds::SellerFeeds, seller_orders::SellerOrders,
+    domain::locks::CreatorPubky, persistence::identity_key, seller_feeds::SellerFeeds,
+    seller_orders::SellerOrders,
 };
 use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
 use sellers::{Buyer, World, run};
@@ -122,6 +127,50 @@ async fn assert_arrives_once(
         assert_order(world, id, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), expected);
     }
+}
+
+/// Marks the seller's only unsent order as one whose request goes out now, and stops there.
+async fn start_only(world: &World, creator: &CreatorPubky) {
+    let requests = world.setups.feeds.host().requests();
+    let [unsent] = requests.unsent(creator).await.unwrap()[..] else {
+        panic!("one unsent order");
+    };
+    assert!(requests.start(creator, unsent).await.unwrap().is_some());
+}
+
+/// The seller asks a buyer for a payment that is no order of the server.
+async fn ask_elsewhere(world: &World, creator: &CreatorPubky, buyer: &Buyer, reference: &str) {
+    let payload = serde_json::json!({"value": address("elsewhere")});
+    let endpoint = (
+        PaymentEndpointIdentifier::new(BITCOIN).unwrap(),
+        PaymentEndpointPayload::new(&payload.to_string()).unwrap(),
+    );
+    let amount = PaymentAmount {
+        asset: Asset::new("btc").unwrap(),
+        value: Decimal::new("0.00000100").unwrap(),
+    };
+    let draft = RequestDraft::new(
+        amount,
+        PaymentReference::new(reference).unwrap(),
+        RequestDestination::Endpoints([endpoint].into()),
+    );
+    let buyer = identity_key(&buyer.reader).unwrap();
+    let sent = world.setups.feeds.with(creator, move |paykit| {
+        Box::pin(async move {
+            Box::pin(paykit.send_request(buyer, draft)).await?;
+            Ok(())
+        })
+    });
+    sent.await.unwrap();
+}
+
+async fn reject(buyer: &mut Buyer, reference: &str) {
+    let shown = buyer.requests().await;
+    let request = shown
+        .iter()
+        .find(|request| request.payment_reference == reference);
+    let request = request.unwrap().request;
+    buyer.app.reject_request(&request, None).await.unwrap();
 }
 
 async fn cancel(world: &World, creator: &CreatorPubky, id: Uuid) {
@@ -373,6 +422,61 @@ fn a_new_try_after_a_cancellation_is_told_apart_from_the_first() {
         assert_eq!(owed(&world, first).await, None);
         assert!(receipted(&mut buyer).await.is_empty());
         assert_order(&world, second, "delivered", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_never_takes_the_request_of_another() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let first = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let second = repeated_order(&world, creator, &buyer, "order", "second").await;
+        start_only(&world, creator).await;
+        let expected = ["order"; 2];
+        assert_arrives_once(&world, creator, &mut buyer, second, &expected).await;
+        let third = repeated_order(&world, creator, &buyer, "order", "third").await;
+        crash_before_saving(&world, creator, third).await;
+        let expected = ["order"; 3];
+        assert_arrives_once(&world, creator, &mut buyer, third, &expected).await;
+        for earlier in [first, second] {
+            assert_order(&world, earlier, "delivered", Some("proposed")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// Another app of the seller can have used the same reference.
+#[test]
+fn an_order_takes_no_request_that_may_not_be_its_own() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let mut other = world.buyer("other").await;
+        other.allow(&seller).await;
+        ask_elsewhere(&world, creator, &other, "order").await;
+        let order = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        start_only(&world, creator).await;
+        assert_arrives_once(&world, creator, &mut buyer, order, &["order"]).await;
+        assert_eq!(references(&other.requests().await), ["order"]);
+
+        // The server can't tell which of the two is the order's.
+        let twice = shop_order(&world, creator, &buyer, "twice", HOUR).await;
+        crash_before_saving(&world, creator, twice).await;
+        world.setups.feeds.close_idle(Duration::ZERO);
+        ask_elsewhere(&world, creator, &buyer, "twice").await;
+        reject(&mut buyer, "order").await;
+        let orders = restarted(&world);
+        orders.feeds().read(creator).await.unwrap();
+        orders.send(creator).await.unwrap();
+        assert_order(&world, twice, "sending", None).await;
+        assert_order(&world, order, "delivered", Some("rejected")).await;
+        assert_eq!(
+            references(&buyer.requests().await),
+            ["order", "twice", "twice"]
+        );
         world.database.cleanup().await;
     });
 }

@@ -4,8 +4,11 @@
 //! order. The seller's app still knows. What it couldn't send goes out with its next read, and
 //! each request that went out is in its records. So after a read to the end of the feed, an
 //! order's payment reference finds its request, or shows that nothing went out.
+//!
+//! Another app of the seller can have used the same reference, and so can an order from before
+//! each had to have its own. An order takes a request only if no other one could be meant.
 
-use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal};
+use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, PaymentReference, Refusal};
 use time::OffsetDateTime;
 
 use crate::{
@@ -27,22 +30,37 @@ pub(crate) async fn look_up(
 ) -> Result<Vec<(UnclearRequest, Option<SentRequest>)>, SellerAppError> {
     let mut decided = Vec::new();
     for order in unclear {
-        let sale = sales.iter_mut().find(|sale| {
-            let reference = sale.payment_reference.as_ref();
-            reference.is_some_and(|reference| reference.as_str() == order.payment_reference)
-        });
-        match sale {
-            Some(sale) => match recorded(paykit, &order, sale).await {
+        let mut found = sales.iter_mut().filter(|sale| may_be_of(sale, &order));
+        match (found.next(), found.next()) {
+            (Some(sale), None) => match recorded(paykit, &order, sale).await {
                 Ok(request) => decided.push((order, Some(request))),
                 Err(error) if error.ends_use() => return Err(error),
                 // Trouble with one order doesn't hold up the others.
-                Err(_) => {}
+                Err(_) => tracing::warn!(
+                    event = "paykit_unclear_request_lookup_failed",
+                    "The request of an order can't be looked up in the seller's app"
+                ),
             },
-            None if complete => decided.push((order, None)),
-            None => {}
+            (Some(_), Some(_)) => tracing::warn!(
+                event = "paykit_unclear_request_ambiguous",
+                "Several requests in a seller's app could be the one of an order"
+            ),
+            (None, _) if complete => decided.push((order, None)),
+            (None, _) => {}
         }
     }
     Ok(decided)
+}
+
+/// Whether `sale` can be the request of this order: one to its buyer, with its reference, and of
+/// no other order.
+fn may_be_of(sale: &PayeeActivity, order: &UnclearRequest) -> bool {
+    let reference = sale.payment_reference.as_ref();
+    reference.map(PaymentReference::as_str) == Some(order.payment_reference.as_str())
+        && sale.payer == order.buyer
+        && !sale
+            .request_hash
+            .is_some_and(|hash| order.others.iter().any(|other| *other == hash))
 }
 
 /// The request of `sale`, which is the order's. One that the buyer can no longer get is
