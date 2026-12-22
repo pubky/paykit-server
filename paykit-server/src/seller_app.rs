@@ -20,7 +20,7 @@ use pubky_dispatch_core::{
     http::ErrorCode,
     json::parse_json,
     keys::AppKeys,
-    records::{IDENTITY_PATH, IdentityDoc},
+    records::{AppRecord, IDENTITY_PATH, IdentityDoc, ListedApp, app_record_path},
     sig::SignedDoc,
 };
 use sqlx::PgPool;
@@ -28,7 +28,10 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    application::marketplace_preparation::{BuyerWalletUnknown, BuyerWallets},
+    application::{
+        create_invoice::{ReaderWallet, ReaderWalletError, ReaderWallets},
+        marketplace_preparation::{BuyerWalletUnknown, BuyerWallets},
+    },
     crypto::Crypto,
     domain::locks::{ReaderPubky, parse_creator},
     persistence::{
@@ -38,6 +41,8 @@ use crate::{
 
 /// The name of Paykit among an app's protocols.
 pub(crate) const PAYKIT: &str = "paykit";
+/// The right of an app that pays for its owner (Paykit spec 3.1).
+const RIGHT_TO_PAY: &str = "paykit_pay";
 
 #[derive(Debug, Error)]
 pub enum SellerAppError {
@@ -144,6 +149,11 @@ impl SellerAppHost {
         self.env.clock.now_ms()
     }
 
+    /// Everybody's public files.
+    pub fn homeserver(&self) -> &Arc<dyn HomeserverReader> {
+        &self.env.homeserver
+    }
+
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
     /// the app's feed. Returns when the certificate that the app has now was issued.
     pub(crate) async fn connect(&self, id: Uuid) -> Result<u64, SellerAppError> {
@@ -204,6 +214,25 @@ impl SellerAppHost {
             return Ok(None);
         };
         Ok(Some(self.apps.load(id).await?.keys.app_id_bytes()))
+    }
+
+    /// Whether an app of this identity may pay. Only its public record can deny that, and no app
+    /// has to have one.
+    async fn may_pay(&self, identity: &IdentityDoc, app: &ListedApp) -> bool {
+        let identity = identity.identity();
+        let file = self
+            .env
+            .homeserver
+            .get(identity, app_record_path(&app.app_id));
+        let Ok(Some(file)) = file.await else {
+            return true;
+        };
+        let Ok(record) = parse_json(&file).and_then(|record| AppRecord::verify(&record, &identity))
+        else {
+            return true;
+        };
+        let cert = record.cert();
+        cert.hash() != app.cert || cert.scopes().iter().any(|right| right == RIGHT_TO_PAY)
     }
 
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
@@ -286,6 +315,27 @@ impl BuyerWallets for SellerAppHost {
         let selling = selling.map_err(|_| BuyerWalletUnknown)?;
         let mut apps = identity.body().apps.iter();
         Ok(apps.any(|app| Some(app.app_id) != selling))
+    }
+}
+
+#[async_trait]
+impl ReaderWallets for SellerAppHost {
+    async fn wallet(&self, reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        let identity = self.identity(reader).await.map_err(|error| match error {
+            SellerAppError::Paykit(PaykitError::Client(AppError::Transport(_))) => {
+                ReaderWalletError::Unavailable
+            }
+            _ => ReaderWalletError::Malformed,
+        })?;
+        let Some(identity) = identity.filter(|identity| !identity.body().apps.is_empty()) else {
+            return Ok(ReaderWallet::Missing);
+        };
+        for app in &identity.body().apps {
+            if self.may_pay(&identity, app).await {
+                return Ok(ReaderWallet::Ready);
+            }
+        }
+        Ok(ReaderWallet::CannotPay)
     }
 }
 

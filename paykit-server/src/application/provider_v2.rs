@@ -12,11 +12,9 @@ use time::OffsetDateTime;
 use crate::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreatorReceivingProvider, ReaderAuthorization,
-            RegistryDiscoveryError, SessionValidationError, SessionValidator,
-            derive_bip84_p2wpkh_address,
+            CreatorReceivingProvider, ReaderWallet, ReaderWalletError, ReaderWallets,
+            SessionValidationError, SessionValidator, derive_bip84_p2wpkh_address,
         },
-        reader_registry::reader_is_capable,
         semantic_intent::DeliveryIntentV1,
     },
     config::BitcoinNetwork,
@@ -28,6 +26,7 @@ use crate::{
         InvoicePayloadFactory, InvoicePayloads, InvoicePreflight, InvoiceStore, PersistenceError,
         ProviderV2AtomicInvoiceInput, ProviderV2CreateResult, ProviderV2Status,
     },
+    seller_orders::SellerOrders,
 };
 
 #[derive(Clone, Debug)]
@@ -55,7 +54,7 @@ pub enum ProviderV2Error {
 
 pub struct ProviderV2Service {
     sessions: Arc<dyn SessionValidator>,
-    registries: Arc<dyn AppRegistryDiscovery>,
+    readers: Arc<dyn ReaderWallets>,
     receiving: Arc<dyn CreatorReceivingProvider>,
     store: InvoiceStore,
     app_id: PaykitAppId,
@@ -63,13 +62,14 @@ pub struct ProviderV2Service {
     usdt_enabled: bool,
     rates: Option<Arc<dyn super::invoice_pricing::ExchangeRates>>,
     conversion_payment_window: Duration,
+    orders: Option<Arc<SellerOrders>>,
 }
 
 impl ProviderV2Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sessions: Arc<dyn SessionValidator>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        readers: Arc<dyn ReaderWallets>,
         receiving: Arc<dyn CreatorReceivingProvider>,
         store: InvoiceStore,
         app_id: PaykitAppId,
@@ -77,7 +77,7 @@ impl ProviderV2Service {
     ) -> Self {
         Self {
             sessions,
-            registries,
+            readers,
             receiving,
             store,
             app_id,
@@ -85,7 +85,14 @@ impl ProviderV2Service {
             usdt_enabled: false,
             rates: None,
             conversion_payment_window: Duration::from_secs(3600),
+            orders: None,
         }
+    }
+
+    /// Sends the request of an invoice right after its creation, not at the sender's next look.
+    pub fn with_orders(mut self, orders: Arc<SellerOrders>) -> Self {
+        self.orders = Some(orders);
+        self
     }
 
     pub fn with_usdt(mut self, enabled: bool) -> Self {
@@ -144,26 +151,16 @@ impl ProviderV2Service {
             })?;
 
         self.gate(&creator, request.deadline).await?;
-        let registry = self
-            .registries
-            .discover(&request.reader)
-            .await
-            .map_err(map_registry)?
-            .ok_or(ProviderV2Error::ReaderSetupPending)?;
-        if !reader_is_capable(&registry) {
-            return Err(ProviderV2Error::ReaderNotPayable);
-        }
-
-        self.gate(&creator, request.deadline).await?;
-        match self
-            .registries
-            .authorization(&request.reader)
-            .await
-            .map_err(map_registry)?
-        {
-            ReaderAuthorization::Verified => {}
-            ReaderAuthorization::Missing => return Err(ProviderV2Error::ReaderSetupPending),
-            ReaderAuthorization::Invalid => return Err(ProviderV2Error::ReaderNotPayable),
+        match self.readers.wallet(&request.reader).await {
+            Ok(ReaderWallet::Ready) => {}
+            Ok(ReaderWallet::Missing) => return Err(ProviderV2Error::ReaderSetupPending),
+            Ok(ReaderWallet::CannotPay) => return Err(ProviderV2Error::ReaderNotPayable),
+            Err(ReaderWalletError::Unavailable) => {
+                return Err(ProviderV2Error::ReaderRegistryUnavailable);
+            }
+            Err(ReaderWalletError::Malformed) => {
+                return Err(ProviderV2Error::ReaderRegistryMalformed);
+            }
         }
 
         self.gate(&creator, request.deadline).await?;
@@ -224,7 +221,8 @@ impl ProviderV2Service {
             app_id: self.app_id.clone(),
             network: self.network.clone(),
         };
-        self.store
+        let created = self
+            .store
             .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
                 creator: &creator,
                 reader: &request.reader,
@@ -236,7 +234,11 @@ impl ProviderV2Service {
                 invoice_payloads: &payloads,
             })
             .await
-            .map_err(map_store)
+            .map_err(map_store)?;
+        if let Some(orders) = &self.orders {
+            orders.new_order(&creator);
+        }
+        Ok(created)
     }
 
     pub async fn status(
@@ -385,14 +387,6 @@ pub fn provider_v2_request_hash(
     request: &ProviderV2CreateRequest,
 ) -> Result<[u8; 32], ProviderV2Error> {
     Ok(*blake3::hash(&canonical_binding(request)?).as_bytes())
-}
-
-fn map_registry(error: RegistryDiscoveryError) -> ProviderV2Error {
-    match error {
-        RegistryDiscoveryError::InvalidRequest => ProviderV2Error::InvalidRequest,
-        RegistryDiscoveryError::Unavailable => ProviderV2Error::ReaderRegistryUnavailable,
-        RegistryDiscoveryError::Malformed => ProviderV2Error::ReaderRegistryMalformed,
-    }
 }
 
 fn map_store(error: PersistenceError) -> ProviderV2Error {

@@ -24,8 +24,8 @@ use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreateInvoiceError, CreatorReceivingProvider,
-            ReaderAuthorization, RegistryDiscoveryError, SessionValidationError, SessionValidator,
+            CreateInvoiceError, CreatorReceivingProvider, ReaderWallet, ReaderWalletError,
+            ReaderWallets, SessionValidationError, SessionValidator,
         },
         invoice_pricing::ExchangeRates,
         marketplace_lifecycle::MarketplaceLifecycleService,
@@ -107,40 +107,12 @@ impl SessionValidator for ReadySession {
     }
 }
 
-pub struct ReadyRegistry;
+pub struct ReadyReader;
 
 #[async_trait]
-impl AppRegistryDiscovery for ReadyRegistry {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        let mut registry = paykit_lib::PaykitAppRegistry::new(Some(
-            paykit_lib::derive_paykit_noise_public_key(&[8; 32]),
-        ));
-        registry
-            .register_app(
-                paykit_lib::PaykitAppId::new("bitkit").unwrap(),
-                paykit_lib::PaykitApp::new(
-                    "Bitkit",
-                    paykit_lib::PaykitAppCapabilities {
-                        private_payments: false,
-                        payment_requests: true,
-                        receipts: false,
-                        outgoing_payments: true,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        Ok(Some(registry))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
+impl ReaderWallets for ReadyReader {
+    async fn wallet(&self, _reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        Ok(ReaderWallet::Ready)
     }
 }
 

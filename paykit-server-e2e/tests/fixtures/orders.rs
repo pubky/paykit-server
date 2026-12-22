@@ -496,6 +496,13 @@ pub fn prove_payment_of(world: &World, request: &RequestView) -> String {
     address.unwrap().to_string()
 }
 
+/// The buyer pays their only open request in Bitkit. Returns the address they paid.
+pub async fn pay_request(world: &World, buyer: &mut Buyer) -> String {
+    let address = prove_payment_of(world, &buyer.open_request().await);
+    buyer.pay().await;
+    address
+}
+
 /// A transaction that pays the orders with these references this many sats each.
 pub struct Payment<'a>(pub u8, pub &'a [(&'a str, u64)]);
 

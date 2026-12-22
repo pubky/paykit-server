@@ -10,16 +10,15 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::hashes::{Hash, sha256};
 use ed25519_dalek::{Signer, SigningKey};
 use paykit_lib::{
-    PaykitAppId, PaykitAppRegistry, PaymentAmount, PaymentEndpointIdentifier,
-    PaymentEndpointPayload, PaymentReference, PaymentRequestTerms,
+    PaykitAppId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, PaymentRequestTerms,
 };
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreateInvoiceError, CreatorReceivingProvider,
-            ReaderAuthorization, ReceivingDetails, RegistryDiscoveryError, SessionValidationError,
-            SessionValidator,
+            CreateInvoiceError, CreatorReceivingProvider, ReaderWallet, ReaderWalletError,
+            ReaderWallets, ReceivingDetails, SessionValidationError, SessionValidator,
         },
         invoice_pricing::ExchangeRates,
         payment_request_status::{PaymentRequestStatusOperations, PaymentState},
@@ -251,36 +250,9 @@ impl SessionValidator for ReadyAdapters {
 }
 
 #[async_trait]
-impl AppRegistryDiscovery for ReadyAdapters {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<PaykitAppRegistry>, RegistryDiscoveryError> {
-        let mut registry =
-            PaykitAppRegistry::new(Some(paykit_lib::derive_paykit_noise_public_key(&[8; 32])));
-        registry
-            .register_app(
-                PaykitAppId::new("bitkit").unwrap(),
-                paykit_lib::PaykitApp::new(
-                    "Bitkit",
-                    paykit_lib::PaykitAppCapabilities {
-                        private_payments: false,
-                        payment_requests: true,
-                        receipts: false,
-                        outgoing_payments: true,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        Ok(Some(registry))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
+impl ReaderWallets for ReadyAdapters {
+    async fn wallet(&self, _reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        Ok(ReaderWallet::Ready)
     }
 }
 
@@ -292,19 +264,9 @@ impl SessionValidator for PanicAdapters {
 }
 
 #[async_trait]
-impl AppRegistryDiscovery for PanicAdapters {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<PaykitAppRegistry>, RegistryDiscoveryError> {
-        panic!("status must not discover a registry")
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        panic!("status must not read reader authorization")
+impl ReaderWallets for PanicAdapters {
+    async fn wallet(&self, _reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        panic!("status must not look at the reader")
     }
 }
 

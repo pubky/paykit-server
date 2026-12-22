@@ -44,7 +44,10 @@ use pubky_dispatch_client::{
     transport::BoxFuture,
 };
 use pubky_dispatch_core::{
-    records::{AppCert, AppCertBody, Approval, ApprovalClaim, IdentityDoc},
+    records::{
+        AppCert, AppCertBody, AppRecord, AppRecordBody, Approval, ApprovalClaim, IdentityDoc,
+        app_record_path,
+    },
     scopes::Permission,
 };
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
@@ -360,6 +363,18 @@ signed_burst = 5000
     /// The hash of the certificate that an app has taken, without a read.
     pub async fn certificate(&self, id: Uuid) -> [u8; 32] {
         self.open(id).await.app().cert().hash()
+    }
+
+    /// Publishes the record of an app, which shows everybody its rights.
+    pub async fn publish_record(&self, id: Uuid) {
+        let app = self.setups.feeds.host().apps().load(id).await.unwrap();
+        let paykit = self.open(id).await;
+        let cert = paykit.app().cert();
+        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
+        let record = AppRecord::sign(&app.keys, record).unwrap();
+        let file = serde_json::to_vec(record.signed()).unwrap();
+        let path = app_record_path(&cert.app_id());
+        self.dispatch.files().put(cert.identity(), &path, file);
     }
 
     async fn open(&self, id: Uuid) -> Paykit {
