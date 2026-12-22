@@ -153,6 +153,7 @@ async fn observe_bitcoin(rig: &Rig, sats: u64, confirmations: u32, byte: u8, at:
         outpoint: outpoint(byte),
         sats,
         confirmations,
+        block_time: None,
         present: true,
     };
     observe_marketplace_once_at(

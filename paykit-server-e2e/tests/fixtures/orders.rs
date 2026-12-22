@@ -293,7 +293,7 @@ pub struct Payment<'a>(pub u8, pub &'a [(&'a str, u64)]);
 
 impl Payment<'_> {
     /// The server looks at the chain `at` a time and finds the transaction with this many
-    /// confirmations, or `None` once the chain no longer has it.
+    /// confirmations, or `None` once the chain no longer has it. A block has the time of the look.
     pub async fn seen(&self, world: &World, confirmations: Option<u32>, at: OffsetDateTime) {
         let outputs = |targets: &[paykit_server::bitcoin::ObservationTarget]| {
             let mut outputs = Vec::new();
@@ -306,6 +306,7 @@ impl Payment<'_> {
                         outpoint: OutPoint::new(Txid::from_byte_array([self.0; 32]), index),
                         sats: *sats,
                         confirmations: confirmations.unwrap_or(0),
+                        block_time: confirmations.filter(|&blocks| blocks > 0).map(|_| at),
                         present: confirmations.is_some(),
                     });
                 }

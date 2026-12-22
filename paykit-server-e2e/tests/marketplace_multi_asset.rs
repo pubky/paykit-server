@@ -544,6 +544,7 @@ async fn bitcoin_payment_on_a_dual_asset_request_matches_the_converted_amount() 
                 outpoint: outpoint(byte),
                 sats,
                 confirmations,
+                block_time: None,
                 present: true,
             };
             observe_marketplace_once_at(

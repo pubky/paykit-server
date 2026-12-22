@@ -210,6 +210,7 @@ pub(crate) struct BitcoinObservationInput {
     pub outpoint: BitcoinOutpoint,
     pub observed_sats: u64,
     pub confirmations: u32,
+    pub block_time: Option<OffsetDateTime>,
     pub present: bool,
 }
 
@@ -224,6 +225,7 @@ impl BitcoinObservationInput {
             .then_with(|| self.outpoint.vout().cmp(&other.outpoint.vout()))
             .then_with(|| self.observed_sats.cmp(&other.observed_sats))
             .then_with(|| self.confirmations.cmp(&other.confirmations))
+            .then_with(|| self.block_time.cmp(&other.block_time))
     }
 }
 
@@ -1119,6 +1121,7 @@ impl InvoiceStore {
                     outpoint: outpoint.clone(),
                     observed_sats,
                     confirmations,
+                    block_time: None,
                     present,
                 },
                 observed_at,
@@ -1218,6 +1221,7 @@ impl InvoiceStore {
             outpoint,
             observed_sats,
             confirmations,
+            block_time,
             present,
         } = observation;
         let address = address.as_str();
@@ -1398,10 +1402,11 @@ impl InvoiceStore {
         let observation_write = sqlx::query(
             "INSERT INTO bitcoin_observations \
             (id, invoice_id, observation_envelope, outpoint_lookup_hash,
-            confirmations, present, active, first_observed_at) \
-            VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) \
+            confirmations, present, active, first_observed_at, block_time) \
+            VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8) \
             ON CONFLICT (outpoint_lookup_hash) DO UPDATE SET
             confirmations = EXCLUDED.confirmations, present = EXCLUDED.present, active = TRUE, \
+            block_time = EXCLUDED.block_time, \
             updated_at = NOW() WHERE bitcoin_observations.invoice_id = EXCLUDED.invoice_id",
         )
         .bind(observation_id)
@@ -1411,6 +1416,7 @@ impl InvoiceStore {
         .bind(confirmations)
         .bind(present)
         .bind(observed_at)
+        .bind(block_time)
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;

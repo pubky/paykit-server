@@ -553,6 +553,7 @@ fn matched_output(label: u8) -> ObservedOutput {
         outpoint: provider_outpoint(label),
         sats: 100,
         confirmations: 0,
+        block_time: None,
         present: true,
     }
 }
@@ -983,6 +984,7 @@ async fn assert_reorg_batch_preserves_replacement_for_invoice(
                 outpoint: original,
                 sats: 100,
                 confirmations: 1,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -1002,6 +1004,7 @@ async fn assert_reorg_batch_preserves_replacement_for_invoice(
                     outpoint: replacement,
                     sats: 100,
                     confirmations: 0,
+                    block_time: None,
                     present: true,
                 },
                 ObservedOutput {
@@ -1010,6 +1013,7 @@ async fn assert_reorg_batch_preserves_replacement_for_invoice(
                     outpoint: original,
                     sats: 100,
                     confirmations: 0,
+                    block_time: None,
                     present: false,
                 },
             ]),
@@ -1110,6 +1114,7 @@ async fn amount_match_at_deadline_persists_first_observation_and_continues_confi
                 outpoint: initial_provider_outpoint,
                 sats: 100,
                 confirmations: 0,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -1544,6 +1549,7 @@ async fn matching_output_later_in_exact_deadline_batch_wins_before_expiry() {
                     outpoint: provider_outpoint(95),
                     sats: 99,
                     confirmations: 0,
+                    block_time: None,
                     present: true,
                 },
                 ObservedOutput {
@@ -1552,6 +1558,7 @@ async fn matching_output_later_in_exact_deadline_batch_wins_before_expiry() {
                     outpoint: provider_outpoint(96),
                     sats: 100,
                     confirmations: 0,
+                    block_time: None,
                     present: true,
                 },
             ]),
@@ -1635,6 +1642,7 @@ async fn provider_output_for_an_unrequested_address_causes_no_database_write() {
         outpoint: provider_outpoint(9),
         sats: 100,
         confirmations: 0,
+        block_time: None,
         present: true,
     }]);
 
@@ -1661,6 +1669,7 @@ async fn invalid_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(1),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1669,6 +1678,7 @@ async fn invalid_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(2),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1709,6 +1719,7 @@ async fn malformed_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(3),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1717,6 +1728,7 @@ async fn malformed_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(4),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1757,6 +1769,7 @@ async fn noncanonical_address_late_in_provider_batch_causes_no_database_write() 
             outpoint: provider_outpoint(31),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1765,6 +1778,7 @@ async fn noncanonical_address_late_in_provider_batch_causes_no_database_write() 
             outpoint: provider_outpoint(32),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1796,6 +1810,7 @@ async fn inconsistent_absence_late_in_provider_batch_causes_no_database_write() 
             outpoint: provider_outpoint(34),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1804,6 +1819,7 @@ async fn inconsistent_absence_late_in_provider_batch_causes_no_database_write() 
             outpoint: tracked_outpoint,
             sats: 100,
             confirmations: 1,
+            block_time: None,
             present: false,
         },
     ]);
@@ -1835,6 +1851,7 @@ async fn duplicate_outpoint_late_in_provider_batch_causes_no_database_write() {
             outpoint: duplicate,
             sats: 50,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1843,6 +1860,7 @@ async fn duplicate_outpoint_late_in_provider_batch_causes_no_database_write() {
             outpoint: duplicate,
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1873,6 +1891,7 @@ async fn unrepresentable_confirmation_late_in_batch_causes_no_database_write() {
             outpoint: provider_outpoint(7),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1881,6 +1900,7 @@ async fn unrepresentable_confirmation_late_in_batch_causes_no_database_write() {
             outpoint: provider_outpoint(8),
             sats: 100,
             confirmations: u32::MAX,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1943,6 +1963,7 @@ async fn persistence_conflict_late_in_batch_rolls_back_earlier_observations() {
             outpoint: provider_outpoint(10),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1951,6 +1972,7 @@ async fn persistence_conflict_late_in_batch_rolls_back_earlier_observations() {
             outpoint: conflicting_provider_outpoint,
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -2004,6 +2026,7 @@ async fn multiple_underpaying_outputs_remain_separate_and_are_not_accumulated() 
             outpoint: provider_outpoint(5),
             sats: 50,
             confirmations: 1,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -2012,6 +2035,7 @@ async fn multiple_underpaying_outputs_remain_separate_and_are_not_accumulated() 
             outpoint: provider_outpoint(6),
             sats: 50,
             confirmations: 1,
+            block_time: None,
             present: true,
         },
     ]);

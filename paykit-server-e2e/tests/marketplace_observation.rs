@@ -149,6 +149,7 @@ fn output(outpoint: OutPoint, sats: u64, confirmations: u32, present: bool) -> O
         outpoint,
         sats,
         confirmations,
+        block_time: None,
         present,
     }
 }

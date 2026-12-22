@@ -6,6 +6,7 @@ use orders::{
     HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
     pass_proposal_expiry, references, shop_order, wait_for,
 };
+use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
     config::{Config, ConfigEnvironment},
@@ -13,6 +14,7 @@ use paykit_server::{
     seller_feeds::SellerFeedError,
 };
 use sellers::{Buyer, World, run};
+use time::OffsetDateTime;
 use tokio::{sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
@@ -21,6 +23,20 @@ mod common;
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+
+async fn deadline_ms(world: &World, id: Uuid) -> u64 {
+    let deadline: OffsetDateTime = sqlx::query_scalar(
+        "SELECT payment_deadline FROM marketplace_payment_preparations WHERE id = $1
+         UNION ALL SELECT payment_deadline FROM invoices WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap();
+    (deadline.unix_timestamp_nanos() / 1_000_000)
+        .try_into()
+        .unwrap()
+}
 
 #[test]
 fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
@@ -44,7 +60,12 @@ fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
             assert_eq!(request.amount.asset.as_str(), "btc");
             assert_eq!(request.amount.value.to_string(), "0.00000100");
             assert_eq!(request.label, label);
-            assert!(request.proposal_expires_at_ms.is_some());
+            // Nobody can start to pay after the order's deadline, but a block can come later.
+            let is_shop = request.payment_reference == "shop";
+            let deadline = deadline_ms(&world, if is_shop { shop } else { locks }).await;
+            assert!(request.proposal_expires_at_ms.unwrap() < deadline);
+            let mined_by = PaymentDeadline::At(deadline + 24 * 60 * 60 * 1_000);
+            assert_eq!(request.payment_deadline, Some(mined_by));
         }
 
         let first = requests

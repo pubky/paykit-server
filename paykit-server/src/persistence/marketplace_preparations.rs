@@ -2002,11 +2002,12 @@ impl MarketplacePreparationStore {
         let written = sqlx::query(
             "INSERT INTO bitcoin_observations
              (id, marketplace_preparation_id, observation_envelope, outpoint_lookup_hash,
-              confirmations, present, active, first_observed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7)
+              confirmations, present, active, first_observed_at, block_time)
+             VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8)
              ON CONFLICT (outpoint_lookup_hash) DO UPDATE SET
                  confirmations = EXCLUDED.confirmations,
                  present = EXCLUDED.present,
+                 block_time = EXCLUDED.block_time,
                  active = TRUE,
                  updated_at = clock_timestamp()
              WHERE bitcoin_observations.marketplace_preparation_id =
@@ -2019,6 +2020,7 @@ impl MarketplacePreparationStore {
         .bind(confirmations)
         .bind(input.present)
         .bind(first_observed_at)
+        .bind(input.block_time)
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;

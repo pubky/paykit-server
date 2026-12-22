@@ -256,32 +256,68 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
     let nothing = is_unsure(&order.check().await) && !order.is_paid().await;
     assert!(nothing, "nothing arrived yet");
 
-    // The output, its amount and confirmations, or none once the chain no longer has it. Then when
-    // the server looks, and since when the order counts as paid.
-    for (what, output, sats, confirmations, at, paid) in [
-        ("too little", 1, required - 1, Some(1), in_time, None),
-        ("no block yet", 2, required, Some(0), in_time, None),
-        ("late block", 2, required, Some(1), late, Some(in_time)),
-        ("block undone", 2, required, None, late, None),
-        ("next block", 2, required, Some(1), late, Some(in_time)),
-        ("undone for good", 2, required, None, late, None),
-        ("another one late", 3, required, Some(1), late, None),
+    // The output, its amount and the time of its block, or none once the chain no longer has it.
+    // Then when the server looks, and whether the order is paid.
+    let no_block = Some(None);
+    let block = late - Duration::minutes(1);
+    let next_block = late + Duration::minutes(5);
+    for (what, output, sats, found, at, paid) in [
+        (
+            "too little",
+            1,
+            required - 1,
+            Some(Some(in_time)),
+            in_time,
+            false,
+        ),
+        ("no block yet", 2, required, no_block, in_time, false),
+        ("late block", 2, required, Some(Some(block)), late, true),
+        ("block undone", 2, required, None, late, false),
+        (
+            "next block",
+            2,
+            required,
+            Some(Some(next_block)),
+            late,
+            true,
+        ),
+        (
+            "another next block",
+            2,
+            required,
+            Some(Some(block)),
+            late,
+            true,
+        ),
+        ("back in no block", 2, required, no_block, late, false),
+        ("undone for good", 2, required, None, late, false),
+        (
+            "another one late",
+            3,
+            required,
+            Some(Some(in_time)),
+            late,
+            false,
+        ),
     ] {
+        let block_time = found.flatten();
         let output = ObservedOutput {
             network: BitcoinNetwork::Mainnet,
             address: order.address().to_owned(),
             outpoint: outpoint(output),
             sats,
-            confirmations: confirmations.unwrap_or(0),
-            present: confirmations.is_some(),
+            confirmations: block_time.is_some().into(),
+            block_time,
+            present: found.is_some(),
         };
         order.observe(output, at).await;
         // Nobody sent a proof for this answer.
-        assert_eq!(order.is_paid().await, paid.is_some(), "{what}");
+        assert_eq!(order.is_paid().await, paid, "{what}");
         let answer = order.check().await;
-        match paid {
-            Some(first_seen) => assert_eq!(answer, Ok(Some(unix_ms(first_seen))), "{what}"),
-            None => assert!(is_unsure(&answer), "{what}: {answer:?}"),
+        if paid {
+            assert_eq!(answer, Ok(block_time.map(unix_ms)), "{what}");
+        } else {
+            assert!(is_unsure(&answer), "{what}: {answer:?}");
         }
     }
 
@@ -309,16 +345,18 @@ async fn a_proof_of_a_locks_order_holds_while_its_status_says_paid() {
 async fn a_proof_of_one_order_is_refused_for_another() {
     let order = ShopOrder::create().await;
     let paid_at = order.payment_deadline() - Duration::minutes(10);
+    let block_time = paid_at - Duration::minutes(1);
     let output = ObservedOutput {
         network: BitcoinNetwork::Mainnet,
         address: order.address().to_owned(),
         outpoint: outpoint(1),
         sats: order.amount(),
         confirmations: 1,
+        block_time: Some(block_time),
         present: true,
     };
     order.observe(output, paid_at).await;
-    assert_eq!(order.check().await, Ok(Some(unix_ms(paid_at))));
+    assert_eq!(order.check().await, Ok(Some(unix_ms(block_time))));
 
     let (_, proof) = proof_of(order.address());
     let (another, _) = proof_of(LOCKS_ADDRESS);

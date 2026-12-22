@@ -64,6 +64,9 @@ async fn emits_typed_output_identity_amount_and_confirmations_from_electrum() {
     assert_eq!(observations[0].outpoint, OutPoint::new(txid, 0));
     assert_eq!(observations[0].sats, 125_000);
     assert_eq!(observations[0].confirmations, 3);
+    let block_time = observations[0].block_time.unwrap().unix_timestamp();
+    let header = bitcoin::constants::genesis_block(Network::Regtest).header;
+    assert_eq!(block_time, i64::from(header.time));
     assert!(observations[0].present);
 }
 
@@ -97,6 +100,7 @@ async fn emits_absence_when_a_tracked_prefinal_outpoint_disappears_from_history(
     assert_eq!(observations[0].outpoint, outpoint);
     assert_eq!(observations[0].sats, 90_000);
     assert_eq!(observations[0].confirmations, 0);
+    assert_eq!(observations[0].block_time, None);
     assert!(!observations[0].present);
 }
 

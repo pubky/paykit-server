@@ -32,12 +32,13 @@ impl BitcoinProofs {
         }
     }
 
-    /// When the server first saw the payment of the order, in Unix milliseconds. `None` refuses
+    /// The time of the block with the payment of the order, in Unix milliseconds. `None` refuses
     /// the proof. `payload` is the endpoint that the request offered.
     ///
     /// # Errors
     ///
-    /// [`RailError::Unavailable`] while the order isn't paid, or its records can't be read.
+    /// [`RailError::Unavailable`] while the order isn't paid, its records can't be read, or they
+    /// don't say when the block was.
     pub async fn verify(
         &self,
         payload: Option<&PaymentEndpointPayload>,
@@ -55,8 +56,9 @@ impl BitcoinProofs {
         match order.map_err(|_| unavailable(unreadable))? {
             None => Ok(None),
             Some(BitcoinOrder::Unpaid) => Err(unavailable("the order isn't paid yet")),
-            Some(BitcoinOrder::Paid { first_seen_at }) => {
-                let at_ms = first_seen_at.unix_timestamp_nanos() / 1_000_000;
+            Some(BitcoinOrder::Paid { block_time }) => {
+                let at = block_time.ok_or_else(|| unavailable("the block's time isn't known"))?;
+                let at_ms = at.unix_timestamp_nanos() / 1_000_000;
                 let at_ms = u64::try_from(at_ms).map_err(|_| unavailable(unreadable))?;
                 Ok(Some(at_ms))
             }
