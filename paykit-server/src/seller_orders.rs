@@ -28,8 +28,9 @@ use crate::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
         SellerRequests, UndeliveredRequest, identity_key,
     },
-    seller_app::SellerAppError,
+    seller_app::{SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
+    seller_payments::is_refused,
 };
 
 /// How often the server looks for new orders, and tries a new request again.
@@ -234,7 +235,7 @@ impl SellerOrders {
                         Some(sale) => give(paykit, sale, &request).await,
                         None => Ok(false),
                     };
-                    match given.map_err(SellerAppError::from) {
+                    match given {
                         Ok(true) => requests.given(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
@@ -312,7 +313,7 @@ async fn give(
     paykit: &mut Paykit,
     sale: &PayeeActivity,
     request: &OwedRequest,
-) -> Result<bool, PaykitError> {
+) -> Result<bool, SellerAppError> {
     if request.tried && request.arrived {
         // What didn't get through the last time still waits in the app.
         Box::pin(paykit.flush()).await?;
@@ -323,8 +324,8 @@ async fn give(
                 .await?
                 .is_none()
             {
-                // The proof doesn't fit the order, and a request takes only one.
-                return Ok(true);
+                // A request takes only one proof, so one that doesn't fit the order ends it.
+                return Ok(is_refused(&activity(paykit, &sale.record).await?));
             }
             Kind::PaymentReceipt
         }
@@ -332,7 +333,7 @@ async fn give(
             let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
             match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
                 Ok(_) | Err(PaykitError::Refused(Refusal::Cancelled)) => {}
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
             if !request.arrived {
                 // Sending what waits in the app would send the canceled request too.

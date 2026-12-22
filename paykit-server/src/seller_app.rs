@@ -4,10 +4,13 @@
 
 use std::sync::Arc;
 
-use paykit_lib_v02::Label;
+use paykit_lib_v02::{
+    Label,
+    records::{ActivityRecord, ActivitySide},
+};
 use paykit_sdk_v02::{AppEnv, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
 use pubky_dispatch_client::{
-    app::{AppError, AppEvent, HomeserverReader, Refusal},
+    app::{AppError, AppEvent, HomeserverReader, RecordContent, Refusal},
     clock::Clock,
     store::{StoreError, StoreHandle, client_namespace},
     transport::Transport,
@@ -238,6 +241,19 @@ impl SellerAppHost {
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     let label = Label::parse(&app.label).map_err(PaykitError::Lib)?;
     Ok(PaykitConfig::default().with_selling_label(label))
+}
+
+/// What the app has in its record `key` of a request.
+pub(crate) async fn activity(
+    paykit: &Paykit,
+    key: &[u8; 32],
+) -> Result<ActivityRecord, SellerAppError> {
+    let held = paykit.app().shared_record(key).await?;
+    let Some(RecordContent::Value(content)) = held.map(|held| held.content) else {
+        return Err(PersistenceError::CorruptOrMissing.into());
+    };
+    let record = ActivityRecord::read(&content, &paykit.identity(), ActivitySide::Payee);
+    Ok(record.map_err(PaykitError::Lib)?)
 }
 
 /// A later opening has taken the app over.

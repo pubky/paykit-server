@@ -4,8 +4,13 @@
 
 use std::sync::Arc;
 
+use paykit_lib_v02::{
+    bodies::Body,
+    records::{ActivityRecord, StoredMessage},
+};
 use paykit_sdk_v02::{
     AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    RequestDestination,
     rail::{
         EndpointSelection, PaymentEndpointCandidate, ProofCheck, Rail, RailDeclaration, RailError,
         RailOutcome, RailPayment, SettlementAnswer, Transfer,
@@ -16,7 +21,7 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 
 use crate::{
-    bitcoin_proof::{BitcoinProofs, settlement_id},
+    bitcoin_proof::{BitcoinProofs, fits, settlement_id},
     crypto::Crypto,
 };
 
@@ -33,6 +38,26 @@ impl SellerPayments {
         Self {
             bitcoin: BitcoinProofs::new(pool, crypto),
         }
+    }
+}
+
+/// Whether the proof in the record of a request can never hold. Paykit confirms no payment then,
+/// but neither does it by a proof that the server can't check yet, or while its own records
+/// aren't complete.
+pub(crate) fn is_refused(record: &ActivityRecord) -> bool {
+    let request = record.request.as_ref().map(StoredMessage::body);
+    let proof = record.proof.as_ref().map(StoredMessage::body);
+    let (Some(Body::PaymentRequest(request)), Some(Body::PaymentProof(proof))) = (request, proof)
+    else {
+        return false;
+    };
+    let RequestDestination::Endpoints(offered) = &request.destination else {
+        return true;
+    };
+    let endpoint = &proof.payment_endpoint_identifier;
+    match offered.get(endpoint) {
+        Some(payload) => is_bitcoin(endpoint) && !fits(payload, &proof.proof),
+        None => true,
     }
 }
 

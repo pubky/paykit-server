@@ -64,6 +64,11 @@ impl BitcoinProofs {
     }
 }
 
+/// Whether a proof names the address in `payload`, the endpoint that the request offered.
+pub fn fits(payload: &PaymentEndpointPayload, proof: &Map<String, Value>) -> bool {
+    requested_address(payload).is_some_and(|(_, script)| paid_script(proof) == Some(script))
+}
+
 /// The settlement a proof names: the address, whatever payment reached it.
 pub fn settlement_id(proof: &Map<String, Value>) -> Option<Vec<u8>> {
     let script = paid_script(proof)?;

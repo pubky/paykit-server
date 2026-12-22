@@ -6,17 +6,19 @@ use std::{sync::Arc, time::Duration};
 use axum::{Extension, http::StatusCode};
 use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::Hash};
 use ed25519_dalek::SigningKey;
+use paykit_lib::{ConversionRate, PaymentConversion, PaymentRequestTerms};
 use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestView};
 use paykit_server::{
     application::{
         marketplace_lifecycle::MarketplaceLifecycleService,
-        marketplace_status::MarketplaceStatusService,
+        marketplace_status::MarketplaceStatusService, semantic_intent::DeliveryIntentV1,
     },
     bitcoin::ObservedOutput,
     config::BitcoinNetwork,
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, PubkyLockResource, ReaderPubky, parse_addressed_lock_resource},
+        receiving::{USDT_ENDPOINT, UsdtAddress},
     },
     http::{
         marketplace_lifecycle::marketplace_lifecycle_router,
@@ -39,7 +41,7 @@ use uuid::Uuid;
 use crate::{
     common::{
         self,
-        marketplace_rig::{Batch, post, signed_auth},
+        marketplace_rig::{Batch, USDT_ADDRESS, post, signed_auth},
     },
     sellers::{Buyer, SellerWallet, World},
 };
@@ -76,9 +78,58 @@ impl InvoicePayloadFactory for Order<'_> {
     }
 }
 
+/// The same order over 5 USDT, which can be paid with 100 sats too.
+struct UsdtOrder<'a>(&'a ReaderPubky, &'a str);
+
+impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
+    fn for_child_index(&self, _: i64) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+        let usdt = UsdtAddress::try_from(USDT_ADDRESS.to_owned()).unwrap();
+        let bitcoin = serde_json::json!({"value": address(self.1)});
+        let endpoints = [(BITCOIN, bitcoin), (USDT_ENDPOINT, usdt.endpoint())];
+        let endpoints = endpoints.map(|(identifier, payload)| {
+            (
+                paykit_lib::PaymentEndpointIdentifier::new(identifier).unwrap(),
+                paykit_lib::PaymentEndpointPayload::new(payload.to_string()),
+            )
+        });
+        let terms = PaymentRequestTerms::builder(
+            paykit_lib::PaymentAmount::new("5.000000", "usdt").unwrap(),
+            paykit_lib::PaymentReference::new(self.1).unwrap(),
+            endpoints
+                .iter()
+                .map(|(identifier, _)| identifier.clone())
+                .collect(),
+        )
+        .required_app_id(Some(common::app_id()))
+        .payment_endpoints(Some(endpoints.into()))
+        .conversion(Some(PaymentConversion::Fixed {
+            rates: vec![ConversionRate {
+                asset: "btc".into(),
+                value: "0.0000002".into(),
+            }],
+        }))
+        .build()
+        .unwrap();
+        let buyer = self.0.to_string();
+        Ok(MarketplacePreparationPayloads {
+            payment_request_intent: DeliveryIntentV1::payment_request(
+                buyer,
+                common::app_id(),
+                &terms,
+            )
+            .unwrap(),
+        })
+    }
+}
+
 fn shop(world: &World) -> MarketplacePreparationStore {
     MarketplacePreparationStore::new(world.database.pool(), Arc::clone(&world.crypto))
 }
+
+/// What an order costs, in the smallest unit of its currency.
+type Price = (u64, CriterionAsset);
+const SATS: Price = (AMOUNT, CriterionAsset::Btc);
+const DOLLARS: Price = (5_000_000, CriterionAsset::Usdt);
 
 /// Prepares a Shop order.
 pub async fn prepared_order(
@@ -87,23 +138,8 @@ pub async fn prepared_order(
     buyer: &Buyer,
     reference: &str,
 ) -> Uuid {
-    let prepared = shop(world)
-        .prepare(MarketplacePreparationInput {
-            creator,
-            reader: &buyer.reader,
-            reference,
-            operation_id: reference,
-            request_binding: reference.as_bytes(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-            payment_window_seconds: 60 * 60,
-            prepare_ttl_seconds: 60,
-            prepare_deadline: common::deadline_after(60),
-            payloads: &Order(&buyer.reader, reference),
-        })
-        .await
-        .unwrap();
-    prepared.invoice_id()
+    let order = Order(&buyer.reader, reference);
+    prepare(world, creator, buyer, reference, SATS, &order).await
 }
 
 /// Activates a Shop order that can be accepted for `window`.
@@ -114,13 +150,62 @@ pub async fn shop_order(
     reference: &str,
     window: Duration,
 ) -> Uuid {
-    let invoice_id = prepared_order(world, creator, buyer, reference).await;
+    let id = prepared_order(world, creator, buyer, reference).await;
+    activate(world, creator, id, SATS, window).await
+}
+
+/// Activates a Shop order over 5 USDT, which [`AMOUNT`] sats pay as well.
+pub async fn usdt_order(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    reference: &str,
+) -> Uuid {
+    let order = UsdtOrder(&buyer.reader, reference);
+    let id = prepare(world, creator, buyer, reference, DOLLARS, &order).await;
+    activate(world, creator, id, DOLLARS, HOUR).await
+}
+
+async fn prepare(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    reference: &str,
+    (amount, asset): Price,
+    payloads: &dyn MarketplacePreparationPayloadFactory,
+) -> Uuid {
+    let prepared = shop(world)
+        .prepare(MarketplacePreparationInput {
+            creator,
+            reader: &buyer.reader,
+            reference,
+            operation_id: reference,
+            request_binding: reference.as_bytes(),
+            amount,
+            asset,
+            payment_window_seconds: 60 * 60,
+            prepare_ttl_seconds: 60,
+            prepare_deadline: common::deadline_after(60),
+            payloads,
+        })
+        .await
+        .unwrap();
+    prepared.invoice_id()
+}
+
+async fn activate(
+    world: &World,
+    creator: &CreatorPubky,
+    invoice_id: Uuid,
+    (amount, asset): Price,
+    window: Duration,
+) -> Uuid {
     let activated = shop(world)
         .activate(MarketplaceActivationInput {
             creator,
             invoice_id,
-            amount: 100,
-            asset: CriterionAsset::Btc,
+            amount,
+            asset,
             proposal_acceptance_window: window,
         })
         .await
@@ -231,10 +316,15 @@ pub fn references(requests: &[RequestView]) -> Vec<&str> {
     references
 }
 
+/// Lets the buyers pay with this kind of payment.
+pub fn pay_with(world: &World, endpoint: &str) {
+    let endpoint = PaymentEndpointIdentifier::new(endpoint).unwrap();
+    world.rail.set_endpoint_identifiers(vec![endpoint]);
+}
+
 /// A connected seller, a buyer who has allowed them, and the server's sender.
 pub async fn market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>) {
-    let bitcoin = PaymentEndpointIdentifier::new(BITCOIN).unwrap();
-    world.rail.set_endpoint_identifiers(vec![bitcoin]);
+    pay_with(world, BITCOIN);
     let mut seller = world.seller("seller", 0).await;
     world.connect(&mut seller).await;
     let mut buyer = world.buyer("buyer").await;
