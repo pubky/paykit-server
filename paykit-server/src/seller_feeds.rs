@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError};
+use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     store::StoreError,
@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
-    persistence::{PersistenceError, SellerAppStage, SellerAppStore},
+    persistence::{PersistenceError, SellerAppStage, SellerAppStore, SellerRequests},
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
 };
@@ -69,10 +69,13 @@ struct OpenApp {
     paykit: Paykit,
     store: Arc<SellerAppStore>,
     used_at: Instant,
-    /// Whether the app may know an answer that isn't on its order yet. After loading it
-    /// always may, because the server can have stopped in between.
-    unrecorded: bool,
+    /// The buyers' answers that are on their orders. After loading the app none is known to be,
+    /// because the server can have stopped in between.
+    recorded: Vec<Answer>,
 }
+
+/// What the buyer of a request has answered.
+type Answer = ([u8; 32], PaymentRequestLifecycleState);
 
 pub struct SellerFeeds {
     host: SellerAppHost,
@@ -223,16 +226,13 @@ impl SellerFeeds {
     ) -> Result<FeedWait, SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let news = feeds.use_app(creator, seat, read_news).await?;
-                let answers: Vec<_> = news.activity.iter().filter_map(answer).collect();
-                feeds.host.requests().answered(creator, &answers).await?;
-                if let Some(app) = seat {
-                    app.unrecorded = false;
-                }
-                if news.finished {
+                let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
+                let read = feeds.use_app(creator, seat, |app| read_news(app, requests, seller));
+                let (finished, wait) = read.await?;
+                if finished {
                     feeds.host.apps().mark_read(creator).await?;
                 }
-                Ok(news.wait)
+                Ok(wait)
             })
         })
         .await
@@ -388,7 +388,7 @@ impl SellerFeeds {
             paykit,
             store,
             used_at: Instant::now(),
-            unrecorded: true,
+            recorded: Vec::new(),
         })
     }
 
@@ -397,37 +397,51 @@ impl SellerFeeds {
     }
 }
 
-struct News {
-    /// Every request that the seller ever sent, or none if every answer is on its order.
-    activity: Vec<PayeeActivity>,
-    /// Whether the feed was read to its end.
-    finished: bool,
-    wait: FeedWait,
-}
-
-fn read_news(app: &mut OpenApp) -> BoxFuture<'_, Result<News, SellerAppError>> {
+/// Reads an app's feed, and records the answers in it. Returns whether that was all of it, and a
+/// wait for more.
+fn read_news(
+    app: &mut OpenApp,
+    requests: SellerRequests,
+    creator: CreatorPubky,
+) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
-        let finished = match seller_app::read(&mut app.paykit, &mut app.unrecorded).await {
+        let read = seller_app::read(&mut app.paykit).await;
+        // An app that the seller has removed still knows what came before that.
+        let recorded = record_answers(app, &requests, &creator).await;
+        let finished = match read {
             Ok(()) => true,
             // The wait says when it's worth reading on.
             Err(SellerAppError::Unfinished) => false,
             Err(error) => return Err(error),
         };
-        let activity = if app.unrecorded {
-            app.paykit.payee_activity().await?
-        } else {
-            Vec::new()
-        };
-        Ok(News {
-            activity,
-            finished,
-            wait: app.paykit.app().feed_wait(WAIT_SECONDS),
-        })
+        recorded?;
+        Ok((finished, app.paykit.app().feed_wait(WAIT_SECONDS)))
     })
 }
 
-/// What the buyer of a request has answered, if anything.
-fn answer(sale: &PayeeActivity) -> Option<([u8; 32], PaymentRequestLifecycleState)> {
+/// Records what the buyers have answered since the last time. The app can take an answer at any
+/// use, and doesn't tell of each.
+async fn record_answers(
+    app: &mut OpenApp,
+    requests: &SellerRequests,
+    creator: &CreatorPubky,
+) -> Result<(), SellerAppError> {
+    let activity = match app.paykit.payee_activity().await {
+        Ok(activity) => activity,
+        // The app doesn't list all of the seller's requests yet.
+        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let answers: Vec<_> = activity.iter().filter_map(answer).collect();
+    // An app that another server has opened meanwhile may know too little.
+    if answers != app.recorded && app.store.is_writer().await? {
+        requests.answered(creator, &answers).await?;
+        app.recorded = answers;
+    }
+    Ok(())
+}
+
+fn answer(sale: &PayeeActivity) -> Option<Answer> {
     let state = match sale.status {
         PayeeStatus::Accepted => PaymentRequestLifecycleState::Accepted,
         PayeeStatus::Rejected => PaymentRequestLifecycleState::Rejected,

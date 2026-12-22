@@ -327,6 +327,79 @@ fn an_answer_read_before_a_crash_is_recorded_after_it() {
     });
 }
 
+/// Lets the seller's app take what is in its feed, without recording anything.
+async fn use_app(world: &World, creator: &CreatorPubky) {
+    let used = world.setups.feeds.with(creator, |paykit| {
+        Box::pin(async move {
+            sellers::read_all(paykit).await;
+            Ok(())
+        })
+    });
+    used.await.unwrap();
+}
+
+#[test]
+fn an_answer_that_no_read_reported_is_recorded() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let feeds = &world.setups.feeds;
+        feeds.read(creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        // The app takes the answer during another use, as when it sends something again.
+        use_app(&world, creator).await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_answer_from_before_the_removal_of_the_app_is_recorded() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        world.setups.feeds.read(&seller.creator).await.unwrap();
+        buyer.pay().await;
+        use_app(&world, &seller.creator).await;
+        seller.remove(seller.app()).await;
+
+        let removed = world.setups.feeds.read(&seller.creator).await;
+        assert!(matches!(removed, Err(SellerFeedError::ReconnectRequired)));
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_that_can_not_list_its_requests_yet_reads_on_later() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        // An app lists its requests again under each new certificate.
+        let expires_at = world.dispatch.now_ms() + 24 * 60 * 60 * 1000;
+        seller.set_expiry(seller.app(), expires_at).await;
+        world.dispatch.unreachable("GET", "/records?collection");
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_send_with_an_unclear_end_is_never_repeated() {
     run(async |world| {
