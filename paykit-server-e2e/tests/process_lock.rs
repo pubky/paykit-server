@@ -1077,7 +1077,8 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
         let first = b_first_admitted_at.clone();
         let saw_503 = b_saw_quarantine_503.clone();
         async move {
-            while !stop.load(Ordering::Relaxed) {
+            // The test below may see server B's first answer before this loop does.
+            while !stop.load(Ordering::Relaxed) || first.lock().unwrap().is_none() {
                 if let Some((status, _)) = creator_held_status(addr_b, TRUSTED_KEY).await {
                     if status == 503 {
                         saw_503.store(true, Ordering::SeqCst);
