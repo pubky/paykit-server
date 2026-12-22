@@ -14,7 +14,6 @@ use bdk_electrum::{
     electrum_client::{Client, ConfigBuilder, Error as ElectrumError},
 };
 use bitcoin::{Address, Network, constants::genesis_block};
-#[cfg(any(test, feature = "test-utils"))]
 use time::OffsetDateTime;
 
 use crate::{
