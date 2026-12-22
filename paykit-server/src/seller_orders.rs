@@ -81,7 +81,7 @@ impl SellerOrders {
         &self.feeds
     }
 
-    /// Sends the seller's new order now instead of at the next look.
+    /// Sends the seller's new order, or withdraws a canceled one, now instead of at the next look.
     pub fn new_order(&self, creator: &CreatorPubky) {
         self.served()
             .get(creator)

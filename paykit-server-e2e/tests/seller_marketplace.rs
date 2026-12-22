@@ -477,6 +477,31 @@ fn a_request_goes_out_right_after_the_activation() {
 }
 
 #[test]
+fn a_cancellation_goes_out_right_after_the_call() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let invoice = shop.order(&seller, &buyer, "order-1").await;
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        shop.wait_for(&seller, &invoice, sent, SOON).await;
+        // The server has looked for something to do and found nothing.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (status, canceled) = shop.about(CANCEL, &seller, &invoice).await;
+        assert_eq!(status, StatusCode::OK, "{canceled}");
+        let invoice = invoice.parse().unwrap();
+        let gone = async {
+            while orders::owed(&world, invoice).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        gone.expect("the buyer still can't see the cancellation");
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_second_order_with_the_same_reference_is_refused() {
     run(async |world| {
         let (seller, mut buyer, _) = market(&world).await;
