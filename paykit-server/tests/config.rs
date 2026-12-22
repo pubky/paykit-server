@@ -799,6 +799,22 @@ fn usdt_requires_an_explicit_protected_rpc_and_redacts_credentials() {
     }
 }
 
+#[test]
+fn usdt_can_stop_new_invoices_while_open_ones_are_observed() {
+    let usdt = |extra: &str| {
+        let toml = format!(
+            "{}\n[usdt]\nrpc_url = \"https://arbitrum.example/\"\n{extra}",
+            valid_toml()
+        );
+        Config::from_toml_and_environment(&toml, environment()).map(|config| config.usdt.unwrap())
+    };
+    assert!(usdt("").unwrap().new_invoices);
+    assert!(usdt("new_invoices = true").unwrap().new_invoices);
+    assert!(!usdt("new_invoices = false").unwrap().new_invoices);
+    assert!(usdt("new_invoices = \"false\"").is_err());
+    assert!(usdt("new_invoice = false").is_err());
+}
+
 fn with_exchange_rate(section: &str) -> String {
     format!("{}\n[exchange_rate]\n{section}\n", valid_toml())
 }

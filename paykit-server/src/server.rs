@@ -260,6 +260,7 @@ impl Server {
             .map(|config| crate::usdt::ArbitrumVerifier::new(config.rpc_url.clone()))
             .transpose()
             .map_err(|_| ServerBuildError::Arbitrum)?;
+        let offers_usdt = config.usdt.as_ref().is_some_and(|usdt| usdt.new_invoices);
         if config.usdt.is_some() {
             auth_starter = auth_starter.with_usdt();
         }
@@ -333,7 +334,7 @@ impl Server {
                 config.paykit.proposal_acceptance_window,
                 config.paykit.payment_window,
             )
-            .with_usdt(usdt.is_some())
+            .with_usdt(offers_usdt)
             .with_conversion_payment_window(config.paykit.conversion_payment_window)
             .with_exchange_rates(exchange_rates.clone()),
         );
@@ -349,7 +350,7 @@ impl Server {
                 config.deployment_invariants().bitcoin_network.clone(),
                 config.paykit.proposal_acceptance_window,
             )
-            .with_usdt(usdt.is_some())
+            .with_usdt(offers_usdt)
             .with_conversion_payment_window(config.paykit.conversion_payment_window)
             .with_exchange_rates(exchange_rates.clone()),
         );
@@ -366,7 +367,7 @@ impl Server {
                 config.paykit.payment_window,
                 config.paykit.marketplace_prepare_ttl,
             )
-            .with_usdt(usdt.is_some())
+            .with_usdt(offers_usdt)
             .with_conversion_payment_window(config.paykit.conversion_payment_window)
             .with_exchange_rates(exchange_rates.clone()),
         );
