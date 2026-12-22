@@ -991,9 +991,11 @@ the invoice and reused for delivery, replay, restart, and settlement verificatio
 The server does not reprice a received payment at the current market rate.
 
 `paykit.conversion_payment_window` defaults to `"1h"` for invoices offering BTC
-conversion, capped by `paykit.payment_window`. Acceptance is capped at half the
-resulting payment window, leaving time to pay. Same-asset and USD/USDT-only
-invoices retain the ordinary configured windows. Unavailable or stale market
+conversion, capped by `paykit.payment_window`. Same-asset and USD/USDT-only
+invoices retain the ordinary configured window. A payment can be started until a
+minute before the deadline, at the published rates; a window below two minutes keeps
+half of it. `paykit.proposal_acceptance_window` has no effect any more, and a
+configuration that still sets it starts the server. Unavailable or stale market
 rates prevent creation of a new BTC conversion quote, but do not block exact
 invoice replay, settlement, or payments that need no BTC rate.
 
