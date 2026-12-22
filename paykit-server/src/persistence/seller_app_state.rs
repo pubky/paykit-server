@@ -69,8 +69,8 @@ pub struct SellerAppStore {
     /// Or why the store is closed: a later opening has taken over, or a commit's outcome is
     /// unclear, so the rows are unknown.
     rows: RwLock<Result<Rows, StoreError>>,
-    /// Held for a whole commit, so commits apply one after the other. A panic in one ends all
-    /// later ones, since the rows may lack what it wrote.
+    /// Held for a whole commit, so commits apply one after the other. A panic in one closes the
+    /// store, since the rows may lack what it wrote.
     committing: Mutex<()>,
 }
 
@@ -152,6 +152,9 @@ impl SellerAppStore {
 
     /// Reads the rows as the last commit left them.
     fn read<T>(&self, read: impl FnOnce(&Rows) -> T) -> Result<T, StoreError> {
+        if self.committing.is_poisoned() {
+            return Err(StoreError::Unavailable);
+        }
         let rows = self.rows.read().map_err(|_| StoreError::Unavailable)?;
         rows.as_ref().map(read).map_err(StoreError::clone)
     }
@@ -269,6 +272,8 @@ impl StateStore for SellerAppStore {
             .committing
             .lock()
             .map_err(|_| StoreError::Unavailable)?;
+        // A closed store says why, also for a batch that writes nothing.
+        self.read(|_| ())?;
 
         // The writes apply in order, so the last one of a key decides: a value or none.
         let mut changes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
