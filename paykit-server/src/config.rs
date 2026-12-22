@@ -442,7 +442,7 @@ pub struct ExchangeRateConfig {
 impl Default for ExchangeRateConfig {
     fn default() -> Self {
         Self {
-            url: Url::parse(BLOCKTANK_RATES_URL).expect("Blocktank rates URL is valid"),
+            url: Url::parse(BITKIT_RATES_URL).expect("Bitkit rates URL is valid"),
             format: ExchangeRateFormat::Blocktank,
         }
     }
@@ -465,7 +465,7 @@ pub enum ExchangeRateFormat {
 pub const COINBASE_EXCHANGE_BTC_USD_TICKER_PATH: &str = "/products/BTC-USD/ticker";
 
 /// Rate source used when `[exchange_rate]` is omitted: the feed Bitkit uses.
-pub const BLOCKTANK_RATES_URL: &str = "https://api1.blocktank.to/api/fx/rates/btc";
+pub const BITKIT_RATES_URL: &str = "https://rates.bitkit.to/api/fx/rates/btc";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

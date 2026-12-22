@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use paykit_server::config::{
-    BLOCKTANK_RATES_URL, Config, ConfigEnvironment, ConfigError, ExchangeRateFormat,
+    BITKIT_RATES_URL, Config, ConfigEnvironment, ConfigError, ExchangeRateFormat,
     MAX_TRUSTED_PROXY_HOPS, PaykitNetwork,
 };
 
@@ -807,7 +807,7 @@ fn with_exchange_rate(section: &str) -> String {
 fn exchange_rate_defaults_to_the_blocktank_feed() {
     let config = Config::from_toml_and_environment(&valid_toml(), environment()).unwrap();
 
-    assert_eq!(config.exchange_rate.url.as_str(), BLOCKTANK_RATES_URL);
+    assert_eq!(config.exchange_rate.url.as_str(), BITKIT_RATES_URL);
     assert_eq!(config.exchange_rate.format, ExchangeRateFormat::Blocktank);
 }
 
