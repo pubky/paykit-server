@@ -2,7 +2,7 @@
 //!
 //! The SDK's futures are large, so each is boxed instead of growing its caller's.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use paykit_lib_v02::Label;
 use paykit_sdk_v02::{AppEnv, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
@@ -22,6 +22,9 @@ use crate::{
     domain::locks::CreatorPubky,
     persistence::{PersistenceError, SellerApp, SellerAppStore, SellerApps},
 };
+
+/// How long one app may take to join before the next one's turn.
+const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum SellerAppError {
@@ -125,7 +128,8 @@ impl SellerAppHost {
     pub async fn resume(&self) -> Result<usize, SellerAppError> {
         let mut waiting = 0;
         for id in self.apps.not_joined().await? {
-            waiting += usize::from(Box::pin(self.connect(id)).await.is_err());
+            let joined = tokio::time::timeout(JOIN_TIMEOUT, Box::pin(self.connect(id))).await;
+            waiting += usize::from(!matches!(joined, Ok(Ok(_))));
         }
         Ok(waiting)
     }

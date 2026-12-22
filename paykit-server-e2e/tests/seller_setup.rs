@@ -549,6 +549,30 @@ fn an_accepted_approval_is_finished_after_a_failure() {
 }
 
 #[test]
+fn an_app_whose_dispatch_hangs_holds_up_no_other() {
+    run(async |world| {
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            let mut seller = world.seller(name, index as u32).await;
+            let mut setup = world.begin(None).await;
+            world.answer(&mut seller, &setup).await;
+            world.dispatch.unreachable("GET", "/feed");
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        world.dispatch.hold_back_next("GET", "/feed");
+        let restarted = host(&world.database, &world.crypto, &world.dispatch);
+        let resumed = tokio::time::timeout(Duration::from_secs(60), Box::pin(restarted.resume()));
+        assert_eq!(resumed.await.unwrap().unwrap(), 1);
+        world.dispatch.let_go();
+        let stages: Vec<_> = world.apps().await.into_iter().map(|app| app.1).collect();
+        assert_eq!(stages, ["approved", "ready"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
