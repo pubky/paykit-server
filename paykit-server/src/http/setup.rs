@@ -229,7 +229,7 @@ body{display:flex;align-items:center;justify-content:center;background:transpare
 /* Without this the flex item shrinks to its content, so the touch button's width:100% only
    reaches the QR panel's width instead of the frame's. */
 main{width:100%;display:flex;align-items:center;justify-content:center}
-.qr{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:192px;height:192px;padding:12px;border:0;border-radius:8px;background:#fff;font:inherit;cursor:pointer}
+.qr{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:var(--side);height:var(--side);--side:clamp(192px,min(100vw,100vh),320px);padding:8px;border:0;border-radius:8px;background:#fff;font:inherit;cursor:pointer}
 /* Inside the QR: pubky.app sizes its frame to the QR's 192px, which cuts off a ring drawn outside. */
 .qr:focus-visible{outline-offset:-3px}
 .qr svg{display:block;width:100%;height:100%;transition:opacity .15s}.qr:hover svg{opacity:.9}.qr:active svg{opacity:.8}
@@ -245,10 +245,11 @@ main{width:100%;display:flex;align-items:center;justify-content:center}
 @media (hover:none) and (pointer:coarse){.qr-wrap{display:none}.bitkit-btn{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;height:60px;padding:20px 32px;border-radius:9999px;background:#303034;color:#d4d4db;text-decoration:none}}
 "#;
 
-/// The QR a creator scans with Bitkit. High error correction so a centered brand badge added by the
-/// embedder stays scannable.
+/// The QR a creator scans with Bitkit. A link that carries a signed approval request is long: the
+/// lowest error correction keeps its modules as large as the panel allows. So nothing may cover a
+/// part of the code.
 fn render_authorization_qr_svg(authorization_url: &str) -> String {
-    QrCode::with_error_correction_level(authorization_url.as_bytes(), qrcode::EcLevel::H)
+    QrCode::with_error_correction_level(authorization_url.as_bytes(), qrcode::EcLevel::L)
         .expect("Pubky authorization URL fits QR capacity")
         .render::<svg::Color>()
         .min_dimensions(192, 192)

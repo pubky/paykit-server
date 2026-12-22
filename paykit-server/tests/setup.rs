@@ -751,7 +751,7 @@ async fn request_json(router: axum::Router, uri: &str, payload: serde_json::Valu
 
 async fn body(response: Response) -> String {
     String::from_utf8(
-        to_bytes(response.into_body(), 64 * 1024)
+        to_bytes(response.into_body(), 512 * 1024)
             .await
             .unwrap()
             .to_vec(),
@@ -1510,8 +1510,8 @@ async fn completion_survives_a_cancelled_request_and_then_releases_reservation()
 #[tokio::test]
 async fn setup_shell_renders_a_scannable_qr_for_a_full_length_auth_url() {
     // Real Bitkit setup URLs carry the shared capability and permission list, so they are far
-    // longer than the mock ones elsewhere in this file. High error correction shrinks QR capacity,
-    // so assert a realistic URL still fits instead of panicking at request time.
+    // longer than the mock ones elsewhere in this file. Assert that a realistic URL fits instead
+    // of panicking at request time.
     let auth_request = paykit_sdk::PubkySessionBootstrap::new(PAYKIT_CLIENT_ID)
         .unwrap()
         .start_sign_in_auth(LOCAL_DEMO_CAPABILITIES)
@@ -1535,6 +1535,14 @@ async fn setup_shell_renders_a_scannable_qr_for_a_full_length_auth_url() {
     // The same URL stays in the DOM as a deep link for touch devices, HTML-escaped.
     assert!(shell.contains("x-bitkit-claim=paykit-access-v1.watch-only-account-v1"));
     assert!(shell.contains(r#"class="bitkit-btn""#));
+}
+
+#[tokio::test]
+async fn setup_shell_renders_a_qr_for_a_link_with_a_signed_approval_request() {
+    let request = "A".repeat(1_500);
+    let link = format!("pubkyauth://signin_grant?x-pubky-dispatch-request={request}");
+    let shell = setup_shell(service_with_authorization_url(&link)).await;
+    assert!(shell.contains(r#"<svg aria-label="Bitkit authorization QR code""#));
 }
 
 #[tokio::test]
