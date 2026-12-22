@@ -450,8 +450,9 @@ claims, readiness, and Creator session access before attempting to retake the
 lock (permanent worker loops stay alive while paused and skip claims until
 ownership is reconfirmed or shutdown begins). It resumes serving only if it
 retakes the advisory lock and PostgreSQL confirms the same unfenced ownership
-generation. It stops if another process took or fenced ownership, or if
-PostgreSQL stays unreachable for 20 seconds. On lock loss, complete
+generation. It stops if another process took or fenced ownership, or if it
+can't retake the lock for 20 seconds: because PostgreSQL stays unreachable, or
+because it still runs the last query of the old lock session. On lock loss, complete
 termination, including active settling work and detached setup completions, is
 bounded by one shared deadline of at most `min(shutdown.drain_timeout, 5s)`.
 Tasks still running at the deadline are aborted and joined while leaving

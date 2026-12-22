@@ -354,6 +354,82 @@ async fn a_server_retakes_the_lock_after_its_session_ends() {
     database.cleanup().await;
 }
 
+/// Holds the ownership row, so that every renewal of the lease waits.
+async fn hold_ownership_row(database: &TestDatabase) -> sqlx::Transaction<'_, sqlx::Postgres> {
+    let mut held = database.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM process_ownership WHERE id = 1 FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_goes_on_after_a_renewal_that_took_too_long() {
+    let database = TestDatabase::create().await;
+    let server = start_server_holding_the_lock(config_for(&database)).await;
+    let before = ownership_row(&database).await;
+    let wait_until_admitting = async |admitting: bool| {
+        let changed = async {
+            while server.runtime.admitting() != admitting {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), changed).await
+    };
+
+    let held = hold_ownership_row(&database).await;
+    let suspended = wait_until_admitting(false).await;
+    suspended.expect("nothing may be admitted without the lock");
+    // The session of the late renewal still waits for the row, and still has the lock.
+    assert_eq!(lock_holder_pids(&database).await.len(), 1);
+    tokio::time::sleep(SERVER_LOCK_TIMING.check_interval * 5).await;
+    assert!(!server.runtime.admitting());
+    assert!(!server.runtime.stopping());
+
+    held.commit().await.unwrap();
+    let resumed = wait_until_admitting(true).await;
+    resumed.expect("the server must retake the lock from its own last session");
+    assert_eq!(ownership_row(&database).await, before);
+    server.stop.send(()).unwrap();
+    server.run.await.unwrap().unwrap();
+    database.cleanup().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_starting_server_goes_on_after_a_claim_or_renewal_that_took_too_long() {
+    let database = TestDatabase::create().await;
+    let config = config_for(&database);
+    let pool = initialize_database(&config).await.unwrap();
+    // The last server has exited cleanly.
+    sqlx::query("INSERT INTO process_ownership (id, generation) VALUES (1, 3)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut lock = acquire_process_lock(&config, Duration::ZERO).await.unwrap();
+    let late = async |held: sqlx::Transaction<'_, sqlx::Postgres>| {
+        tokio::time::sleep(SERVER_LOCK_TIMING.check_interval * 5).await;
+        held.commit().await.unwrap();
+    };
+
+    let held = hold_ownership_row(&database).await;
+    let claim = lock.claim_ownership(Uuid::new_v4(), SERVER_LOCK_TIMING, Duration::from_secs(1));
+    let (claimed, ()) = tokio::join!(claim, late(held));
+    let mut ownership = claimed.expect("no other process has the lock");
+    let row = Some((ownership.generation(), Some(ownership.owner_id()), false));
+    assert_eq!(ownership_row(&database).await, row);
+
+    let held = hold_ownership_row(&database).await;
+    let renewal = lock.renew_claimed_ownership(&mut ownership, SERVER_LOCK_TIMING);
+    let (renewed, ()) = tokio::join!(renewal, late(held));
+    renewed.expect("no other process has the lock");
+    assert_eq!(ownership_row(&database).await, row);
+
+    lock.release_owned(&ownership).await.unwrap();
+    pool.close().await;
+    database.cleanup().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_stops_when_another_process_takes_the_lock() {
     let database = TestDatabase::create().await;
@@ -401,6 +477,11 @@ async fn a_server_stops_when_another_process_takes_the_lock() {
     terminate(&database, holder).await;
     let other_process = take_over.await.unwrap();
     assert_eq!(lock_holder_pids(&database).await, vec![other_pid]);
+    // The first thing that a server does with the lock.
+    sqlx::query("UPDATE process_ownership SET fenced = TRUE WHERE id = 1")
+        .execute(database.pool())
+        .await
+        .unwrap();
 
     let stopped = tokio::time::timeout(
         SERVER_LOCK_TIMING.check_interval * 2
