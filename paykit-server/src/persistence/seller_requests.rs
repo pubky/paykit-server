@@ -6,7 +6,7 @@ use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::PersistenceError;
+use super::{PersistenceError, bitcoin_orders::PAID_ORDERS};
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
@@ -38,6 +38,18 @@ const OPEN_REQUESTS: &str = "open_orders AS (
     WHERE COALESCE(lifecycle.request_state, '') NOT IN ('rejected', 'canceled')
 )";
 
+/// The requests whose buyer is owed something that the server can send now, next to
+/// [`PAID_ORDERS`].
+const OWED_REQUESTS: &str = "owed_requests AS (
+    SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count
+    FROM outbox
+    WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
+      AND EXISTS (
+          SELECT 1 FROM paid_orders
+          WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+      )
+)";
+
 /// How far a request has got on its way to the buyer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestDelivery {
@@ -67,6 +79,38 @@ pub struct UndeliveredRequest {
     pub message_id: String,
     pub buyer: LookupHash,
     pub sent_ago: Duration,
+}
+
+/// What the server still has to send the buyer of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// The receipt for their proof, once the order is paid.
+    Receipt,
+}
+
+impl Owed {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Receipt => "receipt",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, PersistenceError> {
+        match text {
+            "receipt" => Ok(Self::Receipt),
+            _ => Err(PersistenceError::CorruptOrMissing),
+        }
+    }
+}
+
+/// A request whose buyer is owed something.
+#[derive(Clone, Copy, Debug)]
+pub struct OwedRequest {
+    pub id: Uuid,
+    pub request_hash: [u8; 32],
+    pub owed: Owed,
+    /// Whether an earlier try failed.
+    pub tried: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -258,7 +302,8 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Records what the buyers have answered, by the hash of each request.
+    /// Records what the buyers have answered, by the hash of each request. From a proof on,
+    /// its buyer is owed a receipt.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -269,14 +314,21 @@ impl SellerRequests {
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
             .unzip();
         sqlx::query(
-            "UPDATE payment_request_lifecycles lifecycle
-             SET request_state = answer.state, last_event_at = NOW(), updated_at = NOW()
-             FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
-             JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
-             JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1
-               AND lifecycle.sdk_payment_request_id = answer.request
-               AND lifecycle.request_state <> answer.state",
+            "WITH answered AS (
+                 UPDATE payment_request_lifecycles lifecycle
+                 SET request_state = answer.state, last_event_at = NOW(), updated_at = NOW()
+                 FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
+                 JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
+                 JOIN creators ON creators.id = outbox.creator_id
+                 WHERE creators.creator_lookup_hash = $1
+                   AND lifecycle.sdk_payment_request_id = answer.request
+                   AND lifecycle.request_state <> answer.state
+                 RETURNING outbox.id, lifecycle.request_state
+             )
+             UPDATE outbox
+             SET owed = 'receipt', next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
+             FROM answered
+             WHERE outbox.id = answered.id AND answered.request_state = 'proof_submitted'",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
@@ -317,12 +369,71 @@ impl SellerRequests {
         Ok(())
     }
 
-    /// Whether the buyer of one of the seller's orders can still answer or pay.
-    pub async fn has_open(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
+    /// The seller's requests whose buyer is owed something that can be sent now.
+    pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
+        let rows: Vec<(Uuid, Vec<u8>, String, i32)> = sqlx::query_as(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             SELECT owed_requests.id, request_hash, owed, failure_count
+             FROM owed_requests JOIN creators ON creators.id = creator_id
+             WHERE creators.creator_lookup_hash = $1"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        rows.into_iter()
+            .map(|(id, request_hash, owed, failures)| {
+                Ok(OwedRequest {
+                    id,
+                    request_hash: request_hash.try_into().map_err(corrupt)?,
+                    owed: Owed::parse(&owed)?,
+                    tried: failures > 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Records that a buyer has got what they were owed.
+    pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
+            .bind(request.id)
+            .bind(request.owed.as_str())
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+
+    /// Tries again to give a buyer what they are owed: after ten seconds, then each time after
+    /// twice as long, up to an hour.
+    pub async fn give_later(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE outbox
+             SET next_attempt_at = NOW() + LEAST(
+                     INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
+                     INTERVAL '1 hour'
+                 ),
+                 failure_count = failure_count + 1, updated_at = NOW()
+             WHERE id = $1 AND owed = $2",
+        )
+        .bind(request.id)
+        .bind(request.owed.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// Whether the buyer of one of the seller's orders can still answer or pay, or is owed
+    /// something.
+    pub async fn has_work(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT EXISTS (
                  SELECT 1 FROM open_requests JOIN creators ON creators.id = creator_id
+                 WHERE creators.creator_lookup_hash = $1
+             ) OR EXISTS (
+                 SELECT 1 FROM owed_requests JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
              )"
         ))
@@ -332,12 +443,14 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// The apps of the sellers for whom [`Self::has_open`] holds.
-    pub async fn apps_with_open(&self) -> Result<Vec<Uuid>, PersistenceError> {
+    /// The apps of the sellers for whom [`Self::has_work`] holds.
+    pub async fn apps_with_work(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT id FROM seller_apps
-             WHERE stage = 'ready' AND creator_id IN (SELECT creator_id FROM open_requests)"
+             WHERE stage = 'ready'
+               AND (creator_id IN (SELECT creator_id FROM open_requests)
+                    OR creator_id IN (SELECT creator_id FROM owed_requests))"
         ))
         .fetch_all(&self.pool)
         .await

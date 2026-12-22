@@ -246,7 +246,8 @@ impl Server {
             Crypto::from_master_key(config.master_key().as_bytes())
                 .map_err(|_| ServerBuildError::Crypto)?,
         );
-        let seller_env = SellerAppEnv::new(config.paykit.network, &pubky, Arc::new(SellerPayments))
+        let seller_payments = Arc::new(SellerPayments::new(&pool, crypto.clone()));
+        let seller_env = SellerAppEnv::new(config.paykit.network, &pubky, seller_payments)
             .map_err(|_| ServerBuildError::Dispatch)?;
         let seller_apps = SellerAppHost::new(&pool, crypto.clone(), seller_env);
         let seller_feeds = SellerFeeds::new(seller_apps).with_runtime(&runtime);

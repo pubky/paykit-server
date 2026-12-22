@@ -44,4 +44,4 @@ pub use process_lock::{
 };
 pub use seller_app_state::SellerAppStore;
 pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerAppStage, SellerApps, identity_key};
-pub use seller_requests::{RequestDelivery, SellerRequests, UndeliveredRequest};
+pub use seller_requests::{Owed, OwedRequest, RequestDelivery, SellerRequests, UndeliveredRequest};

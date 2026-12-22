@@ -62,6 +62,12 @@ impl SellerAppError {
             || self.is_unreadable()
     }
 
+    /// Whether nothing more can be done with the app as it is open.
+    pub(crate) fn ends_use(&self) -> bool {
+        self.needs_reconnect()
+            || matches!(self, Self::Paykit(PaykitError::Client(AppError::Store(_))))
+    }
+
     /// Whether this version can't read the state that another one stored.
     pub(crate) fn is_unreadable(&self) -> bool {
         matches!(

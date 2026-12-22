@@ -1,0 +1,268 @@
+//! Orders of the Shop and of Locks for tests, and payments to them on a scripted chain.
+#![allow(dead_code)]
+
+use std::{sync::Arc, time::Duration};
+
+use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::Hash};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestView};
+use paykit_server::{
+    bitcoin::ObservedOutput,
+    config::BitcoinNetwork,
+    domain::{
+        invoice::CriterionAsset,
+        locks::{CreatorPubky, PubkyLockResource, ReaderPubky, parse_addressed_lock_resource},
+    },
+    persistence::{
+        AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore,
+        MarketplaceActivationInput, MarketplacePreparationInput,
+        MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
+        MarketplacePreparationStore, PersistenceError,
+    },
+    seller_orders::SellerOrders,
+    workers::observer::{observe_marketplace_once_at, observe_once_at},
+};
+use serde_json::{Map, Value};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::{
+    common::{self, marketplace_rig::Batch},
+    sellers::{Buyer, SellerWallet, World},
+};
+
+pub const BITCOIN: &str = "btc-bitcoin-p2wpkh";
+pub const HOUR: Duration = Duration::from_secs(60 * 60);
+
+/// An order over 100 sats. Its reference names the test's order, not a real one.
+struct Order<'a>(&'a ReaderPubky, &'a str);
+
+impl MarketplacePreparationPayloadFactory for Order<'_> {
+    fn for_child_index(
+        &self,
+        index: i64,
+    ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+        InvoicePayloadFactory::for_child_index(self, index).map(|order| {
+            MarketplacePreparationPayloads {
+                payment_request_intent: order.payment_request_intent,
+            }
+        })
+    }
+}
+
+impl InvoicePayloadFactory for Order<'_> {
+    fn for_child_index(&self, _: i64) -> Result<InvoicePayloads, PersistenceError> {
+        Ok(InvoicePayloads {
+            payment_request_intent: common::payment_intent_with_reference(
+                self.0,
+                address(self.1),
+                self.1.to_owned(),
+            ),
+        })
+    }
+}
+
+/// Activates a Shop order that can be accepted for `window`.
+pub async fn shop_order(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    reference: &str,
+    window: Duration,
+) -> Uuid {
+    let store = MarketplacePreparationStore::new(world.database.pool(), Arc::clone(&world.crypto));
+    let prepared = store
+        .prepare(MarketplacePreparationInput {
+            creator,
+            reader: &buyer.reader,
+            reference,
+            operation_id: reference,
+            request_binding: reference.as_bytes(),
+            amount: 100,
+            asset: CriterionAsset::Btc,
+            payment_window_seconds: 60 * 60,
+            prepare_ttl_seconds: 60,
+            prepare_deadline: common::deadline_after(60),
+            payloads: &Order(&buyer.reader, reference),
+        })
+        .await
+        .unwrap();
+    let activated = store
+        .activate(MarketplaceActivationInput {
+            creator,
+            invoice_id: prepared.invoice_id(),
+            amount: 100,
+            asset: CriterionAsset::Btc,
+            proposal_acceptance_window: window,
+        })
+        .await
+        .unwrap();
+    activated.unwrap().invoice_id()
+}
+
+pub fn lock(creator: &CreatorPubky, last: char) -> PubkyLockResource {
+    parse_addressed_lock_resource(&format!(
+        "{creator}/pub/app.locks/000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RF{last}.json"
+    ))
+    .unwrap()
+}
+
+pub async fn locks_order(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+) -> Uuid {
+    InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto))
+        .create_atomic(AtomicInvoiceInput {
+            creator,
+            reader: &buyer.reader,
+            bundle_binding: reference.as_bytes(),
+            lock_resource_binding: lock.to_string().as_bytes(),
+            payment_request_binding: reference.as_bytes(),
+            invoice_payloads: &Order(&buyer.reader, reference),
+            proposal_acceptance_seconds: 30 * 60,
+            payment_window_seconds: 60 * 60,
+        })
+        .await
+        .unwrap()
+        .invoice_id()
+}
+
+/// The state of an order's request, and what the buyer has answered.
+pub async fn order(world: &World, id: Uuid) -> (String, Option<String>) {
+    sqlx::query_as(
+        "SELECT outbox.status, lifecycle.request_state
+         FROM outbox LEFT JOIN payment_request_lifecycles lifecycle
+           ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+         WHERE COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id) = $1",
+    )
+    .bind(id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
+}
+
+pub async fn assert_order(world: &World, id: Uuid, status: &str, answer: Option<&str>) {
+    let expected = (status.to_owned(), answer.map(str::to_owned));
+    assert_eq!(order(world, id).await, expected);
+}
+
+/// Waits until a served order gets there.
+pub async fn wait_for(world: &World, id: Uuid, status: &str, answer: Option<&str>) {
+    let expected = (status.to_owned(), answer.map(str::to_owned));
+    let wait = async {
+        while order(world, id).await != expected {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
+    if waited.is_err() {
+        panic!("{:?}, not {expected:?}", order(world, id).await);
+    }
+}
+
+pub fn references(requests: &[RequestView]) -> Vec<&str> {
+    let mut references: Vec<_> = requests
+        .iter()
+        .map(|request| request.payment_reference.as_str())
+        .collect();
+    references.sort_unstable();
+    references
+}
+
+/// A connected seller, a buyer who has allowed them, and the server's sender.
+pub async fn market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>) {
+    let bitcoin = PaymentEndpointIdentifier::new(BITCOIN).unwrap();
+    world.rail.set_endpoint_identifiers(vec![bitcoin]);
+    let mut seller = world.seller("seller", 0).await;
+    world.connect(&mut seller).await;
+    let mut buyer = world.buyer("buyer").await;
+    buyer.allow(&seller).await;
+    (seller, buyer, orders(world))
+}
+
+pub fn orders(world: &World) -> Arc<SellerOrders> {
+    Arc::new(SellerOrders::new(Arc::clone(&world.setups.feeds)))
+}
+
+/// Lets two hours pass for every Shop order, more than any of them has to be paid.
+pub async fn pass_payment_deadlines(world: &World) {
+    sqlx::query(
+        "UPDATE marketplace_payment_preparations
+         SET prepared_at = prepared_at - INTERVAL '2 hours',
+             prepare_expires_at = prepare_expires_at - INTERVAL '2 hours',
+             activated_at = activated_at - INTERVAL '2 hours',
+             payment_deadline = payment_deadline - INTERVAL '2 hours'",
+    )
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+}
+
+/// Lets the time pass in which a buyer can accept a request.
+pub async fn pass_proposal_expiry(world: &World) {
+    sqlx::query(
+        "UPDATE payment_request_lifecycles
+         SET proposal_expires_at = NOW() - INTERVAL '1 second'",
+    )
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+}
+
+fn script(reference: &str) -> ScriptBuf {
+    ScriptBuf::new_p2wpkh(&WPubkeyHash::hash(reference.as_bytes()))
+}
+
+/// The address of the order with this reference.
+pub fn address(reference: &str) -> String {
+    let address = Address::from_script(&script(reference), Network::Regtest);
+    address.unwrap().to_string()
+}
+
+/// A buyer's proof that they paid the order with this reference.
+pub fn proof(reference: &str) -> Map<String, Value> {
+    let script = script(reference).to_hex_string();
+    let proof = serde_json::json!({"type": "bitcoin-onchain-script", "script": script});
+    proof.as_object().unwrap().clone()
+}
+
+/// A transaction that pays the orders with these references this many sats each.
+pub struct Payment<'a>(pub u8, pub &'a [(&'a str, u64)]);
+
+impl Payment<'_> {
+    /// The server looks at the chain `at` a time and finds the transaction with this many
+    /// confirmations, or `None` once the chain no longer has it.
+    pub async fn seen(&self, world: &World, confirmations: Option<u32>, at: OffsetDateTime) {
+        let outputs = |targets: &[paykit_server::bitcoin::ObservationTarget]| {
+            let mut outputs = Vec::new();
+            for (index, (reference, sats)) in (0..).zip(self.1) {
+                let address = address(reference);
+                if targets.iter().any(|target| target.address() == address) {
+                    outputs.push(ObservedOutput {
+                        network: BitcoinNetwork::Regtest,
+                        address,
+                        outpoint: OutPoint::new(Txid::from_byte_array([self.0; 32]), index),
+                        sats: *sats,
+                        confirmations: confirmations.unwrap_or(0),
+                        present: confirmations.is_some(),
+                    });
+                }
+            }
+            Batch(outputs)
+        };
+        let network = &BitcoinNetwork::Regtest;
+        let (pool, crypto) = (world.database.pool(), &world.crypto);
+        let shop = MarketplacePreparationStore::new(pool, Arc::clone(crypto));
+        let targets = shop.observation_targets_at(at).await.unwrap();
+        observe_marketplace_once_at(&outputs(&targets), &shop, network, &targets, at)
+            .await
+            .unwrap();
+        let locks = InvoiceStore::new(pool, Arc::clone(crypto));
+        let targets = locks.observation_targets_at(at).await.unwrap();
+        observe_once_at(&outputs(&targets), &locks, network, &targets, at)
+            .await
+            .unwrap();
+    }
+}

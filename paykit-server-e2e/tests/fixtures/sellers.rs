@@ -26,6 +26,7 @@ use paykit_server::{
     persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost},
     seller_feeds::SellerFeeds,
+    seller_payments::SellerPayments,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
     setup_orchestration::PubkyCompanionRelay,
 };
@@ -54,7 +55,7 @@ pub struct World {
     pub database: TestDatabase,
     pub crypto: Arc<Crypto>,
     pub dispatch: DispatchWorld,
-    /// Every payment of this world.
+    /// Every payment of the buyers.
     pub rail: Arc<FakeRail>,
     pub http: reqwest::Client,
     pub setups: SellerSetups,
@@ -75,7 +76,7 @@ impl World {
             .build()
             .unwrap();
         let setups = SellerSetups {
-            feeds: Arc::new(SellerFeeds::new(host(&database, &crypto, &dispatch, &rail))),
+            feeds: Arc::new(SellerFeeds::new(host(&database, &crypto, &dispatch))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -97,7 +98,7 @@ impl World {
 
     /// The server's side as after a restart.
     pub fn host(&self) -> SellerAppHost {
-        host(&self.database, &self.crypto, &self.dispatch, &self.rail)
+        host(&self.database, &self.crypto, &self.dispatch)
     }
 
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
@@ -400,12 +401,7 @@ impl Protocol for Chat {
     }
 }
 
-fn host(
-    database: &TestDatabase,
-    crypto: &Arc<Crypto>,
-    dispatch: &DispatchWorld,
-    rail: &Arc<FakeRail>,
-) -> SellerAppHost {
+fn host(database: &TestDatabase, crypto: &Arc<Crypto>, dispatch: &DispatchWorld) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
         database.pool(),
@@ -413,7 +409,7 @@ fn host(
         SellerAppEnv {
             transport: dispatch.transport(),
             homeserver: Arc::clone(dispatch.files()) as _,
-            rail: Arc::clone(rail) as _,
+            rail: Arc::new(SellerPayments::new(database.pool(), Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,
         },

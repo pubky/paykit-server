@@ -1,0 +1,343 @@
+//! A buyer's proof becomes a receipt once their order is paid by the server's own records.
+#![recursion_limit = "256"]
+
+use std::{sync::Arc, time::Duration};
+
+use orders::{
+    HOUR, Payment, assert_order, lock, locks_order, market, order, pass_payment_deadlines, proof,
+    shop_order,
+};
+use paykit_server::{seller_feeds::SellerFeeds, seller_orders::SellerOrders};
+use sellers::{Buyer, World, run};
+use serde_json::json;
+use time::OffsetDateTime;
+use tokio::task::JoinSet;
+use uuid::Uuid;
+
+mod common;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+const AMOUNT: u64 = 100;
+
+fn now() -> OffsetDateTime {
+    OffsetDateTime::now_utc()
+}
+
+/// The buyer pays their only open request in their app, which then proves the payment of the
+/// order with this reference.
+async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
+    world.rail.set_next_proof(proof(reference));
+    buyer.pay().await;
+}
+
+/// The message IDs of the buyer's receipts, by the references of their orders.
+async fn receipts(buyer: &mut Buyer) -> Vec<(String, String)> {
+    let requests = buyer.requests().await;
+    let mut receipts: Vec<_> = requests
+        .into_iter()
+        .filter_map(|request| Some((request.payment_reference, request.receipt?.msg_id)))
+        .collect();
+    receipts.sort();
+    receipts
+}
+
+async fn receipted(buyer: &mut Buyer) -> Vec<String> {
+    let receipts = receipts(buyer).await;
+    receipts.into_iter().map(|(order, _)| order).collect()
+}
+
+async fn owed(world: &World, id: Uuid) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT owed FROM outbox WHERE COALESCE(marketplace_preparation_id, invoice_id) = $1",
+    )
+    .bind(id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
+}
+
+/// The server as after a restart.
+fn restarted(world: &World) -> Arc<SellerOrders> {
+    Arc::new(SellerOrders::new(Arc::new(SellerFeeds::new(world.host()))))
+}
+
+#[test]
+fn a_proof_gets_a_receipt_once_the_order_is_paid() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let feeds = &world.setups.feeds;
+
+        // The proof comes first. The later looks at the chain don't read the feed.
+        let id = shop_order(&world, creator, &buyer, "proof first", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "proof first").await;
+        feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        let payment = Payment(1, &[("proof first", AMOUNT)]);
+        orders.give(creator).await.unwrap();
+        payment.seen(&world, Some(0), now()).await;
+        orders.give(creator).await.unwrap();
+        assert!(receipted(&mut buyer).await.is_empty());
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["proof first"]);
+
+        // The server finds the proof and the block at the same look.
+        shop_order(&world, creator, &buyer, "together", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "together").await;
+        let payment = Payment(2, &[("together", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        feeds.read(creator).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["proof first", "together"]);
+
+        // The payment is in a block long before the proof.
+        shop_order(&world, creator, &buyer, "block first", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let payment = Payment(3, &[("block first", AMOUNT)]);
+        payment.seen(&world, Some(3), now()).await;
+        feeds.read(creator).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["proof first", "together"]);
+        pay(&world, &mut buyer, "block first").await;
+        feeds.read(creator).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(
+            receipted(&mut buyer).await,
+            ["block first", "proof first", "together"]
+        );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_seen_in_time_gets_a_receipt_also_when_its_block_is_late() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        payment.seen(&world, Some(1), now() + 2 * HOUR).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_receipt_comes_after_a_restart_when_nobody_reads_the_feed_any_more() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        pass_payment_deadlines(&world).await;
+
+        let serve = async |orders: Arc<SellerOrders>, served: &mut JoinSet<()>| {
+            let look = Duration::from_secs(1);
+            let _ = tokio::time::timeout(look, orders.serve(served)).await;
+        };
+        // Nobody has to look after this seller yet.
+        let mut served = JoinSet::new();
+        serve(restarted(&world), &mut served).await;
+        assert!(served.is_empty());
+        payment.seen(&world, Some(1), now()).await;
+        serve(restarted(&world), &mut served).await;
+        assert_eq!(served.len(), 1);
+        let given = async {
+            while owed(&world, id).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), given)
+            .await
+            .unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_gets_one_receipt() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        // A second payment to the same address changes nothing.
+        for transaction in [1, 2] {
+            let payment = Payment(transaction, &[("order", AMOUNT)]);
+            payment.seen(&world, Some(1), now()).await;
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+
+        // The server stops after the receipt went out and before that is on the order.
+        let confirmed = world.setups.feeds.with(creator, |paykit| {
+            Box::pin(async move {
+                let sale = paykit.payee_activity().await?[0].record;
+                Ok(paykit.confirm_payment(&sale).await?)
+            })
+        });
+        let receipt = confirmed.await.unwrap().unwrap();
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        let restarted = restarted(&world);
+        restarted.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+
+        // Reading everything again doesn't start it over.
+        restarted.feeds().close_idle(Duration::ZERO);
+        restarted.feeds().read(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(receipts(&mut buyer).await, [("order".to_owned(), receipt)]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_receipt_that_did_not_get_through_goes_out_again() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        world.setups.feeds.read(creator).await.unwrap();
+
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert!(receipted(&mut buyer).await.is_empty());
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        // Not at once again.
+        orders.give(creator).await.unwrap();
+        assert!(receipted(&mut buyer).await.is_empty());
+        sqlx::query("UPDATE outbox SET next_attempt_at = NOW()")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_that_does_not_pay_the_order_gets_no_receipt() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        for reference in ["too little", "too late"] {
+            shop_order(&world, creator, &buyer, reference, HOUR).await;
+            orders.send(creator).await.unwrap();
+            pay(&world, &mut buyer, reference).await;
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+
+        // Two payments aren't added up.
+        for transaction in [1, 2] {
+            let payment = Payment(transaction, &[("too little", AMOUNT - 1)]);
+            payment.seen(&world, Some(1), now()).await;
+        }
+        orders.give(creator).await.unwrap();
+        assert!(receipted(&mut buyer).await.is_empty());
+        // One that is enough still counts.
+        let payment = Payment(3, &[("too little", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["too little"]);
+
+        let payment = Payment(4, &[("too late", AMOUNT)]);
+        payment.seen(&world, Some(1), now() + 2 * HOUR).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["too little"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_proof_that_does_not_fit_its_order_gets_no_receipt() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let other = shop_order(&world, creator, &buyer, "other", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "other").await;
+        let mut misspelled = proof("misspelled");
+        let script = misspelled["script"].as_str().unwrap().to_uppercase();
+        misspelled.insert("script".to_owned(), json!(script));
+        let mut by_transaction = proof("by transaction");
+        by_transaction.insert("vout".to_owned(), json!(0));
+
+        let mut ids = Vec::new();
+        for (transaction, reference, proof) in [
+            (1, "unknown address", proof("no order")),
+            (2, "another order's address", proof("other")),
+            (3, "misspelled", misspelled),
+            (4, "by transaction", by_transaction),
+        ] {
+            let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
+            orders.send(creator).await.unwrap();
+            world.rail.set_next_proof(proof);
+            buyer.pay().await;
+            let payment = Payment(transaction, &[(reference, AMOUNT)]);
+            payment.seen(&world, Some(1), now()).await;
+            ids.push(id);
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert!(receipted(&mut buyer).await.is_empty());
+        for id in ids {
+            assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+            assert_eq!(owed(&world, id).await, None, "a request takes one proof");
+        }
+
+        // The other order's own proof still counts for it.
+        let payment = Payment(5, &[("other", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        assert_eq!(owed(&world, other).await.as_deref(), Some("receipt"));
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["other"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn one_transaction_can_pay_two_orders() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let shop = shop_order(&world, creator, &buyer, "shop", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "shop").await;
+        let locks = locks_order(&world, creator, &buyer, &lock(creator, 'G'), "locks-1").await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "locks-1").await;
+        let both = Payment(1, &[("shop", AMOUNT), ("locks-1", AMOUNT)]);
+        both.seen(&world, Some(1), now()).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["locks-1", "shop"]);
+        for id in [shop, locks] {
+            let (_, answer) = order(&world, id).await;
+            assert_eq!(answer.as_deref(), Some("proof_submitted"));
+        }
+        world.database.cleanup().await;
+    });
+}

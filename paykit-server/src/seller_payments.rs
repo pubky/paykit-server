@@ -2,6 +2,8 @@
 //!
 //! The server only receives, so it answers just what a payee is asked.
 
+use std::sync::Arc;
+
 use paykit_sdk_v02::{
     AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     rail::{
@@ -11,10 +13,40 @@ use paykit_sdk_v02::{
 };
 use pubky_dispatch_client::transport::BoxFuture;
 use serde_json::{Map, Value};
+use sqlx::PgPool;
+
+use crate::{
+    bitcoin_proof::{BitcoinProofs, settlement_id},
+    crypto::Crypto,
+};
 
 const HOUR_MS: u64 = 3_600_000;
+/// A satoshi has this many digits after the point.
+const BITCOIN_DIGITS: u32 = 8;
 
-pub struct SellerPayments;
+pub struct SellerPayments {
+    bitcoin: BitcoinProofs,
+}
+
+impl SellerPayments {
+    pub fn new(pool: &PgPool, crypto: Arc<Crypto>) -> Self {
+        Self {
+            bitcoin: BitcoinProofs::new(pool, crypto),
+        }
+    }
+}
+
+/// Whether an endpoint is a Bitcoin address, on any of its networks.
+fn is_bitcoin(endpoint: &PaymentEndpointIdentifier) -> bool {
+    [
+        "btc-bitcoin-",
+        "btc-testnet-",
+        "btc-signet-",
+        "btc-regtest-",
+    ]
+    .iter()
+    .any(|network| endpoint.as_str().starts_with(network))
+}
 
 impl Rail for SellerPayments {
     fn declaration(&self) -> RailDeclaration {
@@ -43,8 +75,8 @@ impl Rail for SellerPayments {
         Transfer::new(None)
     }
 
-    fn fraction_digits(&self, _: &PaymentEndpointIdentifier) -> Option<u32> {
-        None
+    fn fraction_digits(&self, endpoint: &PaymentEndpointIdentifier) -> Option<u32> {
+        is_bitcoin(endpoint).then_some(BITCOIN_DIGITS)
     }
 
     fn pay(&self, _: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
@@ -55,25 +87,38 @@ impl Rail for SellerPayments {
         Box::pin(async { Ok(None) })
     }
 
-    // Until the server checks proofs, Paykit keeps each one and asks again later.
+    // The server checks no USDT proofs yet. Paykit keeps each one and asks again later.
 
-    fn verify(&self, _: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
-        Box::pin(async { Err(RailError::Unavailable("proofs aren't checked yet".into())) })
+    fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+        Box::pin(async move {
+            if is_bitcoin(&check.endpoint_id) {
+                let payload = check.payload.as_ref();
+                self.bitcoin.verify(payload, &check.proof).await
+            } else {
+                Err(RailError::Unavailable(
+                    "only Bitcoin proofs are checked yet".into(),
+                ))
+            }
+        })
     }
 
     fn settlement_id(
         &self,
-        _: &PaymentEndpointIdentifier,
-        _: &Map<String, Value>,
+        endpoint: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
     ) -> Option<Vec<u8>> {
-        None
+        settlement_id(proof).filter(|_| is_bitcoin(endpoint))
     }
 
     fn settlement_answer(
         &self,
-        _: &PaymentEndpointIdentifier,
-        _: &Map<String, Value>,
+        endpoint: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
     ) -> SettlementAnswer {
-        SettlementAnswer::NotNow
+        if is_bitcoin(endpoint) {
+            settlement_id(proof).map_or(SettlementAnswer::NoSettlement, SettlementAnswer::Named)
+        } else {
+            SettlementAnswer::NotNow
+        }
     }
 }
