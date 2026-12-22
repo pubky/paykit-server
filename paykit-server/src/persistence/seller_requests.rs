@@ -14,9 +14,17 @@ use crate::{
 };
 
 /// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
-/// begun one before its seller moved over, and keeps it for as long as its lease runs.
+/// tried one before its seller moved over, and failed before it could send it.
 const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
-    AND (outbox.status IN ('queued', 'retryable')
+    AND (outbox.status = 'queued'
+         OR (outbox.status = 'retryable' AND outbox.error_class <> 'payment_request_proposal'))";
+
+/// Which rows of `outbox` are requests that the Paykit v0.1 sender may have sent before its seller
+/// moved over: it failed at the last step, or stopped without a word. An order gets one request in
+/// its life, so these never go out again.
+const MAYBE_SENT: &str = "outbox.intent_kind = 'payment_request_proposal'
+    AND ((outbox.status = 'retryable'
+          AND COALESCE(outbox.error_class, 'payment_request_proposal') = 'payment_request_proposal')
          OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
 
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
@@ -327,8 +335,8 @@ impl SellerRequests {
                 "UPDATE outbox SET status = 'permanently_failed', updated_at = NOW()
                  FROM seller_apps
                  WHERE seller_apps.creator_id = outbox.creator_id
-                   AND {UNSENT}
-                   AND (seller_apps.stage = 'ended' OR EXISTS (
+                   AND (({UNSENT} AND seller_apps.stage = 'ended')
+                        OR (({UNSENT} OR {MAYBE_SENT}) AND (EXISTS (
                             SELECT 1 FROM marketplace_payment_preparations preparation
                             WHERE preparation.id = outbox.marketplace_preparation_id
                               AND preparation.payment_deadline <= NOW()
@@ -336,7 +344,7 @@ impl SellerRequests {
                             SELECT 1 FROM invoices
                             WHERE invoices.id = outbox.invoice_id
                               AND invoices.payment_deadline <= NOW()
-                        ))"
+                        ))))"
             ),
         ] {
             sqlx::query(statement)

@@ -11,10 +11,10 @@ use paykit_server::{
         locks::{CreatorPubky, PubkyLockResource, ReaderPubky, parse_addressed_lock_resource},
     },
     persistence::{
-        AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore,
+        AtomicInvoiceInput, ClaimedOutbox, InvoicePayloadFactory, InvoicePayloads, InvoiceStore,
         MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, OutboxStore, PersistenceError,
+        MarketplacePreparationStore, OutboxRetryClass, OutboxStore, PersistenceError,
     },
     seller_feeds::SellerFeedError,
     seller_orders::SellerOrders,
@@ -694,79 +694,103 @@ async fn end_lease(world: &World, id: Uuid) {
         .unwrap();
 }
 
-/// A seller who moves over while the older sender has begun three of their orders: it tries the
-/// first one again later, stopped during the second, and is still at the third.
-async fn moved_seller(
-    world: &World,
-    buyer: &mut Buyer,
-) -> (sellers::SellerWallet, OutboxStore, [Uuid; 3]) {
+/// Lets the older sender take the one order that is due.
+async fn claim(outbox: &OutboxStore) -> ClaimedOutbox {
+    let mut claimed = outbox.claim(Uuid::new_v4(), 10, HOUR).await.unwrap();
+    assert_eq!(claimed.len(), 1);
+    claimed.remove(0)
+}
+
+/// The orders that the older sender had begun when their seller moved over.
+struct Left {
+    /// It couldn't reach the buyer yet.
+    unsent: Uuid,
+    /// It failed while it sent this one.
+    failed: Uuid,
+    /// It stopped at some point.
+    stopped: Uuid,
+    /// It stopped as well, and later took the order again only to give it back.
+    released: Uuid,
+    /// It is still at this one.
+    begun: Uuid,
+}
+
+async fn moved_seller(world: &World, buyer: &mut Buyer) -> (SellerWallet, OutboxStore, Left) {
     let mut seller = world.seller("moved", 1).await;
     world.add_v01_seller(&seller).await;
     buyer.allow(&seller).await;
     let outbox = OutboxStore::new(world.database.pool(), Arc::clone(&world.crypto));
-    let mut orders = Vec::new();
-    for reference in ["retried", "stopped", "begun"] {
+    let mut claims = Vec::new();
+    for reference in ["unsent", "failed", "stopped", "begun", "released"] {
         let id = shop_order(world, &seller.creator, buyer, reference, HOUR).await;
-        let claimed = outbox.claim(Uuid::new_v4(), 10, HOUR).await.unwrap();
-        let [claim] = claimed.as_slice() else {
-            panic!("one order at a time");
-        };
-        if reference == "retried" {
-            let class = paykit_server::persistence::OutboxRetryClass::AdapterUnavailable;
-            assert!(outbox.mark_retryable(claim, HOUR, class).await.unwrap());
-        }
-        orders.push(id);
+        claims.push((id, claim(&outbox).await));
     }
-    end_lease(world, orders[1]).await;
+    let left = Left {
+        unsent: claims[0].0,
+        failed: claims[1].0,
+        stopped: claims[2].0,
+        begun: claims[3].0,
+        released: claims[4].0,
+    };
+    for ((_, claim), class) in claims.iter().zip([
+        OutboxRetryClass::RegistryFetch,
+        OutboxRetryClass::PaymentRequestProposal,
+    ]) {
+        assert!(outbox.mark_retryable(claim, HOUR, class).await.unwrap());
+    }
+    end_lease(world, left.released).await;
+    let again = claim(&outbox).await;
+    assert!(outbox.release_unstarted_claim(&again).await.unwrap());
+    end_lease(world, left.stopped).await;
+    assert!(!outbox.delivery_available().await.unwrap());
     world.connect(&mut seller).await;
-    (seller, outbox, orders.try_into().unwrap())
+    (seller, outbox, left)
 }
 
 #[test]
-fn orders_that_the_older_sender_left_go_out_once() {
+fn an_order_that_the_older_sender_may_have_sent_does_not_go_out_again() {
     run(async |world| {
         let (_, mut buyer, orders) = market(&world).await;
-        let (seller, outbox, [retried, stopped, begun]) = moved_seller(&world, &mut buyer).await;
-        let creator = &seller.creator;
-        assert!(!outbox.delivery_available().await.unwrap());
-        for _ in 0..2 {
-            orders.send(creator).await.unwrap();
-            for id in [retried, stopped] {
-                assert_order(&world, id, "delivered", Some("proposed")).await;
-            }
-            assert_order(&world, begun, "leased", None).await;
+        let (seller, outbox, left) = moved_seller(&world, &mut buyer).await;
+        end_lease(&world, left.begun).await;
+        orders.send(&seller.creator).await.unwrap();
+        assert_order(&world, left.unsent, "delivered", Some("proposed")).await;
+        for id in [left.failed, left.released] {
+            assert_order(&world, id, "retryable", None).await;
         }
-        assert_eq!(references(&buyer.requests().await), ["retried", "stopped"]);
+        for id in [left.stopped, left.begun] {
+            assert_order(&world, id, "leased", None).await;
+        }
+        assert_eq!(references(&buyer.requests().await), ["unsent"]);
+        // They are no sign that the older sender has trouble with its own sellers.
         assert!(outbox.delivery_available().await.unwrap());
-
-        end_lease(&world, begun).await;
-        orders.send(creator).await.unwrap();
-        assert_order(&world, begun, "delivered", Some("proposed")).await;
-        assert_eq!(
-            references(&buyer.requests().await),
-            ["begun", "retried", "stopped"]
-        );
         world.database.cleanup().await;
     });
 }
 
 #[test]
-fn orders_that_the_older_sender_left_can_expire() {
+fn an_order_that_the_older_sender_may_have_sent_ends_at_its_payment_deadline() {
     run(async |world| {
         let (_, mut buyer, _) = market(&world).await;
-        let (_, outbox, [retried, stopped, begun]) = moved_seller(&world, &mut buyer).await;
-        pass_payment_deadlines(&world).await;
+        let (mut seller, _, left) = moved_seller(&world, &mut buyer).await;
+        seller.remove(seller.app()).await;
+        world.setups.feeds.follow(&seller.creator).await;
         let requests = world.setups.feeds.host().requests();
         requests.expire().await.unwrap();
-        for id in [retried, stopped] {
+        assert_order(&world, left.unsent, "permanently_failed", None).await;
+        assert_order(&world, left.failed, "retryable", None).await;
+        assert_order(&world, left.stopped, "leased", None).await;
+
+        pass_payment_deadlines(&world).await;
+        requests.expire().await.unwrap();
+        for id in [left.failed, left.stopped, left.released] {
             assert_order(&world, id, "permanently_failed", None).await;
         }
-        assert_order(&world, begun, "leased", None).await;
-        assert!(outbox.delivery_available().await.unwrap());
-
-        end_lease(&world, begun).await;
+        // The older sender may still record how this one went.
+        assert_order(&world, left.begun, "leased", None).await;
+        end_lease(&world, left.begun).await;
         requests.expire().await.unwrap();
-        assert_order(&world, begun, "permanently_failed", None).await;
+        assert_order(&world, left.begun, "permanently_failed", None).await;
         world.database.cleanup().await;
     });
 }

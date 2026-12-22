@@ -281,7 +281,9 @@ impl OutboxStore {
     }
 
     /// Reports durable systemic delivery failures without treating individual
-    /// Reader progress or retained terminal history as a global outage.
+    /// Reader progress or retained terminal history as a global outage. What this
+    /// sender doesn't claim, because the seller has a Paykit v0.2 app, says nothing
+    /// about its deliveries.
     pub async fn delivery_available(&self) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(
             "SELECT NOT EXISTS ( \
@@ -293,6 +295,9 @@ impl OutboxStore {
                      'payment_request_proposal', \
                      'payment_request_cancellation', 'reconciliation' \
                    ) \
+                   AND NOT (o.status IN ('retryable', 'leased') AND EXISTS ( \
+                       SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id \
+                   )) \
                    AND NOT (o.intent_kind = 'payment_request_cancellation' AND ( \
                        EXISTS ( \
                            SELECT 1 FROM invoices invoice \
@@ -327,7 +332,7 @@ impl OutboxStore {
 
     /// Claims eligible Payment Request intents under a fresh lease fence.
     /// [`crate::seller_orders`] sends those of sellers with a Paykit v0.2 app, also the ones
-    /// begun here once their lease has ended.
+    /// that failed here before they could go out.
     pub async fn claim(
         &self,
         owner: Uuid,
