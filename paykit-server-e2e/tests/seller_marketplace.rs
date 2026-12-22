@@ -1,0 +1,480 @@
+//! The Shop's way through the whole server on Paykit v0.2: signed requests over HTTP, the
+//! sellers' and buyers' wallets, and the server's own workers.
+
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use bitcoin::{Address, OutPoint, Txid, hashes::Hash};
+use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
+use ed25519_dalek::{Signer, SigningKey};
+use orders::{market, now, pay_with, receipted};
+use paykit_sdk_v02::{RequestStatus, RequestView};
+use paykit_server::{
+    Server,
+    application::create_invoice::derive_bip84_p2wpkh_address,
+    bitcoin::{ObservationTarget, ObservedOutput},
+    config::BitcoinNetwork,
+    domain::locks::CreatorPubky,
+    http::auth::signature_preimage,
+    workers::observer::{ElectrumPort, ObserverError},
+};
+use paykit_server_e2e::bitkit::approve_setup_link;
+use pubky_dispatch_core::records::IDENTITY_PATH;
+use sellers::{Buyer, SellerWallet, World, run, stored_account};
+use serde_json::{Value, json};
+use tokio::{sync::oneshot, task::JoinHandle};
+
+mod common;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+const SETUP_STATUS: &str = "/setup/status";
+const SHOP_QUERY: &str = "return_to=https%3A%2F%2Fshop.example%2Fmarketplace%2Fsettings&state=s";
+/// Long enough for a few rounds of the server's workers.
+const SOON: Duration = Duration::from_secs(45);
+const PRICE: u64 = 50_000;
+
+/// The chain, as the server's Electrum server shows it.
+#[derive(Default)]
+struct Chain(Mutex<Vec<ObservedOutput>>);
+
+#[async_trait]
+impl ElectrumPort for Chain {
+    async fn observations(
+        &self,
+        targets: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        let outputs = self.0.lock().unwrap();
+        let asked = |output: &&ObservedOutput| {
+            let mut targets = targets.iter();
+            targets.any(|target| target.address() == output.address)
+        };
+        Ok(outputs.iter().filter(asked).cloned().collect())
+    }
+}
+
+impl Chain {
+    /// A block with a payment to this address.
+    fn pay(&self, address: &str, sats: u64) {
+        let mut outputs = self.0.lock().unwrap();
+        let transaction = u8::try_from(outputs.len() + 1).unwrap();
+        outputs.push(ObservedOutput {
+            network: BitcoinNetwork::Regtest,
+            address: address.to_owned(),
+            outpoint: OutPoint::new(Txid::from_byte_array([transaction; 32]), 0),
+            sats,
+            confirmations: 1,
+            block_time: Some(now()),
+            present: true,
+        });
+    }
+}
+
+/// The running server and the Shop's key.
+struct Shop {
+    address: String,
+    http: reqwest::Client,
+    chain: Arc<Chain>,
+    stop: oneshot::Sender<()>,
+    running: JoinHandle<()>,
+}
+
+impl Shop {
+    async fn start(world: &World) -> Self {
+        Self::start_on(world, Arc::default()).await
+    }
+
+    async fn start_on(world: &World, chain: Arc<Chain>) -> Self {
+        let pool = world.database.pool().clone();
+        let server =
+            Server::build_with_sellers(world.config(), pool, world.host(), Arc::clone(&chain) as _)
+                .await
+                .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running = tokio::spawn(async move {
+            let stopped = async {
+                let _ = stopped.await;
+            };
+            server.run_until(listener, stopped).await.unwrap();
+        });
+        Self {
+            address,
+            http: world.http.clone(),
+            chain,
+            stop,
+            running,
+        }
+    }
+
+    /// Stops the server. The chain goes on without it.
+    async fn stop(self) -> Arc<Chain> {
+        self.stop.send(()).unwrap();
+        self.running.await.unwrap();
+        self.chain
+    }
+
+    /// A signed request of the Shop's server.
+    async fn ask(&self, path: &str, body: Value) -> (StatusCode, Value) {
+        let key = SigningKey::from_bytes(&sellers::SHOP_KEY);
+        let body = serde_json_canonicalizer::to_vec(&body).unwrap();
+        let signature = key.sign(&signature_preimage("POST", path, &body));
+        let request = self.http.post(format!("{}{path}", self.address)).header(
+            "X-Paykit-Signature",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        );
+        let response = request.body(body).send().await.unwrap();
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+        let answer = response.text().await.unwrap();
+        (status, serde_json::from_str(&answer).unwrap_or(Value::Null))
+    }
+
+    async fn setup_status(&self, creator: &CreatorPubky) -> Value {
+        let mut answers = Vec::new();
+        for asset in [None, Some("BTC")] {
+            let mut body = json!({"creator": creator.to_string()});
+            if let Some(asset) = asset {
+                body["asset"] = asset.into();
+            }
+            let (status, mut answer) = self.ask(SETUP_STATUS, body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answers.push(answer["status"].take());
+        }
+        answers.into()
+    }
+
+    async fn get(&self, path: &str) -> (StatusCode, String) {
+        let response = self.http.get(format!("{}{path}", self.address));
+        let response = response.send().await.unwrap();
+        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
+        (status, response.text().await.unwrap())
+    }
+
+    /// The seller approves the link of the setup page in Bitkit, and the page asks for the
+    /// outcome.
+    async fn set_up(&self, world: &World, seller: &mut SellerWallet) {
+        let creator = &seller.creator;
+        let (status, page) = self
+            .get(&format!("/setup?creator={creator}&{SHOP_QUERY}"))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let between = |before: &str, after: &str| {
+            let (_, rest) = page.split_once(before).unwrap();
+            rest.split_once(after).unwrap().0.replace("&amp;", "&")
+        };
+        approve_setup_link(
+            &mut seller.signer,
+            seller.identity.key(),
+            &world.http,
+            &between("data-url=\"", "\""),
+            &seller.account,
+        )
+        .await
+        .unwrap();
+        world.dispatch.advance_ms(1_000);
+        let flow = between("const flowId=\"", "\"");
+        let outcome = format!("{}/setup/{flow}/complete", self.address);
+        let outcome = self.http.post(outcome).send().await.unwrap();
+        assert_eq!(outcome.text().await.unwrap(), r#"{"status":"complete"}"#);
+    }
+
+    async fn prepare(
+        &self,
+        seller: &SellerWallet,
+        reader: &str,
+        order: &str,
+    ) -> (StatusCode, Value) {
+        let body = json!({
+            "creator": seller.creator.to_string(),
+            "reader": reader,
+            "reference": reference(order),
+            "operation_id": format!("bind-{order}"),
+            "amount": PRICE.to_string(),
+            "asset": "BTC",
+            "accepted_assets": ["BTC"],
+            "payment_window_seconds": 1800,
+            "description": "Two books",
+        });
+        self.ask(PREPARE, body).await
+    }
+
+    /// Prepares and activates an order, and returns its invoice.
+    async fn order(&self, seller: &SellerWallet, buyer: &Buyer, order: &str) -> String {
+        let (status, prepared) = self.prepare(seller, &buyer.reader.to_string(), order).await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        assert_eq!(prepared["state"], "prepared");
+        assert_eq!(prepared["accepted_assets"], json!(["BTC"]));
+        let invoice = prepared["invoice_id"].as_str().unwrap().to_owned();
+        let body = json!({
+            "creator": seller.creator.to_string(),
+            "invoice_id": invoice,
+            "amount": PRICE.to_string(),
+            "asset": "BTC",
+        });
+        let (status, activated) = self.ask(ACTIVATE, body).await;
+        assert_eq!(status, StatusCode::OK, "{activated}");
+        assert_eq!(activated["state"], "active");
+        invoice
+    }
+
+    /// The answer to a request about an order.
+    async fn about(&self, path: &str, seller: &SellerWallet, invoice: &str) -> (StatusCode, Value) {
+        let creator = seller.creator.to_string();
+        self.ask(path, json!({"creator": creator, "invoice_id": invoice}))
+            .await
+    }
+
+    async fn status(&self, seller: &SellerWallet, invoice: &str) -> Value {
+        let (status, answer) = self.about(STATUS, seller, invoice).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        answer
+    }
+
+    /// Asks for the status until it has these values.
+    async fn wait_for(
+        &self,
+        seller: &SellerWallet,
+        invoice: &str,
+        expected: Value,
+        time: Duration,
+    ) {
+        let expected = expected.as_object().unwrap();
+        let there = async {
+            loop {
+                let status = self.status(seller, invoice).await;
+                if expected
+                    .iter()
+                    .all(|(field, value)| status[field] == *value)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        if tokio::time::timeout(time, there).await.is_err() {
+            let status = self.status(seller, invoice).await;
+            panic!("{status}, not {expected:?}");
+        }
+    }
+}
+
+/// The Shop's own reference of an order.
+fn reference(order: &str) -> String {
+    let mut bytes = [0; 16];
+    bytes[..order.len()].copy_from_slice(order.as_bytes());
+    let reference = uuid::Builder::from_random_bytes(bytes).into_uuid();
+    reference.to_string()
+}
+
+/// The address of the seller's nth order.
+fn address(seller: &SellerWallet, index: i64) -> String {
+    let account = stored_account(&seller.account);
+    let network = BitcoinNetwork::Regtest;
+    derive_bip84_p2wpkh_address(&account.xpub, account.account_index, &network, index).unwrap()
+}
+
+/// The buyer's only request that is still open.
+async fn open_request(buyer: &mut Buyer) -> RequestView {
+    let mut open = buyer.requests().await;
+    open.retain(|request| request.status == RequestStatus::Open);
+    assert_eq!(open.len(), 1);
+    open.remove(0)
+}
+
+/// The buyer pays their only open request in Bitkit.
+async fn pay(world: &World, buyer: &mut Buyer, address: &str) {
+    let script = address.parse::<Address<_>>().unwrap().assume_checked();
+    let script = script.script_pubkey().to_hex_string();
+    let proof = json!({"type": "bitcoin-onchain-script", "script": script});
+    world
+        .rail
+        .set_next_proof(proof.as_object().unwrap().clone());
+    buyer.pay().await;
+}
+
+fn error(code: &str) -> Value {
+    code.into()
+}
+
+#[test]
+fn a_seller_sets_up_and_sells_an_order() {
+    run(async |world| {
+        pay_with(&world, "btc-regtest-p2wpkh");
+        let mut seller = world.seller("seller", 0).await;
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
+        let shop = Shop::start(&world).await;
+        let new = json!(["setup_required", "setup_required"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, new);
+        shop.set_up(&world, &mut seller).await;
+        let ready = json!(["ready", "ready"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, ready);
+
+        let invoice = shop.order(&seller, &buyer, "order-1").await;
+        let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
+        shop.wait_for(&seller, &invoice, sent, SOON).await;
+        let request = open_request(&mut buyer).await;
+        let reference = &request.payment_reference;
+        assert!(reference.len() == 32 && !invoice.replace('-', "").contains(reference));
+        assert_ne!(*reference, self::reference("order-1"));
+
+        // The payment is found and the receipt is sent after a restart.
+        let chain = shop.stop().await;
+        let address = address(&seller, 0);
+        pay(&world, &mut buyer, &address).await;
+        chain.pay(&address, PRICE);
+        let shop = Shop::start_on(&world, chain).await;
+        let paid = json!({"request_state": "proof_submitted", "paid_asset": "BTC"});
+        shop.wait_for(&seller, &invoice, paid, SOON).await;
+        let status = shop.status(&seller, &invoice).await;
+        assert_eq!(status["bitcoin"]["amount_matched"], true);
+        assert_eq!(status["bitcoin"]["paid_on_time"], true);
+        let receipt = async {
+            while receipted(&mut buyer).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::time::timeout(SOON, receipt)
+            .await
+            .expect("a receipt");
+        let (status, answer) = shop.about(CANCEL, &seller, &invoice).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"]["code"], error("payment_detected"));
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_request_goes_out_right_after_the_activation() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        // The server has looked for open orders and found none. Its next look is ten seconds
+        // after that.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let invoice = shop.order(&seller, &buyer, "order-1").await;
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        shop.wait_for(&seller, &invoice, sent, Duration::from_secs(5))
+            .await;
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_waits_for_a_buyer_who_has_not_allowed_the_seller() {
+    run(async |world| {
+        let (seller, _, _) = market(&world).await;
+        let mut stranger = world.buyer("stranger").await;
+        let shop = Shop::start(&world).await;
+        let invoice = shop.order(&seller, &stranger, "order-1").await;
+        let waits = json!({"proposal_delivery_state": "waiting_for_buyer"});
+        shop.wait_for(&seller, &invoice, waits, SOON).await;
+        let (status, canceled) = shop.about(CANCEL, &seller, &invoice).await;
+        assert_eq!(status, StatusCode::OK, "{canceled}");
+        assert_eq!(canceled["invoice_id"], invoice);
+        assert!(canceled["canceled_at"].is_string());
+        assert_eq!(stranger.requests().await, []);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_without_a_wallet_cannot_order() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let nobody = world.dispatch.identity("nobody").unwrap();
+        let nobody = format!("pubky{}", nobody.key().id());
+        let shop = Shop::start(&world).await;
+        let (status, answer) = shop.prepare(&seller, &nobody, "order-1").await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"]["code"], error("buyer_wallet_required"));
+
+        // A file that can't be read doesn't say that there is no wallet.
+        let key = world.dispatch.identity("buyer").unwrap().public();
+        let buyer = buyer.reader.to_string();
+        let files = world.dispatch.files();
+        let file = files.file(key, IDENTITY_PATH).unwrap();
+        files.put(key, IDENTITY_PATH, b"{}".to_vec());
+        let (status, answer) = shop.prepare(&seller, &buyer, "order-2").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(answer["error"]["code"], error("dependency_unavailable"));
+        files.put(key, IDENTITY_PATH, file);
+        let (status, answer) = shop.prepare(&seller, &buyer, "order-2").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        // Neither refusal has used up an address.
+        assert_eq!(world.next_address().await, 1);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_removed_the_app_gets_no_new_orders_until_they_reconnect() {
+    run(async |world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let invoice = shop.order(&seller, &buyer, "order-1").await;
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        shop.wait_for(&seller, &invoice, sent, SOON).await;
+
+        let app = seller.app();
+        seller.remove(app).await;
+        let reader = buyer.reader.to_string();
+        let (status, answer) = shop.prepare(&seller, &reader, "order-2").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], error("creator_session_invalid"));
+        let gone = json!(["reconnect_required", "setup_required"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, gone);
+
+        // The payment of the earlier order still counts, and other sellers aren't affected.
+        shop.chain.pay(&address(&seller, 0), PRICE);
+        let paid = json!({"paid_asset": "BTC"});
+        shop.wait_for(&seller, &invoice, paid, SOON).await;
+        let (status, health) = shop.get("/health/ready").await;
+        assert_eq!(status, StatusCode::OK, "{health}");
+
+        shop.set_up(&world, &mut seller).await;
+        let ready = json!(["ready", "ready"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, ready);
+        let (status, answer) = shop.prepare(&seller, &reader, "order-2").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        // The app is open and up to date, so that the held message is the request.
+        let (status, _) = shop
+            .prepare(&seller, &buyer.reader.to_string(), "order-0")
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        world.dispatch.hold_back_next("POST", "/inbox");
+        let invoice = shop.order(&seller, &buyer, "order-1").await;
+        orders::wait_for(&world, invoice.parse().unwrap(), "sending", None).await;
+        shop.chain.pay(&address(&seller, 1), PRICE);
+        let paid = json!({"proposal_delivery_state": "pending", "request_state": null,
+            "paid_asset": "BTC"});
+        shop.wait_for(&seller, &invoice, paid, SOON).await;
+        let status = shop.status(&seller, &invoice).await;
+        assert_eq!(status["bitcoin"]["amount_matched"], true);
+        world.dispatch.let_go();
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
