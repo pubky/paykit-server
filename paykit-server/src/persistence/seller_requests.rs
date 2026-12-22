@@ -13,6 +13,12 @@ use crate::{
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
 };
 
+/// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
+/// begun one before its seller moved over, and keeps it for as long as its lease runs.
+const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
+    AND (outbox.status IN ('queued', 'retryable')
+         OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
+
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
 /// deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
@@ -137,13 +143,12 @@ impl SellerRequests {
 
     /// The seller's orders whose request still has to go out, oldest first.
     pub async fn unsent(&self, creator: &CreatorPubky) -> Result<Vec<Uuid>, PersistenceError> {
-        sqlx::query_scalar(
+        sqlx::query_scalar(&format!(
             "SELECT outbox.id FROM outbox
              JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND outbox.status = 'queued'
-               AND outbox.intent_kind = 'payment_request_proposal'
-             ORDER BY outbox.created_at, outbox.id",
-        )
+             WHERE creators.creator_lookup_hash = $1 AND {UNSENT}
+             ORDER BY outbox.created_at, outbox.id"
+        ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)
         .await
@@ -161,7 +166,7 @@ impl SellerRequests {
         id: Uuid,
     ) -> Result<Option<DeliveryIntentV1>, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let row: Option<(Vec<u8>, bool, OffsetDateTime)> = sqlx::query_as(
+        let row: Option<(Vec<u8>, bool, OffsetDateTime)> = sqlx::query_as(&format!(
             "SELECT outbox.intent_envelope,
                     EXISTS (
                         SELECT 1 FROM marketplace_payment_preparations preparation
@@ -179,8 +184,8 @@ impl SellerRequests {
                           AND invoice.payment_deadline > CLOCK_TIMESTAMP()
                     ),
                     CLOCK_TIMESTAMP()
-             FROM outbox WHERE outbox.id = $1 AND outbox.status = 'queued' FOR UPDATE",
-        )
+             FROM outbox WHERE outbox.id = $1 AND {UNSENT} FOR UPDATE"
+        ))
         .bind(id)
         .fetch_optional(&mut *tx)
         .await
@@ -199,12 +204,19 @@ impl SellerRequests {
         } else {
             "permanently_failed"
         };
-        sqlx::query("UPDATE outbox SET status = $2, updated_at = NOW() WHERE id = $1")
-            .bind(id)
-            .bind(status)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+        // What the older sender noted about its tries is over.
+        sqlx::query(
+            "UPDATE outbox
+             SET status = $2, lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
+                 next_attempt_at = NOW(), failure_count = 0, error_class = NULL,
+                 updated_at = NOW()
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(status)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
         Ok(intent)
     }
@@ -366,20 +378,21 @@ impl SellerRequests {
             "UPDATE payment_request_lifecycles
              SET request_state = 'proposal_expired', last_event_at = NOW(), updated_at = NOW()
              WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
-            "UPDATE outbox SET status = 'permanently_failed', updated_at = NOW()
-             FROM seller_apps
-             WHERE seller_apps.creator_id = outbox.creator_id
-               AND outbox.status = 'queued'
-               AND outbox.intent_kind = 'payment_request_proposal'
-               AND (seller_apps.stage = 'ended' OR EXISTS (
-                        SELECT 1 FROM marketplace_payment_preparations preparation
-                        WHERE preparation.id = outbox.marketplace_preparation_id
-                          AND preparation.payment_deadline <= NOW()
-                    ) OR EXISTS (
-                        SELECT 1 FROM invoices
-                        WHERE invoices.id = outbox.invoice_id
-                          AND invoices.payment_deadline <= NOW()
-                    ))",
+            &format!(
+                "UPDATE outbox SET status = 'permanently_failed', updated_at = NOW()
+                 FROM seller_apps
+                 WHERE seller_apps.creator_id = outbox.creator_id
+                   AND {UNSENT}
+                   AND (seller_apps.stage = 'ended' OR EXISTS (
+                            SELECT 1 FROM marketplace_payment_preparations preparation
+                            WHERE preparation.id = outbox.marketplace_preparation_id
+                              AND preparation.payment_deadline <= NOW()
+                        ) OR EXISTS (
+                            SELECT 1 FROM invoices
+                            WHERE invoices.id = outbox.invoice_id
+                              AND invoices.payment_deadline <= NOW()
+                        ))"
+            ),
         ] {
             sqlx::query(statement)
                 .execute(&self.pool)
