@@ -114,10 +114,15 @@ impl World {
         host(pool, &self.crypto, &self.dispatch)
     }
 
-    /// The configuration of a whole server that trusts [`SHOP_KEY`]. Nothing listens at its
-    /// Electrum address.
+    /// The configuration of a whole server that trusts [`SHOP_KEY`].
     pub fn config(&self) -> Config {
-        let shop = pubky::Keypair::from_secret(&SHOP_KEY).public_key();
+        self.config_for(&SHOP_KEY)
+    }
+
+    /// The configuration of a whole server that trusts this signing key. Nothing listens at its
+    /// Electrum address.
+    pub fn config_for(&self, shop: &[u8; 32]) -> Config {
+        let shop = pubky::Keypair::from_secret(shop).public_key();
         let relay = &self.setups.relay;
         let source = format!(
             r#"
@@ -470,7 +475,8 @@ impl Buyer {
                 .pay_request(&request.request, PayOptions::default()),
         )
         .await;
-        assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+        let paid = paid.outcome;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
     }
 }
 
