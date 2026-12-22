@@ -239,9 +239,8 @@ impl SellerSetup {
         let account = bitkit_claim::AuthRequest::watch_only_account(relay.clone(), auth.secret);
 
         let request = AppRequestBody::new(&keys, rights(&label)?, &auth);
-        let signed = AppRequest::sign(&keys, request)
-            .and_then(|request| request.signed().doc_bytes())
-            .map_err(unavailable)?;
+        let request = AppRequest::sign(&keys, request).map_err(unavailable)?;
+        let signed = serde_json::to_vec(request.signed()).map_err(unavailable)?;
         let url = ApprovalLink::attach(url.as_str(), &signed, None)
             .map(Zeroizing::new)
             .map_err(unavailable)?;
