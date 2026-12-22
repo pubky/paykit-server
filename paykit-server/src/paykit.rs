@@ -395,61 +395,6 @@ impl CreatorSessions {
     }
 }
 
-#[async_trait]
-impl crate::application::connection_status::PeerConnectionStateRepository for CreatorSessions {
-    async fn connection_state(
-        &self,
-        creator: &CreatorPubky,
-        binding: &crate::application::connection_status::ConnectionBinding,
-    ) -> Result<
-        crate::application::connection_status::PaykitConnectionState,
-        crate::application::connection_status::ConnectionStatusError,
-    > {
-        use crate::application::connection_status::{ConnectionStatusError, PaykitConnectionState};
-        let reader = PubkyPublicKey::from_raw_or_app_key(binding.reader().to_string())
-            .map_err(|_| ConnectionStatusError::Unavailable)?;
-        let storage = PubkySharedStateStorage::new(self.provider(creator));
-        storage
-            .transaction(move |tx| {
-                let state = tx.export_storage_state();
-                Ok(
-                    match state.linked_peers.get(&reader).map(|peer| &peer.state) {
-                        None | Some(LinkedPeerState::NotLinked) => PaykitConnectionState::None,
-                        Some(LinkedPeerState::Linking) => PaykitConnectionState::Handshake,
-                        Some(LinkedPeerState::Linked) => PaykitConnectionState::Connected,
-                        Some(LinkedPeerState::RecoveryRequired) => {
-                            PaykitConnectionState::RecoveryRequired
-                        }
-                        Some(LinkedPeerState::Blocked) => PaykitConnectionState::Blocked,
-                        Some(_) => {
-                            return Err(PaykitSdkError::Storage {
-                                context: "unknown link state".into(),
-                                source: None,
-                            });
-                        }
-                    },
-                )
-            })
-            .await
-            .map_err(|error| {
-                let (category, mapped) = match error {
-                    PaykitSdkError::SharedStateBusy { .. } => {
-                        ("shared_state_busy", ConnectionStatusError::Busy)
-                    }
-                    PaykitSdkError::ConcurrentUpdate { .. } => {
-                        ("concurrent_update", ConnectionStatusError::Unavailable)
-                    }
-                    error => (
-                        classify(error).diagnostic_label(),
-                        ConnectionStatusError::Unavailable,
-                    ),
-                };
-                crate::diagnostics::failure("connection_status", "peer_state_load", category);
-                mapped
-            })
-    }
-}
-
 fn bind_session_to_creator(
     actual: PubkyPublicKey,
     expected_creator: &CreatorPubky,

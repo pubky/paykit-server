@@ -29,6 +29,7 @@ mod sellers;
 
 const INVOICES: &str = "/invoices";
 const INVOICES_V2: &str = "/v2/invoices";
+const CONNECTION: &str = "/connections/status";
 const PAYMENT_STATUS: &str = "/transactions/status";
 const PAYMENT_STATUS_V2: &str = "/v2/invoices/status";
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
@@ -236,6 +237,48 @@ fn a_creator_who_removed_the_app_gets_no_invoices() {
         let (status, answer) = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{answer}");
         assert_eq!(answer["error"]["code"], "creator_session_invalid");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn locks_hears_how_far_the_request_has_come() {
+    run(async |world| {
+        let mut creator = world.seller("creator", 0).await;
+        world.connect(&mut creator).await;
+        let mut reader = world.buyer("reader").await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let (status, answer) = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        // The reader hasn't allowed the creator yet.
+        let state = |state| json!({"state": state});
+        locks
+            .wait_for(CONNECTION, &creator, state("handshake"))
+            .await;
+        reader.allow(&creator).await;
+        locks
+            .wait_for(CONNECTION, &creator, state("connected"))
+            .await;
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn locks_hears_that_the_creator_has_to_connect_again() {
+    run(async |world| {
+        let mut creator = world.seller("creator", 0).await;
+        world.connect(&mut creator).await;
+        let reader = world.buyer("reader").await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let (status, answer) = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        creator.remove(creator.app()).await;
+        let state = json!({"state": "recovery_required"});
+        locks.wait_for(CONNECTION, &creator, state).await;
         locks.stop().await;
         world.database.cleanup().await;
     });

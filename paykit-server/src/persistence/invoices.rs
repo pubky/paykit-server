@@ -27,7 +27,7 @@ use crate::domain::{invoice::CriterionAsset, receiving::UsdtAddress};
 
 use crate::{
     application::{
-        connection_status::ConnectionBinding,
+        connection_status::RequestDelivery,
         payment_request_status::{
             BitcoinPaymentStatus, PaymentRequestStatusError, PaymentRequestStatusOperations,
             PaymentRequestStatusSummary, PaymentState, UsdtPaymentStatus,
@@ -759,20 +759,20 @@ impl InvoiceStore {
         })
     }
 
-    /// Loads the accepted Reader identity for one persisted invoice.
-    ///
-    /// This is a read-only lookup. It does not lock rows, replay invoice creation,
-    /// or invoke any Paykit SDK operation.
-    pub async fn connection_binding(
+    /// How far the request of an invoice has come to its reader.
+    pub async fn request_delivery(
         &self,
         creator: &CreatorPubky,
         bundle_id: &BundleId,
-    ) -> Result<Option<ConnectionBinding>, PersistenceError> {
+    ) -> Result<Option<RequestDelivery>, PersistenceError> {
         let creator_hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
         let bundle_hash = self.crypto.lookup_hash(bundle_id.to_string().as_bytes());
-        let row = sqlx::query_as::<_, ConnectionBindingRow>(
-            "SELECT invoices.id, creators.creator_lookup_hash, invoices.invoice_envelope \
-             FROM invoices JOIN creators ON creators.id = invoices.creator_id \
+        let status: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT outbox.status
+             FROM invoices
+             JOIN creators ON creators.id = invoices.creator_id
+             LEFT JOIN outbox ON outbox.invoice_id = invoices.id
+               AND outbox.intent_kind = 'payment_request_proposal'
              WHERE creators.creator_lookup_hash = $1 AND invoices.bundle_lookup_hash = $2",
         )
         .bind(creator_hash.as_bytes().as_slice())
@@ -780,25 +780,11 @@ impl InvoiceStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-
-        row.map(|row| {
-            if lookup_hash(&row.creator_lookup_hash)? != creator_hash {
-                return Err(PersistenceError::CorruptOrMissing);
-            }
-            let plaintext = self
-                .crypto
-                .decrypt(
-                    &EnvelopeContext::invoice(creator_hash, row.id),
-                    &EncryptedEnvelope::from_bytes(row.invoice_envelope),
-                )
-                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-            let intent = DeliveryIntentV1::decode(&plaintext)
-                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-            let reader = parse_reader(intent.reader_pubky())
-                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-            Ok(ConnectionBinding::new(reader))
-        })
-        .transpose()
+        Ok(status.map(|status| match status.as_deref() {
+            Some("delivered") => RequestDelivery::Delivered,
+            Some("sent" | "waiting_for_buyer") => RequestDelivery::Sent,
+            _ => RequestDelivery::Unsent,
+        }))
     }
 
     /// Loads an exact replay without rebuilding delivery intent or repeating
@@ -2053,13 +2039,6 @@ struct PaymentStatusRow {
     payment_status: String,
     confirmation_count: i32,
     amount_matched: bool,
-}
-
-#[derive(sqlx::FromRow)]
-struct ConnectionBindingRow {
-    id: Uuid,
-    creator_lookup_hash: Vec<u8>,
-    invoice_envelope: Vec<u8>,
 }
 
 impl TryFrom<PaymentStatusRow> for PersistedPaymentStatus {

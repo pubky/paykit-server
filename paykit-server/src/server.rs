@@ -9,7 +9,6 @@ use std::{
 
 use crate::{
     application::{
-        connection_status::ConnectionStatusService,
         create_invoice::{LockFetchError, LockFetcher},
         marketplace_lifecycle::MarketplaceLifecycleService,
         marketplace_status::MarketplaceStatusService,
@@ -38,7 +37,8 @@ use crate::{
     runtime::{PostgresDependency, Runtime, operational_router},
     seller_app::{SellerAppEnv, SellerAppHost},
     seller_connections::{
-        SellerConnections, seller_invoices, seller_invoices_v2, seller_preparation, seller_status,
+        SellerConnections, seller_connection_status, seller_invoices, seller_invoices_v2,
+        seller_preparation, seller_status,
     },
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
@@ -357,9 +357,9 @@ impl Server {
         let marketplace_status_service = Arc::new(MarketplaceStatusService::new(
             marketplace_preparations.clone(),
         ));
-        let connection_status_service = Arc::new(ConnectionStatusService::new(
-            Arc::new(invoices.clone()),
-            Arc::new(sessions.clone()),
+        let connection_status_service = Arc::new(seller_connection_status(
+            seller_feeds.clone(),
+            invoices.clone(),
         ));
         let status_service = Arc::new(PaymentStatusService::new(Arc::new(invoices.clone())));
         let payment_drain_operations: Arc<dyn PaymentDrainOperations> =

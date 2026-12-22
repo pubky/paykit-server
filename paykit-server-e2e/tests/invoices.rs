@@ -16,6 +16,7 @@ use paykit_lib::{
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::{
+        connection_status::RequestDelivery,
         create_invoice::{
             CreateInvoiceError, CreatorReceivingProvider, ReaderWallet, ReaderWalletError,
             ReaderWallets, ReceivingDetails, SessionValidationError, SessionValidator,
@@ -2729,45 +2730,22 @@ async fn creator_discovery_does_not_lease_and_claims_recheck_due_work() {
 }
 
 #[tokio::test]
-async fn connection_binding_uses_persisted_reader_identity_without_mutating_business_rows() {
+async fn how_far_a_request_has_come_is_told_only_for_its_creator() {
     let database = TestDatabase::create().await;
     let invoices = invoice_store(&database).await;
-    let creator = creator();
-    let reader = reader();
     let bundle = "000G40R40M30E209185GR38E1W";
     invoices
-        .create_atomic(input(
-            &creator,
-            &reader,
-            bundle.as_bytes(),
-            b"connection-request",
-        ))
+        .create_atomic(input(&creator(), &reader(), bundle.as_bytes(), b"request"))
         .await
         .unwrap();
-    let before: Vec<String> =
-        sqlx::query_scalar("SELECT row_to_json(o)::text FROM outbox o ORDER BY id")
-            .fetch_all(database.pool())
-            .await
-            .unwrap();
-    let binding = invoices
-        .connection_binding(&creator, &parse_bundle_id(bundle).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(binding.reader(), &reader);
-    assert!(
-        invoices
-            .connection_binding(&second_creator(), &parse_bundle_id(bundle).unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let after: Vec<String> =
-        sqlx::query_scalar("SELECT row_to_json(o)::text FROM outbox o ORDER BY id")
-            .fetch_all(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(before, after);
+    let bundle = parse_bundle_id(bundle).unwrap();
+    for (creator, delivery) in [
+        (creator(), Some(RequestDelivery::Unsent)),
+        (second_creator(), None),
+    ] {
+        let found = invoices.request_delivery(&creator, &bundle).await;
+        assert_eq!(found, Ok(delivery));
+    }
     database.cleanup().await;
 }
 

@@ -115,17 +115,19 @@ never receive a service signing secret. Setup uses the Bitkit Pubky Auth
 companion-claim flow and an exact configured browser origin.
 
 Successful invoice creation and exact replay return `200 OK` with only RFC 3339
-`invoice_created_at` and `payment_deadline` timestamps; they do not expose Noise
-state. `POST /connections/status` is the separate read-only lookup. Its closed
-body is `{"bundle_id":"...","creator":"pubky..."}`. Paykit Server derives
-the exact Reader identity from persisted invoice state, then returns
-`{"state":"none|handshake|connected|recovery_required|blocked"}`. Unknown
-invoices return `404`; authentication, storage, malformed-state, and dependency
-failures remain typed errors. `connected` is the identity's shared Noise state,
-not payment or verification completion.
-Shared-state lock contention returns `503 dependency_unavailable`; callers can
-retry the read. Other storage or state-validation failures remain errors, not
-connection-state responses.
+`invoice_created_at` and `payment_deadline` timestamps. `POST /connections/status`
+tells how far the invoice's request has come to the Reader. Its closed body is
+`{"bundle_id":"...","creator":"pubky..."}`, and it answers from the server's own
+records with one of four states:
+
+- `none`: the request hasn't gone out yet.
+- `handshake`: it has gone out, but it hasn't reached the Reader's Dispatch. That can
+  wait for the Reader to allow the Creator.
+- `connected`: the Reader's Dispatch has it. That says nothing about a payment.
+- `recovery_required`: it goes no further until the Creator has connected this server
+  again.
+
+Unknown invoices return `404`; authentication and storage failures remain typed errors.
 
 The additive provider-v2 API supports a closed denomination vocabulary of exact
 uppercase `BTC` and `USDT`; every v1 route remains unchanged. `POST /v2/invoices`

@@ -7,6 +7,7 @@ use async_trait::async_trait;
 
 use crate::{
     application::{
+        connection_status::ConnectionStatusService,
         create_invoice::{
             CreateInvoiceService, CreatorReceivingProvider, LockFetcher, PaykitIntentBuilder,
             ReceivingDetails, SessionValidationError, SessionValidator,
@@ -162,6 +163,14 @@ struct KnownSellers(Arc<SellerFeeds>);
 pub fn seller_status(feeds: Arc<SellerFeeds>) -> SetupStatusService {
     let sellers = Arc::new(KnownSellers(feeds));
     SetupStatusService::new(Arc::clone(&sellers) as _).with_receiving(sellers, false)
+}
+
+/// `POST /connections/status` for creators on Paykit v0.2.
+pub fn seller_connection_status(
+    feeds: Arc<SellerFeeds>,
+    invoices: InvoiceStore,
+) -> ConnectionStatusService {
+    ConnectionStatusService::new(Arc::new(invoices), Arc::new(KnownSellers(feeds)))
 }
 
 /// `POST /marketplace/payment-requests/prepare` for sellers on Paykit v0.2, in Bitcoin.
