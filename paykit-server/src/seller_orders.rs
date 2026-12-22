@@ -337,8 +337,7 @@ async fn send_order(
         }
         Err(error) => {
             if nothing_went_out(&error) {
-                let again = !matches!(error, PaykitError::Lib(_));
-                requests.not_sent(attempt, again).await?;
+                requests.not_sent(attempt, can_go_later(&error)).await?;
             }
             let error = SellerAppError::from(error);
             // Trouble with one order doesn't hold up the others.
@@ -375,6 +374,15 @@ fn nothing_went_out(error: &PaykitError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a request that didn't go out can go another time. Paykit always refuses one that breaks
+/// its rules.
+fn can_go_later(error: &PaykitError) -> bool {
+    !matches!(
+        error,
+        PaykitError::Lib(_) | PaykitError::Refused(Refusal::MessageTooLarge { .. })
+    )
 }
 
 /// Gives a buyer what they are owed; `false` if it still has to be tried again. It is in the
@@ -658,8 +666,17 @@ mod tests {
             PaykitError::Homeserver(TransportError::Timeout),
             PaykitError::Refused(Refusal::DispatchUnavailable(String::new())),
         ] {
-            assert!(nothing_went_out(&failed), "{failed:?}");
+            assert!(
+                nothing_went_out(&failed) && can_go_later(&failed),
+                "{failed:?}"
+            );
         }
+        let kind = "paykit.payment_request".to_owned();
+        let too_large = PaykitError::Refused(Refusal::MessageTooLarge {
+            kind,
+            rule: String::new(),
+        });
+        assert!(nothing_went_out(&too_large) && !can_go_later(&too_large));
         for unclear in [
             answer(403, ErrorCode::NotCurrent),
             answer(503, ErrorCode::RecoveryRequired),
