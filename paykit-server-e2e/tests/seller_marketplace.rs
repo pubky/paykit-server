@@ -192,11 +192,22 @@ impl Shop {
         reader: &str,
         order: &str,
     ) -> (StatusCode, Value) {
+        self.prepare_as(seller, reader, order, &format!("bind-{order}"))
+            .await
+    }
+
+    async fn prepare_as(
+        &self,
+        seller: &SellerWallet,
+        reader: &str,
+        order: &str,
+        operation: &str,
+    ) -> (StatusCode, Value) {
         let body = json!({
             "creator": seller.creator.to_string(),
             "reader": reader,
             "reference": reference(order),
-            "operation_id": format!("bind-{order}"),
+            "operation_id": operation,
             "amount": PRICE.to_string(),
             "asset": "BTC",
             "accepted_assets": ["BTC"],
@@ -213,16 +224,20 @@ impl Shop {
         assert_eq!(prepared["state"], "prepared");
         assert_eq!(prepared["accepted_assets"], json!(["BTC"]));
         let invoice = prepared["invoice_id"].as_str().unwrap().to_owned();
+        let (status, activated) = self.activate(seller, &invoice).await;
+        assert_eq!(status, StatusCode::OK, "{activated}");
+        assert_eq!(activated["state"], "active");
+        invoice
+    }
+
+    async fn activate(&self, seller: &SellerWallet, invoice: &str) -> (StatusCode, Value) {
         let body = json!({
             "creator": seller.creator.to_string(),
             "invoice_id": invoice,
             "amount": PRICE.to_string(),
             "asset": "BTC",
         });
-        let (status, activated) = self.ask(ACTIVATE, body).await;
-        assert_eq!(status, StatusCode::OK, "{activated}");
-        assert_eq!(activated["state"], "active");
-        invoice
+        self.ask(ACTIVATE, body).await
     }
 
     /// The answer to a request about an order.
@@ -365,6 +380,33 @@ fn a_request_goes_out_right_after_the_activation() {
         let sent = json!({"proposal_delivery_state": "delivered"});
         shop.wait_for(&seller, &invoice, sent, Duration::from_secs(5))
             .await;
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_second_order_with_the_same_reference_is_refused() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let reader = buyer.reader.to_string();
+        let first = shop.order(&seller, &buyer, "order-1").await;
+        let activated = shop.activate(&seller, &first).await;
+
+        let (status, second) = shop.prepare_as(&seller, &reader, "order-1", "again").await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        let second = second["invoice_id"].as_str().unwrap().to_owned();
+        for _ in 0..2 {
+            let (status, answer) = shop.activate(&seller, &second).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], error("reference_in_use"));
+            // The first one gets the same answer as before.
+            assert_eq!(shop.activate(&seller, &first).await, activated);
+        }
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        shop.wait_for(&seller, &first, sent, SOON).await;
+        assert_eq!(buyer.requests().await.len(), 1);
         shop.stop().await;
         world.database.cleanup().await;
     });

@@ -1312,15 +1312,11 @@ impl MarketplacePreparationStore {
                 &intent_plaintext,
             )
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let proposal_lookup_hash = self.crypto.payment_request_proposal_lookup_hash(
-            envelope
-                .payment_request_intent
-                .proposal_payment_reference()
-                .map_err(|_| PersistenceError::CorruptOrMissing)?
-                .as_bytes(),
-        );
-        // After a crash, the reference alone tells which request in the seller's app is the
-        // order's. The lock on the seller keeps two activations from both finding it free.
+        // The Shop's own reference stands for one order. The lock on the seller keeps two
+        // activations from both finding it free.
+        let proposal_lookup_hash = self
+            .crypto
+            .payment_request_proposal_lookup_hash(envelope.reference.as_bytes());
         let in_use: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM outbox WHERE creator_id = $1 AND proposal_lookup_hash = $2
