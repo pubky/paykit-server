@@ -12,6 +12,7 @@ use zeroize::Zeroizing;
 use super::{
     PersistenceError,
     creators::{CreatorCredentials, CreatorRow},
+    seller_app_state::SellerAppStore,
 };
 use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
@@ -253,8 +254,13 @@ impl SellerApps {
         self.load_row(&mut connection, id).await
     }
 
-    /// Records that an app has joined or goes on with a renewal, and forgets its approval.
-    pub async fn connected(&self, app: &SellerApp) -> Result<(), PersistenceError> {
+    /// Records that an app has joined or goes on with a renewal, and forgets its approval;
+    /// `false`, and nothing recorded, if a later opening than `store` has taken it over.
+    pub async fn connected(
+        &self,
+        app: &SellerApp,
+        store: &SellerAppStore,
+    ) -> Result<bool, PersistenceError> {
         let hash = self.crypto.lookup_hash(app.creator.to_string().as_bytes());
         let envelope = self.seal(
             &EnvelopeContext::seller_app(hash, app.id),
@@ -264,13 +270,17 @@ impl SellerApps {
                 approval: None,
             },
         )?;
-        sqlx::query("UPDATE seller_apps SET stage = 'ready', app_envelope = $2 WHERE id = $1")
-            .bind(app.id)
-            .bind(envelope)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
+        sqlx::query(
+            "UPDATE seller_apps SET stage = 'ready', app_envelope = $2
+             WHERE id = $1 AND writer = $3",
+        )
+        .bind(app.id)
+        .bind(envelope)
+        .bind(store.writer())
+        .execute(&self.pool)
+        .await
+        .map(|connected| connected.rows_affected() == 1)
+        .map_err(unavailable)
     }
 
     async fn creator_row(

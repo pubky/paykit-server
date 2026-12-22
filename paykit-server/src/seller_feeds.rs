@@ -12,7 +12,6 @@ use std::{
 use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
-    store::StoreError,
     transport::BoxFuture,
 };
 use thiserror::Error;
@@ -149,14 +148,14 @@ impl SellerFeeds {
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
                 if !app.store.end().await? {
-                    return Err(in_use());
+                    return Err(seller_app::in_use().into());
                 }
             }
             _ if app.store.is_writer().await? => {
                 app.used_at = Instant::now();
                 *seat = Some(app);
             }
-            _ => return Err(in_use()),
+            _ => return Err(seller_app::in_use().into()),
         }
         Ok(result?)
     }
@@ -438,11 +437,6 @@ fn answer(sale: &PayeeActivity) -> Option<([u8; 32], PaymentRequestLifecycleStat
         _ => return None,
     };
     Some((sale.request_hash?, state))
-}
-
-/// A later opening has taken the app over.
-fn in_use() -> SellerFeedError {
-    SellerAppError::from(AppError::Store(StoreError::InUse)).into()
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.

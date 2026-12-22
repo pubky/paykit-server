@@ -132,12 +132,21 @@ impl SellerAppHost {
     /// the app's feed.
     pub(crate) async fn connect(&self, id: Uuid) -> Result<(), SellerAppError> {
         let app = self.apps.load(id).await?;
-        let mut paykit = Box::pin(self.join(&app)).await?;
+        let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
-        read(&mut paykit, &mut false).await?;
-        self.apps.connected(&app).await?;
-        Ok(())
+        let read = read(&mut paykit, &mut false).await;
+        // To an app that is out of date, what a later opening did can look like an intruder's
+        // work.
+        if !store.is_writer().await? {
+            return Err(in_use());
+        }
+        read?;
+        if self.apps.connected(&app, &store).await? {
+            Ok(())
+        } else {
+            Err(in_use())
+        }
     }
 
     /// Whether the seller's public `identity.json` still lists an app. A seller without that
@@ -169,8 +178,8 @@ impl SellerAppHost {
         Ok((paykit.await?, store))
     }
 
-    async fn join(&self, app: &SellerApp) -> Result<Paykit, SellerAppError> {
-        let loaded = Box::pin(self.open(app)).await.map(|(paykit, _)| paykit);
+    async fn join(&self, app: &SellerApp) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
+        let loaded = Box::pin(self.open(app)).await;
         let not_joined = matches!(
             loaded,
             Err(SellerAppError::Paykit(PaykitError::Client(
@@ -180,7 +189,7 @@ impl SellerAppHost {
         let Some(join) = app.join.clone().filter(|_| not_joined) else {
             return loaded;
         };
-        let (env, _) = self.app_env(app).await?;
+        let (env, store) = self.app_env(app).await?;
         let paykit = Paykit::join(
             env,
             config(app)?,
@@ -190,10 +199,8 @@ impl SellerAppHost {
         );
         match paykit.await {
             // What the app saved before it asked opens, and the next read finds out why.
-            Err(error) if is_not_current(&error) => {
-                Box::pin(self.open(app)).await.map(|(paykit, _)| paykit)
-            }
-            joined => Ok(joined?),
+            Err(error) if is_not_current(&error) => Box::pin(self.open(app)).await,
+            joined => Ok((joined?, store)),
         }
     }
 
@@ -225,6 +232,11 @@ impl SellerAppHost {
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     let label = Label::parse(&app.label).map_err(PaykitError::Lib)?;
     Ok(PaykitConfig::default().with_selling_label(label))
+}
+
+/// A later opening has taken the app over.
+pub(crate) fn in_use() -> SellerAppError {
+    AppError::Store(StoreError::InUse).into()
 }
 
 /// Whether the Dispatch no longer takes the app, or its certificate.
