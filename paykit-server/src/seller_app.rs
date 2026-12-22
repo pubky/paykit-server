@@ -29,13 +29,17 @@ pub enum SellerAppError {
     Persistence(#[from] PersistenceError),
     #[error("the seller has removed the app")]
     Removed,
+    /// The app misses a key or its newest certificate, or the seller's Dispatch is moving or
+    /// lost their account. A later read goes on from there.
+    #[error("the app can't read its feed to the end yet")]
+    Unfinished,
     #[error(transparent)]
     Paykit(#[from] PaykitError),
 }
 
 impl SellerAppError {
     /// Whether the app is over: the seller removed it, or it stopped on an alarm.
-    fn is_final(&self) -> bool {
+    pub(crate) fn is_final(&self) -> bool {
         matches!(
             self,
             Self::Removed
@@ -132,7 +136,9 @@ impl SellerAppHost {
             return Ok(None);
         };
         let renewable = match Box::pin(self.connect(id)).await {
-            Ok(()) => true,
+            // Connecting again brings the app the keys it misses. What else ends a read early
+            // is no reason to refuse a link either.
+            Ok(()) | Err(SellerAppError::Unfinished) => true,
             Err(error) if error.is_final() => false,
             Err(error) => return Err(error),
         };
@@ -211,11 +217,19 @@ fn is_not_current(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::NotCurrent)
 }
 
-/// Reads an app's feed to its end.
+/// Reads an app's feed to its end, and until the app has taken its newest certificate.
 async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
     let mut refused = false;
+    let mut read_again = false;
     loop {
-        let report = match Box::pin(paykit.receive(None)).await {
+        let received = Box::pin(paykit.receive(None)).await;
+        let app = paykit.app();
+        let listed = app.own_identity().listed_cert(&app.app_id());
+        // Even if the read failed, because the app can learn this from the seller's Homeserver.
+        if listed.is_none() {
+            return Err(SellerAppError::Removed);
+        }
+        let report = match received {
             Ok(summary) => summary.report,
             // Once the seller has removed the app, one read fails like this, and the next one
             // reports it.
@@ -225,15 +239,25 @@ async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
             }
             Err(error) => return Err(error.into()),
         };
-        if report
-            .events
-            .iter()
-            .any(|event| matches!(event, AppEvent::Removed))
-        {
+        let has = |event: &AppEvent| report.events.contains(event);
+        if has(&AppEvent::Removed) {
             return Err(SellerAppError::Removed);
         }
-        if report.stopped || !report.more {
+        // A read that waits for a key says so only with the event.
+        if report.stopped || has(&AppEvent::ListingWaitsForKey) {
+            return Err(SellerAppError::Unfinished);
+        }
+        if report.more {
+            continue;
+        }
+        // An app that already knows of its renewal when the certificate arrives takes it only
+        // at the start of its next read.
+        if listed == Some(app.cert().hash()) {
             return Ok(());
         }
+        if read_again {
+            return Err(SellerAppError::Unfinished);
+        }
+        read_again = true;
     }
 }

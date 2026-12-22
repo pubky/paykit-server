@@ -83,6 +83,77 @@ fn a_renewal_reaches_the_app_at_a_later_read() {
 }
 
 #[test]
+fn a_renewal_counts_only_once_the_app_has_read_on() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        let first = world.certificate(app).await;
+
+        // The Dispatch says that it has lost the account. The app's read ends there, without
+        // an error. The seller gets a link all the same.
+        world.lose_account(&seller, true).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.lose_account(&seller, false).await;
+        world.answer(&mut seller, &setup).await;
+        world.lose_account(&seller, true).await;
+        for _ in 0..2 {
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        assert_eq!(world.certificate(app).await, first);
+
+        world.lose_account(&seller, false).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        assert_ne!(world.certificate(app).await, first);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_link_waits_while_the_app_can_not_take_its_newest_certificate() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        let app_id = world.app_id(app).await;
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let rights = [
+            format!("paykit_request:{label}"),
+            "paykit_settlements".to_owned(),
+            "paykit_contacts".to_owned(),
+        ];
+
+        // Right after the approval, the seller gives the app one more right, which the server
+        // doesn't know. The app reads its feed to the end, but keeps its old certificate.
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        let more = [&rights[..], &["chat".to_owned()]].concat();
+        seller.set_rights(app_id, more).await;
+        for _ in 0..2 {
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+
+        seller.set_rights(app_id, rights.to_vec()).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_seller_who_removed_the_app_gets_a_new_one_with_the_same_label() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
@@ -104,6 +175,28 @@ fn a_seller_who_removed_the_app_gets_a_new_one_with_the_same_label() {
         assert_ne!(world.app_id(second).await, removed);
         assert_eq!(world.stored(&seller.creator).await, before);
         assert_eq!(world.next_address().await, 5);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_removal_counts_also_while_the_dispatch_has_lost_the_account() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let first = world.assert_one_working_app().await;
+        seller.remove(world.app_id(first).await).await;
+
+        // The app learns of its removal only from the seller's homeserver.
+        world.lose_account(&seller, true).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.lose_account(&seller, false).await;
+        world
+            .approve(&mut seller, &mut setup)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(world.assert_one_working_app().await, first);
         world.database.cleanup().await;
     });
 }
@@ -456,8 +549,11 @@ fn a_seller_can_remove_an_app_that_was_about_to_join() {
 fn a_seller_can_remove_an_app_before_the_server_knows_it() {
     removed_before_it_joins(async |world, seller, setup| {
         seller.remove(seller.app()).await;
-        let failed = world.setups.complete(setup, WAIT).await;
-        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        // Trying again can't help, so the seller has to start with a new link.
+        for _ in 0..2 {
+            let failed = world.setups.complete(setup, WAIT).await;
+            assert_eq!(failed, Err(SellerSetupError::AlreadyUsed));
+        }
     });
 }
 

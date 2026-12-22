@@ -130,8 +130,9 @@ impl SellerSetups {
     /// and nothing is stored, until Bitkit shares the account or the link expires.
     ///
     /// Once the approval is recorded, a failure ends only this call: the next one goes on
-    /// from there. If no call follows, a new app joins at [`SellerAppHost::resume`], and a
-    /// renewed one takes its certificate at its next read.
+    /// from there, unless the seller has removed the app meanwhile. If no call follows, a new
+    /// app joins at [`SellerAppHost::resume`], and a renewed one takes its certificate at its
+    /// next read.
     pub async fn complete(
         &self,
         setup: &mut SellerSetup,
@@ -143,7 +144,11 @@ impl SellerSetups {
         if !setup.recorded && !self.record(setup, wait).await? {
             return Ok(None);
         }
-        self.host.connect(setup.app).await.map_err(unavailable)?;
+        let connected = self.host.connect(setup.app).await;
+        connected.map_err(|error| match error.is_final() {
+            true => SellerSetupError::AlreadyUsed,
+            false => SellerSetupError::Unavailable,
+        })?;
         setup.connected = true;
         Ok(setup.approved_by.clone())
     }

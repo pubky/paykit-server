@@ -37,8 +37,9 @@ use pubky_dispatch_client::{
     testing::TestIdentity,
     transport::BoxFuture,
 };
+use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_harness::{Backend, World as DispatchWorld};
-use pubky_dispatch_signer::{Protocols, Signer, UserConfirmed};
+use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
 use url::Url;
 use uuid::Uuid;
 
@@ -96,7 +97,7 @@ impl World {
             .dispatch
             .signer_env(&identity, Arc::new(MemoryStore::new()))
             .unwrap();
-        env.protocols = Protocols::new(vec![Arc::new(PaykitProtocol)]).unwrap();
+        env.protocols = Protocols::new(vec![Arc::new(PaykitProtocol), Arc::new(Chat)]).unwrap();
         let keyring = self.dispatch.keyring(&identity).unwrap();
         let mut signer = Box::pin(Signer::create(env, keyring, &origin))
             .await
@@ -105,6 +106,7 @@ impl World {
         SellerWallet {
             creator: parse_creator(&format!("pubky{}", identity.key().id())).unwrap(),
             identity,
+            origin,
             signer,
             account: account(account_index),
         }
@@ -147,6 +149,14 @@ impl World {
             .unwrap();
         let answer = Box::pin(seller.signer.approve(review)).await.unwrap();
         post_approval(&self.http, setup.url(), &answer.claim)
+            .await
+            .unwrap();
+    }
+
+    /// Lets the seller's Dispatch lose their account, or find it again.
+    pub async fn lose_account(&self, seller: &SellerWallet, lost: bool) {
+        self.dispatch
+            .set_account_missing(&seller.origin, &seller.identity, lost)
             .await
             .unwrap();
     }
@@ -239,6 +249,8 @@ impl World {
 pub struct SellerWallet {
     pub creator: CreatorPubky,
     pub identity: TestIdentity,
+    /// The seller's Dispatch.
+    pub origin: String,
     pub signer: Signer,
     pub account: Account,
 }
@@ -256,6 +268,36 @@ impl SellerWallet {
         Box::pin(self.signer.revoke(app_id, None, confirmed))
             .await
             .unwrap();
+    }
+
+    /// Gives an app a certificate with exactly these rights.
+    pub async fn set_rights(&mut self, app_id: [u8; 16], rights: Vec<String>) {
+        let change = CertChange {
+            scopes: Some(rights),
+            expires_at: None,
+        };
+        Box::pin(self.signer.renew(app_id, change)).await.unwrap();
+    }
+}
+
+/// A protocol that the sellers' wallets know and the server doesn't.
+struct Chat;
+
+impl Protocol for Chat {
+    fn name(&self) -> &str {
+        "chat"
+    }
+
+    fn scopes(&self) -> Vec<ScopeDef> {
+        vec![ScopeDef::unkeyed("chat")]
+    }
+
+    fn check_scopes(&self, _: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn permissions(&self, _: &[&str]) -> Vec<Permission> {
+        Vec::new()
     }
 }
 
