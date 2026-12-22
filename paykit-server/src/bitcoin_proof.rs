@@ -123,7 +123,8 @@ fn requested_address(
     (address.address_type() == Some(address_type)).then_some(address)
 }
 
-/// The script a proof names; `None` for a proof that isn't spelled as Paykit defines it.
+/// The script a proof names; `None` for a proof that isn't spelled as Paykit defines it. Other
+/// members, such as the transaction, are only hints, so nothing reads them.
 fn paid_script(
     endpoint: &PaymentEndpointIdentifier,
     proof: &Map<String, Value>,
@@ -135,17 +136,6 @@ fn paid_script(
     let script = proof.get("script")?.as_str()?;
     let lower_hex = |digit| matches!(digit, b'0'..=b'9' | b'a'..=b'f');
     if !script.bytes().all(lower_hex) {
-        return None;
-    }
-    // Only a hint, so nothing reads it.
-    let hint = proof.get("txid");
-    if let Some(txid) = hint {
-        let txid = txid.as_str()?;
-        if txid.len() != 64 || !txid.bytes().all(lower_hex) {
-            return None;
-        }
-    }
-    if proof.len() != 2 + usize::from(hint.is_some()) {
         return None;
     }
     let script = ScriptBuf::from_hex(script).ok()?;

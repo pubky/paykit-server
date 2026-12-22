@@ -194,6 +194,30 @@ fn an_order_gets_one_receipt() {
 }
 
 #[test]
+fn a_transaction_counts_once_however_a_proof_spells_it() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let mut proof = proof("order");
+        proof.insert("txid".to_owned(), json!("AB".repeat(32)));
+        world.rail.set_next_proof(proof);
+        buyer.pay().await;
+        // The chain spells the same transaction in lower case.
+        let payment = Payment(0xab, &[("order", AMOUNT)]);
+        for confirmations in [0, 1, 2] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            world.setups.feeds.read(creator).await.unwrap();
+            orders.give(creator).await.unwrap();
+        }
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_receipt_that_did_not_get_through_goes_out_again() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
@@ -333,7 +357,7 @@ fn a_proof_that_does_not_fit_its_order_gets_no_receipt() {
         let script = misspelled["script"].as_str().unwrap().to_uppercase();
         misspelled.insert("script".to_owned(), json!(script));
         let mut by_transaction = proof("by transaction");
-        by_transaction.insert("vout".to_owned(), json!(0));
+        by_transaction.insert("type".to_owned(), json!("bitcoin-onchain-txid"));
 
         let mut ids = Vec::new();
         for (transaction, reference, proof) in [

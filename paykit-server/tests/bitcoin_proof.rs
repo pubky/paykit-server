@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
 use paykit_server::{
     bitcoin_proof::{BitcoinProofs, fits, is_bitcoin, settlement_id},
     crypto::Crypto,
@@ -60,6 +60,46 @@ fn a_proof_names_its_settlement() {
         });
         assert_eq!(id.as_deref(), vector["settlement_id"].as_str(), "{vector}");
     }
+}
+
+#[test]
+fn a_payment_is_one_settlement_however_its_transaction_is_spelled() {
+    let vector = &vectors("settlement_ids")[0];
+    let endpoint = endpoint(vector);
+    let mut proof = proof(vector);
+    let transaction = "ab".repeat(32);
+    for txid in [
+        json!(transaction),
+        json!(transaction.to_uppercase()),
+        json!(format!("0x{transaction}")),
+        json!("no transaction"),
+        Value::Null,
+    ] {
+        proof.insert("txid".to_owned(), txid);
+        let id = settlement_id(&endpoint, &proof).unwrap();
+        proof.remove("txid");
+        assert_eq!(settlement_id(&endpoint, &proof), Some(id));
+    }
+}
+
+/// Paykit's checks 1 and 2 are on the proof alone. The others need the order's payment.
+#[tokio::test]
+async fn a_proof_is_refused_only_if_it_does_not_name_the_requested_address() {
+    let proofs = proofs().await;
+    let mut refused = 0;
+    for vector in vectors("cases") {
+        let (endpoint, payload, proof) = (endpoint(&vector), payload(&vector), proof(&vector));
+        let answer = proofs.verify(&endpoint, Some(&payload), &proof).await;
+        if vector["result"] == "refused" && matches!(vector["check"].as_u64(), Some(1 | 2)) {
+            assert_eq!(answer, Ok(None), "{vector}");
+            refused += 1;
+        } else {
+            // It isn't refused because the records can't be read either.
+            let unsure = matches!(answer, Err(RailError::Unavailable(_)));
+            assert!(unsure, "{vector}: {answer:?}");
+        }
+    }
+    assert!(refused > 0);
 }
 
 #[tokio::test]
