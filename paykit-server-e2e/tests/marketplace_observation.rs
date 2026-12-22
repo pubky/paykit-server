@@ -117,7 +117,6 @@ async fn activate(
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(1),
         })
         .await
         .unwrap()

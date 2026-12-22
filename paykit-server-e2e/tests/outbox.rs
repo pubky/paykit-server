@@ -1856,7 +1856,6 @@ async fn assert_public_sdk_handoff(creator_initiates: bool) {
         client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
         app_id: common::app_id(),
         network: PaykitNetwork::Testnet,
-        proposal_acceptance_window: Duration::from_secs(60 * 60),
         payment_window: Duration::from_secs(24 * 60 * 60),
         conversion_payment_window: std::time::Duration::from_secs(3600),
         marketplace_prepare_ttl: Duration::from_secs(15 * 60),

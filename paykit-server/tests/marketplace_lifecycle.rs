@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
@@ -183,10 +182,9 @@ impl MarketplaceLifecyclePersistence for FakeStore {
 }
 
 fn service(outcome: Outcome) -> Arc<MarketplaceLifecycleService> {
-    Arc::new(MarketplaceLifecycleService::new(
-        Arc::new(FakeStore { outcome }),
-        Duration::from_secs(30 * 60),
-    ))
+    Arc::new(MarketplaceLifecycleService::new(Arc::new(FakeStore {
+        outcome,
+    })))
 }
 
 fn signed_auth(key: &SigningKey) -> Arc<SignedServiceAuth> {

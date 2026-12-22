@@ -1,6 +1,6 @@
 //! Signed Marketplace activation, void and cancellation lifecycle commands.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -121,18 +121,13 @@ impl MarketplaceLifecyclePersistence for MarketplacePreparationStore {
 
 pub struct MarketplaceLifecycleService {
     store: Arc<dyn MarketplaceLifecyclePersistence>,
-    proposal_acceptance_window: Duration,
     orders: Option<Arc<SellerOrders>>,
 }
 
 impl MarketplaceLifecycleService {
-    pub fn new(
-        store: Arc<dyn MarketplaceLifecyclePersistence>,
-        proposal_acceptance_window: Duration,
-    ) -> Self {
+    pub fn new(store: Arc<dyn MarketplaceLifecyclePersistence>) -> Self {
         Self {
             store,
-            proposal_acceptance_window,
             orders: None,
         }
     }
@@ -147,7 +142,7 @@ impl MarketplaceLifecycleService {
         &self,
         request: ActivateMarketplaceRequest,
     ) -> Result<MarketplaceActivationResult, MarketplaceLifecycleError> {
-        if request.amount == 0 || self.proposal_acceptance_window.is_zero() {
+        if request.amount == 0 {
             return Err(MarketplaceLifecycleError::InvalidRequest);
         }
         let activated = self
@@ -157,7 +152,6 @@ impl MarketplaceLifecycleService {
                 invoice_id: request.invoice_id,
                 amount: request.amount,
                 asset: request.asset,
-                proposal_acceptance_window: self.proposal_acceptance_window,
             })
             .await
             .map_err(map_store)?

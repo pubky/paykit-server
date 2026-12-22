@@ -163,7 +163,10 @@ pub async fn prepared_order(
     reference: &str,
 ) -> Uuid {
     let order = Order(&buyer.reader, reference);
-    prepare(world, creator, buyer, reference, reference, SATS, &order).await
+    prepare(
+        world, creator, buyer, reference, reference, SATS, HOUR, &order,
+    )
+    .await
 }
 
 /// Activates a Shop order with the reference of an earlier one, as from before every order had to
@@ -176,7 +179,7 @@ pub async fn repeated_order(
     name: &str,
 ) -> Uuid {
     let order = RepeatedOrder(&buyer.reader, reference, name);
-    let id = prepare(world, creator, buyer, reference, name, SATS, &order).await;
+    let id = prepare(world, creator, buyer, reference, name, SATS, HOUR, &order).await;
     let reference = world
         .crypto
         .payment_request_proposal_lookup_hash(reference.as_bytes());
@@ -188,7 +191,7 @@ pub async fn repeated_order(
     .fetch_all(world.database.pool())
     .await
     .unwrap();
-    activate(world, creator, id, SATS, HOUR).await;
+    activate(world, creator, id, SATS).await;
     sqlx::query("UPDATE outbox SET proposal_lookup_hash = $1 WHERE id = ANY($2)")
         .bind(reference.as_bytes().as_slice())
         .bind(earlier)
@@ -198,7 +201,7 @@ pub async fn repeated_order(
     id
 }
 
-/// Activates a Shop order that can be accepted for `window`.
+/// Activates a Shop order that has `window` to be paid.
 pub async fn shop_order(
     world: &World,
     creator: &CreatorPubky,
@@ -206,8 +209,12 @@ pub async fn shop_order(
     reference: &str,
     window: Duration,
 ) -> Uuid {
-    let id = prepared_order(world, creator, buyer, reference).await;
-    activate(world, creator, id, SATS, window).await
+    let order = Order(&buyer.reader, reference);
+    let id = prepare(
+        world, creator, buyer, reference, reference, SATS, window, &order,
+    )
+    .await;
+    activate(world, creator, id, SATS).await
 }
 
 /// Activates a Shop order over 5 USDT, which [`AMOUNT`] sats pay as well.
@@ -218,10 +225,14 @@ pub async fn usdt_order(
     reference: &str,
 ) -> Uuid {
     let order = UsdtOrder(&buyer.reader, reference);
-    let id = prepare(world, creator, buyer, reference, reference, DOLLARS, &order).await;
-    activate(world, creator, id, DOLLARS, HOUR).await
+    let id = prepare(
+        world, creator, buyer, reference, reference, DOLLARS, HOUR, &order,
+    )
+    .await;
+    activate(world, creator, id, DOLLARS).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     world: &World,
     creator: &CreatorPubky,
@@ -229,6 +240,7 @@ async fn prepare(
     reference: &str,
     operation_id: &str,
     (amount, asset): Price,
+    window: Duration,
     payloads: &dyn MarketplacePreparationPayloadFactory,
 ) -> Uuid {
     let prepared = shop(world)
@@ -240,7 +252,7 @@ async fn prepare(
             request_binding: operation_id.as_bytes(),
             amount,
             asset,
-            payment_window_seconds: 60 * 60,
+            payment_window_seconds: window.as_secs(),
             prepare_ttl_seconds: 60,
             prepare_deadline: common::deadline_after(60),
             payloads,
@@ -255,7 +267,6 @@ async fn activate(
     creator: &CreatorPubky,
     invoice_id: Uuid,
     (amount, asset): Price,
-    window: Duration,
 ) -> Uuid {
     let activated = shop(world)
         .activate(MarketplaceActivationInput {
@@ -263,7 +274,6 @@ async fn activate(
             invoice_id,
             amount,
             asset,
-            proposal_acceptance_window: window,
         })
         .await
         .unwrap();
@@ -279,7 +289,7 @@ pub async fn ask(
 ) -> (StatusCode, Value) {
     let key = SigningKey::from_bytes(&[11; 32]);
     let store = Arc::new(shop(world));
-    let lifecycle = MarketplaceLifecycleService::new(Arc::clone(&store) as _, HOUR);
+    let lifecycle = MarketplaceLifecycleService::new(Arc::clone(&store) as _);
     let router = marketplace_lifecycle_router(Arc::new(lifecycle))
         .merge(marketplace_status_router(Arc::new(
             MarketplaceStatusService::new(store),
@@ -405,6 +415,21 @@ pub async fn pass_payment_deadlines(world: &World) {
     .execute(world.database.pool())
     .await
     .unwrap();
+}
+
+/// Makes it this time in the buyers' apps. For the server, whose clock can't be set, the deadline
+/// of every Shop order comes nearer instead.
+pub async fn make_it(world: &World, time: OffsetDateTime) {
+    sqlx::query(
+        "UPDATE marketplace_payment_preparations
+         SET payment_deadline = payment_deadline - MAKE_INTERVAL(secs => $1)",
+    )
+    .bind((time - now()).as_seconds_f64())
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+    let ms = u64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap();
+    world.dispatch.advance_ms(ms - world.dispatch.now_ms());
 }
 
 /// Lets the time pass in which a buyer can accept a request.

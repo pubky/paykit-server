@@ -2120,7 +2120,6 @@ async fn locks_ignores_a_transfer_a_marketplace_request_already_owns() {
             invoice_id: prepared.invoice_id(),
             amount: 50_000,
             asset: CriterionAsset::Usdt,
-            proposal_acceptance_window: std::time::Duration::from_secs(1_800),
         })
         .await
         .unwrap()

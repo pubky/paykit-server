@@ -60,7 +60,6 @@ pub struct ProviderV2Service {
     store: InvoiceStore,
     app_id: PaykitAppId,
     network: BitcoinNetwork,
-    proposal_acceptance_window: Duration,
     usdt_enabled: bool,
     rates: Option<Arc<dyn super::invoice_pricing::ExchangeRates>>,
     conversion_payment_window: Duration,
@@ -75,7 +74,6 @@ impl ProviderV2Service {
         store: InvoiceStore,
         app_id: PaykitAppId,
         network: BitcoinNetwork,
-        proposal_acceptance_window: Duration,
     ) -> Self {
         Self {
             sessions,
@@ -84,7 +82,6 @@ impl ProviderV2Service {
             store,
             app_id,
             network,
-            proposal_acceptance_window,
             usdt_enabled: false,
             rates: None,
             conversion_payment_window: Duration::from_secs(3600),
@@ -237,7 +234,6 @@ impl ProviderV2Service {
                 deadline: request.deadline,
                 minimum_confirmations: request.payment.minimum_confirmations(),
                 invoice_payloads: &payloads,
-                proposal_acceptance_seconds: self.proposal_acceptance_window.as_secs(),
             })
             .await
             .map_err(map_store)

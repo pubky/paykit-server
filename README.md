@@ -207,8 +207,9 @@ filter (omitted counts as different from any list) under the same `operation_id`
 `{creator, invoice_id, amount, asset}`; a different amount or asset is `409 total_mismatch`,
 and a `reference` of another activated invoice of the Creator is `409 reference_in_use`;
 the response echoes `amount`, `asset`, `accepted_assets` and `payment_amounts`. The
-proposal accept-by stays `min(proposal_acceptance_window, payment_window / 2)`, so a
-1,800 second window gives a 15 minute accept-by and a 30 minute payment deadline. A request
+buyer can start to pay until a minute before the payment deadline (the request's
+`proposal_expires_at`), because a payment counts from when the server first sees it: a
+1,800 second window gives 29 minutes to start and a 30 minute payment deadline. A request
 that offers only USDT has no Bitcoin address: its settlement is never an Electrum target.
 Fixtures captured from the real services over PostgreSQL are under
 `docs/fixtures/marketplace-payment-request-prepare-activate/`.

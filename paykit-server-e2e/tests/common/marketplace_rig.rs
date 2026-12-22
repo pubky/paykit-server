@@ -291,10 +291,7 @@ pub async fn rig_for(
         preparation = preparation.with_request_deadline(request_deadline);
     }
     let preparation = Arc::new(preparation);
-    let lifecycle = Arc::new(MarketplaceLifecycleService::new(
-        store.clone(),
-        Duration::from_secs(30 * 60),
-    ));
+    let lifecycle = Arc::new(MarketplaceLifecycleService::new(store.clone()));
     let status = Arc::new(MarketplaceStatusService::new(store.clone()));
     let key = SigningKey::from_bytes(&[11; 32]);
     let router = marketplace_preparation_router(preparation)

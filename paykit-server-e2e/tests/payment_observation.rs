@@ -110,7 +110,6 @@ async fn provider_v2_current_sample_changes_but_first_threshold_evidence_is_immu
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -281,7 +280,6 @@ async fn provider_v2_sample_timeliness_never_transfers_between_outpoints() {
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -344,7 +342,6 @@ async fn provider_v2_sample_timeliness_never_transfers_between_outpoints() {
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -400,7 +397,6 @@ async fn provider_v2_threshold_zero_and_six_require_amount_matched_detected_outp
             deadline,
             minimum_confirmations: 0,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -434,7 +430,6 @@ async fn provider_v2_threshold_zero_and_six_require_amount_matched_detected_outp
             deadline,
             minimum_confirmations: 6,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -539,7 +534,6 @@ async fn provider_v2_deadline_invoice(
             deadline,
             minimum_confirmations: 0,
             invoice_payloads: &FixedPayloads(REGTEST_ADDRESS),
-            proposal_acceptance_seconds: 1,
         })
         .await
         .unwrap();
@@ -673,7 +667,6 @@ async fn provider_v2_observer_does_not_start_electrum_at_the_deadline() {
             deadline: now + time::Duration::milliseconds(100),
             minimum_confirmations: 0,
             invoice_payloads: &FixedPayloads(REGTEST_ADDRESS),
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();

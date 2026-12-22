@@ -7,12 +7,13 @@ use std::{
 };
 
 use async_trait::async_trait;
-use axum::http::StatusCode;
+use axum::{Json, Router, http::StatusCode, routing::get};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::{OutPoint, Txid, hashes::Hash};
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
 use ed25519_dalek::{Signer, SigningKey};
-use orders::{market, now, pay_with, prove_payment_of, receipted};
+use orders::{make_it, market, now, pay_with, prove_payment_of, receipted};
+use paykit_sdk_v02::{PaykitError, Refusal, RequestStatus};
 use paykit_server::{
     Server,
     application::create_invoice::derive_bip84_p2wpkh_address,
@@ -26,6 +27,7 @@ use paykit_server_e2e::bitkit::approve_setup_link;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use sellers::{Buyer, SellerWallet, World, run, stored_account};
 use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::oneshot, task::JoinHandle};
 
 mod common;
@@ -39,6 +41,20 @@ const SHOP_QUERY: &str = "return_to=https%3A%2F%2Fshop.example%2Fmarketplace%2Fs
 /// Long enough for a few rounds of the server's workers.
 const SOON: Duration = Duration::from_secs(45);
 const PRICE: u64 = 50_000;
+
+/// What an order costs, and for how many seconds it can be paid.
+#[derive(Clone, Copy)]
+struct Terms {
+    amount: u64,
+    asset: &'static str,
+    window: u64,
+}
+
+const TERMS: Terms = Terms {
+    amount: PRICE,
+    asset: "BTC",
+    window: 1_800,
+};
 
 /// The chain, as the server's Electrum server shows it.
 #[derive(Default)]
@@ -92,8 +108,10 @@ impl Shop {
 
     async fn start_on(world: &World, chain: Arc<Chain>) -> Self {
         let pool = world.database.pool().clone();
+        let mut config = world.config();
+        config.exchange_rate.url = exchange_rates().await.parse().unwrap();
         let server =
-            Server::build_with_sellers(world.config(), pool, world.host(), Arc::clone(&chain) as _)
+            Server::build_with_sellers(config, pool, world.host(), Arc::clone(&chain) as _)
                 .await
                 .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -191,7 +209,7 @@ impl Shop {
         reader: &str,
         order: &str,
     ) -> (StatusCode, Value) {
-        self.prepare_as(seller, reader, order, &format!("bind-{order}"))
+        self.prepare_as(seller, reader, order, &format!("bind-{order}"), TERMS)
             .await
     }
 
@@ -201,16 +219,17 @@ impl Shop {
         reader: &str,
         order: &str,
         operation: &str,
+        terms: Terms,
     ) -> (StatusCode, Value) {
         let body = json!({
             "creator": seller.creator.to_string(),
             "reader": reader,
             "reference": reference(order),
             "operation_id": operation,
-            "amount": PRICE.to_string(),
-            "asset": "BTC",
+            "amount": terms.amount.to_string(),
+            "asset": terms.asset,
             "accepted_assets": ["BTC"],
-            "payment_window_seconds": 1800,
+            "payment_window_seconds": terms.window,
             "description": "Two books",
         });
         self.ask(PREPARE, body).await
@@ -218,23 +237,43 @@ impl Shop {
 
     /// Prepares and activates an order, and returns its invoice.
     async fn order(&self, seller: &SellerWallet, buyer: &Buyer, order: &str) -> String {
-        let (status, prepared) = self.prepare(seller, &buyer.reader.to_string(), order).await;
+        let activated = self.order_for(seller, buyer, order, TERMS).await;
+        activated["invoice_id"].as_str().unwrap().to_owned()
+    }
+
+    /// Prepares and activates an order with these terms, and returns the answer.
+    async fn order_for(
+        &self,
+        seller: &SellerWallet,
+        buyer: &Buyer,
+        order: &str,
+        terms: Terms,
+    ) -> Value {
+        let (reader, operation) = (buyer.reader.to_string(), format!("bind-{order}"));
+        let (status, prepared) = self
+            .prepare_as(seller, &reader, order, &operation, terms)
+            .await;
         assert_eq!(status, StatusCode::OK, "{prepared}");
         assert_eq!(prepared["state"], "prepared");
         assert_eq!(prepared["accepted_assets"], json!(["BTC"]));
-        let invoice = prepared["invoice_id"].as_str().unwrap().to_owned();
-        let (status, activated) = self.activate(seller, &invoice).await;
+        let invoice = prepared["invoice_id"].as_str().unwrap();
+        let (status, activated) = self.activate(seller, invoice, terms).await;
         assert_eq!(status, StatusCode::OK, "{activated}");
         assert_eq!(activated["state"], "active");
-        invoice
+        activated
     }
 
-    async fn activate(&self, seller: &SellerWallet, invoice: &str) -> (StatusCode, Value) {
+    async fn activate(
+        &self,
+        seller: &SellerWallet,
+        invoice: &str,
+        terms: Terms,
+    ) -> (StatusCode, Value) {
         let body = json!({
             "creator": seller.creator.to_string(),
             "invoice_id": invoice,
-            "amount": PRICE.to_string(),
-            "asset": "BTC",
+            "amount": terms.amount.to_string(),
+            "asset": terms.asset,
         });
         self.ask(ACTIVATE, body).await
     }
@@ -278,6 +317,21 @@ impl Shop {
             panic!("{status}, not {expected:?}");
         }
     }
+}
+
+/// A feed in which a bitcoin costs 81,000 dollars. Returns its address.
+async fn exchange_rates() -> String {
+    let answer = async || {
+        let now = now().unix_timestamp() * 1_000;
+        Json(json!({"tickers": [
+            {"base": "BTC", "quote": "USD", "lastPrice": "81000", "lastUpdatedAt": now},
+        ]}))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let feed = Router::new().route("/", get(answer));
+    tokio::spawn(async { axum::serve(listener, feed).await.unwrap() });
+    address
 }
 
 /// The Shop's own reference of an order.
@@ -356,6 +410,56 @@ fn a_seller_sets_up_and_sells_an_order() {
 }
 
 #[test]
+fn a_buyer_can_start_to_pay_until_a_minute_before_the_deadline() {
+    let shortest = Terms {
+        window: 300,
+        ..TERMS
+    };
+    let in_dollars = Terms {
+        amount: 500,
+        asset: "USD",
+        ..TERMS
+    };
+    for terms in [TERMS, shortest, in_dollars] {
+        run(async move |world| {
+            make_it(&world, now()).await;
+            let (seller, mut buyer, _) = market(&world).await;
+            let mut late = world.buyer("late").await;
+            late.allow(&seller).await;
+            let shop = Shop::start(&world).await;
+            let missed = shop.order_for(&seller, &late, "order-1", terms).await;
+            let order = shop.order_for(&seller, &buyer, "order-2", terms).await;
+            let [missed, invoice] = [&missed, &order].map(|o| o["invoice_id"].as_str().unwrap());
+            let sent = json!({"proposal_delivery_state": "delivered"});
+            for invoice in [missed, invoice] {
+                shop.wait_for(&seller, invoice, sent.clone(), SOON).await;
+            }
+            let request = late.open_request().await;
+
+            let deadline = order["payment_deadline"].as_str().unwrap();
+            let deadline = OffsetDateTime::parse(deadline, &Rfc3339).unwrap();
+            make_it(&world, deadline - Duration::from_secs(75)).await;
+            let address = pay(&world, &mut buyer).await;
+            let price = order["payment_amounts"]["BTC"].as_str().unwrap();
+            shop.chain.pay(&address, price.parse().unwrap());
+            let paid = json!({"request_state": "proof_submitted", "paid_asset": "BTC"});
+            shop.wait_for(&seller, invoice, paid, SOON).await;
+
+            // The payment would arrive after the deadline, and the buyer would lose the money.
+            world.dispatch.advance_ms(20_000);
+            assert_eq!(late.requests().await[0].status, RequestStatus::Expired);
+            let refused = late.try_pay(&request).await;
+            assert!(
+                matches!(refused, Err(PaykitError::Refused(Refusal::DeadlinePassed))),
+                "{refused:?}"
+            );
+            shop.stop().await;
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
 fn a_request_goes_out_right_after_the_activation() {
     run(async |world| {
         let (seller, buyer, _) = market(&world).await;
@@ -379,17 +483,19 @@ fn a_second_order_with_the_same_reference_is_refused() {
         let shop = Shop::start(&world).await;
         let reader = buyer.reader.to_string();
         let first = shop.order(&seller, &buyer, "order-1").await;
-        let activated = shop.activate(&seller, &first).await;
+        let activated = shop.activate(&seller, &first, TERMS).await;
 
-        let (status, second) = shop.prepare_as(&seller, &reader, "order-1", "again").await;
+        let (status, second) = shop
+            .prepare_as(&seller, &reader, "order-1", "again", TERMS)
+            .await;
         assert_eq!(status, StatusCode::OK, "{second}");
         let second = second["invoice_id"].as_str().unwrap().to_owned();
         for _ in 0..2 {
-            let (status, answer) = shop.activate(&seller, &second).await;
+            let (status, answer) = shop.activate(&seller, &second, TERMS).await;
             assert_eq!(status, StatusCode::CONFLICT, "{answer}");
             assert_eq!(answer["error"]["code"], error("reference_in_use"));
             // The first one gets the same answer as before.
-            assert_eq!(shop.activate(&seller, &first).await, activated);
+            assert_eq!(shop.activate(&seller, &first, TERMS).await, activated);
         }
         let sent = json!({"proposal_delivery_state": "delivered"});
         shop.wait_for(&seller, &first, sent, SOON).await;

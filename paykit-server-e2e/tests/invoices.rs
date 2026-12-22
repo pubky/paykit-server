@@ -303,7 +303,6 @@ fn provider_v2_service_with_panicking_adapters(store: InvoiceStore) -> ProviderV
         store,
         PaykitAppId::new("paykit-server").unwrap(),
         BitcoinNetwork::Regtest,
-        Duration::from_secs(60),
     )
 }
 
@@ -385,7 +384,6 @@ fn provider_v2_input<'a>(
         deadline,
         minimum_confirmations: 1,
         invoice_payloads: &TEST_PAYLOADS,
-        proposal_acceptance_seconds: 60,
     }
 }
 
@@ -675,7 +673,6 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
         store,
         PaykitAppId::new("paykit-server").unwrap(),
         BitcoinNetwork::Regtest,
-        Duration::from_secs(60),
     )
     .with_usdt(true)
     .with_exchange_rates(Arc::new(FixedRates));
@@ -688,6 +685,7 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     .fetch_one(database.pool())
     .await
     .unwrap();
+    let start_by = deadline - time::Duration::minutes(1);
     let deadline = deadline.format(&Rfc3339).unwrap();
     let create_body = serde_json_canonicalizer::to_vec(&serde_json::json!({
         "bundle_id": PROVIDER_V2_BUNDLE,
@@ -728,6 +726,9 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     )
     .await;
     assert_eq!(replay, created);
+    let terms: serde_json::Value = serde_json::from_str(&created).unwrap();
+    let expiry = terms["proposal_expires_at"].as_str().unwrap();
+    assert_eq!(OffsetDateTime::parse(expiry, &Rfc3339).unwrap(), start_by);
 
     let mut changed: serde_json::Value = serde_json::from_slice(&create_body).unwrap();
     changed["payment"]["amount"] = serde_json::Value::String("5000002".into());
@@ -849,7 +850,6 @@ async fn provider_v2_usdt_create_replay_conflict_and_restart_status_use_canonica
         deadline,
         minimum_confirmations: 1,
         invoice_payloads: &payloads,
-        proposal_acceptance_seconds: 60,
     };
 
     let created = store.create_provider_v2_atomic(input()).await.unwrap();
@@ -1259,7 +1259,6 @@ async fn delayed_provider_v2_create_commits_before_drain_and_is_frozen_in_snapsh
                     + time::Duration::hours(1),
                 minimum_confirmations: 1,
                 invoice_payloads: &TEST_PAYLOADS,
-                proposal_acceptance_seconds: 60,
             })
             .await
     });
@@ -1301,7 +1300,6 @@ async fn delayed_provider_v2_create_commits_before_drain_and_is_frozen_in_snapsh
             deadline: created.deadline(),
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -1367,7 +1365,6 @@ async fn aborted_provider_v2_create_rolls_back_before_drain_snapshot_acknowledge
                     + time::Duration::hours(1),
                 minimum_confirmations: 1,
                 invoice_payloads: &TEST_PAYLOADS,
-                proposal_acceptance_seconds: 60,
             })
             .await
     });
@@ -1406,7 +1403,6 @@ async fn aborted_provider_v2_create_rolls_back_before_drain_snapshot_acknowledge
                 + time::Duration::hours(1),
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await;
     assert_eq!(rejected, Err(PersistenceError::Conflict));
@@ -1432,7 +1428,6 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
                 + time::Duration::hours(1),
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -1518,7 +1513,6 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
                 + time::Duration::hours(1),
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await;
     assert_eq!(rejected, Err(PersistenceError::Conflict));
@@ -1555,7 +1549,6 @@ async fn drain_first_blocks_new_provider_v2_create_across_store_instances() {
                 + time::Duration::hours(1),
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await;
 
@@ -1600,7 +1593,6 @@ async fn completed_drain_cleanup_keeps_provider_v2_creation_fenced() {
                 + time::Duration::hours(1),
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await;
 
@@ -1630,7 +1622,6 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -1724,7 +1715,6 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -1741,7 +1731,6 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await;
     assert_eq!(new_result, Err(PersistenceError::Conflict));

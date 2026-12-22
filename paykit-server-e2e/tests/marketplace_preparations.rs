@@ -351,7 +351,6 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_nanos(999_999_999),
         })
         .await
         .unwrap();
@@ -489,7 +488,6 @@ async fn rotation_voids_old_preparation_and_new_operation_uses_current_generatio
                 invoice_id: old.invoice_id(),
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
@@ -541,7 +539,6 @@ async fn rotation_preserves_accepted_marketplace_owner_and_durably_cancels_propo
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(60 * 60),
         })
         .await
         .unwrap()
@@ -659,7 +656,6 @@ async fn legacy_marketplace_rotation_receives_before_classifying_stale_proposed_
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(60 * 60),
         })
         .await
         .unwrap()
@@ -801,7 +797,6 @@ async fn legacy_marketplace_rotation_rejects_unauthenticated_generation_backfill
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(60 * 60),
         })
         .await
         .unwrap()
@@ -867,11 +862,13 @@ async fn marketplace_post_deadline_reconciliation_remains_deliverable_without_de
     let creator = creator();
     let reader = reader();
     let prepared = preparations
-        .prepare(input(
+        .prepare(input_with_ttl_and_window(
             &creator,
             &reader,
             "marketplace-payment:reconciliation:attempt-1",
             b"marketplace-reconciliation",
+            60,
+            2,
         ))
         .await
         .unwrap();
@@ -881,7 +878,6 @@ async fn marketplace_post_deadline_reconciliation_remains_deliverable_without_de
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(1),
         })
         .await
         .unwrap()
@@ -1332,7 +1328,6 @@ async fn activation_and_prepare_replay_share_creator_before_preparation_lock_ord
                     invoice_id: prepared_id,
                     amount: 100,
                     asset: CriterionAsset::Btc,
-                    proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
                 })
                 .await
         }
@@ -1491,7 +1486,6 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
                     invoice_id,
                     amount: 100,
                     asset: CriterionAsset::Btc,
-                    proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
                 })
                 .await
         }
@@ -1562,7 +1556,6 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
                 invoice_id: prepared_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await
             .unwrap()
@@ -1644,7 +1637,6 @@ async fn an_order_needs_a_reference_of_its_own() {
                 invoice_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(60),
             })
             .await;
         activated.map(|activated| activated.unwrap().replayed())
@@ -1709,7 +1701,6 @@ async fn settlement_address_collision_is_integrity_failure_and_rolls_back_activa
             invoice_id: first.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap();
@@ -1720,7 +1711,6 @@ async fn settlement_address_collision_is_integrity_failure_and_rolls_back_activa
                 invoice_id: second.invoice_id(),
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::Persistence(
@@ -1784,7 +1774,6 @@ async fn activation_rejects_wrong_total_expiry_and_prepared_resolution_without_p
                 invoice_id: wrong_total.invoice_id(),
                 amount: 101,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::TotalMismatch)
@@ -1808,7 +1797,6 @@ async fn activation_rejects_wrong_total_expiry_and_prepared_resolution_without_p
                 invoice_id: expired.invoice_id(),
                 amount: 101,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::PrepareExpired)
@@ -1839,7 +1827,6 @@ async fn activation_rejects_wrong_total_expiry_and_prepared_resolution_without_p
                 invoice_id: resolved.invoice_id(),
                 amount: 101,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
@@ -1900,7 +1887,6 @@ async fn resolution_annotates_prepared_active_and_voided_without_changing_lifecy
             invoice_id: active.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -2217,7 +2203,6 @@ async fn prepared_resolution_and_activation_serialize_without_unresolved_publica
                     invoice_id: prepared_id,
                     amount: 100,
                     asset: CriterionAsset::Btc,
-                    proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
                 })
                 .await
         }
@@ -2296,7 +2281,6 @@ async fn sub_microsecond_deadline_is_stored_as_postgresql_keeps_it() {
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -2328,7 +2312,6 @@ async fn shortest_payment_window_still_has_a_usable_proposal_interval() {
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -2360,63 +2343,6 @@ async fn shortest_payment_window_still_has_a_usable_proposal_interval() {
     assert_eq!(
         activated.payment_deadline() - activated.activated_at(),
         time::Duration::seconds(1)
-    );
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn configured_subsecond_policy_wins_below_half_payment_window() {
-    let database = TestDatabase::create().await;
-    let store = store(&database).await;
-    let creator = creator();
-    let reader = reader();
-    let prepared = store
-        .prepare(input_with_ttl_and_window(
-            &creator,
-            &reader,
-            "marketplace-payment:subsecond-policy:attempt-1",
-            b"subsecond-policy",
-            60,
-            5,
-        ))
-        .await
-        .unwrap();
-
-    let activated = store
-        .activate(MarketplaceActivationInput {
-            creator: &creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_millis(750),
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let outbox = OutboxStore::new(database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 1, std::time::Duration::from_secs(30))
-        .await
-        .unwrap();
-    let intent = outbox.delivery_intent(&claims[0]).unwrap();
-    let proposal_expires_at = OffsetDateTime::parse(
-        intent
-            .terms()
-            .unwrap()
-            .proposal_expires_at
-            .as_deref()
-            .unwrap(),
-        &Rfc3339,
-    )
-    .unwrap();
-
-    assert_eq!(
-        proposal_expires_at - activated.activated_at(),
-        time::Duration::milliseconds(750)
-    );
-    assert_eq!(
-        activated.payment_deadline() - activated.activated_at(),
-        time::Duration::seconds(5)
     );
     database.cleanup().await;
 }
@@ -2472,7 +2398,6 @@ async fn authenticated_invalid_stored_intent_is_corrupt_not_caller_input() {
                 invoice_id: prepared.invoice_id(),
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::Persistence(

@@ -13,8 +13,8 @@ use http_relay::HttpRelay;
 use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestStatus, RequestView, Timer,
-    rail::FakeRail,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
+    RequestView, Timer, rail::FakeRail,
 };
 use paykit_server::{
     config::{BitcoinNetwork, Config, ConfigEnvironment},
@@ -472,13 +472,15 @@ impl Buyer {
     /// Pays the only request that is still open.
     pub async fn pay(&mut self) {
         let request = self.open_request().await;
-        let paid = Box::pin(
-            self.app
-                .pay_request(&request.request, PayOptions::default()),
-        )
-        .await;
-        let paid = paid.outcome;
+        let paid = self.try_pay(&request).await;
         assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    }
+
+    pub async fn try_pay(&mut self, request: &RequestView) -> Result<PayOutcome, PaykitError> {
+        let options = PayOptions::default();
+        Box::pin(self.app.pay_request(&request.request, options))
+            .await
+            .outcome
     }
 }
 

@@ -968,7 +968,6 @@ async fn shared_foreign_app_records_do_not_poison_existing_invoice_refresh_or_ne
         client_id: ClientId::new("app.paykit.server").unwrap(),
         app_id: PaykitAppId::new("paykit-server").unwrap(),
         network: PaykitNetwork::Testnet,
-        proposal_acceptance_window: Duration::from_secs(60 * 60),
         payment_window: Duration::from_secs(24 * 60 * 60),
         conversion_payment_window: Duration::from_secs(3600),
         marketplace_prepare_ttl: Duration::from_secs(15 * 60),
