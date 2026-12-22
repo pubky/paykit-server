@@ -50,6 +50,9 @@ pub struct CreateInvoiceRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SessionValidationError {
     Invalid,
+    /// The server holds the Creator's receiving account, but the Creator has to approve the
+    /// server again.
+    ReconnectRequired,
     Unavailable,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -684,7 +687,7 @@ impl CreateInvoiceService {
                 .await
                 .map_err(|_| deadline("creator_session"))?
                 .map_err(|error| match error {
-                    SessionValidationError::Invalid => {
+                    SessionValidationError::Invalid | SessionValidationError::ReconnectRequired => {
                         diagnose("creator_session", CreateInvoiceError::CreatorSessionInvalid);
                         CreateInvoiceError::CreatorSessionInvalid
                     }

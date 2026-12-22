@@ -295,7 +295,7 @@ impl PrepareMarketplaceService {
         .await
         .map_err(|_| deadline("creator_session"))?
         .map_err(|error| match error {
-            SessionValidationError::Invalid => {
+            SessionValidationError::Invalid | SessionValidationError::ReconnectRequired => {
                 diagnose(
                     "creator_session",
                     PrepareMarketplaceError::CreatorSessionInvalid,
