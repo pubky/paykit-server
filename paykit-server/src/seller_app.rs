@@ -41,13 +41,13 @@ pub enum SellerAppError {
 }
 
 impl SellerAppError {
-    /// Whether the app is over: the seller removed it, its certificate has expired, or it
-    /// stopped on an alarm.
+    /// Whether the app is over: the seller removed it, its approval expired before it joined,
+    /// or it stopped on an alarm.
     pub(crate) fn is_final(&self) -> bool {
         let Self::Paykit(error) = self else {
             return matches!(self, Self::Removed);
         };
-        error.code() == Some(ErrorCode::CertExpired)
+        has_expired(error)
             || matches!(
                 error,
                 PaykitError::Client(
@@ -116,7 +116,13 @@ impl SellerAppHost {
         let mut paykit = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
-        read(&mut paykit).await?;
+        match read(&mut paykit).await {
+            // An app that has joined goes on once a renewal is in its feed.
+            Err(SellerAppError::Paykit(error)) if app.join.is_none() && has_expired(&error) => {
+                return Err(SellerAppError::Unfinished);
+            }
+            read => read?,
+        }
         if app.join.is_some() {
             self.apps.joined(&app).await?;
         }
@@ -223,6 +229,10 @@ fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
 /// Whether the Dispatch no longer takes the app, or its certificate.
 fn is_not_current(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::NotCurrent)
+}
+
+fn has_expired(error: &PaykitError) -> bool {
+    error.code() == Some(ErrorCode::CertExpired)
 }
 
 /// Reads an app's feed to its end, and until the app has taken its newest certificate.

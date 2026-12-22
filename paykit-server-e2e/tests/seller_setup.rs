@@ -12,6 +12,8 @@ mod sellers;
 /// For a read that finds nothing.
 const SHORT: Duration = Duration::from_millis(300);
 const FIVE_MINUTES_MS: u64 = 5 * 60 * 1000;
+/// No certificate lasts longer.
+const TWO_YEARS_MS: u64 = 730 * 24 * 60 * 60 * 1000;
 
 #[test]
 fn one_link_connects_a_seller_with_their_account() {
@@ -143,6 +145,34 @@ fn a_renewal_counts_only_once_the_app_has_its_certificate() {
             Ok(Some(seller.creator.clone()))
         );
         assert_ne!(world.certificate(app).await, first);
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+/// An app reads nothing with an expired certificate, but it stays the seller's.
+#[test]
+fn an_app_whose_certificate_has_expired_is_renewed() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+        world.dispatch.advance_ms(TWO_YEARS_MS);
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        // The Dispatch doesn't know the approved certificate yet.
+        world.answer_unpublished(&seller, &setup, app).await;
+        for _ in 0..2 {
+            assert_eq!(
+                world.setups.complete(&mut setup, WAIT).await,
+                Err(SellerSetupError::Unavailable)
+            );
+        }
+        world.answer(&mut seller, &setup).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
         assert_eq!(world.assert_one_working_app().await, app);
         world.database.cleanup().await;
     });
@@ -588,8 +618,7 @@ fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
         let [(app, _)] = world.apps().await[..] else {
             panic!("one app");
         };
-        // No certificate lasts longer.
-        world.dispatch.advance_ms(730 * 24 * 60 * 60 * 1000);
+        world.dispatch.advance_ms(TWO_YEARS_MS);
 
         world.begin(Some(&seller.creator)).await;
         let app_id = world.app_id(app).await;
