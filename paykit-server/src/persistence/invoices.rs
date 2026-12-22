@@ -62,7 +62,7 @@ pub struct AtomicInvoiceInput<'a> {
     /// Derives the address and complete request only after this
     /// transaction has selected the permanent child index.
     pub invoice_payloads: &'a dyn InvoicePayloadFactory,
-    /// Deployment-owned proposal acceptance window sampled from validated config.
+    /// How long the buyer can start to pay.
     pub proposal_acceptance_seconds: u64,
     /// Deployment-owned payment window sampled from validated config.
     pub payment_window_seconds: u64,

@@ -2,6 +2,7 @@ use super::*;
 
 use crate::application::payment_request_status::{BitcoinPaymentStatus, UsdtPaymentStatus};
 use crate::domain::{
+    payment::time_to_start,
     payment_request_lifecycle::PaymentRequestLifecycleState,
     provider_v2::{ProviderV2Asset, ProviderV2Sample, ProviderV2SampleStatus},
 };
@@ -16,7 +17,6 @@ pub struct ProviderV2AtomicInvoiceInput<'a> {
     pub deadline: OffsetDateTime,
     pub minimum_confirmations: u8,
     pub invoice_payloads: &'a dyn InvoicePayloadFactory,
-    pub proposal_acceptance_seconds: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -207,7 +207,6 @@ impl InvoiceStore {
         input: ProviderV2AtomicInvoiceInput<'_>,
     ) -> Result<ProviderV2CreateResult, PersistenceError> {
         if input.minimum_confirmations > 6
-            || input.proposal_acceptance_seconds == 0
             || input.invoice_payloads.maximum_payment_seconds() == Some(0)
             || !input.deadline.nanosecond().is_multiple_of(1_000)
         {
@@ -219,8 +218,6 @@ impl InvoiceStore {
         let reader_hash = self.crypto.lookup_hash(input.reader.to_string().as_bytes());
         let bundle_hash = self.crypto.lookup_hash(input.bundle_binding);
         let lock_resource_hash = self.crypto.lookup_hash(input.lock_resource_binding);
-        let proposal_seconds = i64::try_from(input.proposal_acceptance_seconds)
-            .map_err(|_| PersistenceError::InvalidInput)?;
 
         let mut tx = self
             .pool
@@ -289,17 +286,11 @@ impl InvoiceStore {
                 return Err(PersistenceError::InvalidInput);
             }
         }
-        let max_proposal = input
-            .deadline
-            .checked_sub(Duration::microseconds(1))
-            .ok_or(PersistenceError::InvalidInput)?;
-        let configured_proposal = now
-            .checked_add(Duration::seconds(proposal_seconds))
-            .ok_or(PersistenceError::InvalidInput)?;
-        let proposal_expires_at = configured_proposal.min(max_proposal);
-        if proposal_expires_at < now {
-            return Err(PersistenceError::DeadlineElapsed);
-        }
+        let proposal_expires_at = now + time_to_start((input.deadline - now).unsigned_abs());
+        // PostgreSQL stores microseconds, and the request must hold the same time.
+        let proposal_expires_at = proposal_expires_at
+            .replace_nanosecond(proposal_expires_at.nanosecond() / 1_000 * 1_000)
+            .map_err(|_| PersistenceError::InvalidInput)?;
         if input
             .invoice_payloads
             .expected_bitcoin_account_generation()

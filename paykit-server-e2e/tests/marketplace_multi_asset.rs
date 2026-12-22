@@ -508,8 +508,7 @@ async fn usdt_only_request_activates_without_a_bitcoin_address_and_is_never_watc
 }
 
 #[tokio::test]
-async fn one_thousand_eight_hundred_second_window_gives_fifteen_minute_accept_by_and_thirty_minute_deadline()
- {
+async fn a_buyer_can_start_to_pay_until_a_minute_before_the_deadline() {
     let rig = rig(BOTH_RAILS, true).await;
     let (_, prepared) = rig
         .prepare("window", "500", "USD", &["BTC", "USDT"], 1_800)
@@ -536,9 +535,9 @@ async fn one_thousand_eight_hundred_second_window_gives_fifteen_minute_accept_by
         .terms()
         .unwrap()
         .clone();
-    let accept_by =
+    let start_by =
         OffsetDateTime::parse(terms.proposal_expires_at.as_deref().unwrap(), &Rfc3339).unwrap();
-    assert_eq!(accept_by - activated_at, time::Duration::minutes(15));
+    assert_eq!(start_by, deadline - time::Duration::minutes(1));
     assert_eq!(
         OffsetDateTime::parse(terms.payment_deadline.as_deref().unwrap(), &Rfc3339).unwrap(),
         deadline

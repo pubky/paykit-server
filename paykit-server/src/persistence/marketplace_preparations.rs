@@ -25,6 +25,7 @@ use crate::{
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, ReaderPubky, parse_reader},
+        payment::time_to_start,
     },
     persistence::{BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError},
 };
@@ -57,7 +58,6 @@ pub struct MarketplaceActivationInput<'a> {
     pub invoice_id: Uuid,
     pub amount: u64,
     pub asset: CriterionAsset,
-    pub proposal_acceptance_window: std::time::Duration,
 }
 
 /// Closed lifecycle failures used to preserve caller recovery semantics.
@@ -1173,7 +1173,7 @@ impl MarketplacePreparationStore {
         &self,
         input: MarketplaceActivationInput<'_>,
     ) -> Result<Option<MarketplaceActivationResult>, MarketplaceLifecyclePersistenceError> {
-        if input.amount == 0 || input.proposal_acceptance_window.is_zero() {
+        if input.amount == 0 {
             return Err(PersistenceError::InvalidInput.into());
         }
         let mut tx = self
@@ -1272,18 +1272,13 @@ impl MarketplacePreparationStore {
         if !envelope.terms_match(input.amount, input.asset) {
             return Err(MarketplaceLifecyclePersistenceError::TotalMismatch);
         }
-        let window_seconds = i64::try_from(envelope.payment_window_seconds)
-            .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let payment_deadline = now
-            .checked_add(Duration::seconds(window_seconds))
-            .ok_or(PersistenceError::InvalidInput)?;
-        let configured_proposal_duration = Duration::try_from(input.proposal_acceptance_window)
-            .map_err(|_| PersistenceError::InvalidInput)?;
-        let proposal_duration =
-            configured_proposal_duration.min(Duration::seconds(window_seconds) / 2);
-        let proposal_expires_at = now
-            .checked_add(proposal_duration)
-            .ok_or(PersistenceError::InvalidInput)?;
+        let after = |time| {
+            let time = Duration::try_from(time).map_err(|_| PersistenceError::CorruptOrMissing)?;
+            now.checked_add(time).ok_or(PersistenceError::InvalidInput)
+        };
+        let window = std::time::Duration::from_secs(envelope.payment_window_seconds);
+        let proposal_expires_at = after(time_to_start(window))?;
+        let payment_deadline = after(window)?;
         envelope
             .payment_request_intent
             .set_deadlines(

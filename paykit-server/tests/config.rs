@@ -163,10 +163,6 @@ fn invoice_windows_and_marketplace_prepare_ttl_have_closed_defaults() {
     let config = Config::from_toml_and_environment(&valid_toml(), environment()).unwrap();
 
     assert_eq!(
-        config.paykit.proposal_acceptance_window,
-        Duration::from_secs(60 * 60)
-    );
-    assert_eq!(
         config.paykit.conversion_payment_window,
         Duration::from_secs(3600)
     );
@@ -181,13 +177,12 @@ fn invoice_windows_and_marketplace_prepare_ttl_have_closed_defaults() {
 }
 
 #[test]
-fn invoice_windows_require_positive_acceptance_strictly_before_payment() {
+fn invoice_windows_are_whole_seconds_with_time_to_pay() {
     for windows in [
         "conversion_payment_window = \"1s\"",
         "conversion_payment_window = \"1500ms\"",
-        "proposal_acceptance_window = \"0s\"\npayment_window = \"24h\"",
-        "proposal_acceptance_window = \"24h\"\npayment_window = \"24h\"",
-        "proposal_acceptance_window = \"25h\"\npayment_window = \"24h\"",
+        "payment_window = \"0s\"",
+        "payment_window = \"1s\"",
         "marketplace_prepare_ttl = \"0s\"",
         "marketplace_prepare_ttl = \"1500ms\"",
     ] {
@@ -200,10 +195,20 @@ fn invoice_windows_require_positive_acceptance_strictly_before_payment() {
 }
 
 #[test]
+fn a_config_that_still_sets_the_acceptance_window_loads() {
+    let input = valid_toml().replacen(
+        "network = \"testnet\"",
+        "network = \"testnet\"\nproposal_acceptance_window = \"1h\"",
+        1,
+    );
+    assert!(Config::from_toml_and_environment(&input, environment()).is_ok());
+}
+
+#[test]
 fn invoice_windows_reject_subsecond_precision_that_storage_cannot_preserve() {
     let input = valid_toml().replacen(
         "network = \"testnet\"",
-        "network = \"testnet\"\nproposal_acceptance_window = \"1500ms\"\npayment_window = \"2500ms\"",
+        "network = \"testnet\"\npayment_window = \"2500ms\"",
         1,
     );
 

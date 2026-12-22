@@ -28,6 +28,7 @@ use crate::{
     domain::{
         invoice::{CriterionAmount, CriterionAsset, CriterionPaymentWindowHours},
         locks::{BundleId, CreatorPubky, PubkyLockResource, ReaderPubky},
+        payment::time_to_start,
     },
     persistence::{
         AtomicInvoiceInput, AtomicInvoiceResult, CreatorStore, InvoicePayloadFactory,
@@ -438,7 +439,6 @@ pub struct CreateInvoiceService {
     intents: Arc<dyn IntentBuilder>,
     clock: Arc<dyn DeadlineClock>,
     registry_retry_delay: Arc<dyn RegistryRetryDelay>,
-    proposal_acceptance_window: Duration,
     payment_window: Duration,
     conversion_payment_window: Duration,
 }
@@ -490,7 +490,6 @@ impl CreateInvoiceService {
             intents,
             clock,
             Arc::new(FullJitterRegistryRetryDelay),
-            Duration::from_secs(60 * 60),
             Duration::from_secs(24 * 60 * 60),
         )
     }
@@ -505,7 +504,6 @@ impl CreateInvoiceService {
         bitcoin_network: crate::config::BitcoinNetwork,
         store: Arc<dyn InvoicePersistence>,
         intents: Arc<dyn IntentBuilder>,
-        proposal_acceptance_window: Duration,
         payment_window: Duration,
     ) -> Self {
         Self::with_clock_and_windows(
@@ -519,7 +517,6 @@ impl CreateInvoiceService {
             intents,
             Arc::new(SystemDeadlineClock),
             Arc::new(FullJitterRegistryRetryDelay),
-            proposal_acceptance_window,
             payment_window,
         )
     }
@@ -547,7 +544,6 @@ impl CreateInvoiceService {
             intents,
             Arc::new(SystemDeadlineClock),
             registry_retry_delay,
-            Duration::from_secs(60 * 60),
             Duration::from_secs(24 * 60 * 60),
         )
     }
@@ -576,7 +572,6 @@ impl CreateInvoiceService {
             intents,
             clock,
             registry_retry_delay,
-            Duration::from_secs(60 * 60),
             Duration::from_secs(24 * 60 * 60),
         )
     }
@@ -593,7 +588,6 @@ impl CreateInvoiceService {
         intents: Arc<dyn IntentBuilder>,
         clock: Arc<dyn DeadlineClock>,
         registry_retry_delay: Arc<dyn RegistryRetryDelay>,
-        proposal_acceptance_window: Duration,
         payment_window: Duration,
     ) -> Self {
         Self {
@@ -609,7 +603,6 @@ impl CreateInvoiceService {
             intents,
             clock,
             registry_retry_delay,
-            proposal_acceptance_window,
             payment_window,
             conversion_payment_window: Duration::from_secs(3600),
         }
@@ -857,7 +850,7 @@ impl CreateInvoiceService {
                 .map_err(|error| store_failure("creator_receiving_details", error))
         })
         .await?;
-        let (invoice_payloads, acceptance_window, payment_window) = timed_stage("quote", async {
+        let (invoice_payloads, payment_window) = timed_stage("quote", async {
             if !self.usdt_enabled {
                 receiving.usdt = None;
             }
@@ -890,12 +883,6 @@ impl CreateInvoiceService {
             } else {
                 self.payment_window
             };
-            let acceptance_window = if cross_btc {
-                self.proposal_acceptance_window
-                    .min(Duration::from_secs(payment_window.as_secs() / 2))
-            } else {
-                self.proposal_acceptance_window
-            };
             Ok((
                 DerivedInvoicePayloads {
                     intents: self.intents.clone(),
@@ -906,7 +893,6 @@ impl CreateInvoiceService {
                     lock: &lock,
                     app_id: self.app_id.clone(),
                 },
-                acceptance_window,
                 payment_window,
             ))
         })
@@ -924,7 +910,7 @@ impl CreateInvoiceService {
                     lock_resource_binding: &lock_resource_binding,
                     payment_request_binding: &payment_request_binding,
                     invoice_payloads: &invoice_payloads,
-                    proposal_acceptance_seconds: acceptance_window.as_secs(),
+                    proposal_acceptance_seconds: time_to_start(payment_window).as_secs(),
                     payment_window_seconds: payment_window.as_secs(),
                 })
                 .await

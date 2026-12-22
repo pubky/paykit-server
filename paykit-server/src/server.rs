@@ -347,7 +347,6 @@ impl Server {
                 Arc::new(PaykitIntentBuilder::new(
                     config.deployment_invariants().bitcoin_network.clone(),
                 )),
-                config.paykit.proposal_acceptance_window,
                 config.paykit.payment_window,
             )
             .with_usdt(usdt.is_some())
@@ -364,7 +363,6 @@ impl Server {
                 invoices.clone(),
                 config.paykit.app_id.clone(),
                 config.deployment_invariants().bitcoin_network.clone(),
-                config.paykit.proposal_acceptance_window,
             )
             .with_usdt(usdt.is_some())
             .with_conversion_payment_window(config.paykit.conversion_payment_window)
@@ -380,11 +378,8 @@ impl Server {
             .with_exchange_rates(exchange_rates),
         );
         let marketplace_lifecycle_service = Arc::new(
-            MarketplaceLifecycleService::new(
-                marketplace_preparations.clone(),
-                config.paykit.proposal_acceptance_window,
-            )
-            .with_orders(seller_orders.clone()),
+            MarketplaceLifecycleService::new(marketplace_preparations.clone())
+                .with_orders(seller_orders.clone()),
         );
         let marketplace_status_service = Arc::new(MarketplaceStatusService::new(
             marketplace_preparations.clone(),

@@ -96,7 +96,6 @@ impl Fixture {
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             app_id: paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
             network: PaykitNetwork::Testnet,
-            proposal_acceptance_window: Duration::from_secs(3600),
             payment_window: Duration::from_secs(86400),
             conversion_payment_window: Duration::from_secs(3600),
             marketplace_prepare_ttl: Duration::from_secs(15 * 60),
