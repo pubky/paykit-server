@@ -232,6 +232,10 @@ impl SellerOrders {
                 })
             });
             waiting = sent.await?;
+            if waiting.is_empty() {
+                break;
+            }
+            self.send(creator).await?;
         }
         Ok(())
     }
