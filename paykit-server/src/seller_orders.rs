@@ -315,12 +315,12 @@ async fn send_order(
     creator: &CreatorPubky,
     id: Uuid,
 ) -> Result<(), SellerAppError> {
-    let Some(intent) = requests.start(creator, id).await? else {
+    let Some((attempt, intent)) = requests.start(creator, id).await? else {
         return Ok(());
     };
     let (Ok((buyer, draft)), Ok(expires_at)) = (request(&intent), intent.proposal_expires_at())
     else {
-        return Ok(requests.not_sent(id, false).await?);
+        return Ok(requests.not_sent(attempt, false).await?);
     };
     match Box::pin(paykit.send_request(buyer, draft)).await {
         Ok(sent) => {
@@ -333,12 +333,12 @@ async fn send_order(
                 delivery: (&sent.delivery).into(),
                 answer: None,
             };
-            Ok(requests.sent(creator, id, &request).await?)
+            Ok(requests.sent(creator, attempt, &request).await?)
         }
         Err(error) => {
             if nothing_went_out(&error) {
                 let again = !matches!(error, PaykitError::Lib(_));
-                requests.not_sent(id, again).await?;
+                requests.not_sent(attempt, again).await?;
             }
             let error = SellerAppError::from(error);
             // Trouble with one order doesn't hold up the others.

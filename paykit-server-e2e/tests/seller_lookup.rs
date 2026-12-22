@@ -14,7 +14,9 @@ use paykit_sdk_v02::{
     PaymentReference, RequestDestination, RequestDraft, RequestStatus,
 };
 use paykit_server::{
-    domain::locks::CreatorPubky, persistence::identity_key, seller_feeds::SellerFeeds,
+    domain::locks::CreatorPubky,
+    persistence::{PersistenceError, RequestDelivery, SentRequest, identity_key},
+    seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
 };
 use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
@@ -543,6 +545,39 @@ fn a_buyer_who_declined_before_a_crash_has_not_accepted_by_paying() {
             shop_status(&world, creator, id).await,
             ["rejected", "confirmed"]
         );
+        world.database.cleanup().await;
+    });
+}
+
+/// A server can lose the app to another one before it notes what it has found out.
+#[test]
+fn a_server_ends_no_try_that_another_one_began() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        start_only(&world, creator).await;
+        let requests = world.setups.feeds.host().requests();
+        let found = requests.unclear(creator).await.unwrap().remove(0);
+        // The other server finds out the same, and tries again.
+        requests.not_sent(found.attempt, true).await.unwrap();
+        start_only(&world, creator).await;
+
+        requests.not_sent(found.attempt, true).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
+        let request = SentRequest {
+            message_id: "message".into(),
+            request_hash: [7; 32],
+            sent_at: None,
+            proposal_expires_at: None,
+            delivery: RequestDelivery::Delivered,
+            answer: None,
+        };
+        assert_eq!(
+            requests.sent(creator, found.attempt, &request).await,
+            Err(PersistenceError::Conflict)
+        );
+        assert_order(&world, id, "sending", None).await;
         world.database.cleanup().await;
     });
 }

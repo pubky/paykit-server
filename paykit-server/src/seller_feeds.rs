@@ -454,8 +454,8 @@ async fn record_news(
     }
     for (order, request) in decided.iter().flatten() {
         let recorded = match request {
-            Some(request) => requests.sent(creator, order.id, request).await,
-            None => requests.not_sent(order.id, true).await,
+            Some(request) => requests.sent(creator, order.attempt, request).await,
+            None => requests.not_sent(order.attempt, true).await,
         };
         // Trouble with one order holds up neither the others nor the answers.
         if recorded.is_err() {

@@ -101,10 +101,20 @@ pub struct SentRequest {
     pub answer: Option<PaymentRequestLifecycleState>,
 }
 
+/// One try to send the request of an order. How it ended counts only while it is the latest one,
+/// because a server that has lost its seller's app to another one may still tell of an earlier.
+#[derive(Clone, Copy, Debug)]
+pub struct Attempt {
+    order: Uuid,
+    token: Uuid,
+}
+
+type UnclearRow = (Uuid, Option<Uuid>, Vec<u8>, Vec<Vec<u8>>);
+
 /// An order whose request may have gone out.
 #[derive(Clone, Debug)]
 pub struct UnclearRequest {
-    pub id: Uuid,
+    pub attempt: Attempt,
     /// The identity key of the buyer.
     pub buyer: [u8; 32],
     pub payment_reference: String,
@@ -206,7 +216,7 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
         id: Uuid,
-    ) -> Result<Option<DeliveryIntentV1>, PersistenceError> {
+    ) -> Result<Option<(Attempt, DeliveryIntentV1)>, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let row: Option<(Vec<u8>, bool, OffsetDateTime)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}
@@ -251,21 +261,23 @@ impl SellerRequests {
         } else {
             "permanently_failed"
         };
+        let token = Uuid::new_v4();
         // What the older sender noted about its tries is over.
         sqlx::query(
             "UPDATE outbox
-             SET status = $2, lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
+             SET status = $2, lease_owner = NULL, claim_token = $3, lease_expires_at = NULL,
                  next_attempt_at = NOW(), failure_count = 0, error_class = NULL,
                  updated_at = NOW()
              WHERE id = $1",
         )
         .bind(id)
         .bind(status)
+        .bind(token)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)?;
-        Ok(intent)
+        Ok(intent.map(|intent| (Attempt { order: id, token }, intent)))
     }
 
     /// The seller's orders whose request may have gone out, unless it is being sent right now.
@@ -273,8 +285,8 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UnclearRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, Vec<u8>, Vec<Vec<u8>>)> = sqlx::query_as(
-            "SELECT outbox.id, outbox.intent_envelope, ARRAY(
+        let rows: Vec<UnclearRow> = sqlx::query_as(
+            "SELECT outbox.id, outbox.claim_token, outbox.intent_envelope, ARRAY(
                  SELECT other.request_hash FROM outbox other
                  WHERE other.creator_id = outbox.creator_id
                    AND other.proposal_lookup_hash = outbox.proposal_lookup_hash
@@ -288,19 +300,22 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         let mut unclear = Vec::new();
-        for (id, envelope, others) in rows {
-            let request = self.open_intent(creator, id, envelope).and_then(|intent| {
-                Ok(UnclearRequest {
-                    id,
-                    buyer: identity_key(&intent.reader_pubky())?,
-                    payment_reference: intent
-                        .proposal_payment_reference()
-                        .map_err(corrupt)?
-                        .to_owned(),
-                    others,
-                    proposal_expires_at: intent.proposal_expires_at().map_err(corrupt)?,
-                })
-            });
+        for (order, token, envelope, others) in rows {
+            let request = self
+                .open_intent(creator, order, envelope)
+                .and_then(|intent| {
+                    let token = token.ok_or(PersistenceError::CorruptOrMissing)?;
+                    Ok(UnclearRequest {
+                        attempt: Attempt { order, token },
+                        buyer: identity_key(&intent.reader_pubky())?,
+                        payment_reference: intent
+                            .proposal_payment_reference()
+                            .map_err(corrupt)?
+                            .to_owned(),
+                        others,
+                        proposal_expires_at: intent.proposal_expires_at().map_err(corrupt)?,
+                    })
+                });
             match request {
                 Ok(request) => unclear.push(request),
                 // One that can't be read holds up no other.
@@ -319,14 +334,14 @@ impl SellerRequests {
     pub async fn sent(
         &self,
         creator: &CreatorPubky,
-        id: Uuid,
+        attempt: Attempt,
         request: &SentRequest,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let order: Uuid = sqlx::query_scalar(
             "SELECT COALESCE(marketplace_preparation_id, invoice_id) FROM outbox WHERE id = $1",
         )
-        .bind(id)
+        .bind(attempt.order)
         .fetch_one(&mut *tx)
         .await
         .map_err(unavailable)?;
@@ -346,12 +361,13 @@ impl SellerRequests {
              SET status = $2, message_id = $3, request_hash = $4,
                  owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
                  updated_at = NOW()
-             WHERE id = $1 AND status = 'sending'",
+             WHERE id = $1 AND status = 'sending' AND claim_token = $5",
         )
-        .bind(id)
+        .bind(attempt.order)
         .bind(request.delivery.as_str())
         .bind(&request.message_id)
         .bind(request.request_hash.as_slice())
+        .bind(attempt.token)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
@@ -366,7 +382,7 @@ impl SellerRequests {
                     'proposed', NOW(), COALESCE($2, NOW()), $3
              FROM outbox WHERE id = $1",
         )
-        .bind(id)
+        .bind(attempt.order)
         .bind(request.sent_at)
         .bind(request.proposal_expires_at)
         .execute(&mut *tx)
@@ -382,16 +398,17 @@ impl SellerRequests {
 
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
     /// has been canceled.
-    pub async fn not_sent(&self, id: Uuid, again: bool) -> Result<(), PersistenceError> {
+    pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(
             "UPDATE outbox
              SET status = CASE WHEN $2 AND canceled_at IS NULL THEN 'queued'
                                ELSE 'permanently_failed' END,
                  updated_at = NOW()
-             WHERE id = $1 AND status = 'sending'",
+             WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
-        .bind(id)
+        .bind(attempt.order)
         .bind(again)
+        .bind(attempt.token)
         .execute(&self.pool)
         .await
         .map(|_| ())
