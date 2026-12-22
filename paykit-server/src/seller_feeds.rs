@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{Paykit, PaykitError};
+use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     store::StoreError,
@@ -20,7 +20,7 @@ use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use crate::{
-    domain::locks::CreatorPubky,
+    domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
     persistence::{PersistenceError, SellerAppStage, SellerAppStore},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
 };
@@ -64,6 +64,9 @@ struct OpenApp {
     paykit: Paykit,
     store: Arc<SellerAppStore>,
     used_at: Instant,
+    /// Whether the app may know an answer that isn't on its order yet. After loading it
+    /// always may, because the server can have stopped in between.
+    unrecorded: bool,
 }
 
 pub struct SellerFeeds {
@@ -106,26 +109,40 @@ impl SellerFeeds {
     {
         self.on_seat(creator, move |feeds, creator, seat| {
             Box::pin(async move {
-                let mut app = Box::pin(feeds.open(creator, seat)).await?;
-                let result = work(&mut app.paykit).await;
-                match &result {
-                    // The store takes nothing more from an app whose last write is in doubt.
-                    Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
-                    Err(error) if error.needs_reconnect() => {
-                        feeds.host.apps().end(app.id).await?;
-                    }
-                    _ if app.store.is_writer().await? => {
-                        app.used_at = Instant::now();
-                        *seat = Some(app);
-                    }
-                    _ => {
-                        return Err(SellerAppError::from(AppError::Store(StoreError::InUse)).into());
-                    }
-                }
-                Ok(result?)
+                feeds
+                    .use_app(creator, seat, |app| work(&mut app.paykit))
+                    .await
             })
         })
         .await
+    }
+
+    async fn use_app<T, W>(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        W: for<'a> FnOnce(&'a mut OpenApp) -> BoxFuture<'a, Result<T, SellerAppError>>,
+    {
+        let mut app = Box::pin(self.open(creator, seat)).await?;
+        let result = work(&mut app).await;
+        match &result {
+            // The store takes nothing more from an app whose last write is in doubt.
+            Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+            Err(error) if error.needs_reconnect() => {
+                self.host.apps().end(app.id).await?;
+            }
+            _ if app.store.is_writer().await? => {
+                app.used_at = Instant::now();
+                *seat = Some(app);
+            }
+            _ => {
+                return Err(SellerAppError::from(AppError::Store(StoreError::InUse)).into());
+            }
+        }
+        Ok(result?)
     }
 
     /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's
@@ -182,27 +199,27 @@ impl SellerFeeds {
         }))
     }
 
-    /// Reads the seller's feed to its end and returns a wait for more.
+    /// Reads the seller's feed to its end, records the buyers' answers on their orders, and
+    /// returns a wait for more.
     pub async fn read(
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<FeedWait, SellerFeedError> {
-        let read = self.with(creator, |paykit| {
+        self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let finished = match seller_app::read(paykit).await {
-                    Ok(()) => true,
-                    // The wait says when it's worth reading on.
-                    Err(SellerAppError::Unfinished) => false,
-                    Err(error) => return Err(error),
-                };
-                Ok((finished, paykit.app().feed_wait(WAIT_SECONDS)))
+                let news = feeds.use_app(creator, seat, read_news).await?;
+                let answers: Vec<_> = news.activity.iter().filter_map(answer).collect();
+                feeds.host.requests().answered(creator, &answers).await?;
+                if let Some(app) = seat {
+                    app.unrecorded = false;
+                }
+                if news.finished {
+                    feeds.host.apps().mark_read(creator).await?;
+                }
+                Ok(news.wait)
             })
-        });
-        let (finished, wait) = read.await?;
-        if finished {
-            self.host.apps().mark_read(creator).await?;
-        }
-        Ok(wait)
+        })
+        .await
     }
 
     /// Reads the seller's feed whenever there is news, until the seller has to connect again.
@@ -333,12 +350,56 @@ impl SellerFeeds {
             paykit,
             store,
             used_at: Instant::now(),
+            unrecorded: true,
         })
     }
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
         Arc::clone(lock(&self.seats).entry(creator.clone()).or_default())
     }
+}
+
+struct News {
+    /// Every request that the seller ever sent, or none if every answer is on its order.
+    activity: Vec<PayeeActivity>,
+    /// Whether the feed was read to its end.
+    finished: bool,
+    wait: FeedWait,
+}
+
+fn read_news(app: &mut OpenApp) -> BoxFuture<'_, Result<News, SellerAppError>> {
+    Box::pin(async move {
+        let finished = match seller_app::read(&mut app.paykit, &mut app.unrecorded).await {
+            Ok(()) => true,
+            // The wait says when it's worth reading on.
+            Err(SellerAppError::Unfinished) => false,
+            Err(error) => return Err(error),
+        };
+        let activity = if app.unrecorded {
+            app.paykit.payee_activity().await?
+        } else {
+            Vec::new()
+        };
+        Ok(News {
+            activity,
+            finished,
+            wait: app.paykit.app().feed_wait(WAIT_SECONDS),
+        })
+    })
+}
+
+/// What the buyer of a request has answered, if anything.
+fn answer(sale: &PayeeActivity) -> Option<([u8; 32], PaymentRequestLifecycleState)> {
+    let state = match sale.status {
+        PayeeStatus::Accepted => PaymentRequestLifecycleState::Accepted,
+        PayeeStatus::Rejected => PaymentRequestLifecycleState::Rejected,
+        PayeeStatus::Cancelled => PaymentRequestLifecycleState::Canceled,
+        PayeeStatus::ProofReceived | PayeeStatus::Receipted => {
+            PaymentRequestLifecycleState::ProofSubmitted
+        }
+        _ => return None,
+    };
+    Some((sale.request_hash?, state))
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.

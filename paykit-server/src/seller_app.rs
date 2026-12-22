@@ -25,7 +25,9 @@ use uuid::Uuid;
 
 use crate::{
     crypto::Crypto,
-    persistence::{PersistenceError, SellerApp, SellerAppStore, SellerApps, identity_key},
+    persistence::{
+        PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -99,6 +101,7 @@ pub struct SellerAppHost {
     pool: PgPool,
     crypto: Arc<Crypto>,
     apps: SellerApps,
+    requests: SellerRequests,
     env: SellerAppEnv,
 }
 
@@ -107,6 +110,7 @@ impl SellerAppHost {
         Self {
             pool: pool.clone(),
             apps: SellerApps::new(pool, Arc::clone(&crypto)),
+            requests: SellerRequests::new(pool, Arc::clone(&crypto)),
             crypto,
             env,
         }
@@ -114,6 +118,10 @@ impl SellerAppHost {
 
     pub fn apps(&self) -> &SellerApps {
         &self.apps
+    }
+
+    pub fn requests(&self) -> &SellerRequests {
+        &self.requests
     }
 
     pub fn now_ms(&self) -> u64 {
@@ -127,7 +135,7 @@ impl SellerAppHost {
         let mut paykit = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
-        read(&mut paykit).await?;
+        read(&mut paykit, &mut false).await?;
         self.apps.connected(&app).await?;
         Ok(())
     }
@@ -224,12 +232,16 @@ fn is_not_current(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::NotCurrent)
 }
 
-/// Reads an app's feed to its end, and until the app has taken its newest certificate.
-pub(crate) async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+/// Reads an app's feed to its end, and until the app has taken its newest certificate. Sets
+/// `news` if anything may have been in it, also when it fails.
+pub(crate) async fn read(paykit: &mut Paykit, news: &mut bool) -> Result<(), SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
     loop {
         let received = Box::pin(paykit.receive(None)).await;
+        *news |= received.as_ref().map_or(true, |summary| {
+            !summary.applied.is_empty() || !summary.report.events.is_empty()
+        });
         let app = paykit.app();
         let listed = app.own_identity().listed_cert(&app.app_id());
         // Even if the read failed, because the app can learn this from the seller's Homeserver.
