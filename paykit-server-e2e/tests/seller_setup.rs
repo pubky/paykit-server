@@ -1,9 +1,13 @@
 //! Connecting sellers for Paykit v0.2.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
-use paykit_server::seller_setup::{SellerSetup, SellerSetupError};
+use paykit_server::{
+    seller_feeds::SellerFeeds,
+    seller_setup::{SellerSetup, SellerSetupError},
+};
 use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
+use pubky_dispatch_core::records::IDENTITY_PATH;
 use sellers::{SellerWallet, WAIT, World, account, host, run, stored_account};
 
 #[path = "fixtures/sellers.rs"]
@@ -197,6 +201,30 @@ fn a_removal_counts_also_while_the_dispatch_has_lost_the_account() {
             .unwrap()
             .unwrap();
         assert_ne!(world.assert_one_working_app().await, first);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_missing_identity_file_never_leads_to_a_second_app() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+
+        // Without the file the seller seems to have no app, so the link asks for a new one. The
+        // approval then shows that they still have the first.
+        let files = world.dispatch.files();
+        files.remove(seller.identity.public(), IDENTITY_PATH);
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::StillConnected)
+        );
+        assert_eq!(world.assert_one_working_app().await, app);
+
+        world.connect_again(&mut seller).await;
+        assert_eq!(world.assert_one_working_app().await, app);
         world.database.cleanup().await;
     });
 }
@@ -501,7 +529,8 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_eq!(world.apps().await.len(), 1);
         let restarted = host(&world.database, &world.crypto, &world.dispatch);
-        assert_eq!(Box::pin(restarted.resume()).await.unwrap(), 0);
+        let restarted = Arc::new(SellerFeeds::new(restarted));
+        assert_eq!(restarted.resume().await.unwrap(), 0);
         world.assert_one_working_app().await;
         world.database.cleanup().await;
     });

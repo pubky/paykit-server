@@ -159,6 +159,18 @@ impl SellerAppStore {
         rows.as_ref().map(read).map_err(StoreError::clone)
     }
 
+    /// Whether no later opening has taken over the app.
+    pub async fn is_writer(&self) -> Result<bool, PersistenceError> {
+        let writer: Option<bool> =
+            sqlx::query_scalar("SELECT writer = $2 FROM seller_apps WHERE id = $1")
+                .bind(self.seller_app_id)
+                .bind(self.writer)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+        Ok(writer == Some(true))
+    }
+
     fn check_namespace(&self, namespace: &str) -> Result<(), StoreError> {
         if namespace == self.namespace {
             Ok(())

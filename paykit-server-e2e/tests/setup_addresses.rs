@@ -21,7 +21,8 @@ use paykit_server::{
     setup::{SetupLimits, SetupService, SystemClock},
 };
 use paykit_server_e2e::bitkit::approve_setup_link;
-use sellers::{SellerWallet, World, host, run};
+use pubky_dispatch_core::records::IDENTITY_PATH;
+use sellers::{SellerWallet, World, run};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -36,7 +37,7 @@ const SHOP_QUERY: &str =
 
 fn routes(world: &World) -> Router {
     let setups = SellerSetups {
-        host: host(&world.database, &world.crypto, &world.dispatch),
+        feeds: Arc::clone(&world.setups.feeds),
         client_id: world.setups.client_id.clone(),
         relay: world.setups.relay.clone(),
         network: world.setups.network.clone(),
@@ -280,22 +281,29 @@ fn a_known_seller_who_approves_a_link_for_anyone_is_led_to_a_reconnect() {
 }
 
 #[test]
-fn a_known_seller_s_page_waits_for_their_dispatch() {
+fn a_known_seller_s_page_waits_for_their_identity_file() {
     run(async |world| {
         let routes = routes(&world);
         let mut seller = world.seller("seller", 0).await;
         world.connect(&mut seller).await;
-
-        world.dispatch.unreachable("GET", "/feed");
         let address = shop_setup(&seller.creator);
-        assert_eq!(
-            get_json(&routes, &address).await,
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                json!({"error": "unavailable"})
-            )
+        let unavailable = (
+            StatusCode::SERVICE_UNAVAILABLE,
+            json!({"error": "unavailable"}),
         );
-        assert_eq!(world.dispatch.faults_left(), 0);
+
+        // Neither a Homeserver that is down nor a broken file says that the seller has removed
+        // the app.
+        let files = world.dispatch.files();
+        files.set_down(true);
+        assert_eq!(get_json(&routes, &address).await, unavailable);
+        files.set_down(false);
+        let identity = seller.identity.public();
+        let file = files.file(identity, IDENTITY_PATH).unwrap();
+        files.put(identity, IDENTITY_PATH, b"{}".to_vec());
+        assert_eq!(get_json(&routes, &address).await, unavailable);
+
+        files.put(identity, IDENTITY_PATH, file);
         open_page(&routes, &address).await;
         world.database.cleanup().await;
     });
@@ -322,7 +330,7 @@ fn the_status_tells_a_new_seller_from_one_who_has_to_reconnect() {
         let mut seller = world.seller("seller", 0).await;
         let earlier = world.seller("earlier", 1).await;
         world.add_v01_seller(&earlier).await;
-        let status = seller_status(world.setups.host.apps().clone());
+        let status = seller_status(Arc::clone(&world.setups.feeds));
         let bitcoin = AcceptedAsset::Btc;
 
         assert_eq!(
@@ -346,7 +354,7 @@ fn the_status_tells_a_new_seller_from_one_who_has_to_reconnect() {
             status.status(&seller.creator).await,
             SetupStatus::Unavailable
         );
-        assert_eq!(world.setups.host.resume().await.unwrap(), 0);
+        assert_eq!(world.setups.feeds.resume().await.unwrap(), 0);
         assert_eq!(status.status(&seller.creator).await, SetupStatus::Ready);
         for (asset, accepted, expected) in [
             (CriterionAsset::Usd, bitcoin, SetupStatus::Ready),

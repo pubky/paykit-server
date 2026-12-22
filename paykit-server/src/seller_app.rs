@@ -9,18 +9,23 @@ use paykit_sdk_v02::{AppEnv, Paykit, PaykitConfig, PaykitError, Timer, rail::Rai
 use pubky_dispatch_client::{
     app::{AppError, AppEvent, HomeserverReader, Refusal},
     clock::Clock,
-    store::{StoreHandle, client_namespace},
+    store::{StoreError, StoreHandle, client_namespace},
     transport::Transport,
 };
-use pubky_dispatch_core::{http::ErrorCode, keys::AppKeys};
+use pubky_dispatch_core::{
+    http::ErrorCode,
+    json::parse_json,
+    keys::AppKeys,
+    records::{IDENTITY_PATH, IdentityDoc},
+    sig::SignedDoc,
+};
 use sqlx::PgPool;
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
     crypto::Crypto,
-    domain::locks::CreatorPubky,
-    persistence::{PersistenceError, SellerApp, SellerAppStore, SellerApps},
+    persistence::{PersistenceError, SellerApp, SellerAppStore, SellerApps, identity_key},
 };
 
 #[derive(Debug, Error)]
@@ -38,15 +43,28 @@ pub enum SellerAppError {
 }
 
 impl SellerAppError {
-    /// Whether the app is over: the seller removed it, or it stopped on an alarm.
-    pub(crate) fn is_final(&self) -> bool {
-        matches!(
-            self,
-            Self::Removed
-                | Self::Paykit(PaykitError::Client(
+    /// Whether the app can't go on before the seller connects again.
+    pub(crate) fn needs_reconnect(&self) -> bool {
+        let Self::Paykit(error) = self else {
+            return matches!(self, Self::Removed);
+        };
+        // An expired certificate, or an app that has left its seller or stopped on an alarm.
+        error.code() == Some(ErrorCode::CertExpired)
+            || matches!(
+                error,
+                PaykitError::Client(
                     AppError::Alarm(_)
                         | AppError::Refused(Refusal::Gone | Refusal::Left | Refusal::Stopped)
-                ))
+                )
+            )
+            || self.is_unreadable()
+    }
+
+    /// Whether this version can't read the state that another one stored.
+    pub(crate) fn is_unreadable(&self) -> bool {
+        matches!(
+            self,
+            Self::Paykit(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
         )
     }
 }
@@ -71,7 +89,7 @@ pub struct SellerAppEnv {
 pub struct EarlierApp {
     pub id: Uuid,
     pub keys: AppKeys,
-    /// Whether an approval can renew it. An app that is over can't come back.
+    /// Whether an approval can renew it. An app that the seller has removed can't come back.
     pub renewable: bool,
 }
 
@@ -104,66 +122,47 @@ impl SellerAppHost {
 
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
     /// the app's feed.
-    pub async fn connect(&self, id: Uuid) -> Result<(), SellerAppError> {
+    pub(crate) async fn connect(&self, id: Uuid) -> Result<(), SellerAppError> {
         let app = self.apps.load(id).await?;
         let mut paykit = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
         read(&mut paykit).await?;
-        if app.join.is_some() {
-            self.apps.joined(&app).await?;
-        }
+        self.apps.connected(&app).await?;
         Ok(())
     }
 
-    /// Goes on with every app that still has to join, after a restart or a failure, and
-    /// returns how many still haven't.
-    pub async fn resume(&self) -> Result<usize, SellerAppError> {
-        let mut waiting = 0;
-        for id in self.apps.not_joined().await? {
-            waiting += usize::from(Box::pin(self.connect(id)).await.is_err());
-        }
-        Ok(waiting)
-    }
-
-    /// The app of a seller who connects again. It joins first if it hasn't yet, because the
-    /// seller can't renew it before, and reads whether the seller has removed it.
-    pub async fn earlier_app(
-        &self,
-        creator: &CreatorPubky,
-    ) -> Result<Option<EarlierApp>, SellerAppError> {
-        let Some(id) = self.apps.app_of(creator).await? else {
-            return Ok(None);
+    /// Whether the seller's public `identity.json` still lists an app. A seller without that
+    /// file lists none: their Dispatch account is gone.
+    pub(crate) async fn is_listed(&self, app: &SellerApp) -> Result<bool, SellerAppError> {
+        let identity = identity_key(&app.creator)?;
+        let file = self.env.homeserver.get(identity, IDENTITY_PATH.into());
+        let Some(file) = file.await.map_err(AppError::from)? else {
+            return Ok(false);
         };
-        let renewable = match Box::pin(self.connect(id)).await {
-            // Connecting again brings the app the keys it misses. What else ends a read early
-            // is no reason to refuse a link either.
-            Ok(()) | Err(SellerAppError::Unfinished) => true,
-            Err(error) if error.is_final() => false,
-            Err(error) => return Err(error),
-        };
-        let keys = self.apps.load(id).await?.keys;
-        Ok(Some(EarlierApp {
-            id,
-            keys,
-            renewable,
-        }))
+        let signed: SignedDoc = parse_json(&file).map_err(AppError::from)?;
+        let identity = IdentityDoc::verify(&signed, &identity).map_err(AppError::from)?;
+        Ok(identity.listed_cert(&app.keys.app_id_bytes()).is_some())
     }
 
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
-    pub async fn open(&self, app: &SellerApp) -> Result<Paykit, SellerAppError> {
+    pub async fn open(
+        &self,
+        app: &SellerApp,
+    ) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
+        let (env, store) = self.app_env(app).await?;
         let paykit = Paykit::load(
-            self.app_env(app).await?,
+            env,
             config(app)?,
             app.keys.app_id_bytes(),
             Arc::clone(&self.env.rail),
             Arc::clone(&self.env.timer),
         );
-        Ok(paykit.await?)
+        Ok((paykit.await?, store))
     }
 
     async fn join(&self, app: &SellerApp) -> Result<Paykit, SellerAppError> {
-        let loaded = Box::pin(self.open(app)).await;
+        let loaded = Box::pin(self.open(app)).await.map(|(paykit, _)| paykit);
         let not_joined = matches!(
             loaded,
             Err(SellerAppError::Paykit(PaykitError::Client(
@@ -173,8 +172,9 @@ impl SellerAppHost {
         let Some(join) = app.join.clone().filter(|_| not_joined) else {
             return loaded;
         };
+        let (env, _) = self.app_env(app).await?;
         let paykit = Paykit::join(
-            self.app_env(app).await?,
+            env,
             config(app)?,
             join,
             Arc::clone(&self.env.rail),
@@ -182,12 +182,17 @@ impl SellerAppHost {
         );
         match paykit.await {
             // What the app saved before it asked opens, and the next read finds out why.
-            Err(error) if is_not_current(&error) => Box::pin(self.open(app)).await,
+            Err(error) if is_not_current(&error) => {
+                Box::pin(self.open(app)).await.map(|(paykit, _)| paykit)
+            }
             joined => Ok(joined?),
         }
     }
 
-    async fn app_env(&self, app: &SellerApp) -> Result<AppEnv, SellerAppError> {
+    async fn app_env(
+        &self,
+        app: &SellerApp,
+    ) -> Result<(AppEnv, Arc<SellerAppStore>), SellerAppError> {
         let store = SellerAppStore::open(
             &self.pool,
             Arc::clone(&self.crypto),
@@ -196,14 +201,16 @@ impl SellerAppHost {
             client_namespace(&app.keys.app_id_bytes()),
         )
         .await?;
-        Ok(AppEnv {
-            store: StoreHandle::blocking(Arc::new(store)),
+        let store = Arc::new(store);
+        let env = AppEnv {
+            store: StoreHandle::blocking(Arc::clone(&store) as _),
             transport: Arc::clone(&self.env.transport),
             clock: Arc::clone(&self.env.clock),
             homeserver: Arc::clone(&self.env.homeserver),
             // The server has no public payment endpoint, so it publishes no app record.
             homeserver_writer: None,
-        })
+        };
+        Ok((env, store))
     }
 }
 
@@ -218,7 +225,7 @@ fn is_not_current(error: &PaykitError) -> bool {
 }
 
 /// Reads an app's feed to its end, and until the app has taken its newest certificate.
-async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+pub(crate) async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
     loop {

@@ -1,0 +1,317 @@
+//! Keeping sellers' Paykit v0.2 apps open, and reading their feeds.
+
+use std::{sync::Arc, time::Duration};
+
+use paykit_server::{
+    application::setup_status::SetupStatus,
+    seller_connections::seller_status,
+    seller_feeds::{SellerFeedError, SellerFeeds},
+    seller_setup::SellerSetupError,
+};
+use pubky_dispatch_client::{
+    store::{StoreHandle, WriteBatch, client_namespace},
+    transport::BoxFuture,
+};
+use sellers::{SellerWallet, World, run};
+use tokio::sync::Notify;
+use uuid::Uuid;
+
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+/// Names the last opening of the app: each opening puts a new value there.
+async fn opening(world: &World) -> Uuid {
+    sqlx::query_scalar("SELECT writer FROM seller_apps")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
+/// What the Shop learns about the seller.
+async fn status(world: &World, seller: &SellerWallet) -> SetupStatus {
+    let status = seller_status(Arc::clone(&world.setups.feeds));
+    status.status(&seller.creator).await
+}
+
+/// Makes the last read of every feed a day old.
+async fn let_a_day_pass(world: &World) {
+    sqlx::query("UPDATE seller_apps SET read_at = read_at - INTERVAL '1 day'")
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn an_app_stays_open_until_it_is_idle() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        let first = opening(&world).await;
+        feeds.close_idle(Duration::from_secs(60));
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(opening(&world).await, first);
+
+        feeds.close_idle(Duration::ZERO);
+        feeds.read(&seller.creator).await.unwrap();
+        assert_ne!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn work_ends_before_the_next_begins_even_if_nobody_waits_for_it() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let first = feeds.with(&seller.creator, {
+            let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
+            move |_| {
+                Box::pin(async move {
+                    started.notify_one();
+                    go_on.notified().await;
+                    Ok(())
+                })
+            }
+        });
+        tokio::select! {
+            _ = first => panic!("the work can't end yet"),
+            () = started.notified() => {}
+        }
+        let mut next = Box::pin(feeds.read(&seller.creator));
+        let early = tokio::time::timeout(Duration::from_millis(200), &mut next).await;
+        assert!(early.is_err(), "the first work still uses the app");
+        go_on.notify_one();
+        next.await.unwrap();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_whose_use_panicked_is_opened_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        let first = opening(&world).await;
+        let panicked = feeds.with(&seller.creator, |_| -> BoxFuture<'_, Result<(), _>> {
+            Box::pin(async { panic!("the work fails") })
+        });
+        assert!(matches!(panicked.await, Err(SellerFeedError::Stopped)));
+
+        feeds.read(&seller.creator).await.unwrap();
+        assert_ne!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_new_link_leaves_an_app_in_use_alone() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let work = feeds.with(&seller.creator, {
+            let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
+            move |paykit| {
+                Box::pin(async move {
+                    started.notify_one();
+                    go_on.notified().await;
+                    Ok(paykit.payee_activity().await?.len())
+                })
+            }
+        });
+        // Anyone can ask for the seller's setup page, also while the app sends a request.
+        let ask = async {
+            started.notified().await;
+            let before = opening(&world).await;
+            world.begin(Some(&seller.creator)).await;
+            assert_eq!(opening(&world).await, before);
+            go_on.notify_one();
+        };
+        let (worked, ()) = tokio::join!(work, ask);
+        assert_eq!(worked.unwrap(), 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_open_app_goes_on_after_a_reconnect() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        let first = opening(&world).await;
+
+        world.connect_again(&mut seller).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_ne!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_removed_the_app_has_to_connect_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let feeds = &world.setups.feeds;
+        let unknown = feeds.read(&seller.creator).await;
+        assert!(matches!(unknown, Err(SellerFeedError::ReconnectRequired)));
+
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        seller.remove(world.app_id(id).await).await;
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        // Following the feed ends by itself.
+        feeds.follow(&seller.creator).await;
+        assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        assert_eq!(
+            status(&world, &seller).await,
+            SetupStatus::ReconnectRequired
+        );
+        let removed = feeds.read(&seller.creator).await;
+        assert!(matches!(removed, Err(SellerFeedError::ReconnectRequired)));
+
+        world.connect_again(&mut seller).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_ne!(world.assert_one_working_app().await, id);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_with_an_expired_certificate_goes_on_after_a_reconnect() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let expiry = world.dispatch.now_ms() + 60_000;
+        seller.set_expiry(world.app_id(id).await, expiry).await;
+        feeds.read(&seller.creator).await.unwrap();
+
+        world.dispatch.advance_ms(60_001);
+        let expired = feeds.read(&seller.creator).await;
+        assert!(matches!(expired, Err(SellerFeedError::ReconnectRequired)));
+        assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        assert_eq!(
+            status(&world, &seller).await,
+            SetupStatus::ReconnectRequired
+        );
+
+        // The seller still has the app, so it gets a new certificate.
+        world.connect_again(&mut seller).await;
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        feeds.read(&seller.creator).await.unwrap();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_quiet_seller_is_read_once_a_day() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        let feeds = &world.setups.feeds;
+        let due = async || feeds.host().apps().unread_for_a_day().await.unwrap().len();
+        assert_eq!(due().await, 0);
+        let_a_day_pass(&world).await;
+        assert_eq!(due().await, 2);
+
+        // One seller's Dispatch fails, which doesn't hold up the other seller.
+        world.dispatch.unreachable("GET", "/feed");
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(due().await, 1);
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(due().await, 0);
+
+        // A feed that can't be read to its end yet stays due.
+        let_a_day_pass(&world).await;
+        world.lose_account(&seller, true).await;
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(due().await, 1);
+        world.lose_account(&seller, false).await;
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(due().await, 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_open_in_two_servers_answers_only_in_the_later_one() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let first = &world.setups.feeds;
+        let second = &Arc::new(SellerFeeds::new(first.host().clone()));
+        let sales = async |feeds: &Arc<SellerFeeds>| {
+            let sales = feeds.with(&seller.creator, |paykit| {
+                Box::pin(async move { Ok(paykit.payee_activity().await?) })
+            });
+            sales.await.map(|sales| sales.len())
+        };
+        assert_eq!(sales(first).await.unwrap(), 0);
+        assert_eq!(sales(second).await.unwrap(), 0);
+        // Reads alone tell the first server nothing of the second one.
+        assert!(matches!(sales(first).await, Err(SellerFeedError::App(_))));
+        // It opens the app again, which shuts out the second one.
+        assert_eq!(sales(first).await.unwrap(), 0);
+        assert!(matches!(sales(second).await, Err(SellerFeedError::App(_))));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let app = feeds.host().apps().load(id).await.unwrap();
+        let (paykit, store) = Box::pin(feeds.host().open(&app)).await.unwrap();
+        drop(paykit);
+        let mut other_version = WriteBatch::new();
+        let namespace = client_namespace(&app.keys.app_id_bytes());
+        other_version
+            .put(&namespace, "meta", br#"{"v":4294967295,"d":{}}"#.to_vec())
+            .unwrap();
+        let store = StoreHandle::blocking(store);
+        store.commit(other_version).await.unwrap();
+        drop(store);
+
+        let refused = feeds.read(&seller.creator).await;
+        assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));
+        assert_eq!(feeds.unreadable(), 1);
+        assert_eq!(feeds.resume().await.unwrap(), 0);
+        assert_eq!(
+            status(&world, &seller).await,
+            SetupStatus::ReconnectRequired
+        );
+        // Not recorded, so that the version before this one still finds a working app.
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+
+        // A renewal doesn't help this app: the seller has to remove it first.
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::StillConnected)
+        );
+        seller.remove(world.app_id(id).await).await;
+        world.connect_again(&mut seller).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(feeds.unreadable(), 0);
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        world.database.cleanup().await;
+    });
+}

@@ -361,7 +361,9 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(applied_versions, (1..=32).collect::<Vec<_>>());
+    // Each new migration is named here, so that a forgotten or doubled number fails.
+    let expected: Vec<i64> = (1..=32).chain([33]).collect();
+    assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
     let vacuum_settings: Vec<String> = sqlx::query_scalar(

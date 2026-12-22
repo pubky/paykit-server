@@ -44,7 +44,8 @@ use crate::{
     },
     persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
     real_setup::validate_xpub,
-    seller_app::{EarlierApp, SellerAppHost},
+    seller_app::{EarlierApp, SellerAppError},
+    seller_feeds::{SellerFeedError, SellerFeeds},
     setup_orchestration::CompanionRelay,
 };
 
@@ -87,7 +88,7 @@ impl From<PersistenceError> for SellerSetupError {
 
 /// Connects sellers.
 pub struct SellerSetups {
-    pub host: SellerAppHost,
+    pub feeds: Arc<SellerFeeds>,
     pub client_id: ClientId,
     pub relay: Url,
     pub network: BitcoinNetwork,
@@ -107,12 +108,12 @@ impl SellerSetups {
     ) -> Result<SellerSetup, SellerSetupError> {
         let (known, earlier) = match creator {
             Some(creator) => (
-                self.host.apps().seller(creator).await?,
-                self.host.earlier_app(creator).await.map_err(unavailable)?,
+                self.feeds.host().apps().seller(creator).await?,
+                self.feeds.earlier_app(creator).await.map_err(unavailable)?,
             ),
             None => (None, None),
         };
-        let expires_at_ms = self.host.now_ms() + LIFETIME.as_millis() as u64;
+        let expires_at_ms = self.feeds.host().now_ms() + LIFETIME.as_millis() as u64;
         SellerSetup::new(
             &self.client_id,
             &self.relay,
@@ -130,9 +131,9 @@ impl SellerSetups {
     /// and nothing is stored, until Bitkit shares the account or the link expires.
     ///
     /// Once the approval is recorded, a failure ends only this call: the next one goes on
-    /// from there, unless the seller has removed the app meanwhile. If no call follows, a new
-    /// app joins at [`SellerAppHost::resume`], and a renewed one takes its certificate at its
-    /// next read.
+    /// from there, unless the app is over. If no call follows, a new app joins at
+    /// [`SellerFeeds::resume`], and a renewed one takes its certificate at its next read. One
+    /// that needed the renewal to go on stays as it was, and the seller connects again.
     pub async fn complete(
         &self,
         setup: &mut SellerSetup,
@@ -144,10 +145,15 @@ impl SellerSetups {
         if !setup.recorded && !self.record(setup, wait).await? {
             return Ok(None);
         }
-        let connected = self.host.connect(setup.app).await;
-        connected.map_err(|error| match error.is_final() {
-            true => SellerSetupError::AlreadyUsed,
-            false => SellerSetupError::Unavailable,
+        let connected = self.feeds.connect(setup.app).await;
+        connected.map_err(|error| match error {
+            // The seller removed the app after approving it.
+            SellerFeedError::App(SellerAppError::Removed) => SellerSetupError::AlreadyUsed,
+            // The approval doesn't help the app, which the seller still has.
+            SellerFeedError::App(error) if error.needs_reconnect() => {
+                SellerSetupError::StillConnected
+            }
+            _ => SellerSetupError::Unavailable,
         })?;
         setup.connected = true;
         Ok(setup.approved_by.clone())
@@ -162,14 +168,14 @@ impl SellerSetups {
         let received = setup
             .receive(&self.http, self.companion.as_ref(), &self.network, wait)
             .await?;
-        if self.host.now_ms() >= setup.expires_at_ms {
+        if self.feeds.host().now_ms() >= setup.expires_at_ms {
             return Err(SellerSetupError::Expired);
         }
         let Some(received) = received else {
             return Ok(false);
         };
         setup.approved_by = Some(received.approved.creator.clone());
-        self.host.apps().accept(&received.approved).await?;
+        self.feeds.host().apps().accept(&received.approved).await?;
         setup.recorded = true;
         setup
             .acknowledge(&self.http, self.companion.as_ref(), received)

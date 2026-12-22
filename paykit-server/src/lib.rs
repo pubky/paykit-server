@@ -31,6 +31,8 @@ pub mod seller_app;
 pub mod seller_connections;
 /// What the sellers' apps run on in a running server.
 mod seller_environment;
+/// The sellers' open apps, and reading their feeds.
+pub mod seller_feeds;
 /// What Paykit asks the server about payments.
 pub mod seller_payments;
 /// Connecting a seller for Paykit v0.2.

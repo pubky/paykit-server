@@ -1,0 +1,347 @@
+//! The sellers' open apps, and reading their feeds.
+//!
+//! Loading an app reads every request it ever sent. So an app stays open from one use to the
+//! next, and is closed only when nobody has used it for a while.
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+use paykit_sdk_v02::{Paykit, PaykitError};
+use pubky_dispatch_client::{
+    app::{AppError, FeedWait, WaitPace},
+    store::StoreError,
+    transport::BoxFuture,
+};
+use thiserror::Error;
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+use crate::{
+    domain::locks::CreatorPubky,
+    persistence::{PersistenceError, SellerAppStage, SellerAppStore},
+    seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
+};
+
+/// How long the Dispatch holds one wait for news.
+const WAIT_SECONDS: u32 = 25;
+
+#[derive(Debug, Error)]
+pub enum SellerFeedError {
+    /// The seller never connected, or their app can't go on without them.
+    #[error("the seller has to connect again")]
+    ReconnectRequired,
+    #[error(transparent)]
+    App(SellerAppError),
+    /// The work on the app panicked, or the server is shutting down.
+    #[error("the work on the seller's app was stopped")]
+    Stopped,
+}
+
+impl From<SellerAppError> for SellerFeedError {
+    fn from(error: SellerAppError) -> Self {
+        if error.needs_reconnect() {
+            Self::ReconnectRequired
+        } else {
+            Self::App(error)
+        }
+    }
+}
+
+impl From<PersistenceError> for SellerFeedError {
+    fn from(error: PersistenceError) -> Self {
+        Self::App(error.into())
+    }
+}
+
+/// A seller's open app. Whoever holds the lock is its only user.
+type Seat = Mutex<Option<OpenApp>>;
+
+struct OpenApp {
+    id: Uuid,
+    paykit: Paykit,
+    store: Arc<SellerAppStore>,
+    used_at: Instant,
+}
+
+pub struct SellerFeeds {
+    host: SellerAppHost,
+    seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
+    /// The sellers whose app didn't open the last time, because this version can't read its
+    /// state. It isn't stored, so an earlier version still serves them.
+    unreadable: StdMutex<HashSet<CreatorPubky>>,
+}
+
+impl SellerFeeds {
+    pub fn new(host: SellerAppHost) -> Self {
+        Self {
+            host,
+            seats: StdMutex::default(),
+            unreadable: StdMutex::default(),
+        }
+    }
+
+    pub fn host(&self) -> &SellerAppHost {
+        &self.host
+    }
+
+    /// Runs `work` on the seller's app, which is loaded first if it isn't open. One caller at
+    /// a time uses an app; the others wait.
+    ///
+    /// The work goes on to its end when the caller stops waiting for it, so the next user
+    /// never meets a write that is still under way. Its result counts only if no other server
+    /// has opened the app meanwhile, because it may rest on what the app has read alone.
+    pub async fn with<T, W>(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        T: Send + 'static,
+        W: for<'a> FnOnce(&'a mut Paykit) -> BoxFuture<'a, Result<T, SellerAppError>>
+            + Send
+            + 'static,
+    {
+        self.on_seat(creator, move |feeds, creator, seat| {
+            Box::pin(async move {
+                let mut app = Box::pin(feeds.open(creator, seat)).await?;
+                let result = work(&mut app.paykit).await;
+                match &result {
+                    // The store takes nothing more from an app whose last write is in doubt.
+                    Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+                    Err(error) if error.needs_reconnect() => {
+                        feeds.host.apps().end(app.id).await?;
+                    }
+                    _ if app.store.is_writer().await? => {
+                        app.used_at = Instant::now();
+                        *seat = Some(app);
+                    }
+                    _ => {
+                        return Err(SellerAppError::from(AppError::Store(StoreError::InUse)).into());
+                    }
+                }
+                Ok(result?)
+            })
+        })
+        .await
+    }
+
+    /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's
+    /// own [`SellerFeedError::App`], also when the seller has to connect again.
+    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
+        let creator = self.host.apps().load(id).await?.creator;
+        self.on_seat(&creator, move |feeds, creator, seat| {
+            Box::pin(async move {
+                // Two openings of one app would shut each other out.
+                *seat = None;
+                let connected = Box::pin(feeds.host.connect(id)).await;
+                feeds.note_readable(creator, &connected);
+                connected.map_err(SellerFeedError::App)
+            })
+        })
+        .await
+    }
+
+    /// Goes on with every app that still has to join, after a restart or a failure, and
+    /// returns how many still haven't.
+    pub async fn resume(self: &Arc<Self>) -> Result<usize, SellerFeedError> {
+        let mut waiting = 0;
+        for id in self.host.apps().not_joined().await? {
+            waiting += usize::from(self.connect(id).await.is_err());
+        }
+        Ok(waiting)
+    }
+
+    /// The app of a seller who connects again. Anyone can ask for a seller's setup page, so
+    /// this doesn't touch an app that is in use: whether the seller still has it, their public
+    /// `identity.json` says.
+    ///
+    /// An approved app joins first, because the seller can't renew it before.
+    pub async fn earlier_app(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+    ) -> Result<Option<EarlierApp>, SellerFeedError> {
+        let Some((id, stage)) = self.host.apps().app_of(creator).await? else {
+            return Ok(None);
+        };
+        if stage == SellerAppStage::Approved {
+            match self.connect(id).await {
+                // It has joined, and what else ended its read is no reason to refuse a link.
+                Ok(()) | Err(SellerFeedError::App(SellerAppError::Unfinished)) => {}
+                Err(SellerFeedError::App(error)) if error.needs_reconnect() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let app = self.host.apps().load(id).await?;
+        Ok(Some(EarlierApp {
+            id,
+            renewable: self.host.is_listed(&app).await?,
+            keys: app.keys,
+        }))
+    }
+
+    /// Reads the seller's feed to its end and returns a wait for more.
+    pub async fn read(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+    ) -> Result<FeedWait, SellerFeedError> {
+        let read = self.with(creator, |paykit| {
+            Box::pin(async move {
+                let finished = match seller_app::read(paykit).await {
+                    Ok(()) => true,
+                    // The wait says when it's worth reading on.
+                    Err(SellerAppError::Unfinished) => false,
+                    Err(error) => return Err(error),
+                };
+                Ok((finished, paykit.app().feed_wait(WAIT_SECONDS)))
+            })
+        });
+        let (finished, wait) = read.await?;
+        if finished {
+            self.host.apps().mark_read(creator).await?;
+        }
+        Ok(wait)
+    }
+
+    /// Reads the seller's feed whenever there is news, until the seller has to connect again.
+    pub async fn follow(self: &Arc<Self>, creator: &CreatorPubky) {
+        let mut pace = WaitPace::new();
+        loop {
+            let pause = match self.read(creator).await {
+                Ok(wait) => {
+                    let (asked, started) = (wait.seconds(), Instant::now());
+                    let woken = wait.wait().await;
+                    pace.after_wait(woken, asked, started.elapsed())
+                }
+                Err(SellerFeedError::ReconnectRequired) => break,
+                Err(_) => Some(pace.after_failed_read()),
+            };
+            if let Some(pause) = pause {
+                tokio::time::sleep(pause).await;
+            }
+        }
+    }
+
+    /// Reads the feed of every seller whose last read is a day old. Between two orders nothing
+    /// in it is urgent: the Dispatch keeps it, and the app only renews its keys and learns
+    /// whether the seller has removed it.
+    pub async fn read_quiet_sellers(self: &Arc<Self>) -> Result<(), SellerFeedError> {
+        for id in self.host.apps().unread_for_a_day().await? {
+            // A seller whose app or Dispatch fails is due again at the next call, and holds up
+            // nobody else.
+            if let Ok(app) = self.host.apps().load(id).await {
+                let _ = self.read(&app.creator).await;
+            }
+        }
+        let sellers = self.unreadable();
+        if sellers > 0 {
+            tracing::warn!(
+                event = "paykit_seller_state_unreadable",
+                sellers,
+                "This version can't read the stored state of these sellers, who have to connect again"
+            );
+        }
+        Ok(())
+    }
+
+    /// How many sellers have to connect again because this version can't read their state. The
+    /// daily read finds them all.
+    pub fn unreadable(&self) -> usize {
+        lock(&self.unreadable).len()
+    }
+
+    /// Whether the seller is one of [`Self::unreadable`].
+    pub fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
+        lock(&self.unreadable).contains(creator)
+    }
+
+    fn note_readable<T>(&self, creator: &CreatorPubky, opened: &Result<T, SellerAppError>) {
+        match opened {
+            Ok(_) => {
+                lock(&self.unreadable).remove(creator);
+            }
+            Err(error) if error.is_unreadable() => {
+                lock(&self.unreadable).insert(creator.clone());
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Closes every app that nobody has used for `idle`.
+    pub fn close_idle(&self, idle: Duration) {
+        for seat in lock(&self.seats).values() {
+            // A seat that is taken is in use.
+            if let Ok(mut seat) = seat.try_lock()
+                && seat
+                    .as_ref()
+                    .is_some_and(|open| open.used_at.elapsed() >= idle)
+            {
+                *seat = None;
+            }
+        }
+    }
+
+    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits.
+    async fn on_seat<T, W>(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        T: Send + 'static,
+        W: for<'a> FnOnce(
+                &'a Self,
+                &'a CreatorPubky,
+                &'a mut Option<OpenApp>,
+            ) -> BoxFuture<'a, Result<T, SellerFeedError>>
+            + Send
+            + 'static,
+    {
+        let feeds = Arc::clone(self);
+        let creator = creator.clone();
+        let seat = self.seat(&creator);
+        tokio::spawn(async move {
+            let mut seat = seat.lock_owned().await;
+            work(&feeds, &creator, &mut seat).await
+        })
+        .await
+        .map_err(|_| SellerFeedError::Stopped)?
+    }
+
+    /// Takes the seller's app out of its seat, or loads it. It goes back once its use has
+    /// ended well, so nobody goes on with an app whose use panicked.
+    async fn open(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+    ) -> Result<OpenApp, SellerFeedError> {
+        let Some((id, SellerAppStage::Ready)) = self.host.apps().app_of(creator).await? else {
+            return Err(SellerFeedError::ReconnectRequired);
+        };
+        // The app that took the place of a removed one is another.
+        if let Some(open) = seat.take().filter(|open| open.id == id) {
+            return Ok(open);
+        }
+        let app = self.host.apps().load(id).await?;
+        let opened = Box::pin(self.host.open(&app)).await;
+        self.note_readable(creator, &opened);
+        let (paykit, store) = opened?;
+        Ok(OpenApp {
+            id,
+            paykit,
+            store,
+            used_at: Instant::now(),
+        })
+    }
+
+    fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
+        Arc::clone(lock(&self.seats).entry(creator.clone()).or_default())
+    }
+}
+
+/// Every change under these locks is a single one, so a panic leaves nothing half done.
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
