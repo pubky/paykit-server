@@ -1659,6 +1659,26 @@ async fn provider_output_for_an_unrequested_address_causes_no_database_write() {
 }
 
 #[tokio::test]
+async fn an_output_in_no_block_has_no_block_time() {
+    let database = TestDatabase::create().await;
+    let (store, invoice_id) = batch_invoice(&database).await;
+    let unconfirmed = ObservedOutput {
+        block_time: Some(OffsetDateTime::now_utc()),
+        ..matched_output(8)
+    };
+    let (network, targets) = (BitcoinNetwork::Regtest, [invoice_target()]);
+    assert_eq!(
+        observe_once(&FixedBatch(vec![unconfirmed]), &store, &network, &targets).await,
+        Err(ObserverError::InvalidObservation)
+    );
+    assert_eq!(
+        facts(&database, invoice_id).await,
+        ("undetected".into(), 0, false)
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn invalid_output_late_in_provider_batch_causes_no_database_write() {
     let database = TestDatabase::create().await;
     let (store, invoice_id) = batch_invoice(&database).await;

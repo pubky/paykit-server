@@ -204,11 +204,12 @@ impl SellerApps {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(unavailable)?;
-        if app != approved.earlier {
-            return Err(PersistenceError::Conflict);
-        }
+        // A renewal, or an approval that an earlier try stored without hearing of it.
         if app == Some(approved.id) {
             return Ok(());
+        }
+        if app != approved.earlier {
+            return Err(PersistenceError::Conflict);
         }
         let usdt_address = current
             .as_ref()

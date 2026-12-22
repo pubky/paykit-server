@@ -260,6 +260,7 @@ fn map_error(error: MarketplaceLifecycleError) -> ApiError {
         MarketplaceLifecycleError::InvoiceNotActivated => ApiError::InvoiceNotActivated,
         MarketplaceLifecycleError::PaymentDetected => ApiError::PaymentDetected,
         MarketplaceLifecycleError::TotalMismatch => ApiError::TotalMismatch,
+        MarketplaceLifecycleError::ReferenceInUse => ApiError::ReferenceInUse,
         MarketplaceLifecycleError::ResolutionConflict => ApiError::ResolutionConflict,
         MarketplaceLifecycleError::NotFound => ApiError::InvoiceNotFound,
         MarketplaceLifecycleError::Unavailable => ApiError::DependencyUnavailable,

@@ -357,6 +357,7 @@ fn validate_batch(
             }
             if i32::try_from(output.confirmations).is_err()
                 || (!output.present && output.confirmations != 0)
+                || (output.confirmations == 0 && output.block_time.is_some())
             {
                 return Err(ObserverError::InvalidObservation);
             }

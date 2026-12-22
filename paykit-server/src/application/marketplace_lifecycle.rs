@@ -50,6 +50,7 @@ pub enum MarketplaceLifecycleError {
     InvoiceNotActivated,
     PaymentDetected,
     TotalMismatch,
+    ReferenceInUse,
     ResolutionConflict,
     NotFound,
     Unavailable,
@@ -220,6 +221,9 @@ fn map_store(error: MarketplaceLifecyclePersistenceError) -> MarketplaceLifecycl
         }
         MarketplaceLifecyclePersistenceError::TotalMismatch => {
             MarketplaceLifecycleError::TotalMismatch
+        }
+        MarketplaceLifecyclePersistenceError::ReferenceInUse => {
+            MarketplaceLifecycleError::ReferenceInUse
         }
         MarketplaceLifecyclePersistenceError::ResolutionConflict => {
             MarketplaceLifecycleError::ResolutionConflict

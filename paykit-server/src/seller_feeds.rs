@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal};
+use paykit_sdk_v02::{Paykit, PaykitError, Refusal};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     transport::BoxFuture,
@@ -25,7 +25,7 @@ use crate::{
     },
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
-    seller_lookup::look_up,
+    seller_lookup::{answer, look_up},
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -73,8 +73,8 @@ struct OpenApp {
     paykit: Paykit,
     store: Arc<SellerAppStore>,
     used_at: Instant,
-    /// The buyers' answers that are on their orders. After loading the app none is known to be,
-    /// because the server can have stopped in between.
+    /// The buyers' answers that are on their orders, or get there along with their requests. After
+    /// loading the app none is known to be, because the server can have stopped in between.
     recorded: Vec<Answer>,
 }
 
@@ -452,34 +452,28 @@ async fn record_news(
     if !app.store.is_writer().await? {
         return Ok(());
     }
-    // An answer counts only once its request is on its order.
-    let mut more = false;
     for (order, request) in decided.iter().flatten() {
-        match request {
-            Some(request) => requests.sent(order.id, request).await?,
-            None => requests.not_sent(order.id, true).await?,
+        let recorded = match request {
+            Some(request) => requests.sent(creator, order.attempt, request).await,
+            None => requests.not_sent(order.attempt, true).await,
+        };
+        // Trouble with one order holds up neither the others nor the answers.
+        if recorded.is_err() {
+            tracing::warn!(
+                event = "paykit_unclear_request_not_recorded",
+                "What became of an order's request can't be recorded"
+            );
         }
-        more = true;
     }
-    let answers: Vec<_> = activity.iter().filter_map(answer).collect();
-    if more || answers != app.recorded {
+    let answers: Vec<_> = activity
+        .iter()
+        .filter_map(|sale| Some((sale.request_hash?, answer(sale)?)))
+        .collect();
+    if answers != app.recorded {
         requests.answered(creator, &answers).await?;
         app.recorded = answers;
     }
     decided.map(|_| ())
-}
-
-fn answer(sale: &PayeeActivity) -> Option<Answer> {
-    let state = match sale.status {
-        PayeeStatus::Accepted => PaymentRequestLifecycleState::Accepted,
-        PayeeStatus::Rejected => PaymentRequestLifecycleState::Rejected,
-        PayeeStatus::Cancelled => PaymentRequestLifecycleState::Canceled,
-        PayeeStatus::ProofReceived | PayeeStatus::Receipted => {
-            PaymentRequestLifecycleState::ProofSubmitted
-        }
-        _ => return None,
-    };
-    Some((sale.request_hash?, state))
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.

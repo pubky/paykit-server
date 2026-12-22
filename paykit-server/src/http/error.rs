@@ -24,6 +24,7 @@ pub enum ApiError {
     InvoiceNotActivated,
     PaymentDetected,
     TotalMismatch,
+    ReferenceInUse,
     ResolutionConflict,
     RecoveryRequired,
     InvalidConflict,
@@ -148,6 +149,11 @@ impl ApiError {
                 StatusCode::CONFLICT,
                 "total_mismatch",
                 "total does not match prepared payment",
+            ),
+            Self::ReferenceInUse => (
+                StatusCode::CONFLICT,
+                "reference_in_use",
+                "payment reference belongs to another order",
             ),
             Self::ResolutionConflict => (
                 StatusCode::CONFLICT,

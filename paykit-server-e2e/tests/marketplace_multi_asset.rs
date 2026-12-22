@@ -108,6 +108,15 @@ async fn dual_asset_prepare_and_activate_round_trip_with_replay_and_binding() {
     }
     let (_, body) = rig.activate(&invoice, "501", "USD").await;
     common::assert_fixture(FIXTURES, "total-mismatch", &body, &VOLATILE);
+
+    // A new try needs a reference of its own.
+    rig.feed.failing.store(false, Ordering::SeqCst);
+    let (_, second) = rig
+        .prepare("order-1:attempt-2", "500", "USD", &["USDT", "BTC"], 1_800)
+        .await;
+    let (status, body) = rig.activate(&invoice_id(&second), "500", "USD").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    common::assert_fixture(FIXTURES, "reference-in-use", &body, &VOLATILE);
     rig.cleanup().await;
 }
 
@@ -231,8 +240,9 @@ async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
         ("usdt-only", "USD", "500", vec!["USDT"]),
         ("derived", "USD", "500", vec![]),
     ] {
+        let reference = uuid::Uuid::new_v4().to_string();
         let (status, prepared) = rig
-            .prepare(operation, amount, asset, &accepted, 1_800)
+            .prepare_with_reference(&reference, operation, amount, asset, &accepted, 1_800)
             .await;
         assert_eq!(status, StatusCode::OK, "{operation}");
         let invoice = invoice_id(&prepared);
@@ -451,7 +461,10 @@ async fn usdt_only_request_activates_without_a_bitcoin_address_and_is_never_watc
     .await;
     let mut invoices = Vec::new();
     for operation in ["usdt-1", "usdt-2"] {
-        let (status, prepared) = rig.prepare(operation, "500", "USD", &["USDT"], 1_800).await;
+        let reference = uuid::Uuid::new_v4().to_string();
+        let (status, prepared) = rig
+            .prepare_with_reference(&reference, operation, "500", "USD", &["USDT"], 1_800)
+            .await;
         assert_eq!(
             status,
             StatusCode::OK,
