@@ -326,6 +326,7 @@ impl OutboxStore {
     }
 
     /// Claims eligible Payment Request intents under a fresh lease fence.
+    /// [`crate::seller_orders`] sends those of sellers with a Paykit v0.2 app.
     pub async fn claim(
         &self,
         owner: Uuid,
@@ -347,7 +348,8 @@ impl OutboxStore {
              WHERE NOT (o.creator_id = ANY($1)) AND ( \
                  (o.status IN ('queued', 'retryable') AND o.next_attempt_at <= clock_timestamp()) \
                  OR (o.status = 'leased' AND o.lease_expires_at <= clock_timestamp()) \
-             ) AND (o.intent_kind <> 'payment_request_proposal' OR ( \
+             ) AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id) \
+             AND (o.intent_kind <> 'payment_request_proposal' OR ( \
                  o.proposal_lookup_hash IS NOT NULL AND (EXISTS ( \
                      SELECT 1 FROM invoices invoice \
                      JOIN lock_payment_generations generation \
@@ -402,6 +404,7 @@ impl OutboxStore {
                      OR (o.status = 'retryable' AND o.next_attempt_at <= clock_timestamp()) \
                  ) \
                  AND ($4::UUID IS NULL OR o.creator_id = $4) \
+                 AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id) \
                  AND (o.intent_kind <> 'payment_request_proposal' OR ( \
                      o.proposal_lookup_hash IS NOT NULL AND (EXISTS ( \
                      SELECT 1 \

@@ -8,7 +8,7 @@ use paykit_server::{
 };
 use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
 use pubky_dispatch_core::records::IDENTITY_PATH;
-use sellers::{SellerWallet, WAIT, World, account, host, run, stored_account};
+use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
 
 #[path = "fixtures/sellers.rs"]
 mod sellers;
@@ -528,7 +528,7 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         );
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_eq!(world.apps().await.len(), 1);
-        let restarted = host(&world.database, &world.crypto, &world.dispatch);
+        let restarted = world.host();
         let restarted = Arc::new(SellerFeeds::new(restarted));
         assert_eq!(restarted.resume().await.unwrap(), 0);
         world.assert_one_working_app().await;

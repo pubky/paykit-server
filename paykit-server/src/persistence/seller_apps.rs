@@ -1,6 +1,6 @@
 //! The Paykit v0.2 apps of the sellers: what a seller approved, and which app is in use.
 
-use std::sync::Arc;
+use std::{fmt::Display, sync::Arc};
 
 use paykit_sdk_v02::JoinRequest;
 use pubky_dispatch_core::{enc::pubky_key, keys::AppKeys, records::AppRequest, sig::SignedDoc};
@@ -401,9 +401,9 @@ impl SellerApps {
     }
 }
 
-/// The seller's public key as the Dispatch crates take it.
-pub fn identity_key(creator: &CreatorPubky) -> Result<[u8; 32], PersistenceError> {
-    let text = creator.to_string();
+/// A seller's or a buyer's public key as the Dispatch crates take it.
+pub fn identity_key(pubky: &impl Display) -> Result<[u8; 32], PersistenceError> {
+    let text = pubky.to_string();
     pubky_key(text.strip_prefix("pubky").unwrap_or(&text)).map_err(corrupt)
 }
 
