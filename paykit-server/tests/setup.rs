@@ -1803,7 +1803,7 @@ async fn setup_shell_matches_the_bitkit_qr_and_touch_deep_link_shape() {
     assert!(
         shell.contains("main{width:100%;display:flex;align-items:center;justify-content:center}")
     );
-    assert!(shell.contains("@media (hover:none) and (pointer:coarse)"));
+    assert!(shell.contains("@media (pointer:coarse){.qr-wrap{display:none}"));
     assert!(!shell.contains("companion"));
     assert!(!shell.contains("authenticate-paykit"));
     assert!(!shell.contains("xpub"));
