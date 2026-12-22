@@ -2,9 +2,18 @@
 
 use std::time::Duration;
 
-use paykit_server::seller_setup::{SellerSetup, SellerSetupError};
+use paykit_sdk_v02::JoinRequest;
+use paykit_server::{
+    persistence::{ApprovedApp, PersistenceError, identity_key},
+    seller_setup::{SellerSetup, SellerSetupError},
+};
 use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
+use pubky_dispatch_core::{
+    keys::AppKeys,
+    records::{AppRequest, AppRequestBody, AuthRequest},
+};
 use sellers::{SellerWallet, WAIT, World, account, host, run, stored_account};
+use uuid::Uuid;
 
 #[path = "fixtures/sellers.rs"]
 mod sellers;
@@ -612,6 +621,55 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
+}
+
+/// The server may not hear that its first try was stored.
+#[test]
+fn an_approval_that_is_stored_already_is_accepted_again() {
+    run(async |world| {
+        let seller = world.seller("seller", 0).await;
+        let apps = world.setups.host.apps();
+        let first = approved(&seller, None);
+        for _ in 0..2 {
+            apps.accept(&first).await.unwrap();
+        }
+        let stored = apps.load(first.id).await.unwrap();
+
+        let second = approved(&seller, Some(first.id));
+        for _ in 0..2 {
+            apps.accept(&second).await.unwrap();
+        }
+        assert_eq!(apps.accept(&first).await, Err(PersistenceError::Conflict));
+        // The first one can't have joined any more.
+        assert_eq!(apps.joined(&stored).await, Err(PersistenceError::Conflict));
+        assert_eq!(world.apps().await, [(second.id, "approved".to_owned())]);
+        world.database.cleanup().await;
+    });
+}
+
+/// An approval of a new app in place of the `earlier` one, which nobody has signed.
+fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
+    let keys = AppKeys::generate().unwrap();
+    let auth = AuthRequest {
+        client_id: "app.paykit.server".into(),
+        client_key: [1; 32],
+        caps: String::new(),
+        secret: [2; 32],
+    };
+    let request = AppRequestBody::new(&keys, vec!["paykit_contacts".into()], &auth);
+    ApprovedApp {
+        id: Uuid::new_v4(),
+        earlier,
+        creator: seller.creator.clone(),
+        label: "label".into(),
+        bitcoin_account: stored_account(&seller.account),
+        join: JoinRequest {
+            identity: identity_key(&seller.creator).unwrap(),
+            request: AppRequest::sign(&keys, request).unwrap(),
+            keys,
+            approval: Vec::new(),
+        },
+    }
 }
 
 #[test]
