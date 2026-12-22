@@ -845,6 +845,9 @@ These rules limit the exposure, but they are not deletion in the strict sense of
 the Pubky Dispatch specification: whoever gets both the database files and the
 master key can still read old encrypted rows.
 
+An open app keeps its whole state in memory, decrypted: about 35 kB for each payment
+request it has sent and got a proof for, so about 35 MB after 1,000 of them.
+
 ### Backup and recovery
 
 Back up the whole PostgreSQL database as one consistent snapshot, including

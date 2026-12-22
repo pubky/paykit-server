@@ -11,8 +11,7 @@ CREATE TABLE seller_apps (
 CREATE INDEX seller_apps_creator_index ON seller_apps (creator_id);
 
 -- The key-value state the Paykit SDK keeps for one app. Keys and values are
--- sealed to their row, the app and its Creator; keys are separate so that a
--- store can read all of them without the values.
+-- sealed to their row, the app and its Creator.
 CREATE TABLE seller_app_state (
     id UUID PRIMARY KEY,
     seller_app_id UUID NOT NULL REFERENCES seller_apps (id) ON DELETE CASCADE,

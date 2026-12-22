@@ -6,14 +6,20 @@
 //! more, be it in a cancelled call or in a process that lost the database, and an opening
 //! waits for a commit still under way before it reads.
 //!
-//! **Keys in memory.** One SDK call scans dozens of key prefixes, and most reads ask for a key
-//! that isn't there. The store decrypts all keys once, when it opens, and reads only values
-//! from the database.
+//! **Read from memory.** Applying one message takes the SDK dozens of reads, many of them
+//! directly on its async task, where waiting for the database would hold up other sellers. So
+//! the store decrypts the whole state once, when it opens, and only commits go to the
+//! database.
+//!
+//! An earlier opening therefore still reads its own state, without what a later one has
+//! written, until one of its commits is refused. The SDK commits before it sends a new
+//! message, so such an app can't send one. Before anything else rests on what an app has
+//! read, check that its opening is still the latest.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::BTreeMap,
     ops::Bound,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, RwLock},
 };
 
 use pubky_dispatch_client::store::{
@@ -25,6 +31,7 @@ use sqlx::{
 };
 use tokio::runtime::Handle;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::PersistenceError;
 use crate::{
@@ -34,13 +41,22 @@ use crate::{
 
 const DISK_FULL: &str = "53100";
 
-/// The state's keys, each with its row.
-type Rows = BTreeMap<Vec<u8>, Uuid>;
+/// The state by its keys.
+type Rows = BTreeMap<Vec<u8>, Row>;
+
+struct Row {
+    id: Uuid,
+    value: Zeroizing<Vec<u8>>,
+}
 
 /// The one open store of a seller's app.
 ///
-/// Its [`StateStore`] calls wait for the database, so they go through
-/// `StoreHandle::blocking`, never directly from an async task.
+/// A read never waits for the database, not even during a commit: until that is through, it
+/// sees the state before. A commit waits, so it goes through `StoreHandle::blocking`, as the
+/// SDK's do.
+///
+/// After [`StoreError::InUse`] or [`StoreError::Unknown`] the store stays closed: every call
+/// fails. Drop the app with it, open a new store and load the app from that.
 pub struct SellerAppStore {
     pool: PgPool,
     crypto: Arc<Crypto>,
@@ -49,9 +65,12 @@ pub struct SellerAppStore {
     namespace: String,
     writer: Uuid,
     runtime: Handle,
-    /// `None` once a commit's outcome is unclear: the rows are then unknown, and the store
-    /// has to be opened again.
-    rows: Mutex<Option<Rows>>,
+    /// Or why the store is closed: a later opening has taken over, or a commit's outcome is
+    /// unclear, so the rows are unknown.
+    rows: RwLock<Result<Rows, StoreError>>,
+    /// Held for a whole commit, so commits apply one after the other. A panic in one ends all
+    /// later ones, since the rows may lack what it wrote.
+    committing: Mutex<()>,
 }
 
 impl SellerAppStore {
@@ -104,21 +123,29 @@ impl SellerAppStore {
             return Err(PersistenceError::CorruptOrMissing);
         }
 
-        let stored: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-            "SELECT id, key_envelope FROM seller_app_state WHERE seller_app_id = $1",
+        let stored: Vec<(Uuid, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, key_envelope, value_envelope FROM seller_app_state
+             WHERE seller_app_id = $1",
         )
         .bind(seller_app_id)
         .fetch_all(pool)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
         let mut rows = Rows::new();
-        for (id, envelope) in stored {
-            let context =
-                EnvelopeContext::seller_app_state_key(creator_lookup_hash, id, seller_app_id);
-            let key = crypto
-                .decrypt(&context, &EncryptedEnvelope::from_bytes(envelope))
-                .map_err(|_| PersistenceError::CorruptOrMissing)?;
-            if rows.insert(key, id).is_some() {
+        for (id, key, value) in stored {
+            let open = |context, envelope| {
+                crypto
+                    .decrypt(&context, &EncryptedEnvelope::from_bytes(envelope))
+                    .map_err(|_| PersistenceError::CorruptOrMissing)
+            };
+            let (creator, app) = (creator_lookup_hash, seller_app_id);
+            let key = open(EnvelopeContext::seller_app_state_key(creator, id, app), key)?;
+            let value = open(
+                EnvelopeContext::seller_app_state_value(creator, id, app),
+                value,
+            )?;
+            let value = Zeroizing::new(value);
+            if rows.insert(key, Row { id, value }).is_some() {
                 return Err(PersistenceError::CorruptOrMissing);
             }
         }
@@ -131,13 +158,15 @@ impl SellerAppStore {
             namespace,
             writer,
             runtime: Handle::current(),
-            rows: Mutex::new(Some(rows)),
+            rows: RwLock::new(Ok(rows)),
+            committing: Mutex::new(()),
         })
     }
 
-    /// The rows, held for a whole call, so that a read never sees part of a commit.
-    fn lock(&self) -> Result<MutexGuard<'_, Option<Rows>>, StoreError> {
-        self.rows.lock().map_err(|_| StoreError::Unavailable)
+    /// Reads the rows as the last commit left them.
+    fn read<T>(&self, read: impl FnOnce(&Rows) -> T) -> Result<T, StoreError> {
+        let rows = self.rows.read().map_err(|_| StoreError::Unavailable)?;
+        rows.as_ref().map(read).map_err(StoreError::clone)
     }
 
     fn check_namespace(&self, namespace: &str) -> Result<(), StoreError> {
@@ -146,49 +175,6 @@ impl SellerAppStore {
         } else {
             Err(StoreError::Other("another app's namespace".into()))
         }
-    }
-
-    /// The values of the rows `ids`, in their order.
-    fn values(&self, ids: &[Uuid]) -> Result<Vec<Vec<u8>>, StoreError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let stored: Vec<(bool, Option<Uuid>, Option<Vec<u8>>)> = self
-            .runtime
-            .block_on(
-                sqlx::query_as(
-                    "SELECT app.writer = $2, state.id, state.value_envelope
-                     FROM seller_apps app
-                     LEFT JOIN seller_app_state state
-                       ON state.seller_app_id = app.id AND state.id = ANY($3)
-                     WHERE app.id = $1",
-                )
-                .bind(self.seller_app_id)
-                .bind(self.writer)
-                .bind(ids)
-                .fetch_all(&self.pool),
-            )
-            .map_err(|_| StoreError::Unavailable)?;
-        if !stored.first().is_some_and(|(is_writer, ..)| *is_writer) {
-            return Err(StoreError::InUse);
-        }
-        let mut envelopes: HashMap<Uuid, Vec<u8>> = stored
-            .into_iter()
-            .filter_map(|(_, id, envelope)| Some((id?, envelope?)))
-            .collect();
-        ids.iter()
-            .map(|id| {
-                let envelope = envelopes.remove(id).ok_or(StoreError::Corrupt)?;
-                let context = EnvelopeContext::seller_app_state_value(
-                    self.creator_lookup_hash,
-                    *id,
-                    self.seller_app_id,
-                );
-                self.crypto
-                    .decrypt(&context, &EncryptedEnvelope::from_bytes(envelope))
-                    .map_err(|_| StoreError::Corrupt)
-            })
-            .collect()
     }
 
     fn seal(&self, context: &EnvelopeContext, plaintext: &[u8]) -> Result<Vec<u8>, StoreError> {
@@ -267,12 +253,7 @@ impl From<sqlx::Error> for WriteFailure {
 impl StateStore for SellerAppStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.check_namespace(ns)?;
-        let rows = self.lock()?;
-        let rows = rows.as_ref().ok_or(StoreError::Unavailable)?;
-        let Some(id) = rows.get(key) else {
-            return Ok(None);
-        };
-        Ok(self.values(&[*id])?.pop())
+        self.read(|rows| rows.get(key).map(|row| row.value.to_vec()))
     }
 
     fn scan(
@@ -283,24 +264,24 @@ impl StateStore for SellerAppStore {
         limit: u32,
     ) -> Result<Vec<KeyValue>, StoreError> {
         self.check_namespace(ns)?;
-        let rows = self.lock()?;
-        let rows = rows.as_ref().ok_or(StoreError::Unavailable)?;
         let start = match after {
             Some(after) if after >= prefix => Bound::Excluded(after),
             _ => Bound::Included(prefix),
         };
-        let (keys, ids): (Vec<_>, Vec<_>) = rows
-            .range::<[u8], _>((start, Bound::Unbounded))
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .take(usize::try_from(limit).unwrap_or(usize::MAX))
-            .map(|(key, id)| (key.clone(), *id))
-            .unzip();
-        Ok(keys.into_iter().zip(self.values(&ids)?).collect())
+        self.read(|rows| {
+            rows.range::<[u8], _>((start, Bound::Unbounded))
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .take(usize::try_from(limit).unwrap_or(usize::MAX))
+                .map(|(key, row)| (key.clone(), row.value.to_vec()))
+                .collect()
+        })
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
-        let mut held = self.lock()?;
-        let rows = held.as_mut().ok_or(StoreError::Unavailable)?;
+        let _committing = self
+            .committing
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?;
 
         // The writes apply in order, so the last one of a key decides: a value or none.
         let mut changes: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
@@ -315,20 +296,23 @@ impl StateStore for SellerAppStore {
                 }
                 Write::DeletePrefix { prefix, .. } => {
                     changes.retain(|key, _| !key.starts_with(&prefix));
-                    let stored = rows
-                        .range::<[u8], _>((Bound::Included(prefix.as_slice()), Bound::Unbounded))
-                        .take_while(|(key, _)| key.starts_with(&prefix));
-                    changes.extend(stored.map(|(key, _)| (key.clone(), None)));
+                    self.read(|rows| {
+                        let from = Bound::Included(prefix.as_slice());
+                        let stored = rows
+                            .range::<[u8], _>((from, Bound::Unbounded))
+                            .take_while(|(key, _)| key.starts_with(&prefix));
+                        changes.extend(stored.map(|(key, _)| (key.clone(), None)));
+                    })?;
                 }
             }
         }
 
         let mut puts = Puts::default();
         let mut deletes = Vec::new();
-        let mut put_keys = Vec::new();
+        let mut put_rows = Vec::new();
         let mut deleted_keys = Vec::new();
         for (key, change) in changes {
-            let stored = rows.get(&key).copied();
+            let stored = self.read(|rows| rows.get(&key).map(|row| row.id))?;
             let Some(value) = change else {
                 deletes.extend(stored);
                 deleted_keys.push(key);
@@ -341,21 +325,28 @@ impl StateStore for SellerAppStore {
             puts.ids.push(id);
             puts.keys.push(self.seal(&key_context, &key)?);
             puts.values.push(self.seal(&value_context, &value)?);
-            put_keys.push((key, id));
+            let value = Zeroizing::new(value);
+            put_rows.push((key, Row { id, value }));
         }
 
-        match self.write(puts, &deletes) {
+        let written = self.write(puts, &deletes);
+        let mut state = self.rows.write().map_err(|_| StoreError::Unknown)?;
+        match written {
             Ok(true) => {
+                let rows = state.as_mut().map_err(|_| StoreError::Unknown)?;
                 for key in deleted_keys {
                     rows.remove(&key);
                 }
-                rows.extend(put_keys);
+                rows.extend(put_rows);
                 Ok(())
             }
-            Ok(false) => Err(StoreError::InUse),
+            Ok(false) => {
+                *state = Err(StoreError::InUse);
+                Err(StoreError::InUse)
+            }
             Err(WriteFailure::NotApplied(error)) => Err(error),
             Err(WriteFailure::Unclear) => {
-                *held = None;
+                *state = Err(StoreError::Unavailable);
                 Err(StoreError::Unknown)
             }
         }

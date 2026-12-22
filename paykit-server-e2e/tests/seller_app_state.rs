@@ -1,9 +1,13 @@
 //! The store of a seller's Paykit v0.2 app, on PostgreSQL.
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use paykit_sdk::PaykitIdentitySecretKey;
-use paykit_sdk_v02::{AppScopes, Paykit, PaykitConfig, Timer, rail::FakeRail};
+use paykit_sdk_v02::{
+    AppScopes, Asset, Decimal, JoinRequest, MessageDelivery, PayOptions, PayOutcome, PayeeStatus,
+    Paykit, PaykitConfig, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, RequestDestination, RequestDraft, Timer, rail::FakeRail,
+};
 use paykit_server::{
     crypto::Crypto,
     domain::locks::{CreatorPubky, parse_creator},
@@ -15,7 +19,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use pubky_dispatch_client::{
     app::AppEnv,
     clock::TestClock,
-    store::{StateStore, StoreError, StoreHandle, WriteBatch, client_namespace},
+    store::{MemoryStore, StateStore, StoreError, StoreHandle, WriteBatch, client_namespace},
     testing::{
         AppSpec, ProtocolSpec, Router, START_MS, Seeds, TestHomeserver, TestIdentity, TestSigner,
     },
@@ -257,6 +261,34 @@ async fn sellers_and_their_apps_are_kept_apart() {
     world.database.cleanup().await;
 }
 
+/// The SDK also reads the store directly on its async task, when it applies a message.
+#[tokio::test]
+async fn a_read_never_waits_for_the_database() {
+    let world = World::new().await;
+    let app = world.add_app(SELLER).await;
+    let handle = world.open(SELLER, app).await;
+    handle.commit(put("key", "old")).await.unwrap();
+    let store = Arc::clone(handle.store());
+
+    let mut hold = world.pool().begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM seller_app_state FOR UPDATE")
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let commit = tokio::spawn(async move { handle.commit(put("key", "new")).await });
+    world.blocked_session().await;
+    assert_eq!(store.get(NS, b"key").unwrap(), Some(b"old".to_vec()));
+    assert_eq!(
+        store.scan(NS, b"", None, 9).unwrap(),
+        entries(&[("key", "old")])
+    );
+
+    hold.commit().await.unwrap();
+    commit.await.unwrap().unwrap();
+    assert_eq!(store.get(NS, b"key").unwrap(), Some(b"new".to_vec()));
+    world.database.cleanup().await;
+}
+
 #[tokio::test]
 async fn an_app_needs_a_known_seller() {
     let world = World::new().await;
@@ -280,14 +312,29 @@ async fn a_second_opening_shuts_out_the_first() {
     first.commit(put("key", "first")).await.unwrap();
 
     let second = world.open(SELLER, app).await;
+    assert_eq!(all(&second).await, entries(&[("key", "first")]));
+    second.commit(put("key", "second")).await.unwrap();
+    second.commit(put("new", "second")).await.unwrap();
+    // The first goes on reading its own state, until one of its commits is refused.
+    assert_eq!(all(&first).await, entries(&[("key", "first")]));
+    assert_eq!(first.get(NS, b"new").await, Ok(None));
     assert_eq!(
         first.commit(put("key", "late")).await,
         Err(StoreError::InUse)
     );
-    assert_eq!(first.get(NS, b"key").await, Err(StoreError::InUse));
-    assert_eq!(all(&second).await, entries(&[("key", "first")]));
-    second.commit(put("key", "second")).await.unwrap();
-    assert_eq!(all(&second).await, entries(&[("key", "second")]));
+    for refused in [
+        first.get(NS, b"key").await.err(),
+        first.get(NS, b"new").await.err(),
+        first.scan(NS, b"none", None, 9).await.err(),
+        first.scan(NS, b"", None, 0).await.err(),
+        first.commit(put("key", "later")).await.err(),
+    ] {
+        assert_eq!(refused, Some(StoreError::InUse));
+    }
+    assert_eq!(
+        all(&second).await,
+        entries(&[("key", "second"), ("new", "second")])
+    );
     world.database.cleanup().await;
 }
 
@@ -394,30 +441,15 @@ async fn rows_are_sealed_and_can_not_be_moved() {
         .await
         .unwrap();
     };
-    swap("value_envelope").await;
-    assert_eq!(store.get(NS, b"other").await, Err(StoreError::Corrupt));
-    swap("value_envelope").await;
-    assert_eq!(
-        store.get(NS, b"other").await.unwrap(),
-        Some(b"other".to_vec())
-    );
-    swap("key_envelope").await;
-    assert!(matches!(
-        world.try_open(SELLER, app).await,
-        Err(PersistenceError::CorruptOrMissing)
-    ));
-
-    sqlx::query("DELETE FROM seller_app_state")
-        .execute(world.pool())
-        .await
-        .unwrap();
-    let store = world.open(SELLER, app).await;
-    store.commit(put("key", "value")).await.unwrap();
-    sqlx::query("DELETE FROM seller_app_state")
-        .execute(world.pool())
-        .await
-        .unwrap();
-    assert_eq!(store.get(NS, b"key").await, Err(StoreError::Corrupt));
+    for column in ["key_envelope", "value_envelope"] {
+        swap(column).await;
+        assert!(matches!(
+            world.try_open(SELLER, app).await,
+            Err(PersistenceError::CorruptOrMissing)
+        ));
+        swap(column).await;
+        assert_eq!(all(&world.open(SELLER, app).await).await.len(), 2);
+    }
     world.database.cleanup().await;
 }
 
@@ -446,76 +478,158 @@ fn with_large_stack<F: Future<Output = ()>>(test: impl FnOnce() -> F + Send + 's
         .unwrap();
 }
 
-#[test]
-fn a_paykit_app_joins_and_loads_after_a_restart() {
-    with_large_stack(|| async {
-        let world = World::new().await;
-        let app = world.add_app(SELLER).await;
+/// What the apps of a test share.
+struct Network {
+    clock: Arc<TestClock>,
+    homeserver: Arc<TestHomeserver>,
+    router: Arc<Router>,
+    rail: Arc<FakeRail>,
+}
+
+/// An identity with a Dispatch of its own, and an app it has approved.
+struct Party {
+    signer: TestSigner,
+    join: JoinRequest,
+}
+
+impl Network {
+    fn new() -> Self {
         let clock = Arc::new(TestClock::new(START_MS));
-        let scopes = AppScopes::new().request().build().unwrap();
+        Self {
+            homeserver: Arc::new(TestHomeserver::new()),
+            router: Arc::new(Router::new()),
+            rail: Arc::new(FakeRail::with_clock(Arc::clone(&clock) as _)),
+            clock,
+        }
+    }
+
+    fn party(&self, name: &str, rights: AppScopes) -> Party {
+        let rights = rights.build().unwrap();
         let signer = TestSigner::at(
-            TestIdentity::new(&Seeds::default(), "seller"),
-            "https://seller-dispatch.example",
-            Arc::clone(&clock),
-            Arc::new(TestHomeserver::new()),
+            TestIdentity::new(&Seeds::default(), name),
+            &format!("https://{name}-dispatch.example"),
+            Arc::clone(&self.clock),
+            Arc::clone(&self.homeserver),
             ProtocolSpec {
-                keyed_scopes: scopes.scopes.clone(),
+                keyed_scopes: rights.scopes.clone(),
                 ..ProtocolSpec::default()
             },
         );
-        let router = Arc::new(Router::new());
-        router.add_dispatch(signer.origin(), signer.dispatch());
-        let names = scopes.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-        let request = signer
+        self.router.add_dispatch(signer.origin(), signer.dispatch());
+        let names = rights.scopes.iter().map(String::as_str).collect::<Vec<_>>();
+        let join = signer
             .approve(
-                &signer.identity().app_keys("shop"),
-                &AppSpec::new(&names).with_permissions(&scopes.permissions),
+                &signer.identity().app_keys("app"),
+                &AppSpec::new(&names).with_permissions(&rights.permissions),
             )
             .unwrap();
-        let app_id = request.keys.app_id_bytes();
-        let open = async || -> AppEnv {
-            let store: Arc<dyn StateStore> = Arc::new(
-                SellerAppStore::open(
-                    world.pool(),
-                    Arc::clone(&world.crypto),
-                    &creator(SELLER),
-                    app,
-                    client_namespace(&app_id),
-                )
-                .await
-                .unwrap(),
-            );
-            let mut env = signer.env_with(Arc::clone(&store), Arc::clone(&router) as _);
-            env.store = StoreHandle::blocking(store);
-            env
+        Party { signer, join }
+    }
+
+    fn env(&self, party: &Party, store: Arc<dyn StateStore>) -> AppEnv {
+        let router = Arc::clone(&self.router);
+        let mut env = party.signer.env_with(Arc::clone(&store), router as _);
+        env.store = StoreHandle::blocking(store);
+        env
+    }
+
+    async fn join(&self, party: &Party, store: Arc<dyn StateStore>) -> Paykit {
+        Box::pin(Paykit::join(
+            self.env(party, store),
+            PaykitConfig::default(),
+            party.join.clone(),
+            Arc::clone(&self.rail) as _,
+            Arc::new(TestTimer(Arc::clone(&self.clock))),
+        ))
+        .await
+        .unwrap()
+    }
+
+    async fn load(&self, party: &Party, store: Arc<dyn StateStore>) -> Paykit {
+        Box::pin(Paykit::load(
+            self.env(party, store),
+            PaykitConfig::default(),
+            party.join.keys.app_id_bytes(),
+            Arc::clone(&self.rail) as _,
+            Arc::new(TestTimer(Arc::clone(&self.clock))),
+        ))
+        .await
+        .unwrap()
+    }
+}
+
+/// Reads the app's feed to its end.
+async fn read_all(app: &mut Paykit) {
+    while Box::pin(app.receive(None)).await.unwrap().report.more {}
+}
+
+fn request(reference: &str) -> RequestDraft {
+    let endpoint = (
+        PaymentEndpointIdentifier::new("btc-lightning-bolt11").unwrap(),
+        PaymentEndpointPayload::new(&format!("invoice-{reference}")).unwrap(),
+    );
+    RequestDraft::new(
+        PaymentAmount {
+            asset: Asset::new("btc").unwrap(),
+            value: Decimal::new("0.00025").unwrap(),
+        },
+        PaymentReference::new(reference).unwrap(),
+        RequestDestination::Endpoints(BTreeMap::from([endpoint])),
+    )
+}
+
+#[test]
+fn a_paykit_app_sells_and_goes_on_after_a_restart() {
+    with_large_stack(|| async {
+        let world = World::new().await;
+        let network = Network::new();
+        let seller = network.party("seller", AppScopes::new().request());
+        let buyer = network.party("buyer", AppScopes::new().pay().manage_contacts());
+        let app = world.add_app(SELLER).await;
+        let open = async || {
+            let store = SellerAppStore::open(
+                world.pool(),
+                Arc::clone(&world.crypto),
+                &creator(SELLER),
+                app,
+                client_namespace(&seller.join.keys.app_id_bytes()),
+            )
+            .await
+            .unwrap();
+            Arc::new(store) as Arc<dyn StateStore>
         };
-        let rail = Arc::new(FakeRail::with_clock(Arc::clone(&clock) as _));
-        let timer = Arc::new(TestTimer(Arc::clone(&clock)));
 
-        let mut joined = Paykit::join(
-            open().await,
-            PaykitConfig::default(),
-            request,
-            Arc::clone(&rail) as _,
-            Arc::clone(&timer) as _,
-        )
-        .await
-        .unwrap();
-        joined.receive(None).await.unwrap();
-        drop(joined);
+        let mut wallet = network.join(&buyer, Arc::new(MemoryStore::new())).await;
+        let mut shop = network.join(&seller, open().await).await;
+        read_all(&mut wallet).await;
+        read_all(&mut shop).await;
+        // Without this the buyer's Dispatch doesn't take the seller's request.
+        wallet.app_mut().invite(&shop.identity()).await.unwrap();
+        // Applying a message, an app reads the store on its async task.
+        for reference in ["first", "second"] {
+            let sent = shop.send_request(wallet.identity(), request(reference));
+            let sent = sent.await.unwrap();
+            assert!(matches!(sent.delivery, MessageDelivery::Accepted { .. }));
+            read_all(&mut wallet).await;
+            let sent = sent.request.unwrap();
+            let paid = Box::pin(wallet.pay_request(&sent, PayOptions::default())).await;
+            assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+            read_all(&mut shop).await;
+        }
+        let sales = shop.payee_activity().await.unwrap();
+        assert_eq!(sales.len(), 2);
+        assert!(
+            sales
+                .iter()
+                .all(|sale| sale.status == PayeeStatus::ProofReceived)
+        );
+        drop(shop);
 
-        let mut loaded = Paykit::load(
-            open().await,
-            PaykitConfig::default(),
-            app_id,
-            rail as _,
-            timer as _,
-        )
-        .await
-        .unwrap();
-        assert_eq!(loaded.identity(), signer.identity().public());
-        loaded.receive(None).await.unwrap();
-        drop(loaded);
+        let mut shop = network.load(&seller, open().await).await;
+        assert_eq!(shop.identity(), seller.signer.identity().public());
+        read_all(&mut shop).await;
+        assert_eq!(shop.payee_activity().await.unwrap(), sales);
+        drop(shop);
         world.database.cleanup().await;
     });
 }
