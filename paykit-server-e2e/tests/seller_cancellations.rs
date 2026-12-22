@@ -136,6 +136,10 @@ fn a_canceled_request_that_still_waits_is_not_tried_again() {
             assert_eq!(owed(&world, id).await, None);
             assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
         }
+        // The seller's own cancellation doesn't mean that their requests have arrived.
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, waiting, "waiting_for_buyer", Some("canceled")).await;
+        assert_order(&world, sent, "sent", Some("canceled")).await;
         let requests = world.setups.feeds.host().requests();
         assert!(requests.undelivered(creator).await.unwrap().is_empty());
         assert!(!requests.has_work(creator).await.unwrap());

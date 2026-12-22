@@ -420,10 +420,10 @@ impl SellerRequests {
     }
 
     /// Records what the buyers have answered, by the hash of each request. A request with an
-    /// answer has arrived, whatever is known of its message, and from a proof on, its buyer is
-    /// owed a receipt. An order that has been declined or canceled stays so, and a payment for
-    /// it gets no receipt. One that was paid without a proof can't be declined or canceled any
-    /// more, also not by the server's own [`Owed::Closing`].
+    /// answer has arrived, whatever is known of its message, but the seller's own cancellation
+    /// is none. From a proof on, its buyer is owed a receipt. An order that has been declined or
+    /// canceled stays so, and a payment for it gets no receipt. One that was paid without a proof
+    /// can't be declined or canceled any more, also not by the server's own [`Owed::Closing`].
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -445,11 +445,13 @@ impl SellerRequests {
                    AND lifecycle.request_state <> answer.state
                    AND lifecycle.request_state NOT IN ('rejected', 'canceled')
                    AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
-                 RETURNING outbox.id, lifecycle.request_state = 'proof_submitted' AS proven
+                 RETURNING outbox.id, lifecycle.request_state = 'proof_submitted' AS proven,
+                           lifecycle.request_state = 'canceled'
+                               AND outbox.canceled_at IS NOT NULL AS withdrawn
              )
              UPDATE outbox
-             SET status = CASE WHEN status IN ('sent', 'waiting_for_buyer') THEN 'delivered'
-                               ELSE status END,
+             SET status = CASE WHEN status IN ('sent', 'waiting_for_buyer') AND NOT withdrawn
+                               THEN 'delivered' ELSE status END,
                  owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
                  next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
                  failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
