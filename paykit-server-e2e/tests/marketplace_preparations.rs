@@ -1663,6 +1663,52 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
 }
 
 #[tokio::test]
+async fn an_order_needs_a_reference_of_its_own() {
+    let database = TestDatabase::create().await;
+    let store = store(&database).await;
+    create_creator(&database, other_creator(), "other-session", 10).await;
+    let reader = reader();
+    let prepare = async |creator: &CreatorPubky, operation: &str| {
+        let input = input(creator, &reader, operation, operation.as_bytes());
+        store.prepare(input).await.unwrap().invoice_id()
+    };
+    let activate = async |creator: &CreatorPubky, invoice_id| {
+        let activated = store
+            .activate(MarketplaceActivationInput {
+                creator,
+                invoice_id,
+                amount: 100,
+                asset: CriterionAsset::Btc,
+                proposal_acceptance_window: Duration::from_secs(60),
+            })
+            .await;
+        activated.map(|activated| activated.unwrap().replayed())
+    };
+    let first = prepare(&creator(), "first").await;
+    let second = prepare(&creator(), "second").await;
+    assert_eq!(activate(&creator(), first).await, Ok(false));
+    for _ in 0..2 {
+        assert_eq!(
+            activate(&creator(), second).await,
+            Err(MarketplaceLifecyclePersistenceError::ReferenceInUse)
+        );
+        assert_eq!(activate(&creator(), first).await, Ok(true));
+    }
+    let requests: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+    assert_eq!(requests, 1);
+    // The refused order is still only prepared.
+    store.void(&creator(), second).await.unwrap();
+    // Another seller can use the reference. Their first address is taken in this test.
+    prepare(&other_creator(), "first").await;
+    let elsewhere = prepare(&other_creator(), "second").await;
+    assert_eq!(activate(&other_creator(), elsewhere).await, Ok(false));
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn settlement_address_collision_is_integrity_failure_and_rolls_back_activation() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
