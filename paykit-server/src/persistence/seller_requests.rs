@@ -26,9 +26,14 @@ const PAYMENT_SEEN: &str = "EXISTS (
     WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
 )";
 
-/// The requests that a buyer can still pay, sent or not. One that may have gone out counts also
-/// after its order was canceled, because its buyer has to learn that. `NOW()` lets the indexes on
-/// the deadlines work.
+/// Which rows of `outbox` are requests that may have gone out. That has to be found out also after
+/// a cancellation, which the buyer has to learn of, and after the payment deadline, because they
+/// may have paid in time.
+const UNCLEAR: &str = "outbox.intent_kind = 'payment_request_proposal'
+    AND outbox.status = 'sending'";
+
+/// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the deadlines
+/// work.
 const OPEN_REQUESTS: &str = "open_orders AS (
     SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
            outbox.canceled_at, outbox.paid_unproven_at, preparation.reader_lookup_hash AS buyer
@@ -50,7 +55,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
     LEFT JOIN payment_request_lifecycles lifecycle
            ON lifecycle.sdk_payment_request_id = ENCODE(open_orders.request_hash, 'hex')
     WHERE COALESCE(lifecycle.request_state, '') NOT IN ('rejected', 'canceled')
-      AND (open_orders.canceled_at IS NULL OR open_orders.status = 'sending')
+      AND open_orders.canceled_at IS NULL
 )";
 
 /// The requests whose buyer is owed something that the server can send now, next to
@@ -285,7 +290,7 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UnclearRequest>, PersistenceError> {
-        let rows: Vec<UnclearRow> = sqlx::query_as(
+        let rows: Vec<UnclearRow> = sqlx::query_as(&format!(
             "SELECT outbox.id, outbox.claim_token, outbox.intent_envelope, ARRAY(
                  SELECT other.request_hash FROM outbox other
                  WHERE other.creator_id = outbox.creator_id
@@ -293,8 +298,8 @@ impl SellerRequests {
                    AND other.request_hash IS NOT NULL
              )
              FROM outbox JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND outbox.status = 'sending'",
-        )
+             WHERE creators.creator_lookup_hash = $1 AND {UNCLEAR}"
+        ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)
         .await
@@ -616,7 +621,7 @@ impl SellerRequests {
     }
 
     /// Whether the buyer of one of the seller's orders can still answer or pay, or is owed
-    /// something.
+    /// something, or it is unclear whether they have the request.
     pub async fn has_work(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(&format!(
             "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
@@ -626,6 +631,9 @@ impl SellerRequests {
              ) OR EXISTS (
                  SELECT 1 FROM owed_requests JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
+             ) OR EXISTS (
+                 SELECT 1 FROM outbox JOIN creators ON creators.id = outbox.creator_id
+                 WHERE creators.creator_lookup_hash = $1 AND {UNCLEAR}
              )"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -641,7 +649,8 @@ impl SellerRequests {
              SELECT id FROM seller_apps
              WHERE stage = 'ready'
                AND (creator_id IN (SELECT creator_id FROM open_requests)
-                    OR creator_id IN (SELECT creator_id FROM owed_requests))"
+                    OR creator_id IN (SELECT creator_id FROM owed_requests)
+                    OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNCLEAR}))"
         ))
         .fetch_all(&self.pool)
         .await

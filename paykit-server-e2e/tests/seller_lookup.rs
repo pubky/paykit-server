@@ -367,11 +367,16 @@ fn a_request_that_never_went_out_ends_with_its_payment_deadline() {
         pass_payment_deadlines(&world).await;
         requests.expire().await.unwrap();
         assert_order(&world, id, "sending", None).await;
+        // Its buyer may have paid it in time, so somebody has to look soon.
+        assert!(requests.has_work(creator).await.unwrap());
+        assert_eq!(requests.apps_with_work().await.unwrap().len(), 1);
 
         let orders = restarted(&world);
         orders.feeds().read(creator).await.unwrap();
         orders.send(creator).await.unwrap();
         assert_order(&world, id, "permanently_failed", None).await;
+        assert!(!requests.has_work(creator).await.unwrap());
+        assert!(requests.apps_with_work().await.unwrap().is_empty());
         assert!(buyer.requests().await.is_empty());
         world.database.cleanup().await;
     });
