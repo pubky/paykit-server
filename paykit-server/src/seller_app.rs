@@ -33,6 +33,9 @@ use crate::{
     },
 };
 
+/// The name of Paykit among an app's protocols.
+pub(crate) const PAYKIT: &str = "paykit";
+
 #[derive(Debug, Error)]
 pub enum SellerAppError {
     #[error(transparent)]
@@ -316,11 +319,34 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
                 return Err(SellerAppError::Unfinished);
             }
             let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
-            return Ok(!report.events.iter().any(waits));
+            let all_sent = !report.events.iter().any(waits);
+            acknowledge(paykit).await?;
+            return Ok(all_sent);
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
         }
         read_again = true;
     }
+}
+
+/// Notes in the log what the app tells its host until that is acknowledged, also what a read that
+/// failed or an earlier run of the server left. The server acts on none of it: it goes by the
+/// app's records, and nobody is there to be shown anything.
+async fn acknowledge(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+    let events = paykit.unacknowledged_events().await?;
+    let Some(last) = events.iter().filter_map(AppEvent::id).next_back() else {
+        return Ok(());
+    };
+    for event in &events {
+        // Only its name: the rest can tell who the seller's buyers are.
+        let event = format!("{event:?}");
+        let name = event.split(|c: char| !c.is_alphanumeric()).next();
+        tracing::info!(
+            event = "paykit_seller_app_event",
+            name,
+            "A seller's app has reported something"
+        );
+    }
+    Ok(paykit.app_mut().ack_events_for(PAYKIT, last).await?)
 }

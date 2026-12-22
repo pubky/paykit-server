@@ -444,6 +444,43 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
     });
 }
 
+/// The app keeps what it reports until that is acknowledged, also if the server stops in between.
+#[test]
+fn what_an_app_reports_is_acknowledged_by_the_next_good_read() {
+    async fn kept(orders: &SellerOrders, creator: &CreatorPubky) -> usize {
+        let kept = orders.feeds().with(creator, |paykit| {
+            Box::pin(async move { Ok(paykit.app_mut().pending_duty_events().await?.len()) })
+        });
+        kept.await.unwrap()
+    }
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        world.dispatch.lose_answer("POST", "/ops");
+        crash_before_saving(&world, creator, id).await;
+        world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
+
+        let read = restarted(&world);
+        assert_eq!(kept(&read, creator).await, 0);
+        let received = read.feeds().with(creator, |paykit| {
+            Box::pin(async move {
+                Box::pin(paykit.receive(None)).await?;
+                Ok(())
+            })
+        });
+        received.await.unwrap();
+
+        let orders = restarted(&world);
+        assert_eq!(kept(&orders, creator).await, 1);
+        orders.feeds().read(creator).await.unwrap();
+        assert_eq!(kept(&orders, creator).await, 0);
+        // The order goes by the app's records.
+        assert_order(&world, id, "permanently_failed", Some("canceled")).await;
+        world.database.cleanup().await;
+    });
+}
+
 /// The Shop's next try is an order of its own, so neither takes the other's request for its own.
 #[test]
 fn a_new_try_after_a_cancellation_is_told_apart_from_the_first() {

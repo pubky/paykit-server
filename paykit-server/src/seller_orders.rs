@@ -29,7 +29,7 @@ use crate::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
         SellerRequests, SentRequest, UndeliveredRequest, identity_key,
     },
-    seller_app::{SellerAppError, activity},
+    seller_app::{PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_payments::is_refused,
 };
@@ -48,8 +48,6 @@ const MESSAGES_PER_FLUSH: usize = 4;
 const MINED_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
 /// What the buyer's app gets to show for a request that was paid without a proof.
 const PAID_OUTSIDE: &str = "Paid outside Paykit";
-/// The name of Paykit's messages among an app's.
-const PAYKIT: &str = "paykit";
 
 pub struct SellerOrders {
     feeds: Arc<SellerFeeds>,
