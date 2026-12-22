@@ -13,7 +13,8 @@ use paykit_sdk_v02::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
     RequestDestination, RequestDraft,
 };
-use pubky_dispatch_client::app::AppError;
+use pubky_dispatch_client::{app::AppError, error::ClientError, transport::TransportError};
+use pubky_dispatch_core::http::ErrorCode;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::Notify, task::JoinSet};
 use uuid::Uuid;
@@ -289,23 +290,45 @@ async fn send_order(
             };
             Ok(requests.sent(id, &request).await?)
         }
-        // The request may have gone out, or still go out with the app's next write.
-        Err(error @ PaykitError::Client(AppError::Store(_))) => Err(error.into()),
-        // After any other error nothing went out.
         Err(error) => {
-            let again = !matches!(
-                error,
-                PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
-            );
-            requests.not_sent(id, again).await?;
+            if nothing_went_out(&error) {
+                let again = !matches!(error, PaykitError::Lib(_));
+                requests.not_sent(id, again).await?;
+            }
             let error = SellerAppError::from(error);
             // Trouble with one order doesn't hold up the others.
-            if error.needs_reconnect() {
-                Err(error)
-            } else {
-                Ok(())
-            }
+            if error.ends_use() { Err(error) } else { Ok(()) }
         }
+    }
+}
+
+/// Whether it is certain after this error that nothing of a request is on its way. It isn't if
+/// the store failed, the app has to recover first, or an answer didn't come or doesn't verify.
+fn nothing_went_out(error: &PaykitError) -> bool {
+    match error {
+        PaykitError::Refused(refusal) => !matches!(
+            refusal,
+            Refusal::NotCurrent(_) | Refusal::RecoveryNeeded(_) | Refusal::CertificateRefused(_)
+        ),
+        PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
+        | PaykitError::Conflict(_)
+        | PaykitError::Homeserver(_) => true,
+        PaykitError::Client(error) => {
+            let recovers = matches!(
+                error.code(),
+                Some(ErrorCode::NotCurrent | ErrorCode::CertExpired | ErrorCode::RecoveryRequired)
+            );
+            !recovers
+                && matches!(
+                    error,
+                    AppError::ExpiredUnsent
+                        | AppError::Ahead { .. }
+                        | AppError::NotAnsweringAsAccount { .. }
+                        | AppError::Transport(TransportError::Connect(_))
+                        | AppError::Dispatch(ClientError::Dispatch { .. })
+                )
+        }
+        _ => false,
     }
 }
 
@@ -453,6 +476,8 @@ fn corrupt<E>(_: E) -> PersistenceError {
 
 #[cfg(test)]
 mod tests {
+    use pubky_dispatch_client::{app::Refusal as ClientRefusal, store::StoreError};
+
     use super::*;
     use crate::application::marketplace_terms::tests::intent;
 
@@ -560,6 +585,44 @@ mod tests {
                     .map(|(id, payload)| (id.as_str(), payload.as_str())))
             );
             assert_eq!(offered.len(), endpoints.len());
+        }
+    }
+
+    #[test]
+    fn a_send_counts_as_failed_only_if_nothing_can_be_on_its_way() {
+        let answer = |status, code| {
+            PaykitError::from(AppError::Dispatch(ClientError::Dispatch {
+                status,
+                code,
+                message: String::new(),
+                current: serde_json::Value::Null,
+                known_version: None,
+                retry_after: None,
+            }))
+        };
+        for failed in [
+            answer(429, ErrorCode::RateLimited),
+            answer(503, ErrorCode::Unavailable),
+            AppError::Transport(TransportError::Connect(String::new())).into(),
+            AppError::ExpiredUnsent.into(),
+            PaykitError::Homeserver(TransportError::Timeout),
+            PaykitError::Refused(Refusal::DispatchUnavailable(String::new())),
+        ] {
+            assert!(nothing_went_out(&failed), "{failed:?}");
+        }
+        for unclear in [
+            answer(403, ErrorCode::NotCurrent),
+            answer(503, ErrorCode::RecoveryRequired),
+            PaykitError::Refused(Refusal::NotCurrent(String::new())),
+            AppError::Transport(TransportError::Timeout).into(),
+            AppError::Transport(TransportError::Other(String::new())).into(),
+            AppError::Dispatch(ClientError::BadServiceSignature { status: 503 }).into(),
+            AppError::InvalidData(String::new()).into(),
+            AppError::Store(StoreError::Unknown).into(),
+            AppError::Refused(ClientRefusal::RestoreQuestionOpen).into(),
+            AppError::Refused(ClientRefusal::Stopped).into(),
+        ] {
+            assert!(!nothing_went_out(&unclear), "{unclear:?}");
         }
     }
 
