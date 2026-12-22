@@ -368,6 +368,55 @@ async fn an_opening_waits_for_a_commit_under_way() {
 }
 
 #[tokio::test]
+async fn an_opening_that_fails_shuts_nobody_out() {
+    for failure in ["read refused", "caller gone", "state corrupt"] {
+        let world = World::new().await;
+        let app = world.add_app(SELLER).await;
+        let store = world.open(SELLER, app).await;
+        store.commit(put("key", "old")).await.unwrap();
+
+        if failure == "state corrupt" {
+            sqlx::query("UPDATE seller_app_state SET value_envelope = key_envelope")
+                .execute(world.pool())
+                .await
+                .unwrap();
+            assert!(matches!(
+                world.try_open(SELLER, app).await,
+                Err(PersistenceError::CorruptOrMissing)
+            ));
+        } else {
+            // Stops the opening at its read, after it has marked the app.
+            let mut hold = world.pool().begin().await.unwrap();
+            sqlx::query("LOCK TABLE seller_app_state")
+                .execute(&mut *hold)
+                .await
+                .unwrap();
+            let mut opening = Box::pin(world.try_open(SELLER, app));
+            let session = tokio::select! {
+                _ = &mut opening => panic!("the opening waits for the table"),
+                session = world.blocked_session() => session,
+            };
+            if failure == "read refused" {
+                sqlx::query("SELECT pg_cancel_backend($1)")
+                    .bind(session)
+                    .execute(world.pool())
+                    .await
+                    .unwrap();
+                assert!(matches!(opening.await, Err(PersistenceError::Unavailable)));
+            } else {
+                drop(opening);
+            }
+            hold.commit().await.unwrap();
+        }
+
+        assert_eq!(store.commit(put("key", "new")).await, Ok(()), "{failure}");
+        let reopened = world.open(SELLER, app).await;
+        assert_eq!(all(&reopened).await, entries(&[("key", "new")]));
+        world.database.cleanup().await;
+    }
+}
+
+#[tokio::test]
 async fn an_unclear_commit_needs_a_new_opening() {
     for (stop, answer, usable) in [
         ("pg_cancel_backend", StoreError::Unavailable, true),

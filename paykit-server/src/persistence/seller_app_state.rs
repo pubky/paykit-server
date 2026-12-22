@@ -4,7 +4,8 @@
 //! state. Opening a [`SellerAppStore`] puts a fresh mark on the app's row, and every commit
 //! checks that mark in the statement that writes. So an earlier opening can write nothing
 //! more, be it in a cancelled call or in a process that lost the database, and an opening
-//! waits for a commit still under way before it reads.
+//! waits for a commit still under way before it reads. One that can't read the state shuts
+//! nobody out.
 //!
 //! **Read from memory.** Applying one message takes the SDK dozens of reads, many of them
 //! directly on its async task, where waiting for the database would hold up other sellers. So
@@ -107,7 +108,11 @@ impl SellerAppStore {
     ) -> Result<Self, PersistenceError> {
         let creator_lookup_hash = creator_hash(&crypto, creator);
         let writer = Uuid::new_v4();
-        // Waits for a commit under way, which holds the row.
+        let mut opening = pool
+            .begin()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        // Waits for a commit under way, which holds the row. The read below then sees it.
         let opened = sqlx::query(
             "UPDATE seller_apps SET writer = $1 FROM creators
              WHERE seller_apps.id = $2 AND creators.id = seller_apps.creator_id
@@ -116,7 +121,7 @@ impl SellerAppStore {
         .bind(writer)
         .bind(seller_app_id)
         .bind(creator_lookup_hash.as_bytes().as_slice())
-        .execute(pool)
+        .execute(&mut *opening)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
         if opened.rows_affected() == 0 {
@@ -128,7 +133,7 @@ impl SellerAppStore {
              WHERE seller_app_id = $1",
         )
         .bind(seller_app_id)
-        .fetch_all(pool)
+        .fetch_all(&mut *opening)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
         let mut rows = Rows::new();
@@ -149,6 +154,10 @@ impl SellerAppStore {
                 return Err(PersistenceError::CorruptOrMissing);
             }
         }
+        opening
+            .commit()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
 
         Ok(Self {
             pool: pool.clone(),
