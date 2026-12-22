@@ -178,6 +178,30 @@ fn an_app_whose_certificate_has_expired_is_renewed() {
     });
 }
 
+/// An app lists the seller's requests again under each new certificate.
+#[test]
+fn a_renewal_counts_only_once_the_app_has_listed_its_requests() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("GET", "/records?collection");
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     run(async |world| {
@@ -196,9 +220,16 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
         world.answer(&mut seller, &setup).await;
         // Right after the approval, the seller takes two rights from the app, and it can't use
         // the last one alone. Then they give it one more, which the server doesn't know: the
-        // app reads its feed to the end, but keeps the certificate it has.
-        let more = [&rights[..], &["chat".to_owned()]].concat();
-        for wrong in [rights[..1].to_vec(), more] {
+        // app reads its feed to the end, but keeps the certificate it has. The app could use
+        // the others, but they are not what the server asked for.
+        let with = |right: &str| [&rights[..], &[right.to_owned()]].concat();
+        for wrong in [
+            rights[..1].to_vec(),
+            with("chat"),
+            with("paykit_manage_contacts"),
+            rights[2..].to_vec(),
+            [&["paykit_request:other".to_owned()], &rights[1..]].concat(),
+        ] {
             seller.set_rights(app_id, wrong).await;
             for _ in 0..2 {
                 assert_eq!(
@@ -208,7 +239,12 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
             }
         }
 
+        // With all its rights back, the app needs one more read to list its requests.
         seller.set_rights(app_id, rights.to_vec()).await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
         assert_eq!(
             world.setups.complete(&mut setup, WAIT).await,
             Ok(Some(seller.creator.clone()))

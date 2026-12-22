@@ -5,7 +5,7 @@
 use std::{sync::Arc, time::Duration};
 
 use paykit_lib_v02::Label;
-use paykit_sdk_v02::{AppEnv, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
+use paykit_sdk_v02::{AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
 use pubky_dispatch_client::{
     app::{AppError, AppEvent, HomeserverReader, Refusal},
     clock::Clock,
@@ -32,8 +32,9 @@ pub enum SellerAppError {
     Persistence(#[from] PersistenceError),
     #[error("the seller has removed the app")]
     Removed,
-    /// The app misses a key or its newest certificate, or can't use that one, or the seller's
-    /// Dispatch is moving or lost their account. A later read goes on from there.
+    /// The app misses a key, its newest certificate or a list of the seller's requests, or can't
+    /// use that certificate, or the seller's Dispatch is moving or lost their account. A later
+    /// read goes on from there.
     #[error("the app can't read its feed to the end yet")]
     Unfinished,
     #[error(transparent)]
@@ -122,6 +123,9 @@ impl SellerAppHost {
                 return Err(SellerAppError::Unfinished);
             }
             read => read?,
+        }
+        if !same_rights(paykit.app().cert().scopes(), &rights(&app.label)?) {
+            return Err(SellerAppError::Unfinished);
         }
         if app.join.is_some() {
             self.apps.joined(&app).await?;
@@ -221,6 +225,19 @@ impl SellerAppHost {
     }
 }
 
+/// What the server asks a seller for: to sell under one label, with the two rights that this
+/// one requires (Paykit spec 3.1).
+pub(crate) fn rights(label: &str) -> Result<Vec<String>, PaykitError> {
+    let label = Label::parse(label)?;
+    Ok(AppScopes::new().request_label(&label).build()?.scopes)
+}
+
+/// The SDK doesn't compare the rights with those asked for. A missing one would fail later,
+/// and the server doesn't hold one it didn't ask for.
+pub(crate) fn same_rights(approved: &[String], asked: &[String]) -> bool {
+    approved.len() == asked.len() && asked.iter().all(|right| approved.contains(right))
+}
+
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     let label = Label::parse(&app.label).map_err(PaykitError::Lib)?;
     Ok(PaykitConfig::default().with_selling_label(label))
@@ -235,7 +252,8 @@ fn has_expired(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::CertExpired)
 }
 
-/// Reads an app's feed to its end, and until the app has taken its newest certificate.
+/// Reads an app's feed to its end, and until the app has taken its newest certificate and lists
+/// the seller's requests under it.
 async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
@@ -247,8 +265,8 @@ async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
         if listed.is_none() {
             return Err(SellerAppError::Removed);
         }
-        let report = match received {
-            Ok(summary) => summary.report,
+        let summary = match received {
+            Ok(summary) => summary,
             // Once the seller has removed the app, one read fails like this, and the next one
             // reports it.
             Err(error) if !refused && is_not_current(&error) => {
@@ -257,12 +275,13 @@ async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
             }
             Err(error) => return Err(error.into()),
         };
+        let report = &summary.report;
         let has = |event: &AppEvent| report.events.contains(event);
         if has(&AppEvent::Removed) {
             return Err(SellerAppError::Removed);
         }
         // A read that waits for a key says so only with the event.
-        if report.stopped || has(&AppEvent::ListingWaitsForKey) {
+        if summary.account_gone || report.stopped || has(&AppEvent::ListingWaitsForKey) {
             return Err(SellerAppError::Unfinished);
         }
         if report.more {
@@ -271,10 +290,15 @@ async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
-            // With one that Paykit refuses, the app does nothing until the seller renews it.
-            return match paykit.certificate_refused() {
-                Some(_) => Err(SellerAppError::Unfinished),
-                None => Ok(()),
+            // With a certificate that Paykit refuses, the app does nothing until the seller
+            // renews it.
+            return if summary.records_unlisted.is_some()
+                || summary.scope_keys_awaited
+                || paykit.certificate_refused().is_some()
+            {
+                Err(SellerAppError::Unfinished)
+            } else {
+                Ok(())
             };
         }
         if read_again {

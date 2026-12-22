@@ -11,7 +11,7 @@ use std::{sync::Arc, time::Duration};
 
 use ed25519_dalek::VerifyingKey;
 use paykit_lib_v02::{Label, scopes::check_certificate};
-use paykit_sdk_v02::{AppScopes, JoinRequest, PaykitProtocol};
+use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
 use pubky::{
     Capabilities, ClientId, Keypair,
     deep_links::{DeepLinkScheme, SigninGrantDeepLink, SigninGrantParams},
@@ -44,7 +44,7 @@ use crate::{
     },
     persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
     real_setup::validate_xpub,
-    seller_app::{EarlierApp, SellerAppHost},
+    seller_app::{EarlierApp, SellerAppHost, rights, same_rights},
     setup_orchestration::CompanionRelay,
 };
 
@@ -268,7 +268,8 @@ impl SellerSetup {
             .append_pair(QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM);
         let account = bitkit_claim::AuthRequest::watch_only_account(relay.clone(), auth.secret);
 
-        let request = AppRequestBody::new(&keys, rights(&label)?, &auth);
+        let request =
+            AppRequestBody::new(&keys, rights(label.as_str()).map_err(unavailable)?, &auth);
         let request = AppRequest::sign(&keys, request).map_err(unavailable)?;
         let signed = serde_json::to_vec(request.signed()).map_err(unavailable)?;
         let url = ApprovalLink::attach(url.as_str(), &signed, None)
@@ -414,19 +415,6 @@ impl SellerSetup {
             .map_err(invalid)?;
         Ok(certificate.identity)
     }
-}
-
-/// What the server asks for: to sell under one label, with the two rights that this one
-/// requires (Paykit spec 3.1).
-fn rights(label: &Label) -> Result<Vec<String>, SellerSetupError> {
-    let rights = AppScopes::new().request_label(label).build();
-    Ok(rights.map_err(unavailable)?.scopes)
-}
-
-/// The SDK doesn't compare the rights with those asked for. A missing one would fail later,
-/// and the server doesn't hold one it didn't ask for.
-fn same_rights(approved: &[String], asked: &[String]) -> bool {
-    approved.len() == asked.len() && asked.iter().all(|right| approved.contains(right))
 }
 
 /// Buyers see the label, so it says nothing. It is random because the seller's apps on two
