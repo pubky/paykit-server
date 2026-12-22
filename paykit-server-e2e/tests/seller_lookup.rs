@@ -19,7 +19,7 @@ use paykit_server::{
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
 };
-use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
+use pubky_dispatch_client::app::{KEPT_BATCH_ANSWER_MS, OpBatch};
 use sellers::{Buyer, World, run};
 use sqlx::PgPool;
 use tokio::{runtime::Runtime, task::JoinSet};
@@ -405,6 +405,41 @@ fn a_new_app_finds_out_what_the_removed_one_sent() {
         assert_arrives_once(&world, &creator, &mut buyer, unsent, &expected).await;
         // The new app can't tell whether that one has arrived.
         assert_order(&world, sent, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The app doesn't list a record that it can't open, and that can be the order's request.
+#[test]
+fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_before_saving(&world, creator, id).await;
+        world.setups.feeds.close_idle(Duration::ZERO);
+        let damaged = world.setups.feeds.with(creator, |paykit| {
+            Box::pin(async move {
+                Box::pin(paykit.receive(None)).await?;
+                let sale = paykit.payee_activity().await?.remove(0);
+                let app = paykit.app_mut();
+                let unknown = Some(br#"{"v":99}"#.as_slice());
+                let write = app.held_record_op(&sale.record, unknown, Vec::new());
+                let write = write.await?;
+                app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
+                    .await?;
+                assert_eq!(paykit.payee_activity().await?.len(), 0);
+                Ok(())
+            })
+        });
+        damaged.await.unwrap();
+
+        for orders in [restarted(&world), restarted(&world)] {
+            orders.feeds().read(creator).await.unwrap();
+            orders.send(creator).await.unwrap();
+            assert_order(&world, id, "sending", None).await;
+        }
+        assert_eq!(references(&buyer.requests().await), ["order"]);
         world.database.cleanup().await;
     });
 }

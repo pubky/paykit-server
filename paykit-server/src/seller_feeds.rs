@@ -447,7 +447,10 @@ async fn record_news(
         Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let decided = look_up(&mut app.paykit, unclear, &mut activity, all_sent).await;
+    // The request of an order can be in a record that the app can't open and doesn't list.
+    let complete =
+        all_sent && !unclear.is_empty() && app.paykit.payee_activity_left_out().await? == 0;
+    let decided = look_up(&mut app.paykit, unclear, &mut activity, complete).await;
     // An app that another server has opened meanwhile may know too little.
     if !app.store.is_writer().await? {
         return Ok(());

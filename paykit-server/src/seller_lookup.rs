@@ -22,7 +22,7 @@ use crate::{
 /// read decides.
 ///
 /// `sales` are the requests in the app's records. `complete` says that the app has read its feed
-/// to the end and has nothing left to send again.
+/// to the end, has nothing left to send again and could open every record.
 pub(crate) async fn look_up(
     paykit: &mut Paykit,
     unclear: Vec<UnclearRequest>,
@@ -74,7 +74,8 @@ async fn recorded(
     let request = activity(paykit, &sale.record).await?.request;
     let request = request.ok_or(PersistenceError::CorruptOrMissing)?;
     let message_id = request.message().msg_id.clone();
-    // The app forgets a message after 30 days, and has none of an earlier app of the seller.
+    // The app forgets a message after 30 days, and a canceled request that never went out at
+    // once. It has none of an earlier app of the seller.
     let delivery = paykit.message_delivery(&message_id).await?;
     let delivery = delivery.map_or(RequestDelivery::OnItsWay, |at| RequestDelivery::from(&at));
     if delivery == RequestDelivery::Failed && sale.status == PayeeStatus::Requested {
