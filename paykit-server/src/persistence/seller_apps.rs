@@ -11,6 +11,7 @@ use pubky_dispatch_core::{
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -32,6 +33,14 @@ use crate::{
 /// The version before this one is [`CreatorCredentials`], written for Paykit v0.1.
 const SELLER_VERSION: u8 = 2;
 const APP_VERSION: u8 = 1;
+
+/// The rows of `seller_apps` whose app still has to be restored, see
+/// [`SellerApps::database_restored`]: their last read counts for nothing.
+const RESTORE_DUE: &str = "seller_apps.read_at = 'epoch'";
+
+/// The sellers whose app was last read before `$1`, and isn't one of [`RESTORE_DUE`].
+pub(super) const READ_BEFORE: &str =
+    "SELECT creator_id FROM seller_apps WHERE read_at > 'epoch' AND read_at < $1";
 
 /// What the server keeps about a seller: where their money goes, and under which label
 /// their app sells.
@@ -71,6 +80,8 @@ pub struct SellerApp {
     /// When the certificate was issued that the seller approved last, in Unix milliseconds. The app
     /// may not have it yet.
     pub certified_at: u64,
+    /// The database was put back to an earlier copy, so the app has done more than its state says.
+    pub restore_due: bool,
 }
 
 /// How far a seller's app is.
@@ -172,6 +183,90 @@ impl SellerApps {
              WHERE creators.id = seller_apps.creator_id AND creators.creator_lookup_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// Records that the database was put back to an earlier copy shortly before `at`. Every app that
+    /// was last read before that has to be restored, and returns how many of them are in use. A
+    /// repeat finds none: they have been read since, or still wait for it.
+    ///
+    /// The orders that were only prepared end, and no request goes out that hadn't by then. It may
+    /// have gone out later, and the restored app tells.
+    pub async fn database_restored(&self, at: OffsetDateTime) -> Result<usize, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        SellerRequests::withhold(&mut tx, at).await?;
+        sqlx::query(&format!(
+            "UPDATE marketplace_payment_preparations
+             SET state = 'voided', voided_at = CLOCK_TIMESTAMP(), updated_at = CLOCK_TIMESTAMP()
+             WHERE state = 'prepared' AND creator_id IN ({READ_BEFORE})"
+        ))
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let in_use: Vec<bool> = sqlx::query_scalar(&format!(
+            "UPDATE seller_apps SET read_at = 'epoch'
+             WHERE creator_id IN ({READ_BEFORE}) RETURNING stage = 'ready'"
+        ))
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(in_use.into_iter().filter(|in_use| *in_use).count())
+    }
+
+    /// How many apps in use still have to be restored.
+    pub async fn restores_due(&self) -> Result<i64, PersistenceError> {
+        sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM seller_apps WHERE stage = 'ready' AND {RESTORE_DUE}"
+        ))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
+    /// The seller's account and the index of its next address; `None` without an account.
+    pub async fn next_address(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let row: Option<(Uuid, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT id, creator_lookup_hash, credential_envelope, next_child_index
+             FROM creators WHERE creator_lookup_hash = $1",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let Some((id, creator_lookup_hash, credential_envelope, index)) = row else {
+            return Ok(None);
+        };
+        let seller = self.open_seller(&CreatorRow {
+            id,
+            creator_lookup_hash,
+            credential_envelope,
+        })?;
+        Ok(seller.bitcoin_account.map(|account| (account, index)))
+    }
+
+    /// Lets the seller's new orders go on with the address of this index, or a later one.
+    pub async fn skip_addresses(
+        &self,
+        creator: &CreatorPubky,
+        index: i64,
+    ) -> Result<(), PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        sqlx::query(
+            "UPDATE creators SET next_child_index = $2, updated_at = NOW()
+             WHERE creator_lookup_hash = $1 AND next_child_index < $2",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(index)
         .execute(&self.pool)
         .await
         .map(|_| ())
@@ -297,11 +392,14 @@ impl SellerApps {
             return tx.commit().await.map_err(unavailable);
         }
 
-        sqlx::query("DELETE FROM seller_apps WHERE creator_id = $1")
-            .bind(creator_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+        // With which address the seller's new orders can go on is still open with a new app too.
+        let restore_due: Option<bool> = sqlx::query_scalar(&format!(
+            "DELETE FROM seller_apps WHERE creator_id = $1 RETURNING {RESTORE_DUE}"
+        ))
+        .bind(creator_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         let join = &approved.join;
         let app = self.seal(
             &EnvelopeContext::seller_app(hash, approved.id),
@@ -317,8 +415,9 @@ impl SellerApps {
         sqlx::query(
             "INSERT INTO seller_apps
                  (id, creator_id, stage, app_envelope, next_credential_envelope, account_due,
-                  certified_at)
-             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5, $6)",
+                  certified_at, read_at)
+             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5, $6,
+                     CASE WHEN $7 THEN 'epoch' ELSE CLOCK_TIMESTAMP() END)",
         )
         .bind(approved.id)
         .bind(creator_id)
@@ -326,6 +425,7 @@ impl SellerApps {
         .bind(next)
         .bind(account_due)
         .bind(certified_at)
+        .bind(restore_due.unwrap_or(false))
         .execute(&mut *tx)
         .await
         .map_err(conflict)?;
@@ -547,14 +647,16 @@ impl SellerApps {
         connection: &mut PgConnection,
         id: Uuid,
     ) -> Result<SellerApp, PersistenceError> {
-        let (envelope, creator_id, certified_at): (Vec<u8>, Uuid, i64) = sqlx::query_as(
-            "SELECT app_envelope, creator_id, certified_at FROM seller_apps WHERE id = $1",
-        )
+        let app: Option<(Vec<u8>, Uuid, i64, bool)> = sqlx::query_as(&format!(
+            "SELECT app_envelope, creator_id, certified_at, {RESTORE_DUE}
+             FROM seller_apps WHERE id = $1"
+        ))
         .bind(id)
         .fetch_optional(&mut *connection)
         .await
-        .map_err(unavailable)?
-        .ok_or(PersistenceError::CorruptOrMissing)?;
+        .map_err(unavailable)?;
+        let (envelope, creator_id, certified_at, restore_due) =
+            app.ok_or(PersistenceError::CorruptOrMissing)?;
         let row: CreatorRow = sqlx::query_as(
             "SELECT id, creator_lookup_hash, credential_envelope
              FROM creators WHERE id = $1",
@@ -593,6 +695,7 @@ impl SellerApps {
             keys: app.keys,
             join,
             certified_at: u64::try_from(certified_at).map_err(corrupt)?,
+            restore_due,
         })
     }
 

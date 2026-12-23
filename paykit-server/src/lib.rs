@@ -29,6 +29,8 @@ pub mod persistence;
 pub mod real_setup;
 /// Server lifecycle, dependency checks, admission control, and shutdown.
 pub mod runtime;
+/// The address of a seller's next order after the database was put back to an earlier copy.
+mod seller_addresses;
 /// The sellers' Paykit v0.2 apps.
 pub mod seller_app;
 /// The setup addresses and the readiness check on the sellers' Paykit v0.2 apps.

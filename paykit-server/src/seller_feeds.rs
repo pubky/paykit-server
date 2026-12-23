@@ -21,16 +21,19 @@ use tokio::{sync::Mutex, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::{
+    config::BitcoinNetwork,
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
     persistence::{
         PersistenceError, SellerAppStage, SellerAppStore, SellerRequests, UnclearRequest,
     },
     runtime::{Runtime, TaskRegistry},
+    seller_addresses::{MARGIN, NextAddress},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{answer, look_up},
     seller_payments::usdt_transfer,
     usdt::ProvenTransfer,
     usdt_proof::is_usdt,
+    workers::observer::ElectrumPort,
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -83,6 +86,8 @@ struct OpenApp {
     recorded: Vec<Answer>,
     /// The requests with a proof in USDT that has been read.
     proven: HashSet<[u8; 32]>,
+    /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
+    restoring: bool,
 }
 
 impl OpenApp {
@@ -94,6 +99,7 @@ impl OpenApp {
             used_at: Instant::now(),
             recorded: Vec::new(),
             proven: HashSet::new(),
+            restoring: false,
         }
     }
 }
@@ -111,6 +117,8 @@ pub struct SellerFeeds {
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
     runtime: Option<Arc<Runtime>>,
+    /// Shows which addresses somebody has paid to. Without it, no app is restored.
+    chain: Option<(Arc<dyn ElectrumPort>, BitcoinNetwork)>,
 }
 
 impl SellerFeeds {
@@ -121,7 +129,13 @@ impl SellerFeeds {
             unreadable: StdMutex::default(),
             work: Arc::default(),
             runtime: None,
+            chain: None,
         }
+    }
+
+    pub fn with_chain(mut self, chain: Arc<dyn ElectrumPort>, network: BitcoinNetwork) -> Self {
+        self.chain = Some((chain, network));
+        self
     }
 
     /// Begins no work once the server stops or has lost its database to another one, and lets
@@ -148,6 +162,9 @@ impl SellerFeeds {
     /// Work that has begun goes on to its end when the caller stops waiting for it, so the next
     /// user never meets a write that is still under way. Its result counts only if no other server
     /// has opened the app meanwhile, because it may rest on what the app has read alone.
+    ///
+    /// An app that is being restored is only read until it has caught up. Before that, it could give
+    /// a buyer something twice.
     pub async fn with<T, W>(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -181,9 +198,13 @@ impl SellerFeeds {
     {
         self.on_seat(creator, move |feeds, creator, seat| {
             Box::pin(async move {
-                feeds
-                    .use_app(creator, seat, |app| work(&mut app.paykit, &app.store))
-                    .await
+                let work = feeds.use_app(creator, seat, |app| {
+                    if app.restoring {
+                        return Box::pin(async { Err(SellerAppError::Unfinished) });
+                    }
+                    work(&mut app.paykit, &app.store)
+                });
+                work.await
             })
         })
         .await
@@ -310,13 +331,48 @@ impl SellerFeeds {
                 let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
                 let read = feeds.use_app(creator, seat, |app| read_news(app, requests, seller));
                 let (finished, wait) = read.await?;
-                if finished {
+                if finished && seat.as_ref().is_some_and(|app| app.restoring) {
+                    feeds.end_restore(creator, seat).await?;
+                } else if finished {
                     feeds.host.apps().mark_read(creator).await?;
                 }
                 Ok((finished, wait))
             })
         })
         .await
+    }
+
+    /// Lets a restored app that has caught up go on, and the seller have new orders.
+    async fn end_restore(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+    ) -> Result<(), SellerFeedError> {
+        let sales = self.use_app(creator, seat, |app| {
+            Box::pin(async { Ok(app.paykit.payee_activity().await?.entries) })
+        });
+        let sales = sales.await?;
+        let requests: Vec<_> = sales.iter().filter_map(|sale| sale.request_hash).collect();
+        let without_order = self.host.requests().without_order(&requests).await?;
+        let (chain, network) = self.chain.as_ref().ok_or(SellerAppError::Unfinished)?;
+        let apps = self.host.apps();
+        if let Some((account, index)) = apps.next_address(creator).await? {
+            let mut next = NextAddress::new(account, network, index);
+            next.skip_asked(&sales)?;
+            let unpaid = next.skip_paid(chain.as_ref()).await;
+            unpaid.map_err(|_| SellerAppError::Unfinished)?;
+            apps.skip_addresses(creator, next.index() + MARGIN).await?;
+        }
+        apps.mark_read(creator).await?;
+        if let Some(app) = seat {
+            app.restoring = false;
+        }
+        tracing::info!(
+            event = "paykit_seller_restored",
+            requests_without_order = without_order,
+            "A seller goes on after the database was put back to an earlier copy"
+        );
+        Ok(())
     }
 
     /// Reads the seller's feed whenever there is news, until the seller has to connect again.
@@ -375,6 +431,14 @@ impl SellerFeeds {
             if let Ok(app) = self.host.apps().load(id).await {
                 let _ = self.read(&app.creator).await;
             }
+        }
+        let sellers = self.host.apps().restores_due().await?;
+        if sellers > 0 {
+            tracing::warn!(
+                event = "paykit_sellers_not_restored",
+                sellers,
+                "These sellers get no orders until their app has caught up with the restored database"
+            );
         }
         let sellers = self.unreadable();
         if sellers > 0 {
@@ -476,7 +540,9 @@ impl SellerFeeds {
         let opened = Box::pin(self.host.open(&app)).await;
         self.note_readable(creator, &opened);
         let (paykit, store) = opened?;
-        Ok(OpenApp::new(id, paykit, store))
+        let mut open = OpenApp::new(id, paykit, store);
+        open.restoring = app.restore_due;
+        Ok(open)
     }
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
