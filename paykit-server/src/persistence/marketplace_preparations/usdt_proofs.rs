@@ -43,7 +43,7 @@ struct ProofStatusRow {
     ended: bool,
     /// Whether the seller has an app that can credit it.
     connected: bool,
-    /// Whether another order has the transfer, also on Paykit v0.1, or is about to get it.
+    /// Whether another order has the transfer, or is about to get it.
     taken: bool,
     /// Whether Paykit couldn't tell to the last if something else has the transfer.
     unclear: bool,
@@ -189,10 +189,6 @@ impl MarketplacePreparationStore {
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
                        AND (other.pays OR other.crediting OR other.credited)
-                 ) AND NOT EXISTS (
-                     -- It may have paid for something on Paykit v0.1.
-                     SELECT 1 FROM usdt_observations
-                     WHERE transfer_lookup_hash = proof.transfer_lookup_hash
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
@@ -236,9 +232,6 @@ impl MarketplacePreparationStore {
                         WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                           AND other.outbox_id <> proof.outbox_id
                           AND (other.pays OR other.crediting OR other.credited)
-                    ) OR EXISTS (
-                        SELECT 1 FROM usdt_observations
-                        WHERE transfer_lookup_hash = proof.transfer_lookup_hash
                     ) AS taken,
                     (proof.pays OR proof.crediting) AND NOT proof.credited
                         AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,

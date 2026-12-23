@@ -46,7 +46,7 @@ use time::OffsetDateTime;
 
 mod common;
 
-use common::arbitrum::{BLOCK, CREATOR, RECIPIENT, Rpc, fixture, name_on_v02, proof, record};
+use common::arbitrum::{BLOCK, CREATOR, RECIPIENT, Rpc, fixture, proof, record};
 
 const BUNDLES: [&str; 2] = ["000G40R40M30E209185GR38E1W", "000G40R40M30E209185GR38E2W"];
 const LOCK_RESOURCE: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy/pub/app.locks/000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG.json";
@@ -2199,42 +2199,6 @@ async fn locks_ignores_a_transfer_a_marketplace_request_already_owns() {
                 .count(),
             1
         );
-    }
-}
-
-#[tokio::test]
-async fn a_transfer_that_pays_an_order_on_paykit_v02_pays_no_invoice() {
-    let (database, store, creator_id, creator, bundle, invoice) = two_attempt_invoice().await;
-    let order = store
-        .create_atomic(AtomicInvoiceInput {
-            creator: &creator,
-            reader: &parse_reader(CREATOR).unwrap(),
-            bundle_binding: BUNDLES[1].as_bytes(),
-            lock_resource_binding: b"lock",
-            payment_request_binding: BUNDLES[1].as_bytes(),
-            invoice_payloads: &Payload { index: 1 },
-            proposal_acceptance_seconds: 3600,
-            payment_window_seconds: 3 * 86400,
-        })
-        .await
-        .unwrap();
-    let requested = invoice.invoice_created_at() + time::Duration::days(2);
-    record_proposal_time(&database, 0, Some(requested)).await;
-    let rpc = Rpc::start().await;
-    rpc.chain.lock().unwrap().timestamp = attempt_bound(requested);
-    for (there, seen) in [
-        ("pays", (false, 0)),
-        ("crediting", (false, 0)),
-        ("credited", (false, 0)),
-        ("", (true, 2)),
-    ] {
-        name_on_v02(database.pool(), order.invoice_id(), there).await;
-        let verifier = ArbitrumVerifier::new(rpc.url.clone()).unwrap();
-        store
-            .observe_usdt_request(creator_id, &creator, &record(0), &verifier, Some(&bundle))
-            .await
-            .unwrap();
-        assert_eq!(status(&store, &bundle).await, seen);
     }
 }
 

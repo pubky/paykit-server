@@ -3,7 +3,7 @@
 use super::*;
 use crate::persistence::{
     usdt_attempts::{self, ProposalTimes, ReceiptOwner},
-    usdt_orders::{StoredProof, pays_on_v02},
+    usdt_orders::StoredProof,
 };
 use crate::usdt::{
     ArbitrumVerifier, MAX_SCAN_CANDIDATES, PaymentCandidate, PaymentContext, VerificationError,
@@ -496,9 +496,6 @@ impl InvoiceStore {
                     .map_err(|_| PersistenceError::Unavailable)?;
                 return Ok(true);
             }
-        }
-        if pays_on_v02(&mut tx, transfer_hash).await? {
-            return Ok(false);
         }
         let id = existing.map(|(id, _, _)| id).unwrap_or_else(Uuid::new_v4);
         let facts = TransferFacts {

@@ -21,7 +21,7 @@ use uuid::Uuid;
 mod common;
 
 use common::{
-    arbitrum::{BLOCK, Rpc, fixture, name_on_v02, record},
+    arbitrum::{BLOCK, Rpc, fixture, record},
     marketplace_rig::*,
 };
 
@@ -1047,27 +1047,6 @@ async fn one_transfer_belongs_to_one_request_for_good() {
     .await
     .unwrap();
     assert_eq!(owners, 1);
-    rig.cleanup().await;
-}
-
-#[tokio::test]
-async fn a_transfer_that_pays_an_order_on_paykit_v02_pays_no_request() {
-    let rig = rig(BOTH_RAILS, true).await;
-    let rpc = Rpc::start().await;
-    let request = offered(&rig, 0, &[]).await;
-    let order = offered(&rig, 1, &[]).await;
-    let order = Uuid::parse_str(&order.invoice).unwrap();
-    chain(&rpc, |chain| chain.timestamp = request.at(10));
-    for (there, paid_asset) in [
-        ("pays", Value::Null),
-        ("crediting", Value::Null),
-        ("credited", Value::Null),
-        ("", json!("USDT")),
-    ] {
-        name_on_v02(rig.database.pool(), order, there).await;
-        submit(&rig, &rpc, 0).await;
-        assert_eq!(rig.status(&request.invoice).await["paid_asset"], paid_asset);
-    }
     rig.cleanup().await;
 }
 
