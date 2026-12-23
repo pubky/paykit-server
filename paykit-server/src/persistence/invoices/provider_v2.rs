@@ -497,6 +497,7 @@ impl InvoiceStore {
                 intent_envelope: outbox_envelope.as_bytes(),
                 intent_kind: "payment_request_proposal",
                 proposal_lookup_hash: Some(proposal_hash.as_bytes()),
+                usdt_proof_until: payment_record.usdt_proof_until(input.deadline),
             },
         )
         .await?;

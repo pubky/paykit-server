@@ -44,7 +44,7 @@ use crate::{
     },
     persistence::{
         PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget,
-        bitcoin_orders::PAID_ORDERS,
+        bitcoin_orders::PAID_ORDERS, marketplace_preparations::LATE_USDT_PROOF,
     },
 };
 
@@ -207,6 +207,22 @@ impl InvoicePaymentRecordV1 {
         Ok(record)
     }
 
+    /// Reads the stored record of an invoice.
+    pub(super) fn of_invoice(
+        crypto: &Crypto,
+        creator_hash: LookupHash,
+        invoice: Uuid,
+        envelope: Vec<u8>,
+    ) -> Result<Self, PersistenceError> {
+        let record = crypto
+            .decrypt(
+                &EnvelopeContext::invoice_payment_record(creator_hash, invoice),
+                &EncryptedEnvelope::from_bytes(envelope),
+            )
+            .map_err(|_| PersistenceError::CorruptOrMissing)?;
+        postcard::from_bytes(&record).map_err(|_| PersistenceError::CorruptOrMissing)
+    }
+
     pub(crate) fn derivation_index(&self) -> i64 {
         self.derivation_index
     }
@@ -228,6 +244,11 @@ impl InvoicePaymentRecordV1 {
 
     pub(crate) fn has_usdt(&self) -> bool {
         self.usdt.is_some()
+    }
+
+    /// Until when the server waits for the proof of a USDT payment, if one can pay the invoice.
+    fn usdt_proof_until(&self, payment_deadline: OffsetDateTime) -> Option<OffsetDateTime> {
+        self.has_usdt().then(|| payment_deadline + LATE_USDT_PROOF)
     }
 
     pub(crate) fn usdt_required_amount(&self) -> Result<u64, PersistenceError> {
@@ -1826,6 +1847,7 @@ impl InvoiceStore {
                 intent_envelope: payment_request_envelope.as_bytes(),
                 intent_kind: "payment_request_proposal",
                 proposal_lookup_hash: Some(proposal_lookup_hash.as_bytes()),
+                usdt_proof_until: payment_record.usdt_proof_until(payment_deadline),
             },
         )
         .await?;
@@ -1946,6 +1968,7 @@ struct OutboxInsert<'a> {
     intent_envelope: &'a [u8],
     intent_kind: &'static str,
     proposal_lookup_hash: Option<&'a [u8; 32]>,
+    usdt_proof_until: Option<OffsetDateTime>,
 }
 
 async fn insert_outbox(
@@ -1954,8 +1977,9 @@ async fn insert_outbox(
 ) -> Result<(), PersistenceError> {
     sqlx::query(
         "INSERT INTO outbox \
-         (id, creator_id, invoice_id, intent_envelope, intent_kind, status, proposal_lookup_hash) \
-         VALUES ($1, $2, $3, $4, $5, 'queued', $6)",
+         (id, creator_id, invoice_id, intent_envelope, intent_kind, status, proposal_lookup_hash, \
+          usdt_proof_until) \
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7)",
     )
     .bind(row.id)
     .bind(row.creator_id)
@@ -1963,6 +1987,7 @@ async fn insert_outbox(
     .bind(row.intent_envelope)
     .bind(row.intent_kind)
     .bind(row.proposal_lookup_hash.map(<[u8; 32]>::as_slice))
+    .bind(row.usdt_proof_until)
     .execute(&mut **tx)
     .await
     .map_err(|_| PersistenceError::Unavailable)?;

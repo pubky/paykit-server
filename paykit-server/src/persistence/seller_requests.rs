@@ -575,8 +575,7 @@ impl SellerRequests {
         tx.commit().await.map_err(unavailable)
     }
 
-    /// A request takes only one proof. One that isn't the server's is passed over, and so is one of
-    /// Locks, whose orders can't be paid in USDT on Paykit v0.2 yet.
+    /// A request takes only one proof. One that isn't the server's is passed over.
     async fn keep_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -587,8 +586,7 @@ impl SellerRequests {
         let creator = self.hash(creator);
         let id: Option<Uuid> = sqlx::query_scalar(
             "SELECT outbox.id FROM outbox JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = $2
-               AND outbox.marketplace_preparation_id IS NOT NULL",
+             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = $2",
         )
         .bind(creator.as_bytes().as_slice())
         .bind(request.as_slice())

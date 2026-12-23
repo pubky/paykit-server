@@ -19,8 +19,10 @@ struct DueProof {
     /// Set when this check began. Another time or none shows that a later check has ended, whose
     /// answer is newer.
     next_check_at: OffsetDateTime,
-    preparation_id: Uuid,
-    activated_at: OffsetDateTime,
+    /// The Shop's order or the invoice of Locks.
+    order_id: Uuid,
+    is_invoice: bool,
+    opened_at: OffsetDateTime,
     payment_deadline: OffsetDateTime,
     creator_lookup_hash: Vec<u8>,
     payment_record_envelope: Vec<u8>,
@@ -64,15 +66,21 @@ impl MarketplacePreparationStore {
                  RETURNING outbox_id, proof_envelope, next_check_at
              )
              SELECT due.outbox_id, due.proof_envelope, due.next_check_at,
-                    preparation.id AS preparation_id, preparation.activated_at,
-                    preparation.payment_deadline, creators.creator_lookup_hash,
-                    settlement.payment_record_envelope
+                    COALESCE(preparation.id, invoice.id) AS order_id,
+                    invoice.id IS NOT NULL AS is_invoice,
+                    COALESCE(preparation.activated_at, invoice.invoice_created_at) AS opened_at,
+                    COALESCE(preparation.payment_deadline, invoice.payment_deadline)
+                        AS payment_deadline,
+                    creators.creator_lookup_hash,
+                    COALESCE(settlement.payment_record_envelope, invoice.payment_record_envelope)
+                        AS payment_record_envelope
              FROM due
              JOIN outbox ON outbox.id = due.outbox_id
-             JOIN marketplace_payment_preparations preparation
-               ON preparation.id = outbox.marketplace_preparation_id
-             JOIN marketplace_settlements settlement
-               ON settlement.preparation_id = preparation.id
+             LEFT JOIN marketplace_payment_preparations preparation
+                    ON preparation.id = outbox.marketplace_preparation_id
+             LEFT JOIN marketplace_settlements settlement
+                    ON settlement.preparation_id = preparation.id
+             LEFT JOIN invoices invoice ON invoice.id = outbox.invoice_id
              JOIN creators ON creators.id = outbox.creator_id",
         )
         .bind(limit)
@@ -103,17 +111,18 @@ impl MarketplacePreparationStore {
             due.outbox_id,
             due.proof_envelope,
         )?;
-        let order = self.decrypt_settlement_payment_record(
-            creator_hash,
-            due.preparation_id,
-            due.payment_record_envelope,
-        )?;
+        let (order, record) = (due.order_id, due.payment_record_envelope);
+        let order = if due.is_invoice {
+            InvoicePaymentRecordV1::of_invoice(&self.crypto, creator_hash, order, record)?
+        } else {
+            self.decrypt_settlement_payment_record(creator_hash, order, record)?
+        };
         let recipient = order
             .usdt_address()?
             .ok_or(PersistenceError::CorruptOrMissing)?;
         let terms = OrderTerms {
             amount: order.usdt_required_amount()?,
-            opened_at: due.activated_at,
+            opened_at: due.opened_at,
             deadline: due.payment_deadline,
         };
         let over = due.payment_deadline + LAST_CHECK < OffsetDateTime::now_utc();
@@ -136,12 +145,17 @@ impl MarketplacePreparationStore {
         let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);
         let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        // A cancellation holds this lock too, so one of the two sees the other.
-        sqlx::query("SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE")
-            .bind(due.preparation_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+        // A cancellation or a drain holds this lock too, so one of the two sees the other.
+        for order_row in [
+            "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
+            "SELECT 1 FROM invoices WHERE id = $1 FOR UPDATE",
+        ] {
+            sqlx::query(order_row)
+                .bind(due.order_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
         // Two sellers can have the same address, and a buyer can sign one transfer for both. It pays
         // only one of them, also when both are checked at the same time.
         sqlx::query(
