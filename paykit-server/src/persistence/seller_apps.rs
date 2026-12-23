@@ -57,6 +57,16 @@ pub struct SellerApp {
     pub join: Option<JoinRequest>,
 }
 
+/// How far a seller's app is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SellerAppStage {
+    /// The seller approved it, and it still has to join.
+    Approved,
+    Ready,
+    /// It can't go on until the seller connects again.
+    Ended,
+}
+
 /// The sellers' apps in the database.
 #[derive(Clone, Debug)]
 pub struct SellerApps {
@@ -79,16 +89,55 @@ impl SellerApps {
         row.map(|row| self.open_seller(&row)).transpose()
     }
 
-    /// The seller's app, whether it has joined or not.
-    pub async fn app_of(&self, creator: &CreatorPubky) -> Result<Option<Uuid>, PersistenceError> {
+    /// The seller's app and how far it is.
+    pub async fn app_of(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<Option<(Uuid, SellerAppStage)>, PersistenceError> {
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
-        sqlx::query_scalar(
-            "SELECT seller_apps.id FROM seller_apps
+        let app: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT seller_apps.id, seller_apps.stage FROM seller_apps
              JOIN creators ON creators.id = seller_apps.creator_id
              WHERE creators.creator_lookup_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
         .fetch_optional(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        app.map(|(id, stage)| {
+            let stage = match stage.as_str() {
+                "approved" => SellerAppStage::Approved,
+                "ready" => SellerAppStage::Ready,
+                "ended" => SellerAppStage::Ended,
+                _ => return Err(PersistenceError::CorruptOrMissing),
+            };
+            Ok((id, stage))
+        })
+        .transpose()
+    }
+
+    /// Records that the feed of the seller's app was read to its end.
+    pub async fn mark_read(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        sqlx::query(
+            "UPDATE seller_apps SET read_at = clock_timestamp() FROM creators
+             WHERE creators.id = seller_apps.creator_id AND creators.creator_lookup_hash = $1",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// The apps whose feed was last read a day ago or earlier, the longest first.
+    pub async fn unread_for_a_day(&self) -> Result<Vec<Uuid>, PersistenceError> {
+        sqlx::query_scalar(
+            "SELECT id FROM seller_apps
+             WHERE stage = 'ready' AND read_at <= clock_timestamp() - INTERVAL '1 day'
+             ORDER BY read_at",
+        )
+        .fetch_all(&self.pool)
         .await
         .map_err(unavailable)
     }
@@ -205,8 +254,8 @@ impl SellerApps {
         self.load_row(&mut connection, id).await
     }
 
-    /// Records that an app has joined, and forgets its approval.
-    pub async fn joined(&self, app: &SellerApp) -> Result<(), PersistenceError> {
+    /// Records that an app has joined or goes on with a renewal, and forgets its approval.
+    pub async fn connected(&self, app: &SellerApp) -> Result<(), PersistenceError> {
         let hash = self.crypto.lookup_hash(app.creator.to_string().as_bytes());
         let envelope = self.seal(
             &EnvelopeContext::seller_app(hash, app.id),

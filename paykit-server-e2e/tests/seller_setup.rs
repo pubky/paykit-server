@@ -1,16 +1,17 @@
 //! Connecting sellers for Paykit v0.2.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use paykit_sdk_v02::JoinRequest;
 use paykit_server::{
     persistence::{ApprovedApp, PersistenceError, identity_key},
+    seller_feeds::SellerFeeds,
     seller_setup::{SellerSetup, SellerSetupError},
 };
 use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
 use pubky_dispatch_core::{
     keys::AppKeys,
-    records::{AppRequest, AppRequestBody, AuthRequest},
+    records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH},
 };
 use sellers::{SellerWallet, WAIT, World, account, host, run, stored_account};
 use uuid::Uuid;
@@ -307,6 +308,30 @@ fn a_removal_counts_also_while_the_dispatch_has_lost_the_account() {
             .unwrap()
             .unwrap();
         assert_ne!(world.assert_one_working_app().await, first);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_missing_identity_file_never_leads_to_a_second_app() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let app = world.assert_one_working_app().await;
+
+        // Without the file the seller seems to have no app, so the link asks for a new one. The
+        // approval then shows that they still have the first.
+        let files = world.dispatch.files();
+        files.remove(seller.identity.public(), IDENTITY_PATH);
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        assert_eq!(
+            world.approve(&mut seller, &mut setup).await,
+            Err(SellerSetupError::StillConnected)
+        );
+        assert_eq!(world.assert_one_working_app().await, app);
+
+        world.connect_again(&mut seller).await;
+        assert_eq!(world.assert_one_working_app().await, app);
         world.database.cleanup().await;
     });
 }
@@ -617,7 +642,8 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_eq!(world.apps().await.len(), 1);
         let restarted = host(&world.database, &world.crypto, &world.dispatch);
-        assert_eq!(Box::pin(restarted.resume()).await.unwrap(), 0);
+        let restarted = Arc::new(SellerFeeds::new(restarted));
+        assert_eq!(restarted.resume().await.unwrap(), 0);
         world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
@@ -628,7 +654,7 @@ fn an_accepted_approval_is_finished_after_a_failure() {
 fn an_approval_that_is_stored_already_is_accepted_again() {
     run(async |world| {
         let seller = world.seller("seller", 0).await;
-        let apps = world.setups.host.apps();
+        let apps = world.setups.feeds.host().apps();
         let first = approved(&seller, None);
         for _ in 0..2 {
             apps.accept(&first).await.unwrap();
@@ -641,7 +667,10 @@ fn an_approval_that_is_stored_already_is_accepted_again() {
         }
         assert_eq!(apps.accept(&first).await, Err(PersistenceError::Conflict));
         // The first one can't have joined any more.
-        assert_eq!(apps.joined(&stored).await, Err(PersistenceError::Conflict));
+        assert_eq!(
+            apps.connected(&stored).await,
+            Err(PersistenceError::Conflict)
+        );
         assert_eq!(world.apps().await, [(second.id, "approved".to_owned())]);
         world.database.cleanup().await;
     });
@@ -687,11 +716,12 @@ fn an_app_whose_dispatch_hangs_holds_up_no_other() {
         }
         world.dispatch.hold_back_next("GET", "/feed");
         let restarted = host(&world.database, &world.crypto, &world.dispatch);
-        let resumed = tokio::time::timeout(Duration::from_secs(60), Box::pin(restarted.resume()));
+        let restarted = Arc::new(SellerFeeds::new(restarted));
+        let resumed = tokio::time::timeout(Duration::from_secs(60), restarted.resume());
         assert_eq!(resumed.await.unwrap().unwrap(), 1);
-        world.dispatch.let_go();
         let stages: Vec<_> = world.apps().await.into_iter().map(|app| app.1).collect();
         assert_eq!(stages, ["approved", "ready"]);
+        world.dispatch.let_go();
         world.database.cleanup().await;
     });
 }

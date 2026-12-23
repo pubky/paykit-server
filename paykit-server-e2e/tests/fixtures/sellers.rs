@@ -22,6 +22,7 @@ use paykit_server::{
     },
     persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost},
+    seller_feeds::SellerFeeds,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
     setup_orchestration::PubkyCompanionRelay,
 };
@@ -71,7 +72,7 @@ impl World {
             .build()
             .unwrap();
         let setups = SellerSetups {
-            host: host(&database, &crypto, &dispatch),
+            feeds: Arc::new(SellerFeeds::new(host(&database, &crypto, &dispatch))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -211,6 +212,13 @@ impl World {
         assert_eq!(connected.as_ref(), Some(&seller.creator));
     }
 
+    /// The seller connects again with a link of their own.
+    pub async fn connect_again(&self, seller: &mut SellerWallet) {
+        let mut setup = self.begin(Some(&seller.creator)).await;
+        let connected = self.approve(seller, &mut setup).await.unwrap();
+        assert_eq!(connected.as_ref(), Some(&seller.creator));
+    }
+
     /// The server's record of a seller, as a restarted server reads it.
     pub async fn stored(&self, creator: &CreatorPubky) -> Option<Seller> {
         host(&self.database, &self.crypto, &self.dispatch)
@@ -238,14 +246,14 @@ impl World {
         let host = host(&self.database, &self.crypto, &self.dispatch);
         let app = host.apps().load(*id).await.unwrap();
         assert!(app.join.is_none(), "a joined app's approval is forgotten");
-        let mut paykit = Box::pin(host.open(&app)).await.unwrap();
+        let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
         let summary = Box::pin(paykit.receive(None)).await.unwrap();
         assert!(summary.certificate_refused.is_none());
         *id
     }
 
     pub async fn app_id(&self, id: Uuid) -> [u8; 16] {
-        let app = self.setups.host.apps().load(id).await.unwrap();
+        let app = self.setups.feeds.host().apps().load(id).await.unwrap();
         app.keys.app_id_bytes()
     }
 
@@ -255,9 +263,9 @@ impl World {
     }
 
     async fn open(&self, id: Uuid) -> Paykit {
-        let host = &self.setups.host;
+        let host = self.setups.feeds.host();
         let app = host.apps().load(id).await.unwrap();
-        Box::pin(host.open(&app)).await.unwrap()
+        Box::pin(host.open(&app)).await.unwrap().0
     }
 
     /// Moves a seller's address counter, as orders do.
@@ -321,6 +329,15 @@ impl SellerWallet {
         let change = CertChange {
             scopes: Some(rights),
             expires_at: None,
+        };
+        Box::pin(self.signer.renew(app_id, change)).await.unwrap();
+    }
+
+    /// Gives an app a certificate that expires at `ms`.
+    pub async fn set_expiry(&mut self, app_id: [u8; 16], ms: u64) {
+        let change = CertChange {
+            scopes: None,
+            expires_at: Some(ms),
         };
         Box::pin(self.signer.renew(app_id, change)).await.unwrap();
     }

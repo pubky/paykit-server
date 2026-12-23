@@ -1,6 +1,12 @@
 //! The store of a seller's Paykit v0.2 app, on PostgreSQL.
 
-use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
+    time::Duration,
+};
 
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
@@ -324,6 +330,7 @@ async fn a_second_opening_shuts_out_the_first() {
         first.scan(NS, b"none", None, 9).await.err(),
         first.scan(NS, b"", None, 0).await.err(),
         first.commit(put("key", "later")).await.err(),
+        first.store().commit(WriteBatch::new()).err(),
     ] {
         assert_eq!(refused, Some(StoreError::InUse));
     }
@@ -456,6 +463,25 @@ async fn an_unclear_commit_needs_a_new_opening() {
         }
         world.database.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn a_panic_during_a_commit_closes_the_store() {
+    let world = World::new().await;
+    let app = world.add_app(SELLER).await;
+    let store = world.try_open(SELLER, app).await.unwrap();
+    // A commit panics on an async task, which `StoreHandle::blocking` keeps it away from.
+    let commit = AssertUnwindSafe(|| store.commit(put("key", "value")));
+    assert!(catch_unwind(commit).is_err());
+    for refused in [
+        store.get(NS, b"key").err(),
+        store.scan(NS, b"", None, 9).err(),
+        store.commit(WriteBatch::new()).err(),
+    ] {
+        assert_eq!(refused, Some(StoreError::Unavailable));
+    }
+    assert_eq!(all(&world.open(SELLER, app).await).await, []);
+    world.database.cleanup().await;
 }
 
 #[tokio::test]

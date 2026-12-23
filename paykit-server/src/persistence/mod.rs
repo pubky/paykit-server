@@ -40,4 +40,4 @@ pub use process_lock::{
     release_process_ownership,
 };
 pub use seller_app_state::SellerAppStore;
-pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerApps, identity_key};
+pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerAppStage, SellerApps, identity_key};
