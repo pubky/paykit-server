@@ -155,6 +155,29 @@ fn a_renewal_keeps_the_delivered_and_the_waiting_request() {
     });
 }
 
+/// The buyer's app can't reach that of the seller until it has taken its new certificate.
+#[test]
+fn a_refusal_right_after_a_renewal_arrives_with_the_next_try() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        world.dispatch.advance_ms(1_000);
+        let expiry = world.dispatch.now_ms() + 3_600_000;
+        seller.set_expiry(seller.app(), expiry).await;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+
+        buyer.requests().await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_answer_read_before_a_crash_is_recorded_after_it() {
     run(async |world| {
