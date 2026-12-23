@@ -352,6 +352,32 @@ fn a_transfer_that_nobody_can_credit_any_more_opens_no_lock() {
     });
 }
 
+#[test]
+fn a_transfer_that_paid_for_something_on_paykit_v01_opens_no_lock() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask(&world, FIRST).await;
+        shop.ask(&world, SECOND).await;
+        shop.pay(&world, SECOND).await;
+        let earlier = sqlx::query(
+            "INSERT INTO usdt_observations
+                 (id, invoice_id, transfer_lookup_hash, observation_envelope, confirmations,
+                  present, finalized)
+             SELECT GEN_RANDOM_UUID(), invoices.id, proof.transfer_lookup_hash, '', 1, TRUE, TRUE
+             FROM usdt_proofs proof, invoices
+             WHERE NOT EXISTS (SELECT 1 FROM outbox
+                               WHERE id = proof.outbox_id AND invoice_id = invoices.id)",
+        );
+        let earlier = earlier.execute(world.database.pool()).await.unwrap();
+        assert_eq!(earlier.rows_affected(), 1);
+        shop.look(&world).await;
+        shop.credit().await;
+        assert_eq!(shop.told(&world, SECOND).await, NOT_PAID);
+        assert!(receipted(&mut shop.reader).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
 /// The reader's app can have been offline. Locks has ended the purchase by then, and the creator
 /// has the money, so the reader gets their receipt.
 #[test]

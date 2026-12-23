@@ -179,6 +179,10 @@ impl MarketplacePreparationStore {
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
                        AND (other.pays OR other.credited)
+                 ) AND NOT EXISTS (
+                     -- It may have paid for something on Paykit v0.1.
+                     SELECT 1 FROM usdt_observations
+                     WHERE transfer_lookup_hash = proof.transfer_lookup_hash
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
