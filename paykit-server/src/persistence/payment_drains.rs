@@ -613,7 +613,6 @@ impl PaymentDrainStore {
                         FROM outbox proposal
                         WHERE proposal.invoice_id = invoices.id
                           AND proposal.intent_kind = 'payment_request_proposal'
-                          AND proposal.status = 'permanently_failed'
                           AND proposal.canceled_at IS NOT NULL
                     ) THEN 'canceled'
                     WHEN EXISTS (
@@ -627,7 +626,11 @@ impl PaymentDrainStore {
                     lifecycle.sdk_payment_request_id, lifecycle.last_event_at
              FROM invoices
              LEFT JOIN payment_request_lifecycles AS lifecycle
-               ON lifecycle.invoice_id = invoices.id
+               ON lifecycle.invoice_id = invoices.id AND NOT EXISTS (
+                   -- Withdrawn, which the seller's app says only once the buyer has been told.
+                   SELECT 1 FROM outbox
+                   WHERE outbox.invoice_id = invoices.id AND outbox.canceled_at IS NOT NULL
+               )
              WHERE invoices.creator_id = $1
                AND invoices.lock_resource_lookup_hash = $2
                AND invoices.lock_resource_generation = $3

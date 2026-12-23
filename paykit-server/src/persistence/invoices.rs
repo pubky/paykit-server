@@ -999,7 +999,6 @@ impl InvoiceStore {
                             FROM outbox proposal
                             WHERE proposal.invoice_id = invoices.id
                               AND proposal.intent_kind = 'payment_request_proposal'
-                              AND proposal.status = 'permanently_failed'
                               AND proposal.canceled_at IS NOT NULL
                         ) THEN 'canceled'
                         WHEN EXISTS (
@@ -1039,7 +1038,11 @@ impl InvoiceStore {
                      ELSE -1
                  END DESC, last_event_at DESC, request_state DESC
                  LIMIT 1
-             ) AS lifecycle ON TRUE
+             ) AS lifecycle ON NOT EXISTS (
+                 -- Withdrawn, which the seller's app says only once the buyer has been told.
+                 SELECT 1 FROM outbox
+                 WHERE outbox.invoice_id = invoices.id AND outbox.canceled_at IS NOT NULL
+             )
              WHERE invoices.id = $1",
         )
         .bind(invoice_id)

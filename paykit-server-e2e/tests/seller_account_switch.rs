@@ -36,9 +36,11 @@ mod usdt;
 /// For a read that finds nothing.
 const SHORT: Duration = Duration::from_millis(300);
 
-/// The buyer pays the order with this reference in Bitcoin, and their app proves it.
 const UNSENT: &str = "000G40R40M30E209185GR38E1W";
+const PROPOSED: &str = "000G40R40M30E209185GR38E20";
+const ACCEPTED: &str = "000G40R40M30E209185GR38E24";
 
+/// The buyer pays the order with this reference in Bitcoin, and their app proves it.
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
     let request = request_of(buyer, reference).await;
     orders::prove_payment_of(world, &request);
@@ -951,6 +953,52 @@ fn an_order_of_locks_follows_the_same_rule() {
         assert_eq!(status.request_state().as_str(), "canceled");
         let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
         assert!(drains.create(&drained).await.unwrap().completed());
+        world.database.cleanup().await;
+    });
+}
+
+/// Before the readers have been told, and before the seller's app says so.
+#[test]
+fn locks_hears_at_once_that_sent_requests_are_canceled() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let invoices = InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let told = async |bundle| {
+            let bundle = parse_bundle_id(bundle).unwrap();
+            let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
+            status.request_state().as_str()
+        };
+        let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let sent = [
+            (lock(&creator, 'G'), PROPOSED, "proposed"),
+            (lock(&creator, '0'), ACCEPTED, "accepted"),
+        ];
+        for (lock, bundle, _) in &sent {
+            locks_order(&world, &creator, &buyer, lock, bundle).await;
+        }
+        orders.send(&creator).await.unwrap();
+        accept(&world, &mut buyer, ACCEPTED).await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        for (_, bundle, state) in &sent {
+            assert_eq!(told(bundle).await, *state);
+        }
+
+        // The readers can't pay a request of an app that the seller has removed.
+        seller.remove(seller.app()).await;
+        world.connect_again(&mut seller).await;
+        for (lock, bundle, _) in &sent {
+            assert_eq!(told(bundle).await, "canceled");
+            let drain = drains.create(lock).await.unwrap();
+            assert_eq!(drain.cancellation_enqueued_count(), 0);
+            assert!(drain.completed());
+        }
+        give(&world, &orders, &creator).await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        for (_, bundle, _) in &sent {
+            assert_eq!(told(bundle).await, "canceled");
+        }
+        assert_eq!(shown(&mut buyer, PROPOSED).await, RequestStatus::Cancelled);
         world.database.cleanup().await;
     });
 }
