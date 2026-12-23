@@ -684,6 +684,56 @@ fn a_seller_who_removed_the_app_gets_no_new_orders_until_they_reconnect() {
     });
 }
 
+/// Bitkit offers a new account to a shop that it doesn't know any more.
+#[test]
+fn a_seller_who_removed_the_app_can_come_back_with_another_account() {
+    run(async |world| {
+        pay_with(&world, "btc-regtest-p2wpkh");
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        let open = shop.order(&seller, &buyer, "order-1").await;
+        shop.wait_for(&seller, &open, sent.clone(), SOON).await;
+        let paid = shop.order(&seller, &buyer, "order-2").await;
+        shop.wait_for(&seller, &paid, sent.clone(), SOON).await;
+        seller.remove(seller.app()).await;
+        // The payment to the earlier account counts, also if it comes after that.
+        shop.chain.pay(&address(&seller, 1), PRICE);
+        let confirmed = json!({"payment_state": "confirmed", "paid_asset": "BTC"});
+        shop.wait_for(&seller, &paid, confirmed.clone(), SOON).await;
+
+        seller.account = sellers::account(1);
+        shop.set_up(&world, &mut seller).await;
+        let ready = json!(["ready", "ready"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, ready);
+        let status = shop.status(&seller, &open).await;
+        assert_eq!(status["request_state"], "canceled");
+        shop.wait_for(&seller, &paid, confirmed, SOON).await;
+
+        let next = shop.order(&seller, &buyer, "order-3").await;
+        shop.wait_for(&seller, &next, sent, SOON).await;
+        let ended = async {
+            loop {
+                let requests = buyer.requests().await;
+                let status = requests.iter().map(|request| &request.status);
+                if status
+                    .filter(|status| **status == RequestStatus::Open)
+                    .count()
+                    == 1
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let ended = tokio::time::timeout(SOON, ended).await;
+        ended.expect("the buyer can still pay an earlier request");
+        assert_eq!(pay(&world, &mut buyer).await, address(&seller, 0));
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
     run(async |world| {

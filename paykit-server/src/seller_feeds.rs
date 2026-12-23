@@ -83,6 +83,19 @@ struct OpenApp {
     proven: HashSet<[u8; 32]>,
 }
 
+impl OpenApp {
+    fn new(id: Uuid, paykit: Paykit, store: Arc<SellerAppStore>) -> Self {
+        Self {
+            id,
+            paykit,
+            store,
+            used_at: Instant::now(),
+            recorded: Vec::new(),
+            proven: HashSet::new(),
+        }
+    }
+}
+
 /// What the buyer of a request has answered.
 type Answer = ([u8; 32], PaymentRequestLifecycleState);
 
@@ -196,12 +209,33 @@ impl SellerFeeds {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
-                let connected = Box::pin(feeds.host.connect(id)).await;
+                let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_readable(creator, &connected);
                 connected.map_err(SellerFeedError::App)
             })
         })
         .await
+    }
+
+    /// Lets an approved or renewed app go on with the seller's orders. If the seller has changed
+    /// something, some of the orders end now, so what the buyers have answered and what became of
+    /// the unclear requests is recorded first.
+    async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<u64, SellerAppError> {
+        let (app, paykit, store, all_sent) = Box::pin(self.host.connect(id)).await?;
+        let mut open = OpenApp::new(id, paykit, store);
+        let requests = self.host.requests();
+        let unclear = requests.unclear(creator).await?;
+        record_news(&mut open, requests, creator, unclear, all_sent).await?;
+        let activity = open.paykit.payee_activity().await?;
+        let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
+        let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
+        let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
+        let apps = self.host.apps();
+        if apps.connected(&app, &open.store, &unpaid, all_sent).await? {
+            Ok(open.paykit.app().cert().issued_at())
+        } else {
+            Err(seller_app::in_use())
+        }
     }
 
     /// Goes on with every app that still has to join, after a restart or a failure, and
@@ -421,14 +455,7 @@ impl SellerFeeds {
         let opened = Box::pin(self.host.open(&app)).await;
         self.note_readable(creator, &opened);
         let (paykit, store) = opened?;
-        Ok(OpenApp {
-            id,
-            paykit,
-            store,
-            used_at: Instant::now(),
-            recorded: Vec::new(),
-            proven: HashSet::new(),
-        })
+        Ok(OpenApp::new(id, paykit, store))
     }
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {

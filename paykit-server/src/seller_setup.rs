@@ -4,7 +4,8 @@
 //! seller's apps, which may sell under one label and nothing else. The claim says where the
 //! seller's money goes: a watch-only account and, if the seller agrees, their USDT address. A
 //! reconnect asks for both again and renews the same app, so its open requests can still be
-//! paid.
+//! paid. If it brings another account or USDT address, new orders use that one, and the requests
+//! that name the one before are canceled, unless their buyer has accepted or paid them.
 //!
 //! Both answers count for exactly this link. The seller's key signs the approval, whichever app
 //! holds it, and Bitkit signs what it shares with the key of its own app, which the approval's
@@ -71,7 +72,7 @@ pub enum SellerSetupError {
     OtherRights,
     #[error("the seller's account is invalid")]
     InvalidAccount,
-    #[error("the seller is connected with another account, USDT address or label")]
+    #[error("the seller is connected under another label")]
     OtherBinding,
     #[error("the seller has to remove the earlier connection first")]
     StillConnected,

@@ -7,7 +7,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, usdt_orders::StoredProof,
+    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, invoices::InvoicePaymentRecordV1,
+    usdt_orders::StoredProof,
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -251,6 +252,21 @@ impl OwedRequest {
     }
 }
 
+/// What a seller who has connected again brings instead of what they had.
+pub(super) struct Reconnection<'a> {
+    /// Another app, because they removed the one that sent the requests so far. The buyers' wallets
+    /// don't pay those any more.
+    pub new_app: bool,
+    /// Another account.
+    pub bitcoin: bool,
+    /// Another USDT address.
+    pub usdt: bool,
+    /// The requests that the app lists without a proof of payment.
+    pub unpaid: &'a [[u8; 32]],
+    /// Whether the app has nothing left to send again.
+    pub all_sent: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SellerRequests {
     pool: PgPool,
@@ -486,6 +502,93 @@ impl SellerRequests {
         .bind(again)
         .bind(attempt.token)
         .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// Withdraws the open requests that name an account or address the seller has left, except the
+    /// accepted ones, and all that an app sent which the seller has removed.
+    ///
+    /// One whose payment has been seen or proven stays, and is watched to its end. So does one that
+    /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record.
+    /// [`PersistenceError::Unavailable`] while the app can still find out more about one of them.
+    ///
+    /// The caller has locked the seller, so no order is activated meanwhile.
+    pub(super) async fn withdraw(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        creator: &CreatorPubky,
+        creator_id: Uuid,
+        reconnection: &Reconnection<'_>,
+    ) -> Result<(), PersistenceError> {
+        let Reconnection {
+            new_app,
+            bitcoin,
+            usdt,
+            unpaid,
+            all_sent,
+        } = *reconnection;
+        if !(new_app || bitcoin || usdt) {
+            return Ok(());
+        }
+        // The observer records a payment under the same locks: before this, or for a canceled order.
+        for orders in [
+            "SELECT 1 FROM marketplace_settlements settlement
+             JOIN marketplace_payment_preparations preparation
+               ON preparation.id = settlement.preparation_id
+             WHERE preparation.creator_id = $1 AND preparation.payment_deadline > NOW()
+             ORDER BY preparation.id FOR UPDATE OF settlement",
+            "SELECT 1 FROM invoices WHERE creator_id = $1 AND payment_deadline > NOW()
+             ORDER BY id FOR UPDATE",
+        ] {
+            sqlx::query(orders)
+                .bind(creator_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+        }
+        let unpaid: Vec<&[u8]> = unpaid.iter().map(<[u8; 32]>::as_slice).collect();
+        let open: Vec<(Uuid, Vec<u8>, bool, bool, bool)> = sqlx::query_as(&format!(
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
+             SELECT outbox.id, outbox.intent_envelope, {UNSENT}, {UNCLEAR},
+                    COALESCE(lifecycle.request_state = 'accepted', FALSE)
+             FROM open_requests JOIN outbox ON outbox.id = open_requests.id
+             LEFT JOIN payment_request_lifecycles lifecycle
+                    ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+             WHERE outbox.creator_id = $1
+               AND (outbox.request_hash = ANY($2) OR {UNSENT} OR {UNCLEAR})
+               AND COALESCE(lifecycle.request_state, 'proposed') IN ('proposed', 'accepted')
+               AND outbox.paid_unproven_at IS NULL AND NOT {PAYMENT_SEEN}
+             ORDER BY outbox.id
+             FOR UPDATE OF outbox"
+        ))
+        .bind(creator_id)
+        .bind(unpaid)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let mut withdrawn = Vec::new();
+        for (id, envelope, unsent, unclear, accepted) in open {
+            let destinations = self
+                .open_intent(creator, id, envelope)
+                .and_then(|intent| InvoicePaymentRecordV1::from_intent(0, &intent));
+            // One that can't be read can name either.
+            let left = destinations.map_or(bitcoin || usdt, |named| {
+                bitcoin && named.has_bitcoin() || usdt && named.has_usdt()
+            });
+            if left && !accepted || new_app && !unsent {
+                if unclear && !all_sent {
+                    return Err(PersistenceError::Unavailable);
+                }
+                withdrawn.push(id);
+            }
+        }
+        sqlx::query(&format!(
+            "UPDATE outbox SET {WITHDRAWAL} WHERE id = ANY($1)"
+        ))
+        .bind(withdrawn)
+        .execute(&mut **tx)
         .await
         .map(|_| ())
         .map_err(unavailable)

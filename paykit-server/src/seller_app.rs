@@ -145,8 +145,12 @@ impl SellerAppHost {
     }
 
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
-    /// the app's feed. Returns when the certificate that the app has now was issued.
-    pub(crate) async fn connect(&self, id: Uuid) -> Result<u64, SellerAppError> {
+    /// the app's feed. Returns the app, and whether it has sent all that was left to send again. It
+    /// still has to be [`SellerApps::connected`].
+    pub(crate) async fn connect(
+        &self,
+        id: Uuid,
+    ) -> Result<(SellerApp, Paykit, Arc<SellerAppStore>, bool), SellerAppError> {
         let app = self.apps.load(id).await?;
         let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
@@ -157,23 +161,17 @@ impl SellerAppHost {
         if !store.is_writer().await? {
             return Err(in_use());
         }
-        match read {
+        let all_sent = match read {
             // An app that has joined goes on once a renewal is in its feed.
             Err(SellerAppError::Paykit(error)) if app.join.is_none() && has_expired(&error) => {
                 return Err(SellerAppError::Unfinished);
             }
-            read => {
-                read?;
-            }
-        }
+            read => read?,
+        };
         if !same_rights(paykit.app().cert().scopes(), &rights(&app.label)?) {
             return Err(SellerAppError::Unfinished);
         }
-        if self.apps.connected(&app, &store).await? {
-            Ok(paykit.app().cert().issued_at())
-        } else {
-            Err(in_use())
-        }
+        Ok((app, paykit, store, all_sent))
     }
 
     /// Whether the seller's public `identity.json` still lists an app. A seller without that

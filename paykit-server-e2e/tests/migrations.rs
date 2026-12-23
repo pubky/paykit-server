@@ -364,7 +364,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=40).collect();
+    let expected: Vec<i64> = (1..=40).chain([42]).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
@@ -1101,13 +1101,25 @@ async fn schema_uniqueness_constraints_reject_duplicate_lookup_keys() {
     .await
     .unwrap();
     insert_invoice(pool, creator_id, b"bundle-index", b"request-index").await;
+    // Another account of the seller has an address with the same index, but not the same address.
+    sqlx::query(
+        "UPDATE invoices SET derivation_index_lookup_hash = $1
+         WHERE payment_request_lookup_hash = $2",
+    )
+    .bind(first_derivation_hash)
+    .bind(b"request-index".as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
     assert_unique_violation(
         sqlx::query(
-            "UPDATE invoices SET derivation_index_lookup_hash = $1
-             WHERE payment_request_lookup_hash = $2",
+            "UPDATE invoices SET bitcoin_address_lookup_hash = first.bitcoin_address_lookup_hash
+             FROM invoices first
+             WHERE invoices.payment_request_lookup_hash = $1
+               AND first.payment_request_lookup_hash = $2",
         )
-        .bind(first_derivation_hash)
         .bind(b"request-index".as_slice())
+        .bind(b"request-a".as_slice())
         .execute(pool)
         .await,
     );

@@ -534,14 +534,6 @@ fn a_reconnect_without_the_account_changes_nothing() {
             Err(SellerSetupError::Expired)
         );
 
-        // Another account is refused as well.
-        let bound = std::mem::replace(&mut seller.account, account(1));
-        let mut setup = world.begin(Some(&seller.creator)).await;
-        assert_eq!(
-            world.approve(&mut seller, &mut setup).await,
-            Err(SellerSetupError::OtherBinding)
-        );
-        seller.account = bound;
         assert_eq!(world.stored(&seller.creator).await, before);
         assert_eq!(world.assert_one_working_app().await, app);
         world.database.cleanup().await;
@@ -683,15 +675,6 @@ fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
             assert_eq!(world.assert_one_working_app().await, app);
         }
 
-        let mut setup = world.begin(Some(&creator)).await;
-        world
-            .answer_in(&bitkit, &mut seller, setup.url(), Some(&[0x33; 20]))
-            .await;
-        assert_eq!(
-            world.setups.complete(&mut setup, WAIT).await,
-            Err(SellerSetupError::OtherBinding)
-        );
-        assert_eq!(world.stored(&creator).await, Some(with));
         world.database.cleanup().await;
     });
 }
@@ -763,15 +746,6 @@ fn a_seller_from_v01_keeps_the_account_and_the_address_counter() {
         world.add_v01_seller_with_usdt(&seller, usdt.as_str()).await;
         world.set_next_address(7).await;
 
-        seller.account = account(1);
-        let mut setup = world.begin(None).await;
-        assert_eq!(
-            world.approve(&mut seller, &mut setup).await,
-            Err(SellerSetupError::OtherBinding)
-        );
-        assert_eq!(world.apps().await, []);
-
-        seller.account = account(0);
         let mut setup = world.begin(Some(&seller.creator)).await;
         world
             .approve(&mut seller, &mut setup)

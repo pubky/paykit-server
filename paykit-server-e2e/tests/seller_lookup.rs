@@ -18,9 +18,10 @@ use paykit_server::{
     persistence::{PersistenceError, RequestDelivery, SentRequest, identity_key},
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
+    seller_setup::SellerSetupError,
 };
 use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
-use sellers::{Buyer, World, run};
+use sellers::{Buyer, WAIT, World, account, run};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{runtime::Runtime, task::JoinSet};
@@ -229,6 +230,40 @@ fn a_request_that_a_crash_left_waiting_goes_out_once() {
         orders.send(creator).await.unwrap();
         assert_order(&world, id, "sending", None).await;
         assert_arrives_once(&world, creator, &mut buyer, id, &["order"]).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Which orders end with the earlier account depends on what their buyers have answered.
+#[test]
+fn a_seller_changes_the_account_once_every_request_is_found() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let before = world.stored(&creator).await;
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        crash_while_sending(&world, &creator, id).await;
+
+        seller.account = account(1);
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.stored(&creator).await, before);
+        assert_order(&world, id, "sending", None).await;
+        assert_eq!(shop_status(&world, &creator, id).await[0], Value::Null);
+
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        assert_ne!(world.stored(&creator).await, before);
+        assert_eq!(shop_status(&world, &creator, id).await[0], "canceled");
+        restarted(&world).give(&creator).await.unwrap();
+        for request in buyer.requests().await {
+            assert_eq!(request.status, RequestStatus::Cancelled);
+        }
+        assert_eq!(owed(&world, id).await, None);
         world.database.cleanup().await;
     });
 }
@@ -592,14 +627,10 @@ fn a_payment_counts_once_the_app_that_was_sending_has_ended() {
         assert_eq!(world.apps().await, [(app, "ended".to_owned())]);
         assert_state("accepted".into()).await;
 
-        // The Shop has heard that, so a new app doesn't take it back until it has read.
+        // The Shop has heard that, so a new app doesn't take it back. It finds one request, and
+        // doesn't ask for the other payment a second time.
         world.connect_again(&mut seller).await;
-        for id in [sent, unsent] {
-            assert_order(&world, id, "sending", None).await;
-        }
         assert_state("accepted".into()).await;
-
-        // It finds one request, and doesn't ask for the other payment a second time.
         for _ in 0..2 {
             let orders = restarted(&world);
             orders.feeds().read(&creator).await.unwrap();
