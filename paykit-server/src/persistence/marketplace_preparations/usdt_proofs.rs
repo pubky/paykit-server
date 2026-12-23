@@ -125,7 +125,7 @@ impl MarketplacePreparationStore {
             Err(VerificationError::Unavailable) => return Ok(()),
         };
         let found = transfer.is_some();
-        // An older transfer paid something else, so the seller doesn't see it with this order.
+        // A much older transfer paid something else, so the seller doesn't see it with this order.
         let transfer = transfer.filter(|transfer| transfer.fit(&terms) != Fit::Older);
         proof.transfer = transfer.as_ref().map(TransferFacts::from);
         let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);

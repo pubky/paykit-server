@@ -291,6 +291,30 @@ fn a_transfer_that_does_not_fit_the_order_is_for_the_seller_to_decide() {
     });
 }
 
+/// The clocks of the chain, of the seller's app and of the server can differ. Paykit allows for two
+/// hours, and so does the seller's Bitkit.
+#[test]
+fn a_transfer_from_up_to_two_hours_before_the_order_pays_it() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let account = Account::new(1);
+        for (reference, minutes, expected) in [
+            ("shortly before", 110, paid(PRICE, false)),
+            ("long before", 130, nothing()),
+        ] {
+            let id = offer(&world, &orders, &seller, &buyer, reference).await;
+            let time = now() - minutes * MINUTE;
+            let sent = transfer(&arbitrum, &mut buyer, reference, &account, PRICE, time).await;
+            report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
+            settle(&world, &orders, &arbitrum, creator).await;
+            assert_eq!(seen(&world, creator, id).await, expected);
+        }
+        assert_eq!(receipted(&mut buyer).await, ["shortly before"]);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn one_transfer_pays_one_order() {
     run(async |world| {
@@ -369,9 +393,18 @@ fn a_proof_for_the_wrong_order_does_not_use_up_the_transfer() {
         let account = Account::new(1);
         let right = offer(&world, &orders, &seller, &buyer, "right").await;
         let sent = transfer(&arbitrum, &mut buyer, "right", &account, PRICE, now()).await;
-        // The chain tells the time in whole seconds.
-        tokio::time::sleep(Duration::from_secs(1)).await;
         let wrong = offer(&world, &orders, &seller, &buyer, "wrong").await;
+        // As if this order had come much later.
+        sqlx::query(
+            "UPDATE marketplace_payment_preparations
+             SET activated_at = activated_at + INTERVAL '3 hours',
+                 payment_deadline = payment_deadline + INTERVAL '3 hours'
+             WHERE id = $1",
+        )
+        .bind(wrong)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
         for (reference, expected) in [("wrong", nothing()), ("right", paid(PRICE, false))] {
             report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
             settle(&world, &orders, &arbitrum, creator).await;

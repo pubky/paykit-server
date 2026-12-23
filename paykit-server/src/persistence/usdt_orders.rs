@@ -17,8 +17,8 @@ use crate::{
 #[derive(Serialize, Deserialize)]
 pub(super) struct StoredProof {
     pub(super) signed: SignedTransfer,
-    /// What the chain said last. `None` while it has no such transfer, or only one that is older
-    /// than the order.
+    /// What the chain said last. `None` while it has no such transfer, or only one that is too old
+    /// for the order.
     pub(super) transfer: Option<TransferFacts>,
 }
 

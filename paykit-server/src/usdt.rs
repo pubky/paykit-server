@@ -70,6 +70,10 @@ pub struct VerifiedTransfer {
     pub(crate) sender: [u8; 20],
 }
 
+/// How long before its order the block with a payment can be dated: its clock isn't the server's.
+/// Paykit is told the same, for all of the seller's apps.
+pub const EARLY_BLOCK: time::Duration = time::Duration::hours(2);
+
 /// What an order asks of the transfer that pays it.
 pub struct OrderTerms {
     pub amount: u64,
@@ -80,8 +84,8 @@ pub struct OrderTerms {
 /// What a transfer to the address of an order means for the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
-    /// It is older than the order, so it paid something else. All orders of a seller share one
-    /// address, which also takes ordinary transfers.
+    /// It is more than [`EARLY_BLOCK`] older than the order, so it paid something else. All orders
+    /// of a seller share one address, which also takes ordinary transfers.
     Older,
     /// Too small or too late to pay the order.
     Fails,
@@ -93,7 +97,7 @@ impl VerifiedTransfer {
     /// The one place that decides whether a transfer can pay an order. The chain gives the time in
     /// whole seconds.
     pub fn fit(&self, order: &OrderTerms) -> Fit {
-        if self.timestamp.unix_timestamp() < order.opened_at.unix_timestamp() {
+        if self.timestamp.unix_timestamp() < (order.opened_at - EARLY_BLOCK).unix_timestamp() {
             Fit::Older
         } else if self.amount == 0 || self.amount < order.amount || self.timestamp > order.deadline
         {
@@ -820,6 +824,34 @@ mod tests {
             len > paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN,
             "{len} bytes"
         );
+    }
+
+    /// The chain gives the time in whole seconds, so the parts of a second don't count.
+    #[test]
+    fn a_transfer_can_be_two_hours_older_than_the_order_and_not_newer_than_its_deadline() {
+        let opened_at = OffsetDateTime::from_unix_timestamp(1_797_854_400).unwrap();
+        let order = OrderTerms {
+            amount: 5,
+            opened_at: opened_at + time::Duration::milliseconds(999),
+            deadline: opened_at + time::Duration::hours(1),
+        };
+        let fit = |amount, seconds| {
+            let transfer = VerifiedTransfer {
+                identity: String::new(),
+                amount,
+                timestamp: opened_at + time::Duration::seconds(seconds),
+                confirmations: 1,
+                finalized: false,
+                sender: [0; 20],
+            };
+            transfer.fit(&order)
+        };
+        assert_eq!(fit(5, -7_201), Fit::Older);
+        assert_eq!(fit(5, -7_200), Fit::Pays);
+        assert_eq!(fit(5, 3_600), Fit::Pays);
+        assert_eq!(fit(5, 3_601), Fit::Fails);
+        assert_eq!(fit(4, 0), Fit::Fails);
+        assert_eq!(fit(6, 0), Fit::Pays);
     }
 
     fn recoverable_proof() -> PaymentProofRecord {

@@ -293,7 +293,8 @@ small, and otherwise one of:
 - `seller_disconnected`: the seller removed the app that could credit it.
 - `used_elsewhere`: Paykit has credited it to something else instead.
 
-A transfer from before the activation isn't shown, because it paid something else. The time of the block counts, not the time of the credit, so a payment in time stays
+A transfer from more than two hours before the activation isn't shown, because it paid something
+else. The time of the block counts, not the time of the credit, so a payment in time stays
 `detected` after the deadline until Paykit has credited it. The server looks at a transfer until
 its block is final, for at most seven days after the payment deadline. Partial transfers are never
 added up.

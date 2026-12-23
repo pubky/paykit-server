@@ -23,11 +23,10 @@ use sqlx::PgPool;
 use crate::{
     bitcoin_proof::{self, BitcoinProofs, fits, is_bitcoin},
     crypto::Crypto,
-    usdt::SignedTransfer,
+    usdt::{EARLY_BLOCK, SignedTransfer},
     usdt_proof::{self, UsdtProofs, is_usdt, signed_by},
 };
 
-const HOUR_MS: u64 = 3_600_000;
 /// A satoshi has this many digits after the point.
 const BITCOIN_DIGITS: u32 = 8;
 /// The smallest amount of USDT has this many.
@@ -97,8 +96,7 @@ fn settlement_id(
 
 impl Rail for SellerPayments {
     fn declaration(&self) -> RailDeclaration {
-        // A block's time can lie two hours before the request that it pays.
-        RailDeclaration::new(0, 2 * HOUR_MS)
+        RailDeclaration::new(0, EARLY_BLOCK.whole_milliseconds() as u64)
     }
 
     fn select_endpoints(
