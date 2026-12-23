@@ -4,9 +4,9 @@
 use std::{sync::Arc, time::Duration};
 
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, market, now, order,
-    owed, pay_with, prepared_order, receipted, references, restarted, shop_order, shop_status,
-    usdt_only_order, usdt_order, waiting,
+    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, locks_order_v2,
+    market, now, order, owed, pay_with, prepared_order, receipted, references, restarted,
+    shop_order, shop_status, usdt_only_order, usdt_order, waiting,
 };
 use paykit_sdk_v02::{Paykit, RequestStatus};
 use paykit_server::{
@@ -39,6 +39,7 @@ const SHORT: Duration = Duration::from_millis(300);
 const UNSENT: &str = "000G40R40M30E209185GR38E1W";
 const PROPOSED: &str = "000G40R40M30E209185GR38E20";
 const ACCEPTED: &str = "000G40R40M30E209185GR38E24";
+const DATED: &str = "000G40R40M30E209185GR38E28";
 
 /// The buyer pays the order with this reference in Bitcoin, and their app proves it.
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
@@ -1055,6 +1056,12 @@ fn locks_hears_at_once_that_sent_requests_are_canceled() {
             let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
             status.request_state().as_str()
         };
+        // Of an invoice whose deadline Locks has set.
+        let told_v2 = async || {
+            let bundle = parse_bundle_id(DATED).unwrap();
+            let status = invoices.provider_v2_status(&creator, &bundle).await;
+            status.unwrap().unwrap().request_state.as_str()
+        };
         let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
         let sent = [
             (lock(&creator, 'G'), PROPOSED, "proposed"),
@@ -1063,12 +1070,14 @@ fn locks_hears_at_once_that_sent_requests_are_canceled() {
         for (lock, bundle, _) in &sent {
             locks_order(&world, &creator, &buyer, lock, bundle).await;
         }
+        locks_order_v2(&world, &creator, &buyer, &lock(&creator, '0'), DATED, 1).await;
         orders.send(&creator).await.unwrap();
         accept(&world, &mut buyer, ACCEPTED).await;
         world.setups.feeds.read(&creator).await.unwrap();
         for (_, bundle, state) in &sent {
             assert_eq!(told(bundle).await, *state);
         }
+        assert_eq!(told_v2().await, "proposed");
 
         // The readers can't pay a request of an app that the seller has removed.
         seller.remove(seller.app()).await;
@@ -1079,11 +1088,13 @@ fn locks_hears_at_once_that_sent_requests_are_canceled() {
             assert_eq!(drain.cancellation_enqueued_count(), 0);
             assert!(drain.completed());
         }
+        assert_eq!(told_v2().await, "canceled");
         give(&world, &orders, &creator).await;
         world.setups.feeds.read(&creator).await.unwrap();
         for (_, bundle, _) in &sent {
             assert_eq!(told(bundle).await, "canceled");
         }
+        assert_eq!(told_v2().await, "canceled");
         assert_eq!(shown(&mut buyer, PROPOSED).await, RequestStatus::Cancelled);
         world.database.cleanup().await;
     });

@@ -520,6 +520,11 @@ impl InvoiceStore {
             "SELECT invoices.id AS invoice_id, creators.creator_lookup_hash,
                     invoices.invoice_created_at, provider.proposal_expires_at, provider.deadline,
                     provider.asset, provider.minimum_confirmations, invoices.payment_expired_at,
+                    CASE WHEN EXISTS (
+                        -- Withdrawn, which the seller's app says only once the buyer has been told.
+                        SELECT 1 FROM outbox
+                        WHERE outbox.invoice_id = invoices.id AND outbox.canceled_at IS NOT NULL
+                    ) THEN 'canceled' ELSE
                     (SELECT request_state FROM payment_request_lifecycles lifecycle
                      WHERE lifecycle.invoice_id = invoices.id
                      ORDER BY CASE request_state
@@ -533,7 +538,7 @@ impl InvoiceStore {
                          lifecycle.last_event_at DESC,
                          lifecycle.request_state DESC,
                          lifecycle.sdk_payment_request_id DESC
-                     LIMIT 1) AS request_state,
+                     LIMIT 1) END AS request_state,
                     current.observed_at AS current_observed_at, current.status AS current_status,
                     current.observation_id AS current_observation_id,
                     current.confirmations AS current_confirmations,

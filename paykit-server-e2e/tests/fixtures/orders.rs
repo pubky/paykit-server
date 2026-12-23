@@ -29,7 +29,7 @@ use paykit_server::{
         AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore,
         MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, PersistenceError,
+        MarketplacePreparationStore, PersistenceError, ProviderV2AtomicInvoiceInput,
     },
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
@@ -371,6 +371,32 @@ pub async fn locks_order(
             invoice_payloads: &Order(&buyer.reader, reference),
             proposal_acceptance_seconds: 30 * 60,
             payment_window_seconds: 60 * 60,
+        })
+        .await
+        .unwrap()
+        .invoice_id()
+}
+
+/// As [`locks_order`], with a deadline and a number of confirmations that Locks sets.
+pub async fn locks_order_v2(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+    minimum_confirmations: u8,
+) -> Uuid {
+    let request = world.crypto.lookup_hash(reference.as_bytes());
+    InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto))
+        .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
+            creator,
+            reader: &buyer.reader,
+            bundle_binding: reference.as_bytes(),
+            lock_resource_binding: lock.to_string().as_bytes(),
+            request_hash: *request.as_bytes(),
+            deadline: (now() + HOUR).replace_nanosecond(0).unwrap(),
+            minimum_confirmations,
+            invoice_payloads: &Order(&buyer.reader, reference),
         })
         .await
         .unwrap()
