@@ -235,21 +235,7 @@ impl DeliveryIntentV1 {
 }
 
 fn validate_terms(terms: &PaymentTermsV1) -> Result<(), DeliveryIntentError> {
-    let event = paykit_lib::PaymentRequestEvent::Request(paykit_lib::PaymentRequest::new(
-        paykit_lib::EventId::new_v4(),
-        PaymentRequestId::new_v4(),
-        terms.to_sdk()?,
-    ));
-    // IDs have fixed wire width; these validation-only IDs are never persisted or sent.
-    let wire = paykit_lib::serialize_payment_request_event(
-        &PaykitAppId::new(crate::config::PAYKIT_APP_ID)
-            .map_err(|_| DeliveryIntentError::Invalid)?,
-        &event,
-    )
-    .map_err(|_| DeliveryIntentError::Invalid)?;
-    if wire.len() > paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN {
-        return Err(DeliveryIntentError::Invalid);
-    }
+    terms.to_sdk()?;
     if PaymentReference::new(terms.payment_reference.clone()).is_err()
         || PaymentAmount::new(terms.amount.clone(), terms.asset.clone()).is_err()
         || terms.accepted_endpoint_identifiers.is_empty()

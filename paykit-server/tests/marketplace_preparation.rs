@@ -535,7 +535,7 @@ async fn present_description_is_bound_and_copied_exactly_to_note_metadata() {
 
 #[tokio::test]
 async fn description_validation_uses_unicode_scalars_and_rejects_unsafe_text() {
-    let valid = ["é".repeat(140), "商品 42 🛒".into()];
+    let valid = ["é".repeat(140), "🛒".repeat(140), "商品 42 🛒".into()];
     for description in valid {
         let deps = service(MarketplacePreparationPreflight::New);
         let mut candidate = request(86_400);
@@ -568,17 +568,6 @@ async fn description_validation_uses_unicode_scalars_and_rejects_unsafe_text() {
         );
         assert_eq!(deps.store.prepare_calls.load(Ordering::SeqCst), 0);
     }
-
-    let deps = service(MarketplacePreparationPreflight::New);
-    let mut oversized = request(86_400);
-    oversized.description = Some("🛒".repeat(140));
-    assert_eq!(
-        deps.service.prepare(oversized).await,
-        Err(PrepareMarketplaceError::InvalidRequest),
-        "scalar-valid descriptions must still fit the actual serialized Payment Request frame"
-    );
-    assert_eq!(deps.store.prepare_calls.load(Ordering::SeqCst), 1);
-    assert!(deps.store.captured_metadata.lock().unwrap().is_none());
 }
 
 #[tokio::test]

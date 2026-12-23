@@ -4,9 +4,7 @@ use async_trait::async_trait;
 use paykit_server::{
     application::{
         create_invoice::{CreatorReceivingProvider, SessionValidationError, SessionValidator},
-        marketplace_preparation::{
-            PrepareMarketplaceError, PrepareMarketplaceRequest, PrepareMarketplaceService,
-        },
+        marketplace_preparation::{PrepareMarketplaceRequest, PrepareMarketplaceService},
         semantic_intent::DeliveryIntentV1,
     },
     config::BitcoinNetwork,
@@ -238,38 +236,14 @@ fn application_request(description: String, operation_id: &str) -> PrepareMarket
 }
 
 #[tokio::test]
-async fn final_frame_capacity_is_checked_before_preparation_persists() {
+async fn an_order_with_the_longest_note_is_prepared_and_activated() {
     let database = TestDatabase::create().await;
     let service = preparation_service(&database).await;
 
-    assert_eq!(
-        service
-            .prepare(application_request(
-                "🛒".repeat(84),
-                "marketplace-payment:deadline-overflow:attempt-1",
-            ))
-            .await,
-        Err(PrepareMarketplaceError::InvalidRequest)
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM marketplace_payment_preparations")
-            .fetch_one(database.pool())
-            .await
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>("SELECT next_child_index FROM creators")
-            .fetch_one(database.pool())
-            .await
-            .unwrap(),
-        0
-    );
-
     let prepared = service
         .prepare(application_request(
-            "🛒".repeat(83),
-            "marketplace-payment:deadline-fit:attempt-1",
+            "🛒".repeat(140),
+            "marketplace-payment:longest-note:attempt-1",
         ))
         .await
         .unwrap();

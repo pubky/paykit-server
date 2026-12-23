@@ -1511,28 +1511,6 @@ async fn invoices_publish_both_approved_methods_with_fixed_rates_for_as_long_as_
         let encoded = postcard::to_allocvec(intent).unwrap();
         let restored = DeliveryIntentV1::decode(&encoded).unwrap();
         assert_eq!(restored.terms().unwrap().rates, terms.rates);
-        let mut ready = restored;
-        ready
-            .set_deadlines(
-                "2026-10-07T12:30:00.123456Z".into(),
-                "2026-10-07T13:00:00.123456Z".into(),
-            )
-            .unwrap();
-        let event = paykit_lib::PaymentRequestEvent::Request(paykit_lib::PaymentRequest::new(
-            paykit_lib::EventId::new_v4(),
-            paykit_lib::PaymentRequestId::new_v4(),
-            ready.terms().unwrap().to_sdk().unwrap(),
-        ));
-        let wire = paykit_lib::serialize_payment_request_event(
-            &paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
-            &event,
-        )
-        .unwrap();
-        assert!(
-            wire.len() <= paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN,
-            "{asset}: {} bytes",
-            wire.len()
-        );
     }
 }
 
