@@ -26,8 +26,9 @@ there, and stays `ended` until it is. Their wallet lists the app from the approv
 second one under the same label, so if the setup comes to nothing, the next one renews this app.
 
 A seller who connects again can bring another Bitcoin account or USDT address. The approval stores
-it next to the app, and it takes effect when the app has read its feed: only then does the server
-know what the buyers have answered and which unclear requests went out. One transaction replaces
+it next to the app, and it takes effect when the app has the approved certificate and has read its
+feed: only then does the server know what the buyers have answered and which unclear requests went
+out. An approval that is older than the last one is refused. One transaction replaces
 the seller's details, moves the address counter to that account, voids the prepared orders and
 withdraws the open requests that name the old one. It takes the locks under which orders are
 activated and payments recorded, so each order either ends or keeps its payment. The canceled

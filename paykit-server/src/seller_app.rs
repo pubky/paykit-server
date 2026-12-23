@@ -169,7 +169,11 @@ impl SellerAppHost {
             }
             read => read?,
         };
-        if !same_rights(paykit.app().cert().scopes(), &rights(&app.label)?) {
+        // The app can read its feed to the end before a renewal is in it.
+        let certificate = paykit.app().cert();
+        if certificate.issued_at() < app.certified_at
+            || !same_rights(certificate.scopes(), &rights(&app.label)?)
+        {
             return Err(SellerAppError::Unfinished);
         }
         Ok((app, paykit, store, all_sent))

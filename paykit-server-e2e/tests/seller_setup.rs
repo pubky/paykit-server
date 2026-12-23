@@ -994,6 +994,7 @@ fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
             keys,
             approval: Vec::new(),
         },
+        certified_at: 0,
     }
 }
 

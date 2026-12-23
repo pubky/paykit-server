@@ -158,11 +158,11 @@ impl SellerSetups {
         if setup.connected {
             return Err(SellerSetupError::AlreadyUsed);
         }
-        if setup.recorded.is_none() && !self.record(setup, wait).await? {
+        if !setup.recorded && !self.record(setup, wait).await? {
             return Ok(None);
         }
         let connected = self.feeds.connect(setup.app).await;
-        let issued_at = connected.map_err(|error| match error {
+        connected.map_err(|error| match error {
             // The seller removed the app after approving it.
             SellerFeedError::App(SellerAppError::Removed) => SellerSetupError::AlreadyUsed,
             // The approval doesn't help the app, which the seller still has.
@@ -171,10 +171,6 @@ impl SellerSetups {
             }
             _ => SellerSetupError::Unavailable,
         })?;
-        // The app can read its feed to the end before a renewal is in it.
-        if Some(issued_at) < setup.recorded {
-            return Err(SellerSetupError::Unavailable);
-        }
         setup.connected = true;
         Ok(setup.approved_by.clone())
     }
@@ -202,7 +198,7 @@ impl SellerSetups {
         }
         setup.approved_by = Some(received.approved.creator.clone());
         self.feeds.host().apps().accept(&received.approved).await?;
-        setup.recorded = Some(received.issued_at);
+        setup.recorded = true;
         setup
             .acknowledge(&self.http, self.companion.as_ref(), received)
             .await;
@@ -220,8 +216,8 @@ pub struct SellerSetup {
     ended: Option<[u8; 16]>,
     /// Who approved the link, once the answers have passed their checks.
     approved_by: Option<CreatorPubky>,
-    /// When the certificate of the recorded approval was issued.
-    recorded: Option<u64>,
+    /// Whether the approval is recorded.
+    recorded: bool,
     connected: bool,
     url: Zeroizing<String>,
     link: ApprovalLink,
@@ -237,7 +233,6 @@ pub struct SellerSetup {
 /// recorded.
 struct ReceivedApproval {
     approved: ApprovedApp,
-    issued_at: u64,
     receipt: Receipt,
 }
 
@@ -306,7 +301,7 @@ impl SellerSetup {
             earlier: earlier_id,
             ended,
             approved_by: None,
-            recorded: None,
+            recorded: false,
             connected: false,
             link: ApprovalLink::parse(&url).map_err(unavailable)?,
             url,
@@ -354,6 +349,7 @@ impl SellerSetup {
             bitcoin_account: None,
             usdt_address: None,
             join,
+            certified_at: approved.cert.issued_at(),
         };
         // A new app in the place of one that the seller has removed.
         if self.ended.is_some() {
@@ -372,7 +368,6 @@ impl SellerSetup {
         accepted.usdt_address = usdt_address;
         Ok(Some(ReceivedApproval {
             approved: accepted,
-            issued_at: approved.cert.issued_at(),
             receipt: delivery.receipt,
         }))
     }

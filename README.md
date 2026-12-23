@@ -431,7 +431,7 @@ because Bitkit shares no USDT address without an account. A rejected or abandone
 neither the account nor the address.
 
 A Creator who shares another Bitcoin account or USDT address at a reconnect switches to it. Once
-the app has read its feed to the end, all of this happens at once:
+the app has the renewed approval and has read its feed to the end, all of this happens at once:
 
 - New orders use the new account or address. An account that the Creator had before goes on with
   its next unused address.

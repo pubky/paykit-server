@@ -202,10 +202,9 @@ impl SellerFeeds {
         Ok(result?)
     }
 
-    /// Joins with an accepted approval, or takes a renewed certificate. Returns when the
-    /// certificate that the app has now was issued. A failure is the app's own
+    /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's own
     /// [`SellerFeedError::App`], also when the seller has to connect again.
-    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<u64, SellerFeedError> {
+    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
         let creator = self.host.apps().load(id).await?.creator;
         self.on_seat(&creator, move |feeds, creator, seat| {
             Box::pin(async move {
@@ -222,7 +221,7 @@ impl SellerFeeds {
     /// Lets an approved or renewed app go on with the seller's orders. If the seller has changed
     /// something, some of the orders end now, so what the buyers have answered and what became of
     /// the unclear requests is recorded first.
-    async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<u64, SellerAppError> {
+    async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<(), SellerAppError> {
         let (app, paykit, store, all_sent) = Box::pin(self.host.connect(id)).await?;
         let mut open = OpenApp::new(id, paykit, store);
         let requests = self.host.requests();
@@ -234,7 +233,7 @@ impl SellerFeeds {
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
         let apps = self.host.apps();
         if apps.connected(&app, &open.store, &unpaid, all_sent).await? {
-            Ok(open.paykit.app().cert().issued_at())
+            Ok(())
         } else {
             Err(seller_app::in_use())
         }

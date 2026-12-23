@@ -5,9 +5,13 @@
 -- `account_due`: the seller has approved this app in the place of one that they removed, and
 -- hasn't shared an account in that setup yet. It isn't in use until they do, there or in a later
 -- one.
+--
+-- `certified_at`: when the certificate was issued that the seller approved last, in Unix
+-- milliseconds. The next details wait for it too, and an older approval doesn't replace them.
 ALTER TABLE seller_apps
     ADD COLUMN next_credential_envelope BYTEA,
-    ADD COLUMN account_due BOOLEAN NOT NULL DEFAULT FALSE;
+    ADD COLUMN account_due BOOLEAN NOT NULL DEFAULT FALSE,
+    ADD COLUMN certified_at BIGINT NOT NULL DEFAULT 0;
 
 -- The accounts that a seller has left. One that they come back to goes on with its own next
 -- address.

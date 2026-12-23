@@ -314,6 +314,64 @@ fn a_new_app_switches_the_account_once_it_goes_on() {
     });
 }
 
+/// The app can read its feed to the end before the approved certificate is in it.
+#[test]
+fn nothing_switches_before_the_app_has_its_certificate() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [open] = offer(&world, &orders, &creator, &buyer, ["open"]).await;
+        let prepared = prepared_order(&world, &creator, &buyer, "prepared").await;
+        let app = world.assert_one_working_app().await;
+        let before = world.stored(&creator).await;
+        seller.account = account(1);
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer_unpublished(&seller, &setup, app).await;
+        for _ in 0..2 {
+            let connected = world.setups.complete(&mut setup, WAIT).await;
+            assert_eq!(connected, Err(SellerSetupError::Unavailable));
+            assert_eq!(world.stored(&creator).await, before);
+            assert_states(&world, &creator, &[(open, "proposed")]).await;
+        }
+        let (_, status) = ask(&world, &creator, prepared, "status").await;
+        assert_eq!(status["state"], "prepared");
+
+        // One that the seller approved later does as well.
+        world.answer(&mut seller, &setup).await;
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(1))));
+        give(&world, &orders, &creator).await;
+        assert_eq!(shown(&mut buyer, "open").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller approved two links, and the server hears of the first one last.
+#[test]
+fn an_older_approval_does_not_take_the_place_of_a_newer_one() {
+    run(async |world| {
+        let (mut seller, _, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [mut older, mut newer] = [
+            world.begin(Some(&creator)).await,
+            world.begin(Some(&creator)).await,
+        ];
+        for (index, setup) in [(1, &older), (2, &newer)] {
+            seller.account = account(index);
+            world.answer(&mut seller, setup).await;
+        }
+        let connected = world.setups.complete(&mut newer, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        let late = world.setups.complete(&mut older, WAIT).await;
+        assert_eq!(late, Err(SellerSetupError::AlreadyUsed));
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(2))));
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller has approved the new app, but shares an account only with the next link.
 #[test]
 fn a_new_app_without_an_account_cancels_nothing_until_it_has_one() {

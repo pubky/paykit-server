@@ -56,6 +56,8 @@ pub struct ApprovedApp {
     /// `None` if the seller doesn't share one now.
     pub usdt_address: Option<UsdtAddress>,
     pub join: JoinRequest,
+    /// When the approved certificate was issued, in Unix milliseconds.
+    pub certified_at: u64,
 }
 
 /// A stored app.
@@ -66,6 +68,9 @@ pub struct SellerApp {
     pub keys: AppKeys,
     /// What the app joins with, until it has joined.
     pub join: Option<JoinRequest>,
+    /// When the certificate was issued that the seller approved last, in Unix milliseconds. The app
+    /// may not have it yet.
+    pub certified_at: u64,
 }
 
 /// How far a seller's app is.
@@ -186,8 +191,9 @@ impl SellerApps {
     }
 
     /// Records an approval. A renewal leaves the stored app as it is; a new one takes the place
-    /// of an app that the seller has removed. If the seller's app is not the one the link
-    /// was made for, another link came first: [`PersistenceError::Conflict`].
+    /// of an app that the seller has removed. If the seller's app is not the one the link was made
+    /// for, or they have approved a later certificate for it, another link came first:
+    /// [`PersistenceError::Conflict`].
     ///
     /// The seller's label never changes: an approval with another one is a
     /// [`PersistenceError::ReauthenticationMismatch`]. A first account or USDT address counts from
@@ -216,15 +222,20 @@ impl SellerApps {
         let next_usdt = approved.usdt_address.clone().or_else(|| usdt.clone());
         let switches = replaced(&account, &next_account) || replaced(&usdt, &next_usdt);
         let creator_id = known.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
-        let app: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM seller_apps WHERE creator_id = $1")
+        let app: Option<(Uuid, i64)> =
+            sqlx::query_as("SELECT id, certified_at FROM seller_apps WHERE creator_id = $1")
                 .bind(creator_id)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(unavailable)?;
+        let certified_at = i64::try_from(approved.certified_at).map_err(corrupt)?;
         // A renewal, or an approval that an earlier try stored without hearing of it.
-        let stored = app == Some(approved.id);
-        if !stored && app != approved.earlier {
+        let stored = app.is_some_and(|(id, _)| id == approved.id);
+        let is_late = match app {
+            Some((_, newest)) if stored => certified_at < newest,
+            _ => app.map(|(id, _)| id) != approved.earlier,
+        };
+        if is_late {
             return Err(PersistenceError::Conflict);
         }
         if stored && account_due {
@@ -273,12 +284,13 @@ impl SellerApps {
             // This also forgets the details of an earlier approval that never came to its end.
             sqlx::query(
                 "UPDATE seller_apps
-                 SET next_credential_envelope = $2, account_due = FALSE,
+                 SET next_credential_envelope = $2, account_due = FALSE, certified_at = $3,
                      stage = CASE WHEN account_due THEN 'approved' ELSE stage END
                  WHERE id = $1",
             )
             .bind(approved.id)
             .bind(next)
+            .bind(certified_at)
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
@@ -304,14 +316,16 @@ impl SellerApps {
         )?;
         sqlx::query(
             "INSERT INTO seller_apps
-                 (id, creator_id, stage, app_envelope, next_credential_envelope, account_due)
-             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5)",
+                 (id, creator_id, stage, app_envelope, next_credential_envelope, account_due,
+                  certified_at)
+             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5, $6)",
         )
         .bind(approved.id)
         .bind(creator_id)
         .bind(app)
         .bind(next)
         .bind(account_due)
+        .bind(certified_at)
         .execute(&mut *tx)
         .await
         .map_err(conflict)?;
@@ -334,8 +348,9 @@ impl SellerApps {
     }
 
     /// Records that an app has joined or goes on with a renewal, and forgets its approval;
-    /// `false`, and nothing recorded, if a later opening than `store` has taken it over. The app is
-    /// in use from here on, unless its seller still has to share an account.
+    /// `false`, and nothing recorded, if a later opening than `store` has taken it over or the
+    /// seller has approved again since `app` was loaded. The app is in use from here on, unless its
+    /// seller still has to share an account.
     ///
     /// If the seller approved another account or USDT address, new orders use it from here on, and
     /// the orders that name the one before end. So do those whose requests an app sent that this
@@ -364,15 +379,15 @@ impl SellerApps {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let seller = self.creator_row(&mut tx, &app.creator, true).await?;
         let seller = seller.ok_or(PersistenceError::CorruptOrMissing)?;
-        // Not from `app`, because the seller can have approved again since it was loaded. An approval
-        // waits for the lock above. The app's own row is locked last, because whoever records what
-        // the app has done with an order waits for it with that order locked.
+        // An approval waits for the lock above. The app's own row is locked last, because whoever
+        // records what the app has done with an order waits for it with that order locked.
         let stored: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
             "SELECT next_credential_envelope, stage = 'approved' FROM seller_apps
-             WHERE id = $1 AND writer = $2",
+             WHERE id = $1 AND writer = $2 AND certified_at = $3",
         )
         .bind(app.id)
         .bind(store.writer())
+        .bind(i64::try_from(app.certified_at).map_err(corrupt)?)
         .fetch_optional(&mut *tx)
         .await
         .map_err(unavailable)?;
@@ -526,13 +541,14 @@ impl SellerApps {
         connection: &mut PgConnection,
         id: Uuid,
     ) -> Result<SellerApp, PersistenceError> {
-        let (envelope, creator_id): (Vec<u8>, Uuid) =
-            sqlx::query_as("SELECT app_envelope, creator_id FROM seller_apps WHERE id = $1")
-                .bind(id)
-                .fetch_optional(&mut *connection)
-                .await
-                .map_err(unavailable)?
-                .ok_or(PersistenceError::CorruptOrMissing)?;
+        let (envelope, creator_id, certified_at): (Vec<u8>, Uuid, i64) = sqlx::query_as(
+            "SELECT app_envelope, creator_id, certified_at FROM seller_apps WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&mut *connection)
+        .await
+        .map_err(unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
         let row: CreatorRow = sqlx::query_as(
             "SELECT id, creator_lookup_hash, credential_envelope
              FROM creators WHERE id = $1",
@@ -570,6 +586,7 @@ impl SellerApps {
             label: stored.label,
             keys: app.keys,
             join,
+            certified_at: u64::try_from(certified_at).map_err(corrupt)?,
         })
     }
 
