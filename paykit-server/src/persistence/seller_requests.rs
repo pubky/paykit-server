@@ -229,7 +229,8 @@ pub struct OwedRequest {
 }
 
 /// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
-/// seller has to decide what becomes of it.
+/// seller has to decide what becomes of it. A proof also gets this count when Paykit says that it
+/// never credits the transfer, or when nobody can find out any more whether it did.
 pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
@@ -874,11 +875,16 @@ impl SellerRequests {
 
     /// Records that a buyer has got what they were owed, or never gets it.
     pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        sqlx::query("UPDATE usdt_proofs SET crediting = FALSE WHERE outbox_id = $1 AND crediting")
-            .bind(request.id)
-            .execute(&self.pool)
-            .await
-            .map_err(unavailable)?;
+        // A credit would have ended this.
+        sqlx::query(
+            "UPDATE usdt_proofs SET crediting = FALSE, refusals = $2
+             WHERE outbox_id = $1 AND crediting",
+        )
+        .bind(request.id)
+        .bind(CREDIT_REFUSALS)
+        .execute(&self.pool)
+        .await
+        .map_err(unavailable)?;
         sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
             .bind(request.id)
             .bind(request.owed.as_str())
@@ -889,8 +895,8 @@ impl SellerRequests {
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the
-    /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer at most nine
-    /// times.
+    /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer until it has
+    /// refused nine times.
     pub async fn refused(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
         if request.uncredited {
             let refusals: i32 = sqlx::query_scalar(

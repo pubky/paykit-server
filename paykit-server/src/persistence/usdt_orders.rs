@@ -23,6 +23,9 @@ pub(super) struct StoredProof {
     /// What the chain said last. `None` while it has no such transfer, or only one that is too old
     /// for the request.
     pub(super) transfer: Option<TransferFacts>,
+    /// Whether this is the first order that the transfer was found for. If it pays none, a refund
+    /// belongs to this one.
+    pub(super) found_first: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +64,7 @@ impl StoredProof {
             signed: proven.signed,
             requested_at: proven.requested_at,
             transfer: None,
+            found_first: false,
         }
     }
 

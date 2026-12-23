@@ -30,7 +30,8 @@ use crate::{
     },
     persistence::{
         BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
-        bitcoin_orders::PAID_ORDERS, seller_requests::WITHDRAWAL,
+        bitcoin_orders::PAID_ORDERS,
+        seller_requests::{CREDIT_REFUSALS, WITHDRAWAL},
     },
 };
 
@@ -1585,12 +1586,16 @@ impl MarketplacePreparationStore {
             // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
-        // From now on its transfer can pay an order of another seller with the same address.
+        // From now on its transfer can pay an order of another seller with the same address. If the
+        // seller has removed the app during a credit, nobody learns any more how that ended.
         sqlx::query(
-            "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE FROM outbox
-             WHERE outbox.id = outbox_id AND marketplace_preparation_id = $1",
+            "UPDATE usdt_proofs
+             SET pays = FALSE, crediting = FALSE,
+                 refusals = CASE WHEN crediting THEN $2 ELSE refusals END
+             FROM outbox WHERE outbox.id = outbox_id AND marketplace_preparation_id = $1",
         )
         .bind(row.id)
+        .bind(CREDIT_REFUSALS)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
