@@ -193,6 +193,19 @@ async fn wait_for_lock_wait(database: &TestDatabase, query_fragment: &str) {
     .unwrap_or_else(|_| panic!("expected query containing {query_fragment:?} to wait on a lock"));
 }
 
+/// Without an app a drain waits for every request that has gone out.
+async fn insert_app(database: &TestDatabase, creator_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
+         VALUES ($1, $2, 'ready', 'encrypted-app')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(creator_id)
+    .execute(database.pool())
+    .await
+    .unwrap();
+}
+
 async fn insert_invoice(
     database: &TestDatabase,
     crypto: &Crypto,
@@ -1188,6 +1201,7 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     .fetch_one(database.pool())
     .await
     .unwrap();
+    insert_app(&database, creator_id).await;
     let (accepted_invoice, _) = insert_invoice(
         &database,
         &crypto,
@@ -1641,6 +1655,7 @@ async fn a_drain_of_open_requests_completes_at_once_and_is_removed() {
     .fetch_one(database.pool())
     .await
     .unwrap();
+    insert_app(&database, creator_id).await;
     let (historical_proposed, _) = insert_invoice(
         &database,
         &crypto,
