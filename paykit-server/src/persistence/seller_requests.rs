@@ -1126,29 +1126,30 @@ impl SellerRequests {
         Ok(changed)
     }
 
-    /// Records that Paykit has credited the USDT transfer for an order to something else.
-    pub async fn credited_elsewhere(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        sqlx::query("UPDATE usdt_proofs SET credited_elsewhere = TRUE WHERE outbox_id = $1")
-            .bind(request.id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
-    }
-
-    /// Records that a buyer has got what they were owed, or never gets it.
-    pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        // A credit would have ended this.
+    /// Records that a buyer has got what they were owed, or never gets it. `elsewhere`: Paykit has
+    /// credited their USDT transfer to something else.
+    pub async fn given(
+        &self,
+        request: &OwedRequest,
+        elsewhere: bool,
+    ) -> Result<(), PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        // Before the proof, as a cancellation does.
+        give_no_more(&mut *tx, request).await?;
+        // A credit would have ended `crediting`.
         sqlx::query(
-            "UPDATE usdt_proofs SET crediting = FALSE, refusals = $2
-             WHERE outbox_id = $1 AND crediting",
+            "UPDATE usdt_proofs
+             SET crediting = FALSE, refusals = CASE WHEN crediting THEN $2 ELSE refusals END,
+                 credited_elsewhere = credited_elsewhere OR $3
+             WHERE outbox_id = $1 AND NOT credited",
         )
         .bind(request.id)
         .bind(CREDIT_REFUSALS)
-        .execute(&self.pool)
+        .bind(elsewhere)
+        .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
-        give_no_more(&self.pool, request).await
+        tx.commit().await.map_err(unavailable)
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the

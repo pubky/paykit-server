@@ -1474,6 +1474,54 @@ fn a_canceled_order_that_the_sellers_bitkit_has_credited_is_for_the_seller_to_de
     });
 }
 
+/// Otherwise the order would be without a payment, and couldn't be canceled.
+#[test]
+fn that_a_transfer_has_paid_for_something_else_is_recorded_as_a_whole() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let rail = BitkitRail::new(&world, &arbitrum);
+        let mut bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
+        let creator = &seller.creator;
+        let account = Account::new(1);
+        let sale = offer(&world, &orders, &seller, &buyer, "sale").await;
+        let order = offer(&world, &orders, &seller, &buyer, "order").await;
+        let sent = transfer(&arbitrum, &mut buyer, "sale", &account, PRICE, now()).await;
+        for reference in ["sale", "order"] {
+            report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
+        }
+        credit_in(&mut bitkit, "sale").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        forget_payment(&world, sale).await;
+
+        // The database takes everything but the end of what the buyer is owed.
+        let mut database = world.database.pool().acquire().await.unwrap();
+        let fault = format!(
+            "CREATE FUNCTION fail() RETURNS TRIGGER AS $$
+             BEGIN RAISE EXCEPTION 'unavailable'; END $$ LANGUAGE plpgsql;
+             CREATE TRIGGER fail BEFORE UPDATE ON outbox FOR EACH ROW
+             WHEN (OLD.marketplace_preparation_id = '{order}' AND NEW.owed IS NULL)
+             EXECUTE FUNCTION fail()"
+        );
+        sqlx::raw_sql(&fault).execute(&mut *database).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, order).await, detected());
+        assert_eq!(cancel(&world, creator, order).await, StatusCode::CONFLICT);
+
+        let repaired = "DROP TRIGGER fail ON outbox";
+        sqlx::raw_sql(repaired)
+            .execute(&mut *database)
+            .await
+            .unwrap();
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, order).await, nothing());
+        assert_eq!(owed(&world, order).await, None);
+        assert_eq!(cancel(&world, creator, order).await, StatusCode::OK);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_order_is_paid_once_when_the_server_stops_right_after_the_credit() {
     run(async |world| {
