@@ -1,0 +1,519 @@
+//! The sellers' orders: sending each buyer the one request of their order, and serving a seller
+//! for as long as somebody can still answer or pay one.
+
+use std::{
+    collections::{BTreeMap, HashMap, hash_map::Entry},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::{Duration, Instant},
+};
+
+use paykit_lib_v02::{Rate, bodies::Conversion};
+use paykit_sdk_v02::{
+    Asset, Decimal, MessageDelivery, Paykit, PaykitError, PaymentAmount, PaymentEndpointIdentifier,
+    PaymentEndpointPayload, PaymentReference, RequestDestination, RequestDraft,
+};
+use pubky_dispatch_client::app::AppError;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::{sync::Notify, task::JoinSet};
+use uuid::Uuid;
+
+use crate::{
+    application::semantic_intent::DeliveryIntentV1,
+    domain::{
+        invoice::CriterionAsset,
+        locks::{CreatorPubky, parse_reader},
+    },
+    persistence::{
+        InvoicePaymentRecordV1, PersistenceError, RequestDelivery, SellerRequests,
+        UndeliveredRequest, identity_key,
+    },
+    seller_app::SellerAppError,
+    seller_feeds::{SellerFeedError, SellerFeeds},
+};
+
+/// How often the server looks for new orders, and tries a new request again.
+const SOON: Duration = Duration::from_secs(10);
+/// How often it tries a request that is older than [`YOUNG`].
+const LATER: Duration = Duration::from_secs(30);
+const YOUNG: Duration = Duration::from_secs(120);
+/// One call sends at most this many waiting messages.
+const MESSAGES_PER_FLUSH: usize = 4;
+
+pub struct SellerOrders {
+    feeds: Arc<SellerFeeds>,
+    requests: SellerRequests,
+    served: Mutex<HashMap<CreatorPubky, Seller>>,
+    /// An order of a seller who isn't served yet.
+    new_seller: Notify,
+}
+
+/// A seller who is being served.
+struct Seller {
+    /// A seller who connects again can get another.
+    app: Uuid,
+    new_order: Arc<Notify>,
+}
+
+impl SellerOrders {
+    pub fn new(feeds: Arc<SellerFeeds>) -> Self {
+        Self {
+            requests: feeds.host().requests().clone(),
+            feeds,
+            served: Mutex::default(),
+            new_seller: Notify::new(),
+        }
+    }
+
+    pub fn feeds(&self) -> &Arc<SellerFeeds> {
+        &self.feeds
+    }
+
+    /// Sends the seller's new order now instead of at the next look.
+    pub fn new_order(&self, creator: &CreatorPubky) {
+        self.served()
+            .get(creator)
+            .map_or(&self.new_seller, |seller| &seller.new_order)
+            .notify_one();
+    }
+
+    /// Serves every seller with an open order, and ends the orders that can't go on, until
+    /// this is dropped. `sellers` has one task for each seller. All of them can be stopped at
+    /// any time: what is under way on an app still goes on to its end.
+    pub async fn serve(self: &Arc<Self>, sellers: &mut JoinSet<()>) {
+        loop {
+            if self.serve_new(sellers).await.is_err() {
+                tracing::warn!(
+                    event = "paykit_seller_orders_unavailable",
+                    "The sellers' open orders can't be looked up"
+                );
+            }
+            tokio::select! {
+                () = self.new_seller.notified() => {}
+                () = tokio::time::sleep(SOON) => {}
+            }
+            while let Some(ended) = sellers.try_join_next() {
+                if ended.is_err_and(|error| error.is_panic()) {
+                    tracing::error!(
+                        event = "paykit_seller_orders_panicked",
+                        "Serving a seller's orders panicked"
+                    );
+                }
+            }
+        }
+    }
+
+    async fn serve_new(
+        self: &Arc<Self>,
+        sellers: &mut JoinSet<()>,
+    ) -> Result<(), PersistenceError> {
+        self.requests.expire().await?;
+        for app in self.requests.apps_with_open().await? {
+            if self.served().values().any(|seller| seller.app == app) {
+                continue;
+            }
+            // One seller who can't be loaded holds up nobody else.
+            let Ok(stored) = self.feeds.host().apps().load(app).await else {
+                continue;
+            };
+            let creator = stored.creator;
+            let new_order = Arc::<Notify>::default();
+            match self.served().entry(creator.clone()) {
+                // Whoever serves them goes on with the new app.
+                Entry::Occupied(mut seller) => {
+                    seller.get_mut().app = app;
+                    continue;
+                }
+                Entry::Vacant(seller) => {
+                    let new_order = Arc::clone(&new_order);
+                    seller.insert(Seller { app, new_order });
+                }
+            }
+            let served = Served(Arc::clone(self), creator);
+            sellers.spawn(async move {
+                let Served(orders, creator) = &served;
+                tokio::select! {
+                    // The seller has to connect again.
+                    () = orders.feeds.follow(creator) => {}
+                    () = orders.deliver(creator, &new_order) => {}
+                }
+            });
+        }
+        Ok(())
+    }
+
+    /// Sends the seller's requests, and tries the waiting ones again, until no order is open.
+    async fn deliver(self: &Arc<Self>, creator: &CreatorPubky, new_order: &Notify) {
+        let mut tried_at = Instant::now();
+        loop {
+            let pause = self.deliver_once(creator, &mut tried_at).await;
+            tokio::select! {
+                () = new_order.notified() => {}
+                () = tokio::time::sleep(pause.unwrap_or(SOON)) => {}
+            }
+            if matches!(self.requests.has_open(creator).await, Ok(false)) {
+                return;
+            }
+        }
+    }
+
+    /// Returns how long to wait until the next look.
+    async fn deliver_once(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        tried_at: &mut Instant,
+    ) -> Result<Duration, SellerFeedError> {
+        self.send(creator).await?;
+        let waiting = self.requests.undelivered(creator).await?;
+        if !waiting.is_empty() {
+            let due = pause(&waiting).saturating_sub(tried_at.elapsed());
+            if !due.is_zero() {
+                return Ok(due.min(SOON));
+            }
+            self.send_again(creator, waiting).await?;
+        }
+        *tried_at = Instant::now();
+        Ok(SOON)
+    }
+
+    /// Sends the request of each new order of the seller.
+    pub async fn send(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        for id in self.requests.unsent(creator).await? {
+            let (requests, seller) = (self.requests.clone(), creator.clone());
+            let sent = self.feeds.with(creator, move |paykit| {
+                Box::pin(async move { send_order(paykit, &requests, &seller, id).await })
+            });
+            sent.await?;
+        }
+        Ok(())
+    }
+
+    /// Tries the requests again that haven't arrived, each with its first and only message.
+    pub async fn send_again(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        mut waiting: Vec<UndeliveredRequest>,
+    ) -> Result<(), SellerFeedError> {
+        for _ in 0..waiting.len().div_ceil(MESSAGES_PER_FLUSH) {
+            let requests = self.requests.clone();
+            // Each call is a use of its own, so that the seller's feed and new orders come in
+            // between. The next one goes on after the last message that this one tried.
+            let sent = self.feeds.with(creator, move |paykit| {
+                Box::pin(async move {
+                    Box::pin(paykit.flush()).await?;
+                    let mut left = Vec::new();
+                    for mut request in waiting {
+                        // The SDK forgets a message after 30 days.
+                        let Some(at) = paykit.message_delivery(&request.message_id).await? else {
+                            continue;
+                        };
+                        let at = delivery(&at);
+                        if at != request.delivery {
+                            requests.set_delivery(request.id, at).await?;
+                            request.delivery = at;
+                        }
+                        if matches!(
+                            at,
+                            RequestDelivery::OnItsWay | RequestDelivery::WaitingForBuyer
+                        ) {
+                            left.push(request);
+                        }
+                    }
+                    Ok(left)
+                })
+            });
+            waiting = sent.await?;
+            if waiting.is_empty() {
+                break;
+            }
+            self.send(creator).await?;
+        }
+        Ok(())
+    }
+
+    fn served(&self) -> MutexGuard<'_, HashMap<CreatorPubky, Seller>> {
+        self.served.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Takes the seller off the list, also when serving them panicked or was stopped.
+struct Served(Arc<SellerOrders>, CreatorPubky);
+
+impl Drop for Served {
+    fn drop(&mut self) {
+        self.0.served().remove(&self.1);
+    }
+}
+
+/// Sends the request of one order. An order gets one request in its life, so one whose sending
+/// had an unclear end stays `sending` and isn't sent again: neither a failed store nor a server
+/// that stopped in between tells whether the request went out.
+async fn send_order(
+    paykit: &mut Paykit,
+    requests: &SellerRequests,
+    creator: &CreatorPubky,
+    id: Uuid,
+) -> Result<(), SellerAppError> {
+    let Some(intent) = requests.start(creator, id).await? else {
+        return Ok(());
+    };
+    let (Ok((buyer, draft)), Ok(expires_at)) = (request(&intent), intent.proposal_expires_at())
+    else {
+        return Ok(requests.not_sent(id, false).await?);
+    };
+    match Box::pin(paykit.send_request(buyer, draft)).await {
+        Ok(sent) => {
+            let request = sent.request.ok_or(PersistenceError::CorruptOrMissing)?;
+            let (hash, delivery) = (request.request_hash, delivery(&sent.delivery));
+            requests
+                .sent(id, &sent.msg_id, &hash, expires_at, delivery)
+                .await?;
+            Ok(())
+        }
+        // The request may have gone out, or still go out with the app's next write.
+        Err(error @ PaykitError::Client(AppError::Store(_))) => Err(error.into()),
+        // After any other error nothing went out.
+        Err(error) => {
+            let again = !matches!(
+                error,
+                PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
+            );
+            requests.not_sent(id, again).await?;
+            let error = SellerAppError::from(error);
+            // Trouble with one order doesn't hold up the others.
+            if error.needs_reconnect() {
+                Err(error)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
+/// The buyer and the request of an order.
+///
+/// It always names where to pay. An order that can be paid in one way asks for the exact amount
+/// in that currency. One that can be paid in several asks for its price, with a fixed rate for
+/// each other currency: a buyer's app offers no currency without one.
+fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), PersistenceError> {
+    let terms = intent.terms().map_err(corrupt)?;
+    let buyer = parse_reader(intent.reader_pubky()).map_err(corrupt)?;
+    // This fails if an offered currency has no rate.
+    let record = InvoicePaymentRecordV1::from_intent(0, intent)?;
+    let (amount, rates) = match (record.has_bitcoin(), record.has_usdt()) {
+        (true, false) => {
+            let sats = record.bitcoin_required_amount()?;
+            (exact(CriterionAsset::Btc, sats)?, None)
+        }
+        (false, true) => {
+            let units = record.usdt_required_amount()?;
+            (exact(CriterionAsset::Usdt, units)?, None)
+        }
+        (true, true) => {
+            let rates = terms.rates.iter().map(|rate| {
+                let (asset, value) = (Asset::new(&rate.asset)?, Decimal::new(&rate.value)?);
+                Rate::new(asset, value)
+            });
+            let rates = rates.collect::<Result<Vec<_>, _>>().map_err(corrupt)?;
+            (amount(&terms.asset, &terms.amount)?, Some(rates))
+        }
+        (false, false) => return Err(PersistenceError::CorruptOrMissing),
+    };
+    let endpoints = terms.payment_endpoints.iter().map(|(identifier, payload)| {
+        Ok((
+            PaymentEndpointIdentifier::new(identifier)?,
+            PaymentEndpointPayload::new(payload)?,
+        ))
+    });
+    let endpoints = endpoints.collect::<Result<BTreeMap<_, _>, paykit_lib_v02::Error>>();
+    let mut draft = RequestDraft::new(
+        amount,
+        PaymentReference::new(&terms.payment_reference).map_err(corrupt)?,
+        RequestDestination::Endpoints(endpoints.map_err(corrupt)?),
+    );
+    draft.conversion = rates.map(Conversion::Fixed);
+    draft.proposal_expires_at_ms = milliseconds(terms.proposal_expires_at.as_deref())?;
+    draft.payment_deadline_ms = milliseconds(terms.payment_deadline.as_deref())?;
+    if !terms.metadata.is_empty() {
+        draft.metadata = Some(terms.metadata.clone());
+    }
+    Ok((identity_key(&buyer)?, draft))
+}
+
+fn exact(asset: CriterionAsset, units: u64) -> Result<PaymentAmount, PersistenceError> {
+    amount(
+        &asset.as_str().to_ascii_lowercase(),
+        &asset.decimal_amount(units),
+    )
+}
+
+fn amount(asset: &str, value: &str) -> Result<PaymentAmount, PersistenceError> {
+    Ok(PaymentAmount {
+        asset: Asset::new(asset).map_err(corrupt)?,
+        value: Decimal::new(value).map_err(corrupt)?,
+    })
+}
+
+fn milliseconds(time: Option<&str>) -> Result<Option<u64>, PersistenceError> {
+    let Some(time) = time else {
+        return Ok(None);
+    };
+    let time = OffsetDateTime::parse(time, &Rfc3339).map_err(corrupt)?;
+    let milliseconds = time.unix_timestamp_nanos() / 1_000_000;
+    milliseconds.try_into().map(Some).map_err(corrupt)
+}
+
+fn delivery(message: &MessageDelivery) -> RequestDelivery {
+    match message {
+        MessageDelivery::WaitingForAdmission { .. } => RequestDelivery::WaitingForBuyer,
+        MessageDelivery::Accepted { .. } => RequestDelivery::Delivered,
+        MessageDelivery::Failed { .. } => RequestDelivery::Failed,
+        _ => RequestDelivery::OnItsWay,
+    }
+}
+
+/// How long to wait between two tries. A buyer's Dispatch refuses a seller it doesn't know
+/// more than once a second, and each of their orders is a try of its own.
+fn pause(waiting: &[UndeliveredRequest]) -> Duration {
+    let young = waiting.iter().any(|request| request.sent_ago < YOUNG);
+    let mut per_buyer = HashMap::<_, u64>::new();
+    for request in waiting {
+        *per_buyer.entry(request.buyer.as_bytes()).or_default() += 1;
+    }
+    let most = per_buyer.into_values().max().unwrap_or(0);
+    let pause = if young { SOON } else { LATER };
+    pause.max(Duration::from_secs(most))
+}
+
+fn corrupt<E>(_: E) -> PersistenceError {
+    PersistenceError::CorruptOrMissing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::marketplace_terms::tests::intent;
+
+    const BITCOIN: &str = "btc-bitcoin-p2wpkh";
+    const USDT: &str = "usdt-arbitrum-address";
+
+    fn draft(
+        amount: &str,
+        asset: &str,
+        endpoints: &[&str],
+        rates: &[(&str, &str)],
+    ) -> RequestDraft {
+        request(&intent(amount, asset, endpoints, rates)).unwrap().1
+    }
+
+    fn asks_for(draft: &RequestDraft) -> (String, &str) {
+        (draft.amount.value.to_string(), draft.amount.asset.as_str())
+    }
+
+    #[test]
+    fn an_order_with_one_payment_method_asks_for_the_exact_amount_in_it() {
+        let rates = [("btc", "0.000012345679012346")];
+        let dollars_in_bitcoin = draft("5.00", "usd", &[BITCOIN], &rates);
+        assert_eq!(asks_for(&dollars_in_bitcoin), ("0.00006173".into(), "btc"));
+        let bitcoin = draft("0.00000100", "btc", &[BITCOIN], &[]);
+        assert_eq!(asks_for(&bitcoin), ("0.00000100".into(), "btc"));
+        let dollars_in_usdt = draft("5.00", "usd", &[USDT], &[("usdt", "1")]);
+        assert_eq!(asks_for(&dollars_in_usdt), ("5.000000".into(), "usdt"));
+        for draft in [dollars_in_bitcoin, bitcoin, dollars_in_usdt] {
+            assert_eq!(draft.conversion, None);
+        }
+    }
+
+    #[test]
+    fn an_order_with_two_payment_methods_asks_for_its_price_with_a_rate_for_each() {
+        let bitcoin = ("btc", "0.000012345679012346");
+        let rate = |(asset, value): (&str, &str)| {
+            Rate::new(Asset::new(asset).unwrap(), Decimal::new(value).unwrap()).unwrap()
+        };
+        let both = draft("5.00", "usd", &[BITCOIN, USDT], &[bitcoin, ("usdt", "1")]);
+        assert_eq!(asks_for(&both), ("5.00".into(), "usd"));
+        let rates = vec![rate(bitcoin), rate(("usdt", "1"))];
+        assert_eq!(both.conversion, Some(Conversion::Fixed(rates)));
+
+        // The price's own currency needs none.
+        let both = draft("5.000000", "usdt", &[BITCOIN, USDT], &[bitcoin]);
+        assert_eq!(asks_for(&both), ("5.000000".into(), "usdt"));
+        assert_eq!(
+            both.conversion,
+            Some(Conversion::Fixed(vec![rate(bitcoin)]))
+        );
+    }
+
+    /// The deadline of an order is the end of its rate, so it has to be there also when the
+    /// request carries no rate.
+    #[test]
+    fn a_request_can_be_paid_until_the_deadline_of_its_order() {
+        let bitcoin = ("btc", "0.000012345679012346");
+        for (endpoints, rates) in [
+            (&[BITCOIN][..], &[bitcoin][..]),
+            (&[BITCOIN, USDT], &[bitcoin, ("usdt", "1")]),
+        ] {
+            let mut order = intent("5.00", "usd", endpoints, rates);
+            order
+                .set_deadlines("2026-12-21T12:30:00Z".into(), "2026-12-21T13:00:00Z".into())
+                .unwrap();
+            let draft = request(&order).unwrap().1;
+            assert_eq!(draft.conversion.is_some(), endpoints.len() > 1);
+            assert_eq!(draft.proposal_expires_at_ms, Some(1_797_856_200_000));
+            assert_eq!(draft.payment_deadline_ms, Some(1_797_858_000_000));
+        }
+    }
+
+    #[test]
+    fn an_order_without_a_rate_it_needs_is_never_a_request() {
+        for (endpoints, rates) in [
+            (&[BITCOIN][..], &[][..]),
+            (&[BITCOIN, USDT], &[("btc", "0.000012345679012346")]),
+            (&[BITCOIN, USDT], &[("usdt", "1")]),
+        ] {
+            assert!(request(&intent("5.00", "usd", endpoints, rates)).is_err());
+        }
+    }
+
+    #[test]
+    fn every_request_names_where_to_pay() {
+        let rates = [("btc", "0.000012345679012346"), ("usdt", "1")];
+        for (endpoints, rates) in [
+            (&[BITCOIN][..], &rates[..1]),
+            (&[USDT], &rates[1..]),
+            (&[BITCOIN, USDT], &rates),
+        ] {
+            let offered = intent("5.00", "usd", endpoints, rates);
+            let RequestDestination::Endpoints(named) = request(&offered).unwrap().1.destination
+            else {
+                panic!("a request without endpoints");
+            };
+            let named = named
+                .iter()
+                .map(|(identifier, payload)| (identifier.as_str(), payload.as_str()));
+            let offered = &offered.terms().unwrap().payment_endpoints;
+            assert!(
+                named.eq(offered
+                    .iter()
+                    .map(|(id, payload)| (id.as_str(), payload.as_str())))
+            );
+            assert_eq!(offered.len(), endpoints.len());
+        }
+    }
+
+    #[test]
+    fn a_new_request_is_tried_more_often_and_a_buyer_never_too_often() {
+        let waiting = |buyer, seconds| UndeliveredRequest {
+            id: Uuid::nil(),
+            message_id: String::new(),
+            delivery: RequestDelivery::WaitingForBuyer,
+            buyer: crate::crypto::LookupHash::from_bytes([buyer; 32]),
+            sent_ago: Duration::from_secs(seconds),
+        };
+        assert_eq!(pause(&[waiting(1, 119)]), SOON);
+        assert_eq!(pause(&[waiting(1, 120)]), LATER);
+        assert_eq!(pause(&[waiting(1, 3_600), waiting(2, 5)]), SOON);
+        let mut same_buyer = vec![waiting(1, 5); 15];
+        same_buyer.extend(vec![waiting(2, 5); 3]);
+        assert_eq!(pause(&same_buyer), Duration::from_secs(15));
+    }
+}

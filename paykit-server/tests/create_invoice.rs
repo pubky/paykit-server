@@ -1843,6 +1843,42 @@ async fn invoices_publish_both_approved_methods_with_fixed_rates_and_configured_
 }
 
 #[tokio::test]
+async fn an_invoice_with_one_method_is_payable_only_while_its_rate_holds() {
+    let hour = 60 * 60;
+    for (asset, amount, windows) in [
+        ("USD", "500", (hour / 2, hour)),
+        ("USDT", "5000000", (hour / 2, hour)),
+        // Its amount depends on no rate.
+        ("BTC", "50000", (hour, 24 * hour)),
+    ] {
+        let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
+        let mut lock = valid_lock();
+        lock.criteria[0].params["asset"] = serde_json::json!(asset);
+        lock.criteria[0].params["amount"] = serde_json::json!(amount);
+        let session = Arc::new(FakeSession {
+            result: Ok(()),
+            calls: AtomicUsize::default(),
+            creators: Mutex::new(vec![]),
+        });
+        let locks = Arc::new(FakeLocks {
+            result: Ok(lock),
+            calls: AtomicUsize::default(),
+        });
+        service(session, locks, store.clone())
+            .with_usdt(true)
+            .with_exchange_rates(Arc::new(Rates(Ok("81000".into()))))
+            .with_conversion_payment_window(Duration::from_secs(hour))
+            .create(request())
+            .await
+            .unwrap();
+        let created = store.created.lock().unwrap();
+        let (intent, acceptance, payment) = &created[0];
+        assert_eq!(intent.terms().unwrap().payment_endpoints.len(), 1);
+        assert_eq!((*acceptance, *payment), windows, "{asset}");
+    }
+}
+
+#[tokio::test]
 async fn rate_failure_prevents_new_quotes_but_does_not_block_an_exact_replay() {
     let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
     let service = CreateInvoiceService::new(

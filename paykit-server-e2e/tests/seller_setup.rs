@@ -13,7 +13,7 @@ use pubky_dispatch_core::{
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH},
 };
-use sellers::{SellerWallet, WAIT, World, account, host, run, stored_account};
+use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
 use uuid::Uuid;
 
 #[path = "fixtures/sellers.rs"]
@@ -641,7 +641,7 @@ fn an_accepted_approval_is_finished_after_a_failure() {
         );
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_eq!(world.apps().await.len(), 1);
-        let restarted = host(&world.database, &world.crypto, &world.dispatch);
+        let restarted = world.host();
         let restarted = Arc::new(SellerFeeds::new(restarted));
         assert_eq!(restarted.resume().await.unwrap(), 0);
         world.assert_one_working_app().await;
@@ -715,7 +715,7 @@ fn an_app_whose_dispatch_hangs_holds_up_no_other() {
             );
         }
         world.dispatch.hold_back_next("GET", "/feed");
-        let restarted = host(&world.database, &world.crypto, &world.dispatch);
+        let restarted = world.host();
         let restarted = Arc::new(SellerFeeds::new(restarted));
         let resumed = tokio::time::timeout(Duration::from_secs(60), restarted.resume());
         assert_eq!(resumed.await.unwrap().unwrap(), 1);

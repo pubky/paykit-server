@@ -11,6 +11,7 @@ mod payment_request_lifecycles;
 mod process_lock;
 mod seller_app_state;
 mod seller_apps;
+mod seller_requests;
 mod usdt_attempts;
 
 pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
@@ -41,3 +42,4 @@ pub use process_lock::{
 };
 pub use seller_app_state::SellerAppStore;
 pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerAppStage, SellerApps, identity_key};
+pub use seller_requests::{RequestDelivery, SellerRequests, UndeliveredRequest};

@@ -2506,7 +2506,8 @@ impl MarketplaceStatusPersistence for MarketplacePreparationStore {
 
 fn publication_state(value: &str) -> Result<&'static str, PersistenceError> {
     match value {
-        "queued" | "leased" | "retryable" | "handed_off" => Ok("pending"),
+        "queued" | "leased" | "retryable" | "sending" | "sent" | "handed_off" => Ok("pending"),
+        "waiting_for_buyer" => Ok("waiting_for_buyer"),
         "delivered" => Ok("delivered"),
         "permanently_failed" => Ok("failed"),
         _ => Err(PersistenceError::CorruptOrMissing),

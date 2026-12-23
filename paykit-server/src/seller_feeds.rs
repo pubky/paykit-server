@@ -9,24 +9,29 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{Paykit, PaykitError};
+use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     store::StoreError,
     transport::BoxFuture,
 };
 use thiserror::Error;
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::{
-    domain::locks::CreatorPubky,
-    persistence::{PersistenceError, SellerAppStage, SellerAppStore},
+    domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
+    persistence::{PersistenceError, SellerAppStage, SellerAppStore, SellerRequests},
+    runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
 };
 
 /// How long the Dispatch holds one wait for news.
 const WAIT_SECONDS: u32 = 25;
+/// How long an app stays open after its last use.
+const IDLE: Duration = Duration::from_secs(5 * 60);
+/// How often the server looks which apps it has to join, read or close.
+const UPKEEP: Duration = Duration::from_secs(60);
 /// How long one app may take to join before the next one's turn.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -37,7 +42,7 @@ pub enum SellerFeedError {
     ReconnectRequired,
     #[error(transparent)]
     App(SellerAppError),
-    /// The work on the app panicked, or the server is shutting down.
+    /// The work on the app panicked, or the server is shutting down or has lost its database.
     #[error("the work on the seller's app was stopped")]
     Stopped,
 }
@@ -66,7 +71,13 @@ struct OpenApp {
     paykit: Paykit,
     store: Arc<SellerAppStore>,
     used_at: Instant,
+    /// The buyers' answers that are on their orders. After loading the app none is known to be,
+    /// because the server can have stopped in between.
+    recorded: Vec<Answer>,
 }
+
+/// What the buyer of a request has answered.
+type Answer = ([u8; 32], PaymentRequestLifecycleState);
 
 pub struct SellerFeeds {
     host: SellerAppHost,
@@ -74,6 +85,10 @@ pub struct SellerFeeds {
     /// The sellers whose app didn't open the last time, because this version can't read its
     /// state. It isn't stored, so an earlier version still serves them.
     unreadable: StdMutex<HashSet<CreatorPubky>>,
+    /// The work under way on the apps.
+    work: Arc<TaskRegistry>,
+    /// Says whether new work may begin. Without it, it always may.
+    runtime: Option<Arc<Runtime>>,
 }
 
 impl SellerFeeds {
@@ -82,7 +97,23 @@ impl SellerFeeds {
             host,
             seats: StdMutex::default(),
             unreadable: StdMutex::default(),
+            work: Arc::default(),
+            runtime: None,
         }
+    }
+
+    /// Begins no work once the server stops or has lost its database to another one, and lets
+    /// it end the work under way.
+    pub(crate) fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
+        self.work = Arc::clone(runtime.settling_children());
+        self.runtime = Some(runtime);
+        self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_runtime_for_test(self, runtime: Arc<Runtime>) -> Self {
+        self.with_runtime(runtime)
     }
 
     pub fn host(&self) -> &SellerAppHost {
@@ -92,8 +123,8 @@ impl SellerFeeds {
     /// Runs `work` on the seller's app, which is loaded first if it isn't open. One caller at
     /// a time uses an app; the others wait.
     ///
-    /// The work goes on to its end when the caller stops waiting for it, so the next user
-    /// never meets a write that is still under way. Its result counts only if no other server
+    /// Work that has begun goes on to its end when the caller stops waiting for it, so the next
+    /// user never meets a write that is still under way. Its result counts only if no other server
     /// has opened the app meanwhile, because it may rest on what the app has read alone.
     pub async fn with<T, W>(
         self: &Arc<Self>,
@@ -108,28 +139,44 @@ impl SellerFeeds {
     {
         self.on_seat(creator, move |feeds, creator, seat| {
             Box::pin(async move {
-                let mut app = Box::pin(feeds.open(creator, seat)).await?;
-                let result = work(&mut app.paykit).await;
-                match &result {
-                    // The store takes nothing more from an app whose last write is in doubt.
-                    Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
-                    // To an app that is out of date, what a later opening did can look like an
-                    // intruder's work.
-                    Err(error) if error.needs_reconnect() => {
-                        if !app.store.end().await? {
-                            return Err(in_use());
-                        }
-                    }
-                    _ if app.store.is_writer().await? => {
-                        app.used_at = Instant::now();
-                        *seat = Some(app);
-                    }
-                    _ => return Err(in_use()),
-                }
-                Ok(result?)
+                feeds
+                    .use_app(creator, seat, |app| work(&mut app.paykit))
+                    .await
             })
         })
         .await
+    }
+
+    async fn use_app<T, W>(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        W: for<'a> FnOnce(&'a mut OpenApp) -> BoxFuture<'a, Result<T, SellerAppError>>,
+    {
+        let mut app = Box::pin(self.open(creator, seat)).await?;
+        let result = work(&mut app).await;
+        match &result {
+            // The store takes nothing more from an app whose last write is in doubt.
+            Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+            // To an app that is out of date, what a later opening did can look like an
+            // intruder's work.
+            Err(error) if error.needs_reconnect() => {
+                // Nobody opens an app that has ended, so the answers it knows come first.
+                record_answers(&mut app, self.host.requests(), creator).await?;
+                if !app.store.end().await? {
+                    return Err(in_use());
+                }
+            }
+            _ if app.store.is_writer().await? => {
+                app.used_at = Instant::now();
+                *seat = Some(app);
+            }
+            _ => return Err(in_use()),
+        }
+        Ok(result?)
     }
 
     /// Joins with an accepted approval, or takes a renewed certificate. Returns when the
@@ -188,27 +235,24 @@ impl SellerFeeds {
         }))
     }
 
-    /// Reads the seller's feed to its end and returns a wait for more.
+    /// Reads the seller's feed to its end, records the buyers' answers on their orders, and
+    /// returns a wait for more.
     pub async fn read(
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<FeedWait, SellerFeedError> {
-        let read = self.with(creator, |paykit| {
+        self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let finished = match seller_app::read(paykit).await {
-                    Ok(()) => true,
-                    // The wait says when it's worth reading on.
-                    Err(SellerAppError::Unfinished) => false,
-                    Err(error) => return Err(error),
-                };
-                Ok((finished, paykit.app().feed_wait(WAIT_SECONDS)))
+                let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
+                let read = feeds.use_app(creator, seat, |app| read_news(app, requests, seller));
+                let (finished, wait) = read.await?;
+                if finished {
+                    feeds.host.apps().mark_read(creator).await?;
+                }
+                Ok(wait)
             })
-        });
-        let (finished, wait) = read.await?;
-        if finished {
-            self.host.apps().mark_read(creator).await?;
-        }
-        Ok(wait)
+        })
+        .await
     }
 
     /// Reads the seller's feed whenever there is news, until the seller has to connect again.
@@ -228,6 +272,27 @@ impl SellerFeeds {
                 tokio::time::sleep(pause).await;
             }
         }
+    }
+
+    /// Joins, reads and closes the sellers' apps when it's time, until this is dropped.
+    pub async fn keep_up(self: &Arc<Self>) {
+        let mut times = tokio::time::interval(UPKEEP);
+        times.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            times.tick().await;
+            self.close_idle(IDLE);
+            if self.resume().await.is_err() || self.read_quiet_sellers().await.is_err() {
+                tracing::warn!(
+                    event = "paykit_seller_upkeep_failed",
+                    "The sellers' apps can't be looked up"
+                );
+            }
+        }
+    }
+
+    /// Waits for the work under way on the apps to end. New work must have stopped before.
+    pub(crate) async fn settle(&self) {
+        self.work.wait_until_empty().await;
     }
 
     /// Reads the feed of every seller whose last read is a day old. Between two orders nothing
@@ -275,21 +340,22 @@ impl SellerFeeds {
         }
     }
 
-    /// Closes every app that nobody has used for `idle`.
+    /// Closes every app that nobody has used for `idle`, and forgets the seats without one.
     pub fn close_idle(&self, idle: Duration) {
-        for seat in lock(&self.seats).values() {
-            // A seat that is taken is in use.
-            if let Ok(mut seat) = seat.try_lock()
-                && seat
-                    .as_ref()
-                    .is_some_and(|open| open.used_at.elapsed() >= idle)
-            {
-                *seat = None;
+        lock(&self.seats).retain(|_, seat| match Arc::get_mut(seat) {
+            Some(seat) => {
+                let open = seat.get_mut();
+                open.as_ref()
+                    .is_some_and(|open| open.used_at.elapsed() < idle)
             }
-        }
+            // Somebody uses it or waits for it.
+            None => true,
+        });
     }
 
-    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits.
+    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits. It
+    /// begins once the app is free, unless the server is shutting down or has lost its database
+    /// by then.
     async fn on_seat<T, W>(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -307,13 +373,19 @@ impl SellerFeeds {
     {
         let feeds = Arc::clone(self);
         let creator = creator.clone();
-        let seat = self.seat(&creator);
-        tokio::spawn(async move {
-            let mut seat = seat.lock_owned().await;
+        let mut seat = self.seat(&creator).lock_owned().await;
+        // Reserved before the look, so that a server that stops now waits for this work.
+        let (id, under_way) = self.work.reserve();
+        let runtime = self.runtime.as_ref();
+        if runtime.is_some_and(|runtime| !runtime.admitting()) {
+            return Err(SellerFeedError::Stopped);
+        }
+        let task = tokio::spawn(async move {
+            let _under_way = under_way;
             work(&feeds, &creator, &mut seat).await
-        })
-        .await
-        .map_err(|_| SellerFeedError::Stopped)?
+        });
+        self.work.attach(id, task.abort_handle());
+        task.await.map_err(|_| SellerFeedError::Stopped)?
     }
 
     /// Takes the seller's app out of its seat, or loads it. It goes back once its use has
@@ -339,12 +411,70 @@ impl SellerFeeds {
             paykit,
             store,
             used_at: Instant::now(),
+            recorded: Vec::new(),
         })
     }
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
         Arc::clone(lock(&self.seats).entry(creator.clone()).or_default())
     }
+}
+
+/// Reads an app's feed, and records the answers in it. Returns whether that was all of it, and a
+/// wait for more.
+fn read_news(
+    app: &mut OpenApp,
+    requests: SellerRequests,
+    creator: CreatorPubky,
+) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
+    Box::pin(async move {
+        let read = seller_app::read(&mut app.paykit).await;
+        // Also after a failed read, which can have taken some answers before it failed.
+        let recorded = record_answers(app, &requests, &creator).await;
+        let finished = match read {
+            Ok(()) => true,
+            // The wait says when it's worth reading on.
+            Err(SellerAppError::Unfinished) => false,
+            Err(error) => return Err(error),
+        };
+        recorded?;
+        Ok((finished, app.paykit.app().feed_wait(WAIT_SECONDS)))
+    })
+}
+
+/// Records what the buyers have answered since the last time. The app can take an answer at any
+/// use, and doesn't tell of each.
+async fn record_answers(
+    app: &mut OpenApp,
+    requests: &SellerRequests,
+    creator: &CreatorPubky,
+) -> Result<(), SellerAppError> {
+    let activity = match app.paykit.payee_activity().await {
+        Ok(activity) => activity,
+        // The app doesn't list all of the seller's requests yet.
+        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let answers: Vec<_> = activity.iter().filter_map(answer).collect();
+    // An app that another server has opened meanwhile may know too little.
+    if answers != app.recorded && app.store.is_writer().await? {
+        requests.answered(creator, &answers).await?;
+        app.recorded = answers;
+    }
+    Ok(())
+}
+
+fn answer(sale: &PayeeActivity) -> Option<Answer> {
+    let state = match sale.status {
+        PayeeStatus::Accepted => PaymentRequestLifecycleState::Accepted,
+        PayeeStatus::Rejected => PaymentRequestLifecycleState::Rejected,
+        PayeeStatus::Cancelled => PaymentRequestLifecycleState::Canceled,
+        PayeeStatus::ProofReceived | PayeeStatus::Receipted => {
+            PaymentRequestLifecycleState::ProofSubmitted
+        }
+        _ => return None,
+    };
+    Some((sale.request_hash?, state))
 }
 
 /// A later opening has taken the app over.

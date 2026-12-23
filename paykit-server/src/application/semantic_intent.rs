@@ -303,15 +303,10 @@ fn validate_terms(terms: &PaymentTermsV1) -> Result<(), DeliveryIntentError> {
     {
         return Err(DeliveryIntentError::Invalid);
     }
-    let reference = uuid::Uuid::parse_str(&terms.payment_reference)
-        .map_err(|_| DeliveryIntentError::Invalid)?;
-    if reference.get_version_num() != 4
-        || reference.get_variant() != uuid::Variant::RFC4122
-        || terms.payment_reference != reference.hyphenated().to_string()
-        || terms
-            .proposal_expires_at
-            .as_ref()
-            .is_some_and(|value| OffsetDateTime::parse(value, &Rfc3339).is_err())
+    if terms
+        .proposal_expires_at
+        .as_ref()
+        .is_some_and(|value| OffsetDateTime::parse(value, &Rfc3339).is_err())
         || terms
             .payment_deadline
             .as_ref()

@@ -281,7 +281,9 @@ impl OutboxStore {
     }
 
     /// Reports durable systemic delivery failures without treating individual
-    /// Reader progress or retained terminal history as a global outage.
+    /// Reader progress or retained terminal history as a global outage. What this
+    /// sender doesn't claim, because the seller has a Paykit v0.2 app, says nothing
+    /// about its deliveries.
     pub async fn delivery_available(&self) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(
             "SELECT NOT EXISTS ( \
@@ -293,6 +295,9 @@ impl OutboxStore {
                      'payment_request_proposal', \
                      'payment_request_cancellation', 'reconciliation' \
                    ) \
+                   AND NOT (o.status IN ('retryable', 'leased') AND EXISTS ( \
+                       SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id \
+                   )) \
                    AND NOT (o.intent_kind = 'payment_request_cancellation' AND ( \
                        EXISTS ( \
                            SELECT 1 FROM invoices invoice \
@@ -326,6 +331,8 @@ impl OutboxStore {
     }
 
     /// Claims eligible Payment Request intents under a fresh lease fence.
+    /// [`crate::seller_orders`] sends those of sellers with a Paykit v0.2 app, also the ones
+    /// that failed here before they could go out.
     pub async fn claim(
         &self,
         owner: Uuid,
@@ -347,7 +354,8 @@ impl OutboxStore {
              WHERE NOT (o.creator_id = ANY($1)) AND ( \
                  (o.status IN ('queued', 'retryable') AND o.next_attempt_at <= clock_timestamp()) \
                  OR (o.status = 'leased' AND o.lease_expires_at <= clock_timestamp()) \
-             ) AND (o.intent_kind <> 'payment_request_proposal' OR ( \
+             ) AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id) \
+             AND (o.intent_kind <> 'payment_request_proposal' OR ( \
                  o.proposal_lookup_hash IS NOT NULL AND (EXISTS ( \
                      SELECT 1 FROM invoices invoice \
                      JOIN lock_payment_generations generation \
@@ -402,6 +410,7 @@ impl OutboxStore {
                      OR (o.status = 'retryable' AND o.next_attempt_at <= clock_timestamp()) \
                  ) \
                  AND ($4::UUID IS NULL OR o.creator_id = $4) \
+                 AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id) \
                  AND (o.intent_kind <> 'payment_request_proposal' OR ( \
                      o.proposal_lookup_hash IS NOT NULL AND (EXISTS ( \
                      SELECT 1 \
@@ -427,6 +436,7 @@ impl OutboxStore {
                  claim_token = gen_random_uuid(), \
                  lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 second'), \
                  attempt_count = o.attempt_count + 1, \
+                 maybe_sent = o.maybe_sent OR o.status = 'leased', \
                  updated_at = clock_timestamp() \
              FROM candidates \
              WHERE o.id = candidates.id \
@@ -893,6 +903,7 @@ impl OutboxStore {
         let changed = sqlx::query(
             "UPDATE outbox \
              SET status = $1, error_class = $2, \
+                 maybe_sent = maybe_sent OR COALESCE($2 = 'payment_request_proposal', FALSE), \
                  failure_count = CASE WHEN $2 = 'link_pending' THEN 0 \
                      WHEN $1 = 'retryable' THEN LEAST(failure_count::BIGINT + 1, 2147483647)::INTEGER \
                      ELSE failure_count END, \

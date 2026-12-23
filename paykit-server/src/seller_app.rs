@@ -25,7 +25,9 @@ use uuid::Uuid;
 
 use crate::{
     crypto::Crypto,
-    persistence::{PersistenceError, SellerApp, SellerAppStore, SellerApps, identity_key},
+    persistence::{
+        PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
+    },
 };
 
 #[derive(Debug, Error)]
@@ -100,6 +102,7 @@ pub struct SellerAppHost {
     pool: PgPool,
     crypto: Arc<Crypto>,
     apps: SellerApps,
+    requests: SellerRequests,
     env: SellerAppEnv,
 }
 
@@ -108,6 +111,7 @@ impl SellerAppHost {
         Self {
             pool: pool.clone(),
             apps: SellerApps::new(pool, Arc::clone(&crypto)),
+            requests: SellerRequests::new(pool, Arc::clone(&crypto)),
             crypto,
             env,
         }
@@ -115,6 +119,10 @@ impl SellerAppHost {
 
     pub fn apps(&self) -> &SellerApps {
         &self.apps
+    }
+
+    pub fn requests(&self) -> &SellerRequests {
+        &self.requests
     }
 
     pub fn now_ms(&self) -> u64 {

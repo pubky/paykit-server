@@ -12,12 +12,15 @@ use bitcoin::{
 use http_relay::HttpRelay;
 use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
-use paykit_sdk_v02::{Paykit, Timer, rail::FakeRail};
+use paykit_sdk_v02::{
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestStatus, RequestView, Timer,
+    rail::FakeRail,
+};
 use paykit_server::{
     config::BitcoinNetwork,
     crypto::Crypto,
     domain::{
-        locks::{CreatorPubky, parse_creator},
+        locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
         receiving::BitcoinAccount,
     },
     persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
@@ -43,7 +46,7 @@ use pubky_dispatch_core::{
     records::{AppCert, AppCertBody, Approval, ApprovalClaim, IdentityDoc},
     scopes::Permission,
 };
-use pubky_dispatch_harness::{Backend, World as DispatchWorld};
+use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
 use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
 use url::Url;
 use uuid::Uuid;
@@ -55,6 +58,8 @@ pub struct World {
     pub database: TestDatabase,
     pub crypto: Arc<Crypto>,
     pub dispatch: DispatchWorld,
+    /// Every payment of this world.
+    pub rail: Arc<FakeRail>,
     pub http: reqwest::Client,
     pub setups: SellerSetups,
     _relay: HttpRelay,
@@ -66,13 +71,15 @@ impl World {
         run_migrations(database.pool()).await.unwrap();
         let crypto = Arc::new(Crypto::from_master_key(&[1; 32]).unwrap());
         let dispatch = DispatchWorld::start(Backend::Scripted).unwrap().unwrap();
+        let clock = Arc::clone(dispatch.clock()) as Arc<dyn Clock>;
+        let rail = Arc::new(FakeRail::with_clock(clock));
         let relay = HttpRelay::builder().http_port(0).run().await.unwrap();
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap();
         let setups = SellerSetups {
-            feeds: Arc::new(SellerFeeds::new(host(&database, &crypto, &dispatch))),
+            feeds: Arc::new(SellerFeeds::new(host(&database, &crypto, &dispatch, &rail))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -85,13 +92,57 @@ impl World {
             database,
             crypto,
             dispatch,
+            rail,
             http,
             setups,
             _relay: relay,
         }
     }
 
+    /// The server's side as after a restart.
+    pub fn host(&self) -> SellerAppHost {
+        host(&self.database, &self.crypto, &self.dispatch, &self.rail)
+    }
+
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
+        let (identity, origin, signer) = self.signer(name).await;
+        SellerWallet {
+            creator: parse_creator(&format!("pubky{}", identity.key().id())).unwrap(),
+            identity,
+            origin,
+            signer,
+            account: account(account_index),
+        }
+    }
+
+    /// A buyer's Bitkit.
+    pub async fn buyer(&self, name: &str) -> Buyer {
+        let (identity, _, mut signer) = self.signer(name).await;
+        let rights = AppScopes::new().pay().manage_contacts().build().unwrap();
+        let rights: Vec<_> = rights.scopes.iter().map(String::as_str).collect();
+        let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
+        let asking = Asking::for_scopes(keys, &rights).unwrap();
+        let review = signer
+            .review(asking.request.signed(), &asking.auth)
+            .unwrap();
+        let approved = Box::pin(signer.approve(review)).await.unwrap();
+        let mut app = Box::pin(Paykit::join(
+            self.dispatch.app_env(Arc::new(MemoryStore::new())),
+            PaykitConfig::default(),
+            asking.join_request(identity.public(), &approved).unwrap(),
+            Arc::clone(&self.rail) as _,
+            Arc::new(TestTimer(Arc::clone(self.dispatch.clock()))),
+        ))
+        .await
+        .unwrap();
+        read_all(&mut app).await;
+        Buyer {
+            reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
+            app,
+        }
+    }
+
+    async fn signer(&self, name: &str) -> (TestIdentity, String, Signer) {
         let identity = self.dispatch.identity(name).unwrap();
         let origin = format!("https://{name}.public.test");
         self.dispatch
@@ -108,13 +159,7 @@ impl World {
             .await
             .unwrap();
         signer.resume().await.unwrap();
-        SellerWallet {
-            creator: parse_creator(&format!("pubky{}", identity.key().id())).unwrap(),
-            identity,
-            origin,
-            signer,
-            account: account(account_index),
-        }
+        (identity, origin, signer)
     }
 
     pub async fn begin(&self, creator: Option<&CreatorPubky>) -> SellerSetup {
@@ -221,11 +266,7 @@ impl World {
 
     /// The server's record of a seller, as a restarted server reads it.
     pub async fn stored(&self, creator: &CreatorPubky) -> Option<Seller> {
-        host(&self.database, &self.crypto, &self.dispatch)
-            .apps()
-            .seller(creator)
-            .await
-            .unwrap()
+        self.host().apps().seller(creator).await.unwrap()
     }
 
     /// Every stored app with its stage.
@@ -243,7 +284,7 @@ impl World {
             panic!("one app, not {apps:?}");
         };
         assert_eq!(stage, "ready");
-        let host = host(&self.database, &self.crypto, &self.dispatch);
+        let host = self.host();
         let app = host.apps().load(*id).await.unwrap();
         assert!(app.join.is_none(), "a joined app's approval is forgotten");
         let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
@@ -343,6 +384,47 @@ impl SellerWallet {
     }
 }
 
+pub struct Buyer {
+    pub reader: ReaderPubky,
+    pub app: Paykit,
+}
+
+impl Buyer {
+    /// Without this the buyer's Dispatch takes nothing from the seller.
+    pub async fn allow(&mut self, seller: &SellerWallet) {
+        let seller = seller.identity.public();
+        self.app.app_mut().invite(&seller).await.unwrap();
+    }
+
+    /// What the buyer has received so far.
+    pub async fn requests(&mut self) -> Vec<RequestView> {
+        read_all(&mut self.app).await;
+        self.app.requests().await.unwrap()
+    }
+
+    /// Pays the only request that is still open.
+    pub async fn pay(&mut self) {
+        let open = self.requests().await;
+        let mut open = open
+            .iter()
+            .filter(|request| request.status == RequestStatus::Open);
+        let (Some(request), None) = (open.next(), open.next()) else {
+            panic!("one open request");
+        };
+        let paid = Box::pin(
+            self.app
+                .pay_request(&request.request, PayOptions::default()),
+        )
+        .await;
+        assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+    }
+}
+
+/// Reads an app's feed to its end.
+pub async fn read_all(app: &mut Paykit) {
+    while Box::pin(app.receive(None)).await.unwrap().report.more {}
+}
+
 /// Paykit in the sellers' wallets, which also give an app rights that it can't use.
 struct AnyRights;
 
@@ -385,10 +467,11 @@ impl Protocol for Chat {
     }
 }
 
-pub fn host(
+fn host(
     database: &TestDatabase,
     crypto: &Arc<Crypto>,
     dispatch: &DispatchWorld,
+    rail: &Arc<FakeRail>,
 ) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
@@ -397,7 +480,7 @@ pub fn host(
         SellerAppEnv {
             transport: dispatch.transport(),
             homeserver: Arc::clone(dispatch.files()) as _,
-            rail: Arc::new(FakeRail::with_clock(Arc::clone(&clock) as Arc<dyn Clock>)),
+            rail: Arc::clone(rail) as _,
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,
         },
