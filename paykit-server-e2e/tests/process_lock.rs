@@ -3118,7 +3118,11 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
         address: String,
     }
     impl InvoicePayloadFactory for TestPayloads {
-        fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+        fn for_child_index(
+            &self,
+            _child_index: i64,
+            _: &str,
+        ) -> Result<InvoicePayloads, PersistenceError> {
             Ok(InvoicePayloads {
                 payment_request_intent: common::payment_intent(&self.reader, self.address.clone()),
             })
@@ -3182,8 +3186,8 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
         ))
         .await
         .unwrap();
-    let binding = Uuid::new_v4();
-    let address = format!("tb1qbarrier{}", binding.simple());
+    let binding = Uuid::new_v4().simple().to_string();
+    let address = format!("tb1qbarrier{binding}");
     let payloads = TestPayloads {
         reader: reader.clone(),
         address: address.clone(),

@@ -30,7 +30,8 @@ use crate::{
     },
     persistence::{
         BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
-        bitcoin_orders::PAID_ORDERS, seller_requests::CREDIT_REFUSALS,
+        bitcoin_orders::PAID_ORDERS,
+        seller_requests::{CREDIT_REFUSALS, WITHDRAWAL},
     },
 };
 
@@ -1593,15 +1594,11 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let canceled_at = sqlx::query_scalar(
-            "UPDATE outbox
-             SET canceled_at = CLOCK_TIMESTAMP(),
-                 status = CASE status WHEN 'queued' THEN 'permanently_failed' ELSE status END,
-                 owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
-                 next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
+        let canceled_at = sqlx::query_scalar(&format!(
+            "UPDATE outbox SET {WITHDRAWAL}
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
              RETURNING canceled_at",
-        )
+        ))
         .bind(row.id)
         .fetch_one(&mut *tx)
         .await

@@ -215,7 +215,11 @@ impl CapturedLogs {
 struct Payloads(ReaderPubky);
 
 impl InvoicePayloadFactory for Payloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(
                 &self.0,

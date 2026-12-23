@@ -1,4 +1,5 @@
-//! The setup addresses, the readiness check and new Shop orders on the sellers' Paykit v0.2 apps.
+//! The setup addresses, the readiness check, new Shop orders and new invoices on the sellers'
+//! Paykit v0.2 apps.
 
 use std::{any::Any, sync::Arc, time::Duration};
 
@@ -6,16 +7,20 @@ use async_trait::async_trait;
 
 use crate::{
     application::{
+        connection_status::ConnectionStatusService,
         create_invoice::{
-            CreatorReceivingProvider, ReceivingDetails, SessionValidationError, SessionValidator,
+            CreateInvoiceService, CreatorReceivingProvider, LockFetcher, PaykitIntentBuilder,
+            ReceivingDetails, SessionValidationError, SessionValidator,
         },
         marketplace_preparation::PrepareMarketplaceService,
+        provider_v2::ProviderV2Service,
         setup_status::SetupStatusService,
     },
     config::{BitcoinNetwork, PaykitConfig},
     domain::locks::CreatorPubky,
-    persistence::{MarketplacePreparationStore, PersistenceError, SellerAppStage},
+    persistence::{InvoiceStore, MarketplacePreparationStore, PersistenceError, SellerAppStage},
     seller_feeds::{SellerFeedError, SellerFeeds},
+    seller_orders::SellerOrders,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
     setup::{Completion, ReconnectScope, SetupAttempt, SetupCompleter, StartedSetup},
     setup_diagnostics::{SetupFailureClass, SetupOutcome, SetupStage, emit_setup_stage},
@@ -160,6 +165,14 @@ pub fn seller_status(feeds: Arc<SellerFeeds>, usdt: bool) -> SetupStatusService 
     SetupStatusService::new(Arc::clone(&sellers) as _).with_receiving(sellers, usdt)
 }
 
+/// `POST /connections/status` for creators on Paykit v0.2.
+pub fn seller_connection_status(
+    feeds: Arc<SellerFeeds>,
+    invoices: InvoiceStore,
+) -> ConnectionStatusService {
+    ConnectionStatusService::new(Arc::new(invoices), Arc::new(KnownSellers(feeds)))
+}
+
 /// `POST /marketplace/payment-requests/prepare` for sellers on Paykit v0.2.
 pub fn seller_preparation(
     feeds: Arc<SellerFeeds>,
@@ -180,6 +193,50 @@ pub fn seller_preparation(
         paykit.marketplace_prepare_ttl,
     )
     .with_conversion_payment_window(paykit.conversion_payment_window)
+}
+
+/// `POST /invoices` for sellers on Paykit v0.2, in Bitcoin.
+pub fn seller_invoices(
+    orders: Arc<SellerOrders>,
+    locks: Arc<dyn LockFetcher>,
+    invoices: InvoiceStore,
+    paykit: &PaykitConfig,
+    network: BitcoinNetwork,
+) -> CreateInvoiceService {
+    let feeds = orders.feeds();
+    CreateInvoiceService::with_invoice_windows(
+        Arc::new(SellingSellers(Arc::clone(feeds))),
+        locks,
+        Arc::new(feeds.host().clone()),
+        paykit.app_id.clone(),
+        Arc::new(KnownSellers(Arc::clone(feeds))),
+        network.clone(),
+        Arc::new(invoices),
+        Arc::new(PaykitIntentBuilder::new(network)),
+        paykit.payment_window,
+    )
+    .with_conversion_payment_window(paykit.conversion_payment_window)
+    .with_orders(orders)
+}
+
+/// `POST /v2/invoices` for sellers on Paykit v0.2, in Bitcoin.
+pub fn seller_invoices_v2(
+    orders: Arc<SellerOrders>,
+    invoices: InvoiceStore,
+    paykit: &PaykitConfig,
+    network: BitcoinNetwork,
+) -> ProviderV2Service {
+    let feeds = orders.feeds();
+    ProviderV2Service::new(
+        Arc::new(SellingSellers(Arc::clone(feeds))),
+        Arc::new(feeds.host().clone()),
+        Arc::new(KnownSellers(Arc::clone(feeds))),
+        invoices,
+        paykit.app_id.clone(),
+        network,
+    )
+    .with_conversion_payment_window(paykit.conversion_payment_window)
+    .with_orders(orders)
 }
 
 /// Whether a new order can go to a seller. Their feed is read first, because it shows whether

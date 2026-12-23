@@ -10,16 +10,16 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::hashes::{Hash, sha256};
 use ed25519_dalek::{Signer, SigningKey};
 use paykit_lib::{
-    PaykitAppId, PaykitAppRegistry, PaymentAmount, PaymentEndpointIdentifier,
-    PaymentEndpointPayload, PaymentReference, PaymentRequestTerms,
+    PaykitAppId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, PaymentRequestTerms,
 };
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::{
+        connection_status::RequestDelivery,
         create_invoice::{
-            AppRegistryDiscovery, CreateInvoiceError, CreatorReceivingProvider,
-            ReaderAuthorization, ReceivingDetails, RegistryDiscoveryError, SessionValidationError,
-            SessionValidator,
+            CreateInvoiceError, CreatorReceivingProvider, ReaderWallet, ReaderWalletError,
+            ReaderWallets, ReceivingDetails, SessionValidationError, SessionValidator,
         },
         invoice_pricing::ExchangeRates,
         payment_request_status::{PaymentRequestStatusOperations, PaymentState},
@@ -62,7 +62,11 @@ mod common;
 
 struct TestPayloads;
 impl InvoicePayloadFactory for TestPayloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: payment_intent(format!("test-address-{child_index}")),
         })
@@ -75,7 +79,11 @@ struct UsdtPayloads {
     reference: String,
 }
 impl InvoicePayloadFactory for UsdtPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
         let terms = PaymentRequestTerms::builder(
             PaymentAmount::new(self.amount, "usdt").unwrap(),
@@ -113,8 +121,12 @@ impl InvoicePayloadFactory for GenerationPayloads {
         Some(self.0)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
-        TestPayloads.for_child_index(child_index)
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
+        TestPayloads.for_child_index(child_index, "")
     }
 }
 
@@ -124,7 +136,11 @@ impl InvoicePayloadFactory for ReaderPayloads {
         Some(0)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(
                 &self.0,
@@ -136,7 +152,11 @@ impl InvoicePayloadFactory for ReaderPayloads {
 
 struct EmptyAddressPayloads;
 impl InvoicePayloadFactory for EmptyAddressPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: payment_intent(String::new()),
         })
@@ -148,7 +168,11 @@ struct CreatorPayloads {
 }
 
 impl InvoicePayloadFactory for CreatorPayloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = format!("{}-{child_index}", self.address_prefix);
         Ok(InvoicePayloads {
             payment_request_intent: payment_intent(address.clone()),
@@ -227,36 +251,9 @@ impl SessionValidator for ReadyAdapters {
 }
 
 #[async_trait]
-impl AppRegistryDiscovery for ReadyAdapters {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<PaykitAppRegistry>, RegistryDiscoveryError> {
-        let mut registry =
-            PaykitAppRegistry::new(Some(paykit_lib::derive_paykit_noise_public_key(&[8; 32])));
-        registry
-            .register_app(
-                PaykitAppId::new("bitkit").unwrap(),
-                paykit_lib::PaykitApp::new(
-                    "Bitkit",
-                    paykit_lib::PaykitAppCapabilities {
-                        private_payments: false,
-                        payment_requests: true,
-                        receipts: false,
-                        outgoing_payments: true,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        Ok(Some(registry))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
+impl ReaderWallets for ReadyAdapters {
+    async fn wallet(&self, _reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        Ok(ReaderWallet::Ready)
     }
 }
 
@@ -268,19 +265,9 @@ impl SessionValidator for PanicAdapters {
 }
 
 #[async_trait]
-impl AppRegistryDiscovery for PanicAdapters {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<PaykitAppRegistry>, RegistryDiscoveryError> {
-        panic!("status must not discover a registry")
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        panic!("status must not read reader authorization")
+impl ReaderWallets for PanicAdapters {
+    async fn wallet(&self, _reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        panic!("status must not look at the reader")
     }
 }
 
@@ -618,7 +605,7 @@ async fn signed_provider_v2_routes_emit_exact_create_replay_and_status_vectors()
     assert_eq!(
         populated,
         format!(
-            r#"{{"creator":"{CREATOR}","bundle_id":"{PROVIDER_V2_BUNDLE}","request_state":"proposed","payment_state":"confirmed","invoice_created_at":"2098-12-31T23:58:00Z","proposal_expires_at":"2098-12-31T23:59:00Z","deadline":"2099-01-01T00:00:00Z","asset":"BTC","minimum_confirmations":1,"current_sample":{sample},"first_threshold_satisfied":{sample}}}"#
+            r#"{{"creator":"{CREATOR}","bundle_id":"{PROVIDER_V2_BUNDLE}","request_state":"accepted","payment_state":"confirmed","invoice_created_at":"2098-12-31T23:58:00Z","proposal_expires_at":"2098-12-31T23:59:00Z","deadline":"2099-01-01T00:00:00Z","asset":"BTC","minimum_confirmations":1,"current_sample":{sample},"first_threshold_satisfied":{sample}}}"#
         )
     );
 
@@ -685,7 +672,7 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     .fetch_one(database.pool())
     .await
     .unwrap();
-    let start_by = deadline - time::Duration::minutes(1);
+    let told_expiry = deadline - time::Duration::microseconds(1);
     let deadline = deadline.format(&Rfc3339).unwrap();
     let create_body = serde_json_canonicalizer::to_vec(&serde_json::json!({
         "bundle_id": PROVIDER_V2_BUNDLE,
@@ -728,7 +715,10 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert_eq!(replay, created);
     let terms: serde_json::Value = serde_json::from_str(&created).unwrap();
     let expiry = terms["proposal_expires_at"].as_str().unwrap();
-    assert_eq!(OffsetDateTime::parse(expiry, &Rfc3339).unwrap(), start_by);
+    assert_eq!(
+        OffsetDateTime::parse(expiry, &Rfc3339).unwrap(),
+        told_expiry
+    );
 
     let mut changed: serde_json::Value = serde_json::from_slice(&create_body).unwrap();
     changed["payment"]["amount"] = serde_json::Value::String("5000002".into());
@@ -769,7 +759,7 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert!(status["bitcoin"].is_null());
     assert!(status["usdt_arbitrum"].is_null());
 
-    let outbox = OutboxStore::new(database.pool(), crypto);
+    let outbox = OutboxStore::new(database.pool(), crypto.clone());
     let claims = outbox
         .claim(uuid::Uuid::new_v4(), 10, Duration::from_secs(30))
         .await
@@ -777,6 +767,10 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert_eq!(claims.len(), 1);
     let intent = outbox.delivery_intent(&claims[0]).unwrap();
     let terms = intent.terms().unwrap();
+    assert_eq!(
+        terms.payment_reference,
+        crypto.locks_payment_reference(&creator(), PROVIDER_V2_BUNDLE)
+    );
     assert_eq!(terms.amount, "5.000001");
     assert_eq!(terms.asset, "usdt");
     assert_eq!(
@@ -997,7 +991,7 @@ async fn provider_v2_usdt_create_replay_conflict_and_restart_status_use_canonica
     assert_eq!(observation_count, 1);
 
     let drains = PaymentDrainStore::new(database.pool(), crypto());
-    let drain = drains.create(&request.lock_resource).await.unwrap();
+    let drain = drains.create(&request.lock_resource, true).await.unwrap();
     assert!(drain.completed());
     assert_eq!(drain.accepted_count(), 0);
     let cleanup_token = crypto().payment_drain_cleanup_token(drain.drain_id());
@@ -1141,7 +1135,8 @@ async fn provider_v2_create_is_atomic_replayable_and_cross_version_closed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(status.request_state.as_str(), "proposed");
+    // The payment deadline has passed by now, and nobody has paid.
+    assert_eq!(status.request_state.as_str(), "proposal_expired");
     assert_eq!(status.payment_state, "undetected");
     assert_eq!(status.deadline, deadline);
     assert!(status.current_sample.is_none());
@@ -1269,7 +1264,7 @@ async fn delayed_provider_v2_create_commits_before_drain_and_is_frozen_in_snapsh
         .unwrap();
     let drain_store = PaymentDrainStore::new(&second_pool, crypto.clone());
     let drain_lock = lock_resource.clone();
-    let drain = tokio::spawn(async move { drain_store.create(&drain_lock).await });
+    let drain = tokio::spawn(async move { drain_store.create(&drain_lock, true).await });
     wait_for_lock_wait(&database, "FROM creators").await;
 
     sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -1307,7 +1302,7 @@ async fn delayed_provider_v2_create_commits_before_drain_and_is_frozen_in_snapsh
     assert_eq!(replayed_create.invoice_id(), created.invoice_id());
 
     let replayed_drain = PaymentDrainStore::new(database.pool(), crypto)
-        .create(&lock_resource)
+        .create(&lock_resource, true)
         .await
         .unwrap();
     assert!(replayed_drain.replayed());
@@ -1379,7 +1374,7 @@ async fn aborted_provider_v2_create_rolls_back_before_drain_snapshot_acknowledge
 
     let drain = tokio::time::timeout(
         Duration::from_secs(5),
-        PaymentDrainStore::new(database.pool(), crypto.clone()).create(&lock_resource),
+        PaymentDrainStore::new(database.pool(), crypto.clone()).create(&lock_resource, true),
     )
     .await
     .unwrap()
@@ -1461,7 +1456,7 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
 
     assert_eq!(
         PaymentDrainStore::new(database.pool(), crypto.clone())
-            .create(&lock_resource)
+            .create(&lock_resource, true)
             .await,
         Err(PersistenceError::Unavailable)
     );
@@ -1489,7 +1484,7 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
         .await
         .unwrap();
     let restarted_drains = PaymentDrainStore::new(&restarted_pool, crypto.clone());
-    let frozen = restarted_drains.create(&lock_resource).await.unwrap();
+    let frozen = restarted_drains.create(&lock_resource, true).await.unwrap();
     assert_eq!(frozen.accepted_count(), 1);
     let frozen_invoice: uuid::Uuid =
         sqlx::query_scalar("SELECT invoice_id FROM payment_drain_items WHERE drain_id = $1")
@@ -1498,7 +1493,7 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
             .await
             .unwrap();
     assert_eq!(frozen_invoice, created.invoice_id());
-    let replay = restarted_drains.create(&lock_resource).await.unwrap();
+    let replay = restarted_drains.create(&lock_resource, true).await.unwrap();
     assert!(replay.replayed());
     assert_eq!(replay.drain_id(), frozen.drain_id());
 
@@ -1530,7 +1525,7 @@ async fn drain_first_blocks_new_provider_v2_create_across_store_instances() {
         .await
         .unwrap();
     let drain = PaymentDrainStore::new(&second_pool, crypto.clone())
-        .create(&lock_resource)
+        .create(&lock_resource, true)
         .await
         .unwrap();
     assert!(drain.completed());
@@ -1572,7 +1567,7 @@ async fn completed_drain_cleanup_keeps_provider_v2_creation_fenced() {
     let lock_resource = parse_addressed_lock_resource(LOCK_RESOURCE).unwrap();
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
 
-    let drain = drains.create(&lock_resource).await.unwrap();
+    let drain = drains.create(&lock_resource, true).await.unwrap();
     assert!(drain.completed());
     let cleanup_token = crypto.payment_drain_cleanup_token(drain.drain_id());
     drains
@@ -1627,9 +1622,8 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
         .unwrap();
     sqlx::query(
         "UPDATE outbox
-         SET status = 'delivered', sdk_outbound_message_id = '1',
-             sdk_event_id = 'provider-v2-cleanup-proposed',
-             sdk_payment_request_id = '00000000-0000-4000-8000-000000000049'
+         SET status = 'delivered', message_id = '1',
+             request_hash = decode(repeat('49', 32), 'hex')
          WHERE invoice_id = $1 AND intent_kind = 'payment_request_proposal'",
     )
     .bind(created.invoice_id())
@@ -1640,8 +1634,18 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
         "INSERT INTO payment_request_lifecycles (
              invoice_id, sdk_payment_request_id, request_state, state_event_id,
              last_stream_item_id, last_outbound_message_id, last_event_at
-         ) VALUES ($1, '00000000-0000-4000-8000-000000000049', 'proposed',
+         ) VALUES ($1, repeat('49', 32), 'proposed',
                    'provider-v2-cleanup-proposed', 1, 1, clock_timestamp())",
+    )
+    .bind(created.invoice_id())
+    .execute(database.pool())
+    .await
+    .unwrap();
+    // Without an app a drain waits for every request that has gone out.
+    sqlx::query(
+        "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
+         SELECT GEN_RANDOM_UUID(), creator_id, 'ready', 'encrypted-app'
+         FROM invoices WHERE id = $1",
     )
     .bind(created.invoice_id())
     .execute(database.pool())
@@ -1649,9 +1653,9 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
     .unwrap();
 
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let drain = drains.create(&lock_resource).await.unwrap();
+    let drain = drains.create(&lock_resource, true).await.unwrap();
     assert!(drain.completed());
-    assert_eq!(drain.cancellation_enqueued_count(), 1);
+    assert_eq!(drain.terminal_count(), 1);
     let cleanup_token = crypto.payment_drain_cleanup_token(drain.drain_id());
     drains
         .cleanup_completed(&lock_resource, cleanup_token.as_bytes())
@@ -1972,112 +1976,6 @@ async fn rotation_cancels_proposed_preserves_accepted_and_exact_replays_old_bund
 }
 
 #[tokio::test]
-async fn drain_reuses_authenticated_rotation_cancellation() {
-    let database = TestDatabase::create().await;
-    let store = invoice_store(&database).await;
-    let creator = creator();
-    let reader = reader();
-    let lock_resource = parse_addressed_lock_resource(LOCK_RESOURCE).unwrap();
-    let canonical_lock = lock_resource.to_string();
-    let created = store
-        .create_atomic(AtomicInvoiceInput {
-            creator: &creator,
-            reader: &reader,
-            bundle_binding: b"rotation-then-drain-bundle",
-            lock_resource_binding: canonical_lock.as_bytes(),
-            payment_request_binding: b"rotation-then-drain-request",
-            invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60 * 60,
-            payment_window_seconds: 24 * 60 * 60,
-        })
-        .await
-        .unwrap();
-    let request_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO payment_request_lifecycles
-         (invoice_id, sdk_payment_request_id, request_state, last_event_at,
-          last_stream_item_id)
-         VALUES ($1, $2, 'proposed', NOW(), 1)",
-    )
-    .bind(created.invoice_id())
-    .bind(&request_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto());
-    let evidence = lifecycles
-        .required_receive_targets_for_creator_rotation(&creator)
-        .await
-        .unwrap();
-    let creators = CreatorStore::new(database.pool(), crypto());
-    let current = creators.load(&creator).await.unwrap();
-    let replacement = CreatorCredentials::new(
-        creator,
-        "rotated-session".into(),
-        current.paykit_identity_secret().clone(),
-        Some(paykit_server::domain::receiving::BitcoinAccount {
-            xpub: "replacement-xpub".to_owned().into(),
-            account_index: 7,
-        }),
-        None,
-    );
-    let rotation = creators
-        .rotate_bitcoin_account_after_receive(&lifecycles, &replacement, &evidence)
-        .await
-        .unwrap();
-    assert_eq!(rotation.cancellation_pending_count, 1);
-    let rotation_cancellation_id: uuid::Uuid = sqlx::query_scalar(
-        "SELECT cancellation_outbox_id
-         FROM creator_bitcoin_account_rotation_items
-         WHERE classification = 'cancellation_pending'",
-    )
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    let rotation_only_drain_required: bool =
-        sqlx::query_scalar("SELECT cancellation_drain_required FROM outbox WHERE id = $1")
-            .bind(rotation_cancellation_id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert!(!rotation_only_drain_required);
-
-    let drain = PaymentDrainStore::new(database.pool(), crypto())
-        .create(&lock_resource)
-        .await
-        .unwrap();
-    assert!(drain.completed());
-    assert_eq!(drain.cancellation_enqueued_count(), 1);
-    let drain_cancellation_id: uuid::Uuid = sqlx::query_scalar(
-        "SELECT cancellation_outbox_id FROM payment_drain_cancellations
-         WHERE drain_id = $1 AND sdk_payment_request_id = $2",
-    )
-    .bind(drain.drain_id())
-    .bind(&request_id)
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(drain_cancellation_id, rotation_cancellation_id);
-    let reused_drain_required: bool =
-        sqlx::query_scalar("SELECT cancellation_drain_required FROM outbox WHERE id = $1")
-            .bind(rotation_cancellation_id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert!(reused_drain_required);
-    let cancellation_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM outbox
-         WHERE intent_kind = 'payment_request_cancellation'",
-    )
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(cancellation_count, 1);
-    database.cleanup().await;
-}
-
-#[tokio::test]
 async fn obsolete_transition_rechecks_concurrent_drain_promotion_under_row_lock() {
     let database = TestDatabase::create().await;
     let store = invoice_store(&database).await;
@@ -2196,113 +2094,6 @@ async fn obsolete_transition_rechecks_concurrent_drain_promotion_under_row_lock(
     .await
     .unwrap();
     assert_eq!(retained, ("leased".into(), None, true, true));
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn drain_rejects_unauthenticated_or_unowned_cancellation() {
-    let database = TestDatabase::create().await;
-    let store = invoice_store(&database).await;
-    let creator = creator();
-    let reader = reader();
-    let lock_resource = parse_addressed_lock_resource(LOCK_RESOURCE).unwrap();
-    let canonical_lock = lock_resource.to_string();
-    let created = store
-        .create_atomic(AtomicInvoiceInput {
-            creator: &creator,
-            reader: &reader,
-            bundle_binding: b"mismatched-rotation-drain-bundle",
-            lock_resource_binding: canonical_lock.as_bytes(),
-            payment_request_binding: b"mismatched-rotation-drain-request",
-            invoice_payloads: &TEST_PAYLOADS,
-            proposal_acceptance_seconds: 60 * 60,
-            payment_window_seconds: 24 * 60 * 60,
-        })
-        .await
-        .unwrap();
-    let request_id = uuid::Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO payment_request_lifecycles
-         (invoice_id, sdk_payment_request_id, request_state, last_event_at,
-          last_stream_item_id)
-         VALUES ($1, $2, 'proposed', NOW(), 1)",
-    )
-    .bind(created.invoice_id())
-    .bind(&request_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto());
-    let evidence = lifecycles
-        .required_receive_targets_for_creator_rotation(&creator)
-        .await
-        .unwrap();
-    let creators = CreatorStore::new(database.pool(), crypto());
-    let current = creators.load(&creator).await.unwrap();
-    let replacement = CreatorCredentials::new(
-        creator,
-        "rotated-session".into(),
-        current.paykit_identity_secret().clone(),
-        Some(paykit_server::domain::receiving::BitcoinAccount {
-            xpub: "replacement-xpub".to_owned().into(),
-            account_index: 7,
-        }),
-        None,
-    );
-    creators
-        .rotate_bitcoin_account_after_receive(&lifecycles, &replacement, &evidence)
-        .await
-        .unwrap();
-    let cancellation_id: uuid::Uuid = sqlx::query_scalar(
-        "SELECT cancellation_outbox_id
-         FROM creator_bitcoin_account_rotation_items
-         WHERE classification = 'cancellation_pending'",
-    )
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    let original_envelope: Vec<u8> =
-        sqlx::query_scalar("SELECT intent_envelope FROM outbox WHERE id = $1")
-            .bind(cancellation_id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    sqlx::query("UPDATE outbox SET intent_envelope = $1 WHERE id = $2")
-        .bind(b"unauthenticated-cancellation".as_slice())
-        .bind(cancellation_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-
-    let drains = PaymentDrainStore::new(database.pool(), crypto());
-    assert_eq!(
-        drains.create(&lock_resource).await,
-        Err(PersistenceError::CorruptOrMissing)
-    );
-    sqlx::query("UPDATE outbox SET intent_envelope = $1 WHERE id = $2")
-        .bind(original_envelope)
-        .bind(cancellation_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    sqlx::query(
-        "DELETE FROM creator_bitcoin_account_rotation_items
-         WHERE classification = 'cancellation_pending'",
-    )
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    assert_eq!(
-        drains.create(&lock_resource).await,
-        Err(PersistenceError::Conflict)
-    );
-    let durable_drains: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_drains")
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-    assert_eq!(durable_drains, 0);
     database.cleanup().await;
 }
 
@@ -2739,45 +2530,22 @@ async fn creator_discovery_does_not_lease_and_claims_recheck_due_work() {
 }
 
 #[tokio::test]
-async fn connection_binding_uses_persisted_reader_identity_without_mutating_business_rows() {
+async fn how_far_a_request_has_come_is_told_only_for_its_creator() {
     let database = TestDatabase::create().await;
     let invoices = invoice_store(&database).await;
-    let creator = creator();
-    let reader = reader();
     let bundle = "000G40R40M30E209185GR38E1W";
     invoices
-        .create_atomic(input(
-            &creator,
-            &reader,
-            bundle.as_bytes(),
-            b"connection-request",
-        ))
+        .create_atomic(input(&creator(), &reader(), bundle.as_bytes(), b"request"))
         .await
         .unwrap();
-    let before: Vec<String> =
-        sqlx::query_scalar("SELECT row_to_json(o)::text FROM outbox o ORDER BY id")
-            .fetch_all(database.pool())
-            .await
-            .unwrap();
-    let binding = invoices
-        .connection_binding(&creator, &parse_bundle_id(bundle).unwrap())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(binding.reader(), &reader);
-    assert!(
-        invoices
-            .connection_binding(&second_creator(), &parse_bundle_id(bundle).unwrap())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let after: Vec<String> =
-        sqlx::query_scalar("SELECT row_to_json(o)::text FROM outbox o ORDER BY id")
-            .fetch_all(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(before, after);
+    let bundle = parse_bundle_id(bundle).unwrap();
+    for (creator, delivery) in [
+        (creator(), Some(RequestDelivery::Unsent)),
+        (second_creator(), None),
+    ] {
+        let found = invoices.request_delivery(&creator, &bundle).await;
+        assert_eq!(found, Ok(delivery));
+    }
     database.cleanup().await;
 }
 

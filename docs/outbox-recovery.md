@@ -4,16 +4,24 @@
 
 After persistence or exact replay, `POST /invoices` returns `200 OK` with only
 the immutable `invoice_created_at` and `payment_deadline` timestamps; it does not
-observe Noise state. `POST /connections/status` separately loads the persisted
-Reader identity binding and returns `none`, `handshake`, `connected`,
-`recovery_required`, or `blocked`. This lookup does not advance handshake,
-rewrite SDK state, acquire the worker mutation lock, mutate outbox state, or wait
-for delivery. Missing invoices and storage, authentication, malformed-state, or
-dependency failures remain typed errors rather than synthetic connection states.
+wait for the request to go out. `POST /connections/status` tells from the server's own
+records how far the request has come: `none`, `handshake`, `connected` or
+`recovery_required`. It changes nothing.
 
-At request time the server checks the Reader's App Registry for a Noise key and an app supporting both Payment Requests and outgoing payments. Private Payment List sharing is not required because the invoice binds its payment destination. It retries only a cleanly missing registry, with at most three total reads and at most one second of full-jitter delay inside the request deadline. Exhausted absence is typed setup-pending without `Retry-After`; a present incapable registry is terminal for the new request; transport and malformed-data failures remain distinct dependency outcomes. Locks may retry setup-pending and malformed registry data only inside its original fixed 10-minute admission deadline, while Marketplace must immediately show `Reader wallet setup needed` for setup-pending and offer an explicit wallet-setup or user retry action. Marketplace must not collapse all `503` responses into a generic outage or automatic retry loop. That UI and orchestration work belongs in the Marketplace repository and is not implemented here. Every failed new admission returns before xpub loading, address allocation, invoice persistence, or outbox insertion. It persists the Reader identity in the encrypted, Creator- and row-bound delivery intent only after admission succeeds. The Reader resolves the request by ID using the SDK request-aware resolver with no consumed Payment List version. The bound destination cannot fall back to mutable private or public endpoints. Exact replay bypasses discovery because it returns the already authenticated intent.
+At request time the server reads the Reader's signed identity document on their Homeserver. One
+of the apps in it has to be a wallet: it may pay, and it isn't the app with which this server sells
+for the Reader. The [README](../README.md#invoice-and-delivery-semantics) lists the answer to each
+failure and which of them Locks may retry. A refused admission returns before an address is
+allocated or the invoice or its outbox row is saved. The Reader's identity is saved only in the
+encrypted delivery intent, which is bound to the Creator and the row. The request names its own
+destination, and no private or public endpoint can take its place. Exact replay looks for no wallet,
+because it returns the saved intent.
 
-Admission also requires the Reader's identity-signed Noise Key Authorization: missing is setup-pending, and failing verification is `reader_not_payable`. Workers claim fenced rows, decrypt and revalidate the complete intent, and recheck Reader capabilities and the authorization before handoff. A missing or invalid authorization keeps an admitted row retryable (`reader_authorization_missing`, `reader_authorization_invalid`, or `reader_authorization_fetch` on a read failure), because the Reader can still publish or fix it. Link setup verifies the authorization again before any send. Production handoff uses public Paykit SDK APIs backed by encrypted identity-wide homeserver state. PostgreSQL retains server business state and delivery intents, not a second authoritative SDK state.
+[Sellers on Paykit v0.2](architecture.md#sellers-on-paykit-v02) says how the request goes out and
+what happens after a crash. The rest of this document is about the workers for Creators who have no
+Paykit v0.2 app yet.
+
+Workers claim fenced rows, decrypt and revalidate the complete intent, and check the Reader's capabilities in their App Registry and their identity-signed Noise Key Authorization before handoff. A missing or invalid authorization keeps an admitted row retryable (`reader_authorization_missing`, `reader_authorization_invalid`, or `reader_authorization_fetch` on a read failure), because the Reader can still publish or fix it. Link setup verifies the authorization again before any send. Production handoff uses public Paykit SDK APIs backed by encrypted identity-wide homeserver state. PostgreSQL retains server business state and delivery intents, not a second authoritative SDK state.
 
 Link establishment checks the Reader's recovery marker under the SDK's identity
 and lease guards; the Server does not perform a separate observation first.

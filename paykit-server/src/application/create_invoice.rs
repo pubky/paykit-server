@@ -18,13 +18,13 @@ use locks_core::{
     lock_policy::{ContentLock, VerifierType},
 };
 use paykit_lib::{
-    ConversionRate, PaykitAppId, PaykitAppRegistry, PaymentAmount, PaymentConversion,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, PaymentRequestTerms,
+    ConversionRate, PaykitAppId, PaymentAmount, PaymentConversion, PaymentEndpointIdentifier,
+    PaymentEndpointPayload, PaymentReference, PaymentRequestTerms,
 };
 use serde_json::{Map, Value};
 
 use crate::{
-    application::{reader_registry::reader_is_capable, semantic_intent::DeliveryIntentV1},
+    application::semantic_intent::DeliveryIntentV1,
     domain::{
         invoice::{CriterionAmount, CriterionAsset, CriterionPaymentWindowHours},
         locks::{BundleId, CreatorPubky, PubkyLockResource, ReaderPubky},
@@ -34,11 +34,10 @@ use crate::{
         AtomicInvoiceInput, AtomicInvoiceResult, CreatorStore, InvoicePayloadFactory,
         InvoicePayloads, InvoicePreflight, InvoiceStore, PersistenceError,
     },
+    seller_orders::SellerOrders,
 };
 
 pub(crate) const REQUEST_DEADLINE: Duration = Duration::from_secs(15);
-pub(crate) const REGISTRY_READ_ATTEMPTS: usize = 3;
-pub(crate) const REGISTRY_RETRY_DELAY_CAPS_MS: [u64; REGISTRY_READ_ATTEMPTS - 1] = [333, 667];
 
 #[derive(Clone, Debug)]
 pub struct CreateInvoiceRequest {
@@ -63,8 +62,7 @@ pub enum LockFetchError {
     Invalid,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegistryDiscoveryError {
-    InvalidRequest,
+pub enum ReaderWalletError {
     Unavailable,
     Malformed,
 }
@@ -111,22 +109,19 @@ pub trait SessionValidator: Send + Sync {
 pub trait LockFetcher: Send + Sync {
     async fn fetch(&self, resource: &PubkyLockResource) -> Result<ContentLock, LockFetchError>;
 }
-#[async_trait]
-pub trait AppRegistryDiscovery: Send + Sync {
-    /// `Ok(None)` is reserved for a clean homeserver not-found/gone response.
-    /// Read/transport failures and fetched invalid data remain typed errors.
-    async fn discover(
-        &self,
-        reader: &ReaderPubky,
-    ) -> Result<Option<PaykitAppRegistry>, RegistryDiscoveryError>;
+/// What a reader's public files say about their wallet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReaderWallet {
+    Ready,
+    /// The reader hasn't set one up yet.
+    Missing,
+    /// None of the reader's apps may pay.
+    CannotPay,
+}
 
-    /// Reads the Reader's identity-signed Paykit Noise Key Authorization.
-    /// Admission only: link setup verifies it again before any delivery,
-    /// because the record can change in between.
-    async fn authorization(
-        &self,
-        reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError>;
+#[async_trait]
+pub trait ReaderWallets: Send + Sync {
+    async fn wallet(&self, reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError>;
 }
 
 /// Admission-time state of a Reader's signed Noise Key Authorization.
@@ -140,21 +135,6 @@ pub enum ReaderAuthorization {
     Invalid,
 }
 
-#[async_trait]
-pub trait RegistryRetryDelay: Send + Sync {
-    async fn wait(&self, retry_index: usize);
-}
-
-#[derive(Default)]
-pub(crate) struct FullJitterRegistryRetryDelay;
-
-#[async_trait]
-impl RegistryRetryDelay for FullJitterRegistryRetryDelay {
-    async fn wait(&self, retry_index: usize) {
-        let cap_ms = REGISTRY_RETRY_DELAY_CAPS_MS[retry_index];
-        tokio::time::sleep(Duration::from_millis(rand::random_range(0..=cap_ms))).await;
-    }
-}
 #[async_trait]
 pub trait CreatorReceivingProvider: Send + Sync {
     async fn receiving(&self, creator: &CreatorPubky)
@@ -228,6 +208,7 @@ pub trait IntentBuilder: Send + Sync {
         &self,
         request: &CreateInvoiceRequest,
         lock: &ContentLock,
+        payment_reference: &str,
         addresses: &ReceivingAddresses,
         rates: &[ConversionRate],
     ) -> Result<PaymentRequestTerms, CreateInvoiceError>;
@@ -269,6 +250,7 @@ impl IntentBuilder for PaykitIntentBuilder {
         &self,
         request: &CreateInvoiceRequest,
         lock: &ContentLock,
+        payment_reference: &str,
         addresses: &ReceivingAddresses,
         rates: &[ConversionRate],
     ) -> Result<PaymentRequestTerms, CreateInvoiceError> {
@@ -301,7 +283,7 @@ impl IntentBuilder for PaykitIntentBuilder {
                 asset.as_str().to_ascii_lowercase(),
             )
             .map_err(|_| CreateInvoiceError::InvalidRequest)?,
-            PaymentReference::new(uuid::Uuid::new_v4().hyphenated().to_string())
+            PaymentReference::new(payment_reference)
                 .map_err(|_| CreateInvoiceError::InvalidRequest)?,
             identifiers,
         )
@@ -371,7 +353,11 @@ impl InvoicePayloadFactory for DerivedInvoicePayloads<'_> {
             .map(|_| self.receiving.bitcoin_account_generation)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        payment_reference: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let addresses = ReceivingAddresses {
             bitcoin: self
                 .receiving
@@ -391,7 +377,13 @@ impl InvoicePayloadFactory for DerivedInvoicePayloads<'_> {
         };
         let terms = self
             .intents
-            .payment_request_terms(self.request, self.lock, &addresses, &self.rates)
+            .payment_request_terms(
+                self.request,
+                self.lock,
+                payment_reference,
+                &addresses,
+                &self.rates,
+            )
             .map_err(|error| {
                 diagnose("payment_terms_construction", error);
                 PersistenceError::CorruptOrMissing
@@ -429,7 +421,7 @@ impl DeadlineClock for SystemDeadlineClock {
 pub struct CreateInvoiceService {
     sessions: Arc<dyn SessionValidator>,
     locks: Arc<dyn LockFetcher>,
-    registries: Arc<dyn AppRegistryDiscovery>,
+    readers: Arc<dyn ReaderWallets>,
     app_id: PaykitAppId,
     credentials: Arc<dyn CreatorReceivingProvider>,
     usdt_enabled: bool,
@@ -438,16 +430,16 @@ pub struct CreateInvoiceService {
     store: Arc<dyn InvoicePersistence>,
     intents: Arc<dyn IntentBuilder>,
     clock: Arc<dyn DeadlineClock>,
-    registry_retry_delay: Arc<dyn RegistryRetryDelay>,
     payment_window: Duration,
     conversion_payment_window: Duration,
+    orders: Option<Arc<SellerOrders>>,
 }
 impl CreateInvoiceService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sessions: Arc<dyn SessionValidator>,
         locks: Arc<dyn LockFetcher>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        readers: Arc<dyn ReaderWallets>,
         app_id: PaykitAppId,
         credentials: Arc<dyn CreatorReceivingProvider>,
         bitcoin_network: crate::config::BitcoinNetwork,
@@ -457,7 +449,7 @@ impl CreateInvoiceService {
         Self::with_clock(
             sessions,
             locks,
-            registries,
+            readers,
             app_id,
             credentials,
             bitcoin_network,
@@ -471,7 +463,7 @@ impl CreateInvoiceService {
     pub fn with_clock(
         sessions: Arc<dyn SessionValidator>,
         locks: Arc<dyn LockFetcher>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        readers: Arc<dyn ReaderWallets>,
         app_id: PaykitAppId,
         credentials: Arc<dyn CreatorReceivingProvider>,
         bitcoin_network: crate::config::BitcoinNetwork,
@@ -482,14 +474,13 @@ impl CreateInvoiceService {
         Self::with_clock_and_windows(
             sessions,
             locks,
-            registries,
+            readers,
             app_id,
             credentials,
             bitcoin_network,
             store,
             intents,
             clock,
-            Arc::new(FullJitterRegistryRetryDelay),
             Duration::from_secs(24 * 60 * 60),
         )
     }
@@ -498,7 +489,7 @@ impl CreateInvoiceService {
     pub fn with_invoice_windows(
         sessions: Arc<dyn SessionValidator>,
         locks: Arc<dyn LockFetcher>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        readers: Arc<dyn ReaderWallets>,
         app_id: PaykitAppId,
         credentials: Arc<dyn CreatorReceivingProvider>,
         bitcoin_network: crate::config::BitcoinNetwork,
@@ -509,70 +500,14 @@ impl CreateInvoiceService {
         Self::with_clock_and_windows(
             sessions,
             locks,
-            registries,
+            readers,
             app_id,
             credentials,
             bitcoin_network,
             store,
             intents,
             Arc::new(SystemDeadlineClock),
-            Arc::new(FullJitterRegistryRetryDelay),
             payment_window,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_registry_retry(
-        sessions: Arc<dyn SessionValidator>,
-        locks: Arc<dyn LockFetcher>,
-        registries: Arc<dyn AppRegistryDiscovery>,
-        app_id: PaykitAppId,
-        credentials: Arc<dyn CreatorReceivingProvider>,
-        bitcoin_network: crate::config::BitcoinNetwork,
-        store: Arc<dyn InvoicePersistence>,
-        intents: Arc<dyn IntentBuilder>,
-        registry_retry_delay: Arc<dyn RegistryRetryDelay>,
-    ) -> Self {
-        Self::with_clock_and_windows(
-            sessions,
-            locks,
-            registries,
-            app_id,
-            credentials,
-            bitcoin_network,
-            store,
-            intents,
-            Arc::new(SystemDeadlineClock),
-            registry_retry_delay,
-            Duration::from_secs(24 * 60 * 60),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_clock_and_registry_retry(
-        sessions: Arc<dyn SessionValidator>,
-        locks: Arc<dyn LockFetcher>,
-        registries: Arc<dyn AppRegistryDiscovery>,
-        app_id: PaykitAppId,
-        credentials: Arc<dyn CreatorReceivingProvider>,
-        bitcoin_network: crate::config::BitcoinNetwork,
-        store: Arc<dyn InvoicePersistence>,
-        intents: Arc<dyn IntentBuilder>,
-        clock: Arc<dyn DeadlineClock>,
-        registry_retry_delay: Arc<dyn RegistryRetryDelay>,
-    ) -> Self {
-        Self::with_clock_and_windows(
-            sessions,
-            locks,
-            registries,
-            app_id,
-            credentials,
-            bitcoin_network,
-            store,
-            intents,
-            clock,
-            registry_retry_delay,
-            Duration::from_secs(24 * 60 * 60),
         )
     }
 
@@ -580,20 +515,19 @@ impl CreateInvoiceService {
     fn with_clock_and_windows(
         sessions: Arc<dyn SessionValidator>,
         locks: Arc<dyn LockFetcher>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        readers: Arc<dyn ReaderWallets>,
         app_id: PaykitAppId,
         credentials: Arc<dyn CreatorReceivingProvider>,
         bitcoin_network: crate::config::BitcoinNetwork,
         store: Arc<dyn InvoicePersistence>,
         intents: Arc<dyn IntentBuilder>,
         clock: Arc<dyn DeadlineClock>,
-        registry_retry_delay: Arc<dyn RegistryRetryDelay>,
         payment_window: Duration,
     ) -> Self {
         Self {
             sessions,
             locks,
-            registries,
+            readers,
             app_id,
             credentials,
             usdt_enabled: false,
@@ -602,10 +536,16 @@ impl CreateInvoiceService {
             store,
             intents,
             clock,
-            registry_retry_delay,
             payment_window,
             conversion_payment_window: Duration::from_secs(3600),
+            orders: None,
         }
+    }
+
+    /// Sends the request of an invoice right after its creation, not at the sender's next look.
+    pub fn with_orders(mut self, orders: Arc<SellerOrders>) -> Self {
+        self.orders = Some(orders);
+        self
     }
 
     pub fn with_usdt(mut self, enabled: bool) -> Self {
@@ -720,118 +660,23 @@ impl CreateInvoiceService {
                 diagnose("lock_validation", error);
             })
         })?;
-        let mut registry_attempt = 1;
-        timed_stage("reader_registry", async {
-            let discovered = loop {
-                let registry_remaining =
-                    remaining_at(started, self.clock.now(), "reader_app_registry")?;
-                let result = tokio::time::timeout(
-                    registry_remaining,
-                    self.registries.discover(&request.reader),
-                )
-                .await
-                .map_err(|_| deadline("reader_app_registry"))?;
-                match result {
-                    Ok(Some(registry)) => break Ok(registry),
-                    Ok(None) if registry_attempt < REGISTRY_READ_ATTEMPTS => {
-                        let delay_remaining =
-                            remaining_at(started, self.clock.now(), "reader_app_registry_retry")?;
-                        tokio::time::timeout(
-                            delay_remaining,
-                            self.registry_retry_delay.wait(registry_attempt - 1),
-                        )
-                        .await
-                        .map_err(|_| deadline("reader_app_registry_retry"))?;
-                        registry_attempt += 1;
-                    }
-                    Ok(None) => {
-                        diagnose(
-                            "reader_app_registry_check",
-                            CreateInvoiceError::ReaderSetupPending,
-                        );
-                        break Err(CreateInvoiceError::ReaderSetupPending);
-                    }
-                    Err(RegistryDiscoveryError::InvalidRequest) => {
-                        diagnose(
-                            "reader_app_registry_identity",
-                            CreateInvoiceError::InvalidRequest,
-                        );
-                        break Err(CreateInvoiceError::InvalidRequest);
-                    }
-                    Err(RegistryDiscoveryError::Unavailable) => {
-                        diagnose(
-                            "reader_app_registry_fetch",
-                            CreateInvoiceError::ReaderRegistryUnavailable,
-                        );
-                        break Err(CreateInvoiceError::ReaderRegistryUnavailable);
-                    }
-                    Err(RegistryDiscoveryError::Malformed) => {
-                        diagnose(
-                            "reader_app_registry_parse",
-                            CreateInvoiceError::ReaderRegistryMalformed,
-                        );
-                        break Err(CreateInvoiceError::ReaderRegistryMalformed);
-                    }
+        let reader_remaining = remaining_at(started, self.clock.now(), "reader_wallet")?;
+        timed_stage("reader_wallet", async {
+            let wallet =
+                tokio::time::timeout(reader_remaining, self.readers.wallet(&request.reader))
+                    .await
+                    .map_err(|_| deadline("reader_wallet"))?;
+            let error = match wallet {
+                Ok(ReaderWallet::Ready) => return Ok(()),
+                Ok(ReaderWallet::Missing) => CreateInvoiceError::ReaderSetupPending,
+                Ok(ReaderWallet::CannotPay) => CreateInvoiceError::ReaderNotPayable,
+                Err(ReaderWalletError::Unavailable) => {
+                    CreateInvoiceError::ReaderRegistryUnavailable
                 }
-            }?;
-            if !reader_is_capable(&discovered) {
-                diagnose(
-                    "reader_app_registry_check",
-                    CreateInvoiceError::ReaderNotPayable,
-                );
-                return Err(CreateInvoiceError::ReaderNotPayable);
-            }
-            Ok(discovered)
-        })
-        .await?;
-        let authorization_remaining =
-            remaining_at(started, self.clock.now(), "reader_authorization")?;
-        timed_stage("reader_authorization", async {
-            let authorization = tokio::time::timeout(
-                authorization_remaining,
-                self.registries.authorization(&request.reader),
-            )
-            .await
-            .map_err(|_| deadline("reader_authorization"))?;
-            match authorization {
-                Ok(ReaderAuthorization::Verified) => {}
-                Ok(ReaderAuthorization::Missing) => {
-                    diagnose(
-                        "reader_authorization_check",
-                        CreateInvoiceError::ReaderSetupPending,
-                    );
-                    return Err(CreateInvoiceError::ReaderSetupPending);
-                }
-                Ok(ReaderAuthorization::Invalid) => {
-                    diagnose(
-                        "reader_authorization_check",
-                        CreateInvoiceError::ReaderNotPayable,
-                    );
-                    return Err(CreateInvoiceError::ReaderNotPayable);
-                }
-                Err(RegistryDiscoveryError::InvalidRequest) => {
-                    diagnose(
-                        "reader_authorization_identity",
-                        CreateInvoiceError::InvalidRequest,
-                    );
-                    return Err(CreateInvoiceError::InvalidRequest);
-                }
-                Err(RegistryDiscoveryError::Unavailable) => {
-                    diagnose(
-                        "reader_authorization_fetch",
-                        CreateInvoiceError::ReaderRegistryUnavailable,
-                    );
-                    return Err(CreateInvoiceError::ReaderRegistryUnavailable);
-                }
-                Err(RegistryDiscoveryError::Malformed) => {
-                    diagnose(
-                        "reader_authorization_parse",
-                        CreateInvoiceError::ReaderRegistryMalformed,
-                    );
-                    return Err(CreateInvoiceError::ReaderRegistryMalformed);
-                }
-            }
-            Ok(())
+                Err(ReaderWalletError::Malformed) => CreateInvoiceError::ReaderRegistryMalformed,
+            };
+            diagnose("reader_wallet", error);
+            Err(error)
         })
         .await?;
         let asset = timed_stage_sync("quote_preflight", || {
@@ -901,7 +746,7 @@ impl CreateInvoiceService {
         // Once PostgreSQL mutation starts it must be awaited to a factual
         // commit/rollback result. Canceling this future at the HTTP deadline
         // could otherwise return failure while COMMIT succeeds concurrently.
-        timed_stage("db_commit", async {
+        let created = timed_stage("db_commit", async {
             self.store
                 .create_atomic(AtomicInvoiceInput {
                     creator: &creator,
@@ -916,7 +761,11 @@ impl CreateInvoiceService {
                 .await
                 .map_err(|error| store_failure("create_atomic", error))
         })
-        .await
+        .await?;
+        if let Some(orders) = &self.orders {
+            orders.new_order(&creator);
+        }
+        Ok(created)
     }
 }
 
@@ -1068,16 +917,4 @@ fn extract_terms(
     )
     .map_err(|_| CreateInvoiceError::InvalidRequest)?;
     Ok((asset, amount))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn registry_retry_policy_is_three_reads_with_at_most_one_second_of_delay() {
-        assert_eq!(REGISTRY_READ_ATTEMPTS, 3);
-        assert_eq!(REGISTRY_RETRY_DELAY_CAPS_MS.len(), 2);
-        assert_eq!(REGISTRY_RETRY_DELAY_CAPS_MS.iter().sum::<u64>(), 1_000);
-    }
 }

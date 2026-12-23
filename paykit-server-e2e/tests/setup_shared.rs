@@ -57,7 +57,7 @@ use std::sync::{
 use std::time::Duration;
 
 mod common;
-use common::marketplace_rig::{ReadyRegistry, ReadySession};
+use common::marketplace_rig::{ReadyReader, ReadySession};
 #[path = "fixtures/sdk.rs"]
 mod sdk_fixtures;
 
@@ -72,7 +72,11 @@ impl InvoicePayloadFactory for AccountPayloads<'_> {
         Some(self.generation)
     }
 
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = derive_bip84_p2wpkh_address(
             &account(self.account).to_string(),
             self.account,
@@ -622,7 +626,7 @@ async fn real_setup_reconnect_preserves_pending_invoices_and_hosted_state() {
     let create_invoices = CreateInvoiceService::new(
         Arc::new(ReadySession),
         Arc::new(StaticLock(lock)),
-        Arc::new(ReadyRegistry),
+        Arc::new(ReadyReader),
         common::app_id(),
         Arc::new(creators.clone()),
         BitcoinNetwork::Testnet,

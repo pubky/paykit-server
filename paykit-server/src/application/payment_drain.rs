@@ -131,6 +131,3 @@ pub trait PaymentDrainOperations: Send + Sync {
         cleanup_token: PaymentDrainCleanupToken,
     ) -> Result<(), PaymentDrainError>;
 }
-
-/// Successful immutable drain snapshot.
-pub type PaymentDrainResult = PaymentDrainSnapshot;
