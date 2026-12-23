@@ -43,7 +43,9 @@ async fn pass_deadlines(world: &World) {
         "UPDATE invoices
          SET invoice_created_at = invoice_created_at - INTERVAL '2 days',
              proposal_expires_at = proposal_expires_at - INTERVAL '2 days',
-             payment_deadline = payment_deadline - INTERVAL '2 days'",
+             payment_deadline = payment_deadline - INTERVAL '2 days',
+             first_amount_matched_observed_at =
+                 first_amount_matched_observed_at - INTERVAL '2 days'",
     )
     .execute(world.database.pool())
     .await
@@ -250,6 +252,51 @@ fn a_drain_withdraws_the_requests_that_are_open() {
         let again = drain(&world, &lock_g).await;
         assert_eq!(again.drain_id(), drained.drain_id());
         assert_eq!(progress(&again), (0, 3, true));
+        world.database.cleanup().await;
+    });
+}
+
+/// Its buyer can't be told any more that the request is over, and may pay it until its deadline.
+#[test]
+fn a_drain_waits_for_requests_from_before_the_creator_moved() {
+    run(async |world| {
+        let mut reader = world.buyer("reader").await;
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller(&seller).await;
+        let creator = seller.creator.clone();
+        let lock = lock(&creator, 'G');
+        // The first request went out, and the second one may have.
+        for (bundle, status, sent, maybe_sent) in [
+            (FIRST, "handed_off", Some("1"), false),
+            (SECOND, "retryable", None, true),
+        ] {
+            let id = locks_order(&world, &creator, &reader, &lock, bundle).await;
+            sqlx::query(
+                "UPDATE outbox SET status = $2, sdk_outbound_message_id = $3, maybe_sent = $4
+                 WHERE invoice_id = $1",
+            )
+            .bind(id)
+            .bind(status)
+            .bind(sent)
+            .bind(maybe_sent)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        }
+        world.connect(&mut seller).await;
+        reader.allow(&seller).await;
+
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 0, false));
+        let payment = Payment(1, &[(FIRST, AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        assert_eq!(told(&world, &creator, FIRST).await, "accepted");
+        assert_eq!(told(&world, &creator, SECOND).await, "proposed");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 1, false));
+        pass_deadlines(&world).await;
+        payment.seen(&world, Some(2), now()).await;
+        assert_eq!(told(&world, &creator, FIRST).await, "accepted");
+        assert_eq!(told(&world, &creator, SECOND).await, "proposal_expired");
+        assert_eq!(progress(&drain(&world, &lock).await), (0, 2, true));
         world.database.cleanup().await;
     });
 }

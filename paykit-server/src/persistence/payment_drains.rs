@@ -450,7 +450,8 @@ impl PaymentDrainStore {
     }
 
     /// Creates or exactly replays the drain of a lock. It waits for the invoices whose requests are
-    /// accepted, or whose payment has been seen, and withdraws the requests that are still open.
+    /// accepted, or whose payment has been seen, and withdraws the requests that are still open. One
+    /// that may have gone out through Paykit v0.1 can't be withdrawn, so the drain waits for it too.
     pub async fn create(
         &self,
         lock_resource: &PubkyLockResource,
@@ -562,6 +563,14 @@ impl PaymentDrainStore {
             "WITH {PAID_ORDERS}
              SELECT invoices.id, {REQUEST_STATE},
                     EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id)
+                    OR EXISTS (
+                        SELECT 1 FROM outbox
+                        WHERE outbox.invoice_id = invoices.id
+                          AND outbox.intent_kind = 'payment_request_proposal'
+                          AND outbox.request_hash IS NULL
+                          AND (outbox.maybe_sent
+                               OR outbox.status IN ('leased', 'handed_off', 'delivered'))
+                    )
              FROM invoices
              WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
                AND lock_resource_generation = $3
@@ -577,10 +586,10 @@ impl PaymentDrainStore {
         let drain_id = Uuid::new_v4();
         let mut withdrawn = Vec::new();
         let mut classifications = Vec::new();
-        for (invoice_id, request_state, payment_seen) in invoices {
+        for (invoice_id, request_state, not_withdrawn) in invoices {
             let classification = match request_state.as_str() {
                 "accepted" => "accepted",
-                "proposed" if payment_seen => "accepted",
+                "proposed" if not_withdrawn => "accepted",
                 "proposed" => {
                     withdrawn.push(invoice_id);
                     "canceled"

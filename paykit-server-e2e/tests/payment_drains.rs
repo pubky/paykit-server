@@ -281,8 +281,9 @@ async fn insert_invoice_with_receiver_path(
         "INSERT INTO outbox (
              id, creator_id, invoice_id, intent_envelope, intent_kind, status,
              sdk_outbound_message_id, sdk_event_id, sdk_payment_request_id,
-             proposal_lookup_hash
-         ) VALUES ($1, $2, $3, $4, 'payment_request_proposal', 'delivered', $5, $6, $7, $8)",
+             proposal_lookup_hash, message_id, request_hash
+         ) VALUES ($1, $2, $3, $4, 'payment_request_proposal', 'delivered', $5, $6, $7, $8,
+                   $6, $9)",
     )
     .bind(outbox_id)
     .bind(creator_id)
@@ -297,6 +298,7 @@ async fn insert_invoice_with_receiver_path(
             .as_bytes()
             .as_slice(),
     )
+    .bind(hash("request"))
     .execute(database.pool())
     .await
     .unwrap();
