@@ -27,6 +27,27 @@ async fn shown(buyer: &mut Buyer, reference: &str) -> RequestStatus {
     request.unwrap().status.clone()
 }
 
+/// Waits until this many of the server's statements wait for a lock.
+async fn waiting(world: &World, statements: i64) {
+    let wait = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            if waiting >= statements {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
+    waited.expect("they wait");
+}
+
 async fn assert_owed(world: &World, id: Uuid, expected: Option<&str>) {
     assert_eq!(owed(world, id).await.as_deref(), expected);
 }
@@ -263,6 +284,40 @@ fn a_buyer_who_paid_can_no_longer_decline() {
         orders.give(creator).await.unwrap();
         assert_order(&world, id, "delivered", Some("accepted")).await;
         assert_owed(&world, id, None).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_refusal_that_comes_along_with_the_payment_is_recorded_after_it() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        // Both wait until the state of the request can be written, the payment first.
+        let mut lock = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM payment_request_lifecycles FOR UPDATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        let ((), (), ()) = tokio::join!(
+            payment.seen(&world, Some(1), now()),
+            async {
+                waiting(&world, 1).await;
+                world.setups.feeds.read(creator).await.unwrap();
+            },
+            async {
+                waiting(&world, 2).await;
+                lock.commit().await.unwrap();
+            }
+        );
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        assert_owed(&world, id, Some("closing")).await;
         world.database.cleanup().await;
     });
 }

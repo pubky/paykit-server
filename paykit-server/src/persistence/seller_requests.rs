@@ -393,7 +393,8 @@ impl SellerRequests {
     /// is none, nor is that of a request that couldn't arrive any more. From a proof on, its
     /// buyer is owed a receipt. An order that has been declined or canceled stays so, and a
     /// payment for it gets no receipt. One that was paid without a proof can't be declined or
-    /// canceled any more, also not by the server's own [`Owed::Closing`].
+    /// canceled any more, also not by the server's own [`Owed::Closing`]: an answer and a payment
+    /// that come at once are recorded one after the other, by the lock on the order's row.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -404,24 +405,31 @@ impl SellerRequests {
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
             .unzip();
         sqlx::query(
-            "WITH answered AS (
-                 UPDATE payment_request_lifecycles lifecycle
-                 SET request_state = answer.state, last_event_at = NOW(), updated_at = NOW()
+            "WITH answers AS (
+                 SELECT outbox.id, answer.request, answer.state
                  FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
                  JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
                  JOIN creators ON creators.id = outbox.creator_id
+                 JOIN payment_request_lifecycles lifecycle
+                   ON lifecycle.sdk_payment_request_id = answer.request
                  WHERE creators.creator_lookup_hash = $1
-                   AND lifecycle.sdk_payment_request_id = answer.request
                    AND lifecycle.request_state <> answer.state
-                   AND lifecycle.request_state NOT IN ('rejected', 'canceled')
                    AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
-                 RETURNING outbox.id, lifecycle.request_state = 'proof_submitted' AS proven,
-                           lifecycle.request_state = 'canceled'
-                               AND (outbox.canceled_at IS NOT NULL
-                                    OR outbox.status = 'permanently_failed') AS withdrawn
+                 ORDER BY outbox.id
+                 FOR UPDATE OF outbox
+             ), answered AS (
+                 UPDATE payment_request_lifecycles lifecycle
+                 SET request_state = answers.state, last_event_at = NOW(), updated_at = NOW()
+                 FROM answers
+                 WHERE lifecycle.sdk_payment_request_id = answers.request
+                   AND lifecycle.request_state NOT IN ('rejected', 'canceled')
+                 RETURNING answers.id, answers.state = 'proof_submitted' AS proven,
+                           answers.state = 'canceled' AS canceled
              )
              UPDATE outbox
-             SET status = CASE WHEN withdrawn THEN status ELSE 'delivered' END,
+             SET status = CASE WHEN canceled AND (canceled_at IS NOT NULL
+                                                  OR status = 'permanently_failed')
+                               THEN status ELSE 'delivered' END,
                  owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
                  next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
                  failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
@@ -586,16 +594,19 @@ pub(super) async fn note_payment(
     order: Uuid,
 ) -> Result<(), PersistenceError> {
     sqlx::query(&format!(
-        "WITH {PAID_ORDERS}, accepted AS (
+        "WITH {PAID_ORDERS}, paid AS (
+             SELECT id, request_hash FROM outbox
+             WHERE (marketplace_preparation_id = $1 OR invoice_id = $1)
+               AND canceled_at IS NULL AND paid_unproven_at IS NULL
+               AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = $1)
+             FOR UPDATE
+         ), accepted AS (
              UPDATE payment_request_lifecycles lifecycle
              SET request_state = 'accepted', last_event_at = NOW(), updated_at = NOW()
-             FROM outbox
-             WHERE (outbox.marketplace_preparation_id = $1 OR outbox.invoice_id = $1)
-               AND outbox.canceled_at IS NULL AND outbox.paid_unproven_at IS NULL
-               AND lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+             FROM paid
+             WHERE lifecycle.sdk_payment_request_id = ENCODE(paid.request_hash, 'hex')
                AND lifecycle.request_state IN ('proposed', 'proposal_expired', 'accepted')
-               AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = $1)
-             RETURNING outbox.id
+             RETURNING paid.id
          )
          UPDATE outbox
          SET paid_unproven_at = NOW(), owed = 'closing',
