@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use alloy_primitives::Address;
 use axum::http::StatusCode;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, publish_lock_for, requested};
-use orders::{market, now, pay_request, pay_with, prove_payment_of, references};
+use orders::{market, now, pay_request, pay_with, prove_payment_of, references, waiting};
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::create_invoice::{ReaderWalletError, ReaderWallets},
@@ -392,6 +392,33 @@ fn an_invoice_needs_the_lock_that_the_creator_published() {
         let (status, answer) = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
         assert_eq!(answer["error"]["code"], "lock_not_found");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Locks ends a purchase for good when it hears of a conflict, so it has to ask again instead.
+#[test]
+fn an_invoice_never_names_an_account_that_the_creator_is_leaving() {
+    run(async |world| {
+        let (creator, reader, _) = market(&world).await;
+        let asked = invoice(&publish_lock(&world, &creator), &reader.reader);
+        let locks = Locks::start(&world).await;
+        let mut change = world.database.pool().begin().await.unwrap();
+        sqlx::query(
+            "UPDATE creators SET bitcoin_account_generation = bitcoin_account_generation + 1",
+        )
+        .execute(&mut *change)
+        .await
+        .unwrap();
+        let ((status, answer), ()) = tokio::join!(locks.ask(INVOICES, asked.clone()), async {
+            waiting(&world, 1).await;
+            change.commit().await.unwrap();
+        });
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"]["code"], "dependency_unavailable");
+        let (status, answer) = locks.ask(INVOICES, asked).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
         locks.stop().await;
         world.database.cleanup().await;
     });

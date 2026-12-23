@@ -148,9 +148,10 @@ impl SellerSetups {
     /// and nothing changes, until Bitkit shares the account or the link expires.
     ///
     /// Once the approval is recorded, a failure ends only this call: the next one goes on
-    /// from there, unless the app is over. If no call follows, a new app joins at
-    /// [`SellerFeeds::resume`], and a renewed one takes its certificate at its next read. One
-    /// that needed the renewal to go on stays as it was, and the seller connects again.
+    /// from there, unless the app is over or the seller has approved another link since. If no
+    /// call follows, a new app joins at [`SellerFeeds::resume`], and a renewed one takes its
+    /// certificate at its next read. One that needed the renewal to go on stays as it was, and
+    /// the seller connects again.
     pub async fn complete(
         &self,
         setup: &mut SellerSetup,
@@ -159,8 +160,13 @@ impl SellerSetups {
         if setup.connected {
             return Err(SellerSetupError::AlreadyUsed);
         }
-        if !setup.recorded && !self.record(setup, wait).await? {
+        if setup.recorded.is_none() && !self.record(setup, wait).await? {
             return Ok(None);
+        }
+        let newest = self.feeds.host().apps().load(setup.app).await?;
+        // The seller has approved another link since, and the app goes on with what that says.
+        if setup.recorded != Some(newest.certified_at) {
+            return Err(SellerSetupError::AlreadyUsed);
         }
         let connected = self.feeds.connect(setup.app).await;
         connected.map_err(|error| match error {
@@ -199,7 +205,7 @@ impl SellerSetups {
         }
         setup.approved_by = Some(received.approved.creator.clone());
         self.feeds.host().apps().accept(&received.approved).await?;
-        setup.recorded = true;
+        setup.recorded = Some(received.approved.certified_at);
         setup
             .acknowledge(&self.http, self.companion.as_ref(), received)
             .await;
@@ -217,8 +223,8 @@ pub struct SellerSetup {
     ended: Option<[u8; 16]>,
     /// Who approved the link, once the answers have passed their checks.
     approved_by: Option<CreatorPubky>,
-    /// Whether the approval is recorded.
-    recorded: bool,
+    /// When the recorded approval was given; `None` until then.
+    recorded: Option<u64>,
     connected: bool,
     url: Zeroizing<String>,
     link: ApprovalLink,
@@ -302,7 +308,7 @@ impl SellerSetup {
             earlier: earlier_id,
             ended,
             approved_by: None,
-            recorded: false,
+            recorded: None,
             connected: false,
             link: ApprovalLink::parse(&url).map_err(unavailable)?,
             url,

@@ -194,8 +194,10 @@ impl SellerOrders {
         Ok(SOON)
     }
 
-    /// Sends the request of each new order of the seller.
+    /// Sends the request of each new order of the seller. First withdraws those that name an account
+    /// or address which the seller has left.
     pub async fn send(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        self.requests.end_outdated(creator).await?;
         for id in self.requests.unsent(creator).await? {
             let (requests, seller) = (self.requests.clone(), creator.clone());
             let sent = self.feeds.with(creator, move |paykit| {

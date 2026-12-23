@@ -4,9 +4,10 @@
 use std::{sync::Arc, time::Duration};
 
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, locks_usdt_order,
-    market, now, order, owed, pay_with, prepared_order, receipted, references, restarted,
-    shop_order, shop_status, usdt_only_order, usdt_order, waiting,
+    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, locks_order_v2,
+    locks_usdt_order, locks_usdt_order_v2, market, now, order, owed, pay_with, prepared_order,
+    receipted, references, restarted, shop_order, shop_status, usdt_only_order, usdt_order,
+    waiting,
 };
 use paykit_sdk_v02::{Paykit, RequestStatus};
 use paykit_server::{
@@ -21,6 +22,7 @@ use paykit_server::{
 };
 use paykit_server_e2e::bitkit::{post_message, signed_account};
 use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
+use time::OffsetDateTime;
 use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
 use uuid::Uuid;
 
@@ -35,9 +37,12 @@ mod usdt;
 /// For a read that finds nothing.
 const SHORT: Duration = Duration::from_millis(300);
 
-/// The buyer pays the order with this reference in Bitcoin, and their app proves it.
 const UNSENT: &str = "000G40R40M30E209185GR38E1W";
+const PROPOSED: &str = "000G40R40M30E209185GR38E20";
+const ACCEPTED: &str = "000G40R40M30E209185GR38E24";
+const DATED: &str = "000G40R40M30E209185GR38E28";
 
+/// The buyer pays the order with this reference in Bitcoin, and their app proves it.
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
     let request = request_of(buyer, reference).await;
     orders::prove_payment_of(world, &request);
@@ -372,6 +377,60 @@ fn an_older_approval_does_not_take_the_place_of_a_newer_one() {
     });
 }
 
+/// The seller approves another one while the server can't go on with the first.
+#[test]
+fn a_link_ends_once_a_newer_approval_takes_its_place() {
+    run(async |world| {
+        let (mut seller, _, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [mut older, mut newer] = [
+            world.begin(Some(&creator)).await,
+            world.begin(Some(&creator)).await,
+        ];
+        seller.account = account(1);
+        world.answer(&mut seller, &older).await;
+        world.dispatch.unreachable("GET", "/feed");
+        let connected = world.setups.complete(&mut older, WAIT).await;
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+
+        world.dispatch.advance_ms(1_000);
+        seller.account = account(2);
+        world.answer(&mut seller, &newer).await;
+        let connected = world.setups.complete(&mut newer, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        let late = world.setups.complete(&mut older, WAIT).await;
+        assert_eq!(late, Err(SellerSetupError::AlreadyUsed));
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(2))));
+        world.database.cleanup().await;
+    });
+}
+
+/// The new app is approved, and its seller hasn't shared the account yet.
+#[test]
+fn an_order_that_did_not_go_out_waits_for_the_account_of_a_new_app() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let unsent = shop_order(&world, &creator, &buyer, "unsent", HOUR).await;
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, SHORT).await;
+        assert_eq!(connected, Ok(None));
+        let requests = world.setups.feeds.host().requests();
+        requests.expire().await.unwrap();
+        assert_order(&world, unsent, "queued", None).await;
+
+        world.connect_again(&mut seller).await;
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, unsent, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["unsent"]);
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller has approved the new app, but shares an account only with the next link: the one
 /// they had, or another.
 #[test]
@@ -379,6 +438,13 @@ fn a_new_app_without_an_account_cancels_nothing_until_it_has_one() {
     for next in [0, 1] {
         end_with_a_new_app(next);
     }
+}
+
+async fn app_created_at(world: &World) -> OffsetDateTime {
+    sqlx::query_scalar("SELECT created_at FROM seller_apps")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
 }
 
 fn end_with_a_new_app(next: u32) {
@@ -394,10 +460,12 @@ fn end_with_a_new_app(next: u32) {
         world.dispatch.advance_ms(1_000);
         let connected = world.setups.complete(&mut setup, SHORT).await;
         assert_eq!(connected, Ok(None));
+        let created_at = app_created_at(&world).await;
 
         // With the next link it joins, and still isn't in use.
         let tried = seller.app();
         world.begin(Some(&creator)).await;
+        assert_eq!(app_created_at(&world).await, created_at);
         let [(app, stage)] = &world.apps().await[..] else {
             panic!("one app");
         };
@@ -510,7 +578,7 @@ fn an_unclear_request_that_never_went_out_ends_after_the_switch() {
         let order = shop_order(&world, &creator, &buyer, "order", HOUR).await;
         damage_record(&world, &creator).await;
         let requests = world.setups.feeds.host().requests();
-        for (index, state) in [(0, "queued"), (1, "permanently_failed")] {
+        for index in [0, 1] {
             let [unsent] = requests.unsent(&creator).await.unwrap()[..] else {
                 panic!("one unsent order");
             };
@@ -524,11 +592,110 @@ fn an_unclear_request_that_never_went_out_ends_after_the_switch() {
             let unclear = requests.unclear(&creator).await.unwrap();
             assert_eq!(unclear.len(), 1);
             requests.not_sent(unclear[0].attempt, true).await.unwrap();
-            assert_order(&world, order, state, None).await;
+            assert_order(&world, order, "queued", None).await;
         }
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, order, "permanently_failed", None).await;
         assert_states(&world, &creator, &[(order, "canceled")]).await;
+        assert_eq!(references(&buyer.requests().await), ["sent"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Its payment was seen before the switch. As long as that stands, it counts.
+#[test]
+fn an_order_that_did_not_go_out_ends_if_its_payment_is_undone_after_the_switch() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        offer(&world, &orders, &creator, &buyer, ["sent"]).await;
+        let unclear = shop_order(&world, &creator, &buyer, "unclear", HOUR).await;
+        damage_record(&world, &creator).await;
+        let requests = world.setups.feeds.host().requests();
+        let unsent = requests.unsent(&creator).await.unwrap()[0];
+        requests.start(&creator, unsent).await.unwrap().unwrap();
+        let queued = shop_order(&world, &creator, &buyer, "queued", HOUR).await;
+        let paid = shop_order(&world, &creator, &buyer, "paid", HOUR).await;
+        let undone = Payment(1, &[("unclear", AMOUNT), ("queued", AMOUNT)]);
+        undone.seen(&world, Some(0), now()).await;
+        let payment = Payment(2, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert_order(&world, unclear, "sending", None).await;
+        // As a later read finds out.
+        let attempt = requests.unclear(&creator).await.unwrap()[0].attempt;
+        requests.not_sent(attempt, true).await.unwrap();
+        orders.send(&creator).await.unwrap();
+        for id in [unclear, queued, paid] {
+            assert_order(&world, id, "queued", None).await;
+            assert!(!is_canceled(&world, id).await);
+        }
+
+        undone.seen(&world, None, now()).await;
+        payment.seen(&world, Some(1), now()).await;
         orders.send(&creator).await.unwrap();
         assert_eq!(references(&buyer.requests().await), ["sent"]);
+        for id in [unclear, queued] {
+            assert_order(&world, id, "permanently_failed", None).await;
+            let status = shop_status(&world, &creator, id).await;
+            assert_eq!(status, ["canceled", "undetected"]);
+        }
+        let status = shop_status(&world, &creator, paid).await;
+        assert_eq!(status, ["accepted", "confirmed"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// What waits in the app goes out together, also with a request to the new account.
+#[test]
+fn a_request_that_still_waits_does_not_arrive_after_the_switch() {
+    run(async |world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let mut stranger = world.buyer("stranger").await;
+        let undone = shop_order(&world, &creator, &stranger, "undone", HOUR).await;
+        let seen = shop_order(&world, &creator, &stranger, "seen", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        // This order counts as accepted, but its buyer hasn't answered.
+        let payment = Payment(1, &[("undone", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        payment.seen(&world, None, now()).await;
+        assert_order(&world, undone, "waiting_for_buyer", Some("accepted")).await;
+        let payment = Payment(2, &[("seen", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        assert_order(&world, seen, "waiting_for_buyer", Some("proposed")).await;
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert!(!is_canceled(&world, seen).await);
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, &creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        payment.seen(&world, None, now()).await;
+        let requests = world.setups.feeds.host().requests();
+        let send_again = async || {
+            let undelivered = requests.undelivered(&creator).await.unwrap();
+            orders.send_again(&creator, undelivered).await
+        };
+        assert!(send_again().await.is_err());
+        assert!(references(&stranger.requests().await).is_empty());
+
+        orders.send(&creator).await.unwrap();
+        give(&world, &orders, &creator).await;
+        send_again().await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert!(references(&stranger.requests().await).is_empty());
+        assert_states(
+            &world,
+            &creator,
+            &[(undone, "canceled"), (seen, "canceled")],
+        )
+        .await;
         world.database.cleanup().await;
     });
 }
@@ -563,6 +730,38 @@ fn a_switch_waits_until_what_became_of_a_request_is_recorded() {
         assert_states(&world, &creator, &[(order, "canceled")]).await;
         give(&world, &orders, &creator).await;
         assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_switch_does_not_wait_for_a_request_whose_payment_has_been_seen() {
+    run(async |world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [order] = offer(&world, &orders, &creator, &buyer, ["order"]).await;
+        forget_sending(&world, &[order]).await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        let pool = world.database.pool();
+        sqlx::query("ALTER TABLE outbox ADD CONSTRAINT trouble CHECK (request_hash IS NULL)")
+            .execute(pool)
+            .await
+            .unwrap();
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert_order(&world, order, "sending", None).await;
+
+        sqlx::query("ALTER TABLE outbox DROP CONSTRAINT trouble")
+            .execute(pool)
+            .await
+            .unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, order, "delivered", Some("proposed")).await;
+        payment.seen(&world, Some(1), now()).await;
+        let status = shop_status(&world, &creator, order).await;
+        assert_eq!(status, ["accepted", "confirmed"]);
         world.database.cleanup().await;
     });
 }
@@ -844,6 +1043,62 @@ fn an_order_of_locks_follows_the_same_rule() {
     });
 }
 
+/// Before the readers have been told, and before the seller's app says so.
+#[test]
+fn locks_hears_at_once_that_sent_requests_are_canceled() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let invoices = InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let told = async |bundle| {
+            let bundle = parse_bundle_id(bundle).unwrap();
+            let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
+            status.request_state().as_str()
+        };
+        // Of an invoice whose deadline Locks has set.
+        let told_v2 = async || {
+            let bundle = parse_bundle_id(DATED).unwrap();
+            let status = invoices.provider_v2_status(&creator, &bundle).await;
+            status.unwrap().unwrap().request_state.as_str()
+        };
+        let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let sent = [
+            (lock(&creator, 'G'), PROPOSED, "proposed"),
+            (lock(&creator, '0'), ACCEPTED, "accepted"),
+        ];
+        for (lock, bundle, _) in &sent {
+            locks_order(&world, &creator, &buyer, lock, bundle).await;
+        }
+        locks_order_v2(&world, &creator, &buyer, &lock(&creator, '0'), DATED, 1).await;
+        orders.send(&creator).await.unwrap();
+        accept(&world, &mut buyer, ACCEPTED).await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        for (_, bundle, state) in &sent {
+            assert_eq!(told(bundle).await, *state);
+        }
+        assert_eq!(told_v2().await, "proposed");
+
+        // The readers can't pay a request of an app that the seller has removed.
+        seller.remove(seller.app()).await;
+        world.connect_again(&mut seller).await;
+        for (lock, bundle, _) in &sent {
+            assert_eq!(told(bundle).await, "canceled");
+            let drain = drains.create(lock, true).await.unwrap();
+            assert_eq!(drain.cancellation_enqueued_count(), 0);
+            assert!(drain.completed());
+        }
+        assert_eq!(told_v2().await, "canceled");
+        give(&world, &orders, &creator).await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        for (_, bundle, _) in &sent {
+            assert_eq!(told(bundle).await, "canceled");
+        }
+        assert_eq!(told_v2().await, "canceled");
+        assert_eq!(shown(&mut buyer, PROPOSED).await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller connects again in their Bitkit and shares this USDT address, or none.
 async fn connect_in(
     world: &World,
@@ -964,6 +1219,86 @@ fn another_usdt_address_ends_the_open_orders_that_name_the_old_one() {
         .await;
         world.database.cleanup().await;
     });
+}
+
+/// The reader can pay such an invoice in USDT or in Bitcoin, so a change of either ends it.
+#[test]
+fn an_invoice_of_locks_in_usdt_follows_the_same_rule() {
+    let address = Some([0x33; 20]);
+    // The account and the address that the creator shares next, and whether Locks sets the deadline.
+    for (index, usdt_address, dated) in [
+        (0, address, false),
+        (0, address, true),
+        (1, None, false),
+        (1, None, true),
+    ] {
+        run(async move |mut world| {
+            let (mut seller, mut buyer, orders) = market(&world).await;
+            let creator = seller.creator.clone();
+            let arbitrum = Arbitrum::start().await;
+            pay_with(&world, USDT_ENDPOINT);
+            world.setups.usdt = true;
+            let bitkit = world.sellers_bitkit(&mut seller).await;
+            connect_in(&world, &bitkit, &mut seller, Some([0x22; 20])).await;
+            let lock = lock(&creator, 'G');
+            let invoice = async |buyer: &Buyer, bundle| {
+                if dated {
+                    locks_usdt_order_v2(&world, &creator, buyer, &lock, bundle).await
+                } else {
+                    locks_usdt_order(&world, &creator, buyer, &lock, bundle).await
+                }
+            };
+            let invoices = orders::invoices(&world);
+            let told = async |bundle| {
+                let bundle = parse_bundle_id(bundle).unwrap();
+                if dated {
+                    let status = invoices.provider_v2_status(&creator, &bundle).await;
+                    let status = status.unwrap().unwrap();
+                    (status.request_state.as_str(), status.payment_state)
+                } else {
+                    let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
+                    let payment = status.payment_state().as_str();
+                    (status.request_state().as_str(), payment)
+                }
+            };
+            for bundle in [PROPOSED, ACCEPTED] {
+                invoice(&buyer, bundle).await;
+            }
+            orders.send(&creator).await.unwrap();
+            accept_in_usdt(&world, &arbitrum, &mut buyer, &seller, ACCEPTED).await;
+            let unsent = invoice(&buyer, UNSENT).await;
+
+            seller.account = account(index);
+            connect_in(&world, &bitkit, &mut seller, usdt_address).await;
+            for bundle in [PROPOSED, UNSENT] {
+                assert_eq!(told(bundle).await, ("canceled", "undetected"));
+            }
+            assert_eq!(told(ACCEPTED).await, ("accepted", "undetected"));
+            let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
+            let drain = async || {
+                let drain = drains.create(&lock, true).await.unwrap();
+                (drain.accepted_count(), drain.terminal_count())
+            };
+            assert_eq!(drain().await, (1, 2));
+            orders.send(&creator).await.unwrap();
+            assert_order(&world, unsent, "permanently_failed", None).await;
+            give(&world, &orders, &creator).await;
+            assert_eq!(shown(&mut buyer, PROPOSED).await, RequestStatus::Cancelled);
+            let requests = buyer.requests().await;
+            assert_eq!(references(&requests), [PROPOSED, ACCEPTED]);
+
+            // The accepted one is paid at the old address.
+            buyer.app.flush().await.unwrap();
+            world.setups.feeds.read(&creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            assert_eq!(drain().await, (1, 2));
+            give(&world, &orders, &creator).await;
+            assert_eq!(told(ACCEPTED).await, ("accepted", "confirmed"));
+            assert_eq!(drain().await, (0, 3));
+            assert_eq!(receipted(&mut buyer).await, [ACCEPTED]);
+            world.database.cleanup().await;
+        });
+    }
 }
 
 /// The buyer hasn't heard of the switch yet. The Shop learns whom to pay back.

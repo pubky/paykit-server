@@ -26,10 +26,11 @@ feed: only then does the server know what the buyers have answered and which unc
 out. An approval that is older than the last one is refused. One transaction replaces
 the seller's details, moves the address counter to that account, voids the prepared orders and
 withdraws the open requests that name the old one. It takes the locks under which orders are
-activated and payments recorded, so each order either ends or keeps its payment. The canceled
-requests are then given to the buyers like any other cancellation. A seller who gets a new app
-after removing the old one goes through the same transaction, which withdraws the old app's
-unpaid requests.
+activated and payments recorded, so each order either ends or keeps its payment. A request that
+stays for its payment, or because it may have gone out, is marked. If the buyer doesn't have it,
+it never goes out, and ends once no payment stands. The canceled requests are then given to the
+buyers like any other cancellation. A seller who gets a new app after removing the old one goes
+through the same transaction, which withdraws the old app's unpaid requests.
 
 An activated Marketplace order or a new Locks invoice goes out right away. The server saves that
 it is sending the order before it hands the request to Paykit. After a crash in between, it looks

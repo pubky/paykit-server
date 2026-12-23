@@ -1769,7 +1769,17 @@ async fn creator_generation_fences_stale_bitcoin_invoice_issuance() {
         store
             .create_atomic(make_input(b"stale-generation", &stale))
             .await,
-        Err(PersistenceError::Conflict)
+        Err(PersistenceError::Unavailable)
+    );
+    let deadline = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let deadline = deadline.replace_nanosecond(0).unwrap();
+    let dated = ProviderV2AtomicInvoiceInput {
+        invoice_payloads: &stale,
+        ..provider_v2_input(&creator, &reader, b"stale-dated", [7; 32], deadline)
+    };
+    assert_eq!(
+        store.create_provider_v2_atomic(dated).await.err(),
+        Some(PersistenceError::Unavailable)
     );
     let created = store
         .create_atomic(make_input(b"current-generation", &current))

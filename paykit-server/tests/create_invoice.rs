@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     str::FromStr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Once,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -63,6 +63,19 @@ where
         event.record(&mut FieldVisitor(&mut fields));
         self.0.lock().unwrap().push(fields);
     }
+}
+
+/// Hears the events of one test. The other tests run beside it without a subscriber, and an event
+/// that one of them is the first to send would stay switched off for the whole process. So every
+/// thread has a subscriber from here on.
+fn capture_events() -> (EventCapture, impl Subscriber + Send + Sync) {
+    static EVERY_THREAD: Once = Once::new();
+    EVERY_THREAD.call_once(|| {
+        tracing::subscriber::set_global_default(tracing_subscriber::registry()).unwrap();
+    });
+    let capture = EventCapture::default();
+    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    (capture, subscriber)
 }
 
 struct FieldVisitor<'a>(&'a mut Vec<(String, String)>);
@@ -412,8 +425,7 @@ fn service(
 
 #[tokio::test]
 async fn invoice_stages_emit_elapsed_outcomes_without_domain_identifiers() {
-    let capture = EventCapture::default();
-    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let (capture, subscriber) = capture_events();
     let session = Arc::new(FakeSession {
         result: Ok(()),
         calls: AtomicUsize::default(),
@@ -482,8 +494,7 @@ async fn invoice_stages_emit_elapsed_outcomes_without_domain_identifiers() {
 
 #[tokio::test]
 async fn failed_invoice_stage_emits_only_coarse_timing_context() {
-    let capture = EventCapture::default();
-    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let (capture, subscriber) = capture_events();
     let session = Arc::new(FakeSession {
         result: Ok(()),
         calls: AtomicUsize::default(),
@@ -1099,8 +1110,7 @@ async fn setup_pending_emits_one_redacted_source_diagnostic_with_request_id() {
     request
         .headers_mut()
         .insert("x-request-id", request_id.parse().unwrap());
-    let capture = EventCapture::default();
-    let subscriber = tracing_subscriber::registry().with(capture.clone());
+    let (capture, subscriber) = capture_events();
 
     let response = router
         .oneshot(request)

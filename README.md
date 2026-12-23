@@ -128,7 +128,9 @@ Exact replay is local and returns the persisted `invoice_created_at`, separate
 `proposal_expires_at`, and exact accepted `deadline`. That expiry lies right before
 the deadline, because the proof of a payment that began in time can come until then; the
 request itself lets the reader start to pay until a minute before the deadline. A
-changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. A
+changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. If
+the Creator changes the account or USDT address while an invoice is created on either route, the
+answer is `503 dependency_unavailable`, and the next try names the new one. A
 successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
 won the database order are included; later new creates return `409`. The drain withdraws
@@ -443,7 +445,8 @@ the app has the renewed approval and has read its feed to the end, all of this h
   told. Those that a buyer has accepted, or whose payment has been seen, stay open and are watched
   at their address to the end. So are requests that went out on Paykit v0.1, and those that the
   app can't find in its records although they may have gone out, because no cancellation would
-  reach their buyers. If it turns out that one of these never went out, it ends too.
+  reach their buyers. If it turns out that one of all these never reached its buyer, it isn't sent
+  any more, and ends as soon as no payment for it is seen.
 
 ## Deployment model and Creator cardinality
 

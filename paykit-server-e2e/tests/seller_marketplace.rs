@@ -597,8 +597,7 @@ fn a_seller_who_removed_the_app_can_come_back_with_another_account() {
         };
         let ended = tokio::time::timeout(SOON, ended).await;
         ended.expect("the buyer can still pay an earlier request");
-        let paid_to = pay_request(&world, &mut buyer).await;
-        assert_eq!(paid_to, address(&seller, 0));
+        assert_eq!(pay_request(&world, &mut buyer).await, address(&seller, 0));
         shop.stop().await;
         world.database.cleanup().await;
     });
