@@ -167,7 +167,7 @@ impl MarketplacePreparationStore {
                      JOIN outbox ours ON ours.id = proof.outbox_id
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
-                       AND (other.pays OR other.credited)
+                       AND (other.pays OR other.crediting OR other.credited)
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
@@ -205,7 +205,7 @@ impl MarketplacePreparationStore {
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
-                    proof.pays AND NOT proof.credited
+                    (proof.pays OR proof.crediting) AND NOT proof.credited
                         AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
                     outbox.canceled_at IS NOT NULL OR EXISTS (
                         SELECT 1 FROM payment_request_lifecycles lifecycle

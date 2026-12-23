@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{PayeeActivity, Paykit, PaykitError, Refusal, RequestDestination};
+use paykit_sdk_v02::{
+    PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination,
+};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     transport::BoxFuture,
@@ -522,6 +524,14 @@ async fn record_news(
         app.recorded = answers;
     }
     app.proven = proven;
+    // Another app of the seller can have credited a transfer. And what this one couldn't send can
+    // still become a credit, so until then a missing receipt says nothing.
+    let credits: Vec<_> = activity
+        .iter()
+        .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
+        .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
+        .collect();
+    requests.settle_credits(creator, &credits).await?;
     decided.map(|_| ())
 }
 

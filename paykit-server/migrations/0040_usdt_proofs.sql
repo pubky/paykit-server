@@ -14,6 +14,9 @@ CREATE TABLE usdt_proofs (
     -- Whether Paykit has credited the transfer to the order. Only then is the order paid, because
     -- the seller's other apps can credit a transfer to the same address too.
     credited BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Whether Paykit has been asked for that, and nothing has shown yet how it ended. The seller can't
+    -- cancel the order meanwhile.
+    crediting BOOLEAN NOT NULL DEFAULT FALSE,
     -- How often Paykit has refused that while the seller's Dispatch could tell it all it asked. After
     -- the last time the seller decides.
     refusals INTEGER NOT NULL DEFAULT 0 CHECK (refusals >= 0),
@@ -22,6 +25,9 @@ CREATE TABLE usdt_proofs (
     failure_count INTEGER NOT NULL DEFAULT 0 CHECK (failure_count >= 0)
 );
 CREATE INDEX usdt_proofs_transfer_index ON usdt_proofs (transfer_lookup_hash);
+-- Paykit asks the server about a transfer without naming the order that it credits it to.
+CREATE UNIQUE INDEX usdt_proofs_crediting_index ON usdt_proofs (transfer_lookup_hash)
+    WHERE crediting;
 CREATE INDEX usdt_proofs_next_check_index ON usdt_proofs (next_check_at)
     WHERE next_check_at IS NOT NULL;
 

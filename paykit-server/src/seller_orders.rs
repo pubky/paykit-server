@@ -260,8 +260,9 @@ impl SellerOrders {
         let read_first =
             |request: &OwedRequest| request.owed == Owed::Closing || request.uncredited;
         let read = if owed.iter().any(read_first) {
-            // The proof may have come in the meantime. And without its Dispatch, Paykit can't tell
-            // whether a transfer has paid for something else.
+            // The proof may have come in the meantime. For a USDT transfer this shows how an earlier
+            // try ended, and without its Dispatch, Paykit can't tell whether the transfer has paid for
+            // something else.
             let (finished, _) = self.feeds.read(creator).await?;
             Some(finished)
         } else {
@@ -430,12 +431,18 @@ async fn give(
             let given = activity(paykit, &sale.record).await?.receipt;
             let (receipt, all_answered) = match given {
                 Some(receipt) => (Ok(Some(receipt.message().msg_id.clone())), true),
+                None if request.uncredited && !requests.start_credit(request).await? => {
+                    return Ok(Given::Later);
+                }
                 None => observe(Box::pin(paykit.confirm_payment(&sale.record))).await,
             };
             match receipt {
                 Ok(Some(receipt)) => {
-                    // After a failure here, the next try gets the same receipt.
-                    requests.credited(request).await?;
+                    // After a failure here, the next try gets the same receipt. In Bitcoin the
+                    // payment itself made the order paid.
+                    if request.uncredited {
+                        requests.credited(request).await?;
+                    }
                     receipt
                 }
                 // A request takes only one proof, so one that doesn't fit the order ends it.
