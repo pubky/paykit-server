@@ -67,6 +67,9 @@ async fn run() -> anyhow::Result<()> {
         println!("configuration valid");
         return Ok(());
     }
+    if config.paykit.marketplace_seller_receipts {
+        tracing::info!("paykit.marketplace_seller_receipts has no effect any more");
+    }
     let shutdown = paykit_server::runtime::ShutdownSignal::install();
     let mut process_lock = {
         let acquire = acquire_process_lock(&config, PROCESS_LOCK_WAIT);

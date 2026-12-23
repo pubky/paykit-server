@@ -536,7 +536,7 @@ pub struct PaykitConfig {
     /// send. Off by default. Each read is one SDK call whose work is bounded
     /// by a per-link record cap.
     pub allowance_intake: bool,
-    /// Has no effect any more. A config file that still sets it starts the server.
+    /// Has no effect any more. A config file that still sets it starts the server, which logs that.
     pub marketplace_seller_receipts: bool,
 }
 
