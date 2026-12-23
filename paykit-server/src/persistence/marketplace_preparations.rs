@@ -1146,11 +1146,12 @@ impl MarketplacePreparationStore {
         .bind(encrypted.as_bytes())
         .bind(prepared_at)
         .bind(prepare_expires_at)
+        // On Paykit v0.1, a change of the Bitcoin account ends the orders with its number.
         .bind(
             input
                 .payloads
                 .expected_bitcoin_account_generation()
-                .map(|_| creator.bitcoin_account_generation),
+                .filter(|_| envelope.has_bitcoin()),
         )
         .execute(&mut *tx)
         .await

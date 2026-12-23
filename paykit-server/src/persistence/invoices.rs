@@ -1768,7 +1768,7 @@ impl InvoiceStore {
             input
                 .invoice_payloads
                 .expected_bitcoin_account_generation()
-                .map(|_| creator.bitcoin_account_generation),
+                .filter(|_| payment_record.has_bitcoin()),
         )
         .execute(&mut *tx)
         .await
