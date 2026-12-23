@@ -1,4 +1,4 @@
-use super::*;
+use super::{usdt::TRANSFER_CREDITED, *};
 
 use crate::application::payment_request_status::{BitcoinPaymentStatus, UsdtPaymentStatus};
 use crate::domain::{
@@ -529,6 +529,7 @@ impl InvoiceStore {
                     invoices.payment_expired_at IS NOT NULL
                     OR first_evidence.invoice_id IS NULL
                        AND invoices.first_amount_matched_outpoint_lookup_hash IS NOT NULL
+                       AND NOT {TRANSFER_CREDITED}
                         AS payment_expired,
                     {REQUEST_STATE} AS request_state,
                     current.observed_at AS current_observed_at, current.status AS current_status,
@@ -608,9 +609,9 @@ impl InvoiceStore {
         } else {
             None
         };
-        // Locks counts only the confirmations that a payment has by the deadline. A payment that
+        // Locks counts only the confirmations that a Bitcoin payment has by the deadline. One that
         // settled the invoice later is expired for it, or else it would never delete a lock whose
-        // drain has waited for that payment.
+        // drain has waited for that payment. A credited USDT transfer pays the invoice all the same.
         let payment_state = if row.payment_expired {
             "expired"
         } else {

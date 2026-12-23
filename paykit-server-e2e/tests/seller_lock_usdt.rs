@@ -356,6 +356,108 @@ fn an_invoice_whose_transfer_never_shows_up_expires_after_a_day() {
     });
 }
 
+/// Once such a payment is final, the server doesn't look at it any more.
+#[test]
+fn a_bitcoin_payment_that_comes_too_late_keeps_no_invoice_open() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask(&world, FIRST).await;
+        shop.ask_v2(&world, SECOND).await;
+        let empty = shop.arbitrum.show(Value::Null);
+        shop.arbitrum.show(empty.clone());
+        for bundle in [FIRST, SECOND] {
+            shop.pay(&world, bundle).await;
+        }
+        shop.arbitrum.show(empty);
+        shop.look(&world).await;
+        end_payment(&world).await;
+        let late = [(FIRST, AMOUNT), (SECOND, AMOUNT)];
+        for confirmations in [1, 6] {
+            let payment = Payment(1, &late);
+            payment.seen(&world, Some(confirmations), now()).await;
+        }
+        assert_eq!(shop.drain(&world).await, (2, 0));
+        end_waiting(&world).await;
+        for bundle in [FIRST, SECOND] {
+            assert_eq!(shop.told(&world, bundle).await, expired(None));
+        }
+        assert_eq!(shop.drain(&world).await, (0, 2));
+        world.database.cleanup().await;
+    });
+}
+
+/// A drain that has counted the invoice as ended doesn't take that back either.
+#[test]
+fn an_expired_invoice_stays_so_until_its_transfer_is_credited() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask(&world, FIRST).await;
+        let empty = shop.arbitrum.show(Value::Null);
+        shop.arbitrum.show(empty.clone());
+        shop.pay(&world, FIRST).await;
+        let chain = shop.arbitrum.show(empty);
+        end_payment(&world).await;
+        assert_eq!(shop.drain(&world).await, (1, 0));
+        end_waiting(&world).await;
+        assert_eq!(shop.drain(&world).await, (0, 1));
+
+        // The server asks the chain for longer than it lets the invoice wait.
+        shop.arbitrum.show(chain);
+        shop.look(&world).await;
+        let too_little = [(FIRST, AMOUNT - 1)];
+        Payment(1, &too_little).seen(&world, Some(0), now()).await;
+        let expected = expired(Some((false, true, true)));
+        assert_eq!(shop.told(&world, FIRST).await, expected);
+        assert_eq!(shop.drain(&world).await, (0, 1));
+        shop.credit().await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        assert_eq!(shop.drain(&world).await, (0, 1));
+        world.database.cleanup().await;
+    });
+}
+
+/// The credit counts, also while the chain doesn't show the transfer.
+#[test]
+fn a_credited_invoice_never_expires() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask(&world, FIRST).await;
+        let empty = shop.arbitrum.show(Value::Null);
+        shop.arbitrum.show(empty.clone());
+        shop.pay(&world, FIRST).await;
+        shop.look(&world).await;
+        shop.credit().await;
+        end_payment(&world).await;
+        let chain = shop.arbitrum.show(empty);
+        shop.look(&world).await;
+        let too_late = [(FIRST, AMOUNT)];
+        Payment(1, &too_late).seen(&world, Some(0), now()).await;
+        shop.arbitrum.show(chain);
+        shop.look(&world).await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        world.database.cleanup().await;
+    });
+}
+
+/// The reader paid twice, and the block of the Bitcoin payment comes after the deadline of Locks.
+#[test]
+fn another_payment_that_is_late_takes_no_credit_back() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask_v2(&world, FIRST).await;
+        let bitcoin = [(FIRST, AMOUNT)];
+        shop.pay(&world, FIRST).await;
+        Payment(1, &bitcoin).seen(&world, Some(0), now()).await;
+        shop.look(&world).await;
+        shop.credit().await;
+        end_payment(&world).await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        Payment(1, &bitcoin).seen(&world, Some(1), now()).await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_transfer_that_nobody_can_credit_any_more_opens_no_lock() {
     run(async |world| {

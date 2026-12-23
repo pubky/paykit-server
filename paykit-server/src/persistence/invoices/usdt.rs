@@ -23,6 +23,13 @@ pub(super) const TRANSFER_PENDING: &str = "EXISTS (
       END
 )";
 
+/// Which rows of `invoices` a USDT transfer has paid: Paykit has credited it. That stays so if the
+/// chain no longer shows the transfer.
+pub(super) const TRANSFER_CREDITED: &str = "EXISTS (
+    SELECT 1 FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
+    WHERE outbox.invoice_id = invoices.id AND proof.credited
+)";
+
 #[derive(Serialize, Deserialize)]
 struct TransferFacts {
     identity: String,
