@@ -554,6 +554,43 @@ fn a_buyer_who_declined_before_a_crash_has_not_accepted_by_paying() {
     });
 }
 
+/// The answer of the buyer can be in the part of the feed that the app hasn't read.
+#[test]
+fn an_unfinished_read_tells_nothing_of_an_unclear_request() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "declined", HOUR).await;
+        crash_before_saving(&world, &creator, id).await;
+        reject(&mut buyer, "declined").await;
+        let payment = Payment(1, &[("declined", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+
+        // With only one of its rights, the app does nothing until the seller renews them.
+        let label = world.stored(&creator).await.unwrap().label.unwrap();
+        let rights = [
+            format!("paykit_request:{label}"),
+            "paykit_settlements".to_owned(),
+            "paykit_contacts".to_owned(),
+        ];
+        let orders = restarted(&world);
+        let app = seller.app();
+        seller.set_rights(app, rights[..1].to_vec()).await;
+        orders.feeds().read(&creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
+        assert_eq!(owed(&world, id).await, None);
+
+        world.dispatch.advance_ms(1_000);
+        seller.set_rights(app, rights.to_vec()).await;
+        // The first read with the new rights can fail.
+        orders.feeds().read(&creator).await.ok();
+        orders.feeds().read(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
 /// A server can lose the app to another one before it notes what it has found out.
 #[test]
 fn a_server_ends_no_try_that_another_one_began() {

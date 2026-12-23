@@ -21,13 +21,13 @@ use crate::{
 /// out, or `None` if nothing did. An order that this can't tell of yet is left out, and the next
 /// read decides.
 ///
-/// `sales` are the requests in the app's records. `complete` says that the app has read its feed
-/// to the end and has nothing left to send again.
+/// `sales` are the requests in the app's records after a read to the end of its feed. `all_sent`
+/// says that the app has nothing left to send again.
 pub(crate) async fn look_up(
     paykit: &mut Paykit,
     unclear: Vec<UnclearRequest>,
     sales: &mut [PayeeActivity],
-    complete: bool,
+    all_sent: bool,
 ) -> Result<Vec<(UnclearRequest, Option<SentRequest>)>, SellerAppError> {
     let mut decided = Vec::new();
     for order in unclear {
@@ -46,7 +46,7 @@ pub(crate) async fn look_up(
                 event = "paykit_unclear_request_ambiguous",
                 "Several requests in a seller's app could be the one of an order"
             ),
-            (None, _) if complete => decided.push((order, None)),
+            (None, _) if all_sent => decided.push((order, None)),
             (None, _) => {}
         }
     }

@@ -432,13 +432,13 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
-        let unclear = match &read {
+        let (unclear, all_sent) = match &read {
             // Nothing is being sent now, because that takes the app as well.
-            Ok(_) | Err(SellerAppError::Unfinished) => requests.unclear(&creator).await?,
-            // What a removed app couldn't send is gone with it, although it has a record of it.
-            Err(_) => Vec::new(),
+            Ok(all_sent) => (requests.unclear(&creator).await?, *all_sent),
+            // The buyer's answer can be in what the app hasn't read. And what a removed app
+            // couldn't send is gone with it, although it has a record of it.
+            Err(_) => (Vec::new(), false),
         };
-        let all_sent = matches!(read, Ok(true));
         // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
         let finished = match read {
