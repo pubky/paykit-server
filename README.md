@@ -302,8 +302,8 @@ small, and otherwise one of:
 lower-case hex digits. It is there to help with a refund, only for orders on Paykit v0.2, and left
 out in any doubt:
 
-- while the transfer can still be credited to an order here, also after the seller has removed the
-  app, because a new one would go on with it;
+- while the transfer can still be credited to an order here that the buyer reported it for, also
+  after the seller has removed the app, because a new one would go on with it;
 - if the transfer has paid another order here, or Paykit couldn't rule out that it paid something
   else, also after a cancellation;
 - on all orders but one, if the buyer reported the transfer for several: they show the same
@@ -315,6 +315,10 @@ too small here, or came for an order that has ended, can have paid something tha
 with their Bitkit. So before a refund the seller checks in their wallet that it paid nothing else.
 Refund a transfer only once it is `finalized`, and each `tx_hash` at most once: a transfer that was
 too late for one order can still pay a later one, and the address moves there.
+
+Paykit doesn't know about refunds, so a refunded transfer can still be credited to another order of
+the same buyer that it fits, also a later one. Record each `tx_hash` you refund, and don't deliver an
+order that shows one of them.
 
 A transfer from more than two hours before the buyer's request isn't shown, because it paid
 something else. The time of the block counts, not the time of the credit, so a payment in time stays
