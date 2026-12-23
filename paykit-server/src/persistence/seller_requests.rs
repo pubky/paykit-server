@@ -215,17 +215,16 @@ pub struct OwedRequest {
     pub canceled: bool,
     /// Whether an earlier try failed.
     pub tried: bool,
-    /// Whether the seller has to decide what becomes of a USDT transfer if Paykit doesn't credit
-    /// it now either.
-    pub last_try: bool,
+    /// Whether Paykit still has to credit a USDT transfer to it.
+    pub uncredited: bool,
 }
 
-/// How often Paykit is asked to credit a USDT transfer, within about 45 minutes.
-const CREDIT_TRIES: i32 = 9;
+/// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
+/// seller has to decide what becomes of it.
+const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
-/// went out, and what is owed also until the order is canceled or paid. The last field says whether
-/// Paykit still has to credit a USDT transfer to it.
+/// went out, and what is owed also until the order is canceled or paid.
 type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, i32, bool);
 
 impl OwedRequest {
@@ -239,7 +238,7 @@ impl OwedRequest {
             owed: Owed::parse(&owed)?,
             canceled,
             tried: failures > 0,
-            last_try: uncredited && failures + 1 >= CREDIT_TRIES,
+            uncredited,
         }))
     }
 }
@@ -776,6 +775,26 @@ impl SellerRequests {
             .await
             .map(|_| ())
             .map_err(unavailable)
+    }
+
+    /// Records that Paykit doesn't credit the payment of a request, although it could ask the
+    /// seller's Dispatch. That can pass, so it is asked again, a USDT transfer until
+    /// [`CREDIT_REFUSALS`].
+    pub async fn refused(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        if request.uncredited {
+            let refusals: i32 = sqlx::query_scalar(
+                "UPDATE usdt_proofs SET refusals = refusals + 1 WHERE outbox_id = $1
+                 RETURNING refusals",
+            )
+            .bind(request.id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(unavailable)?;
+            if refusals >= CREDIT_REFUSALS {
+                return self.given(request).await;
+            }
+        }
+        self.give_later(request).await
     }
 
     /// Tries again to give a buyer what they are owed: after ten seconds, then each time after

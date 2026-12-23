@@ -11,8 +11,8 @@ use orders::{
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::{
-    Asset, Decimal, ListVersion, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
-    RequestDestination, rail::RailError,
+    Asset, Decimal, ListVersion, Paykit, PaymentAmount, PaymentEndpointIdentifier,
+    PaymentEndpointPayload, RequestDestination, rail::RailError,
 };
 use paykit_server::{
     domain::{
@@ -167,6 +167,45 @@ fn used_elsewhere() -> Seen {
 
 async fn cancel(world: &World, creator: &CreatorPubky, id: Uuid) -> StatusCode {
     ask(world, creator, id, "cancel").await.0
+}
+
+/// When the seller's Dispatch stops answering: after the server has read the feed, or before that,
+/// or with a proxy in between that still answers.
+const OUTAGES: [&str; 3] = ["after the feed", "before the feed", "behind a proxy"];
+
+fn begin_outage(world: &World, outage: &str) {
+    match outage {
+        "before the feed" => world.dispatch.unreachable("GET", "/"),
+        "after the feed" => world.dispatch.unreachable("GET", "/records/"),
+        _ => world.dispatch.refuse("GET", "/records/", 404, "not_found"),
+    }
+}
+
+/// The seller's app can no longer read its record of the order with this reference.
+async fn damage(world: &World, creator: &CreatorPubky, reference: &str) {
+    let reference = reference.to_owned();
+    let damaged = world.setups.feeds.with(creator, move |paykit| {
+        Box::pin(async move {
+            let record = record_of(paykit, &reference).await;
+            let app = paykit.app_mut();
+            let unknown = Some(br#"{"v":99}"#.as_slice());
+            let write = app.held_record_op(&record, unknown, Vec::new()).await?;
+            app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
+                .await?;
+            Ok(())
+        })
+    });
+    damaged.await.unwrap();
+}
+
+/// The record of the order with this reference in one of the seller's apps.
+async fn record_of(paykit: &mut Paykit, reference: &str) -> [u8; 32] {
+    let sales = paykit.payee_activity().await.unwrap();
+    let sale = sales.iter().find(|sale| {
+        let of_sale = sale.payment_reference.as_ref();
+        of_sale.is_some_and(|of_sale| of_sale.as_str() == reference)
+    });
+    sale.unwrap().record
 }
 
 /// A cancellation that has begun, with the locks that it takes.
@@ -680,19 +719,7 @@ fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
         let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let creator = &seller.creator;
         offer(&world, &orders, &seller, &buyer, "damaged").await;
-        let damaged = world.setups.feeds.with(creator, |paykit| {
-            Box::pin(async move {
-                let sale = paykit.payee_activity().await?.remove(0);
-                let app = paykit.app_mut();
-                let unknown = Some(br#"{"v":99}"#.as_slice());
-                let write = app.held_record_op(&sale.record, unknown, Vec::new());
-                let write = write.await?;
-                app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
-                    .await?;
-                Ok(())
-            })
-        });
-        damaged.await.unwrap();
+        damage(&world, creator, "damaged").await;
         let id = offer(&world, &orders, &seller, &buyer, "order").await;
         pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
         settle(&world, &orders, &arbitrum, creator).await;
@@ -700,17 +727,103 @@ fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
         assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
         assert_eq!(cancel(&world, creator, id).await, StatusCode::CONFLICT);
 
-        // The ninth try.
-        sqlx::query("UPDATE outbox SET failure_count = 8 WHERE owed IS NOT NULL")
+        // Tries that ended otherwise don't count, however many they were.
+        sqlx::query("UPDATE outbox SET failure_count = 20 WHERE owed IS NOT NULL")
             .execute(world.database.pool())
             .await
             .unwrap();
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, id).await, detected());
+
+        // The ninth try, which only counts once the Dispatch answers.
+        sqlx::query("UPDATE usdt_proofs SET refusals = 8")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        for outage in OUTAGES {
+            begin_outage(&world, outage);
+            pass_pause(&world).await;
+            let _ = orders.give(creator).await;
+            assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
+            assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        }
         pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_eq!(seen(&world, creator, id).await, used_elsewhere());
         assert_eq!(owed(&world, id).await, None);
         assert!(receipted(&mut buyer).await.is_empty());
         assert_eq!(cancel(&world, creator, id).await, StatusCode::OK);
+        world.database.cleanup().await;
+    });
+}
+
+/// Without its Dispatch, Paykit can't rule out either that the transfer has paid for something.
+#[test]
+fn an_order_is_paid_however_long_the_dispatch_was_away() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        for outage in OUTAGES {
+            let id = offer(&world, &orders, &seller, &buyer, outage).await;
+            pay(&world, &arbitrum, &mut buyer, &seller, outage).await;
+            world.setups.feeds.read(creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            for _ in 0..10 {
+                begin_outage(&world, outage);
+                let _ = orders.give(creator).await;
+                assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
+                assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+                pass_pause(&world).await;
+            }
+            assert_eq!(cancel(&world, creator, id).await, StatusCode::CONFLICT);
+            orders.give(creator).await.unwrap();
+            assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
+        }
+        assert_eq!(receipted(&mut buyer).await, OUTAGES);
+        world.database.cleanup().await;
+    });
+}
+
+/// The server reads the feed before it asks Paykit for a credit. What becomes due after that, while
+/// the app is busy, waits for the next time.
+#[test]
+fn a_credit_that_becomes_due_while_the_app_is_busy_waits() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        let canceled = offer(&world, &orders, &seller, &buyer, "canceled").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        sqlx::query("UPDATE outbox SET next_attempt_at = NOW() + INTERVAL '30 minutes'")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(cancel(&world, creator, canceled).await, StatusCode::OK);
+
+        let busy = world.setups.feeds.with(creator, |_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                Ok(())
+            })
+        });
+        let give = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            orders.give(creator).await.unwrap();
+        };
+        let due = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            pass_pause(&world).await;
+        };
+        let (busy, (), ()) = tokio::join!(busy, give, due);
+        busy.unwrap();
+        assert_eq!(owed(&world, canceled).await, None);
+        assert_eq!(seen(&world, creator, id).await, detected());
+
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
         world.database.cleanup().await;
     });
 }
