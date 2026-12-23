@@ -982,6 +982,33 @@ the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` (including `finalized`) and
 `eth_blockNumber`; archive history scanning is unnecessary.
 
+Removing `[usdt]` also stops the observation of open USDT invoices. To stop only new
+ones, for example before maintenance, set `new_invoices = false` in `[usdt]` and restart.
+New invoices are then answered as without `[usdt]`: they offer only Bitcoin, a lock priced
+in USDT is `400 invalid_request`, and a Marketplace request that accepts only USDT is
+`409 asset_unsupported`. Open invoices, repeated calls for them, setup and setup status go
+on as before.
+
+Before work that ends the observation of USDT invoices, turn new ones off early enough for
+the open ones to finish. How long one can still be paid depends on the call that made it:
+
+- `POST /invoices`: at most `paykit.conversion_payment_window` after its creation if it
+  converts to or from BTC, else at most `paykit.payment_window`.
+- `POST /marketplace/payment-requests/prepare`: as long, but counted from the activation,
+  which can come up to `paykit.marketplace_prepare_ttl` later.
+- `POST /v2/invoices`: until the `deadline` in the call. If the seller has no Bitcoin
+  account, nothing limits how late that is.
+
+So restart with `new_invoices = false` and keep `[usdt]` for at least `paykit.payment_window`
+plus `paykit.marketplace_prepare_ttl`. Also keep it until the latest `POST /v2/invoices`
+deadline has passed. After the restart that date no longer changes:
+
+```sql
+SELECT max(deadline) FROM invoice_provider_v2 WHERE asset = 'USDT';
+```
+
+Leave some hours more for proofs that arrive late.
+
 With `[usdt]`, every setup link also asks for the seller's USDT address, see
 [Setup iframe](#setup-iframe).
 Signed `POST /setup/status` accepts two optional fields that answer different
@@ -1017,7 +1044,7 @@ unique Bitcoin address and/or the shared Arbitrum address, chain 42161, and toke
 receiving app. A payer with both options can choose either; this changes the
 payment asset, not the requested value.
 
-BTC conversions use Bitkit's feed, `https://api1.blocktank.to/api/fx/rates/btc`,
+BTC conversions use Bitkit's feed, `https://rates.bitkit.to/api/fx/rates/btc`,
 unless `[exchange_rate]` names another source. Its `url` must be `https` without
 credentials, query or fragment, and requests to it follow no redirects. `format`
 selects the response shape:

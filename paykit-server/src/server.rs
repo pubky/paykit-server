@@ -272,6 +272,7 @@ impl Server {
             .map(|config| crate::usdt::ArbitrumVerifier::new(config.rpc_url.clone()))
             .transpose()
             .map_err(|_| ServerBuildError::Arbitrum)?;
+        let offers_usdt = config.usdt.as_ref().is_some_and(|usdt| usdt.new_invoices);
         let setup_completer: Arc<dyn SetupCompleter> = match custom_setup_completer {
             Some(completer) => completer,
             None => Arc::new(SellerConnections::new(SellerSetups {
@@ -331,7 +332,7 @@ impl Server {
                 &config.paykit,
                 network.clone(),
             )
-            .with_usdt(usdt.is_some())
+            .with_usdt(offers_usdt)
             .with_exchange_rates(exchange_rates.clone()),
         );
         let provider_v2_service = Arc::new(
@@ -341,7 +342,7 @@ impl Server {
                 &config.paykit,
                 network.clone(),
             )
-            .with_usdt(usdt.is_some())
+            .with_usdt(offers_usdt)
             .with_exchange_rates(exchange_rates.clone()),
         );
         let marketplace_preparation_service = Arc::new(
@@ -351,7 +352,7 @@ impl Server {
                 &config.paykit,
                 network.clone(),
             )
-            .with_usdt(usdt.is_some())
+            .with_usdt(offers_usdt)
             .with_exchange_rates(exchange_rates),
         );
         let marketplace_lifecycle_service = Arc::new(

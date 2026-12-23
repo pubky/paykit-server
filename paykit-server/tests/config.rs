@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use paykit_server::config::{
-    BLOCKTANK_RATES_URL, Config, ConfigEnvironment, ConfigError, ExchangeRateFormat,
+    BITKIT_RATES_URL, Config, ConfigEnvironment, ConfigError, ExchangeRateFormat,
     MAX_TRUSTED_PROXY_HOPS, PaykitNetwork,
 };
 
@@ -804,6 +804,22 @@ fn usdt_requires_an_explicit_protected_rpc_and_redacts_credentials() {
     }
 }
 
+#[test]
+fn usdt_can_stop_new_invoices_while_open_ones_are_observed() {
+    let usdt = |extra: &str| {
+        let toml = format!(
+            "{}\n[usdt]\nrpc_url = \"https://arbitrum.example/\"\n{extra}",
+            valid_toml()
+        );
+        Config::from_toml_and_environment(&toml, environment()).map(|config| config.usdt.unwrap())
+    };
+    assert!(usdt("").unwrap().new_invoices);
+    assert!(usdt("new_invoices = true").unwrap().new_invoices);
+    assert!(!usdt("new_invoices = false").unwrap().new_invoices);
+    assert!(usdt("new_invoices = \"false\"").is_err());
+    assert!(usdt("new_invoice = false").is_err());
+}
+
 fn with_exchange_rate(section: &str) -> String {
     format!("{}\n[exchange_rate]\n{section}\n", valid_toml())
 }
@@ -812,7 +828,7 @@ fn with_exchange_rate(section: &str) -> String {
 fn exchange_rate_defaults_to_the_blocktank_feed() {
     let config = Config::from_toml_and_environment(&valid_toml(), environment()).unwrap();
 
-    assert_eq!(config.exchange_rate.url.as_str(), BLOCKTANK_RATES_URL);
+    assert_eq!(config.exchange_rate.url.as_str(), BITKIT_RATES_URL);
     assert_eq!(config.exchange_rate.format, ExchangeRateFormat::Blocktank);
 }
 

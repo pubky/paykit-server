@@ -106,9 +106,12 @@ drain_timeout = "30s"
 # Keep provider credentials in the operator-owned config, never in client URLs.
 # [usdt]
 # rpc_url = "https://your-arbitrum-rpc.example/"
+# Set to false to stop offering USDT in new invoices. Open invoices and their
+# USDT payments are still followed to the end. Default: true.
+# new_invoices = true
 
 # Optional BTC/USD source for invoices that convert between BTC and USD or USDT.
-# Omit to use Bitkit's feed, https://api1.blocktank.to/api/fx/rates/btc. The URL
+# Omit to use Bitkit's feed, https://rates.bitkit.to/api/fx/rates/btc. The URL
 # must be https with no credentials, query, or fragment. format is "blocktank"
 # (default; any source serving Blocktank's tickers JSON) or "coinbase-exchange"
 # (Coinbase Exchange's BTC-USD ticker only: the path must be exactly

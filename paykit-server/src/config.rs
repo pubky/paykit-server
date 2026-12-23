@@ -419,12 +419,15 @@ pub struct SetupConfig {
 #[derive(Clone)]
 pub struct UsdtConfig {
     pub rpc_url: Url,
+    /// Whether new invoices offer USDT. Open ones are observed either way.
+    pub new_invoices: bool,
 }
 
 impl fmt::Debug for UsdtConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("UsdtConfig")
             .field("rpc_url", &"<redacted>")
+            .field("new_invoices", &self.new_invoices)
             .finish()
     }
 }
@@ -439,7 +442,7 @@ pub struct ExchangeRateConfig {
 impl Default for ExchangeRateConfig {
     fn default() -> Self {
         Self {
-            url: Url::parse(BLOCKTANK_RATES_URL).expect("Blocktank rates URL is valid"),
+            url: Url::parse(BITKIT_RATES_URL).expect("Bitkit rates URL is valid"),
             format: ExchangeRateFormat::Blocktank,
         }
     }
@@ -462,7 +465,7 @@ pub enum ExchangeRateFormat {
 pub const COINBASE_EXCHANGE_BTC_USD_TICKER_PATH: &str = "/products/BTC-USD/ticker";
 
 /// Rate source used when `[exchange_rate]` is omitted: the feed Bitkit uses.
-pub const BLOCKTANK_RATES_URL: &str = "https://api1.blocktank.to/api/fx/rates/btc";
+pub const BITKIT_RATES_URL: &str = "https://rates.bitkit.to/api/fx/rates/btc";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -502,6 +505,8 @@ impl TryFrom<RawExchangeRateConfig> for ExchangeRateConfig {
 #[serde(deny_unknown_fields)]
 struct RawUsdtConfig {
     rpc_url: String,
+    #[serde(default = "default_true")]
+    new_invoices: bool,
 }
 
 impl TryFrom<RawUsdtConfig> for UsdtConfig {
@@ -520,7 +525,10 @@ impl TryFrom<RawUsdtConfig> for UsdtConfig {
         {
             return Err(ConfigError::InvalidUsdtRpc);
         }
-        Ok(Self { rpc_url })
+        Ok(Self {
+            rpc_url,
+            new_invoices: value.new_invoices,
+        })
     }
 }
 
@@ -959,6 +967,10 @@ struct RawElectrumConfig {
 
 fn default_electrum_request_timeout() -> Duration {
     Duration::from_secs(10)
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_electrum_connect_retries() -> u8 {

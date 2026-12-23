@@ -53,6 +53,7 @@ const CLEANUP: &str = "/payment-request-drain-cleanups";
 const SETUP_STATUS: &str = "/setup/status";
 const OTHER_BUNDLE: &str = "000G40R40M30E209185GR38E2W";
 const THIRD_BUNDLE: &str = "000G40R40M30E209185GR38E3W";
+const FOURTH_BUNDLE: &str = "000G40R40M30E209185GR38E4W";
 
 /// An invoice whose deadline Locks sets.
 fn invoice_v2(creator: &SellerWallet, lock: &str, reader: &ReaderPubky) -> Value {
@@ -144,11 +145,15 @@ fn a_reader_pays_for_locks_in_usdt() {
         let mut reader = world.buyer("reader").await;
         reader.allow(&creator).await;
         let arbitrum = Arbitrum::start().await;
-        let mut config = world.config();
-        config.usdt = Some(UsdtConfig {
-            rpc_url: arbitrum.url.clone(),
-        });
-        let locks: Locks = Locks::start_with(&world, Arc::default(), config).await;
+        let config = |new_invoices| {
+            let mut config = world.config();
+            config.usdt = Some(UsdtConfig {
+                rpc_url: arbitrum.url.clone(),
+                new_invoices,
+            });
+            config
+        };
+        let locks: Locks = Locks::start_with(&world, Arc::default(), config(true)).await;
         let pubky = creator.creator.to_string();
         for asks in ["asset", "accepted_asset"] {
             let ready = locks.ask(SETUP_STATUS, json!({"creator": pubky, asks: "USDT"}));
@@ -172,7 +177,7 @@ fn a_reader_pays_for_locks_in_usdt() {
         in_bitcoin["bundle_id"] = THIRD_BUNDLE.into();
         for (path, asked, units) in [
             (INVOICES, invoice(&in_usdt, &reader.reader), price),
-            (INVOICES_V2, set_by_locks, price),
+            (INVOICES_V2, set_by_locks.clone(), price),
             // 50,000 sats at 81,000 dollars for a bitcoin.
             (INVOICES, in_bitcoin, 40_500_000),
         ] {
@@ -211,6 +216,21 @@ fn a_reader_pays_for_locks_in_usdt() {
                 "confirmations": 1, "amount_matched": true, "paid_on_time": true, "finalized": false,
             });
             assert_eq!(answer["usdt_arbitrum"], usdt);
+        }
+
+        // The operator lets USDT invoices run out: only new ones are refused.
+        let chain = locks.stop().await;
+        let locks = Locks::start_with(&world, chain, config(false)).await;
+        for (path, known) in [
+            (INVOICES, invoice(&in_usdt, &reader.reader)),
+            (INVOICES_V2, set_by_locks),
+        ] {
+            let mut new = known.clone();
+            assert_eq!(locks.ask(path, known).await.0, StatusCode::OK);
+            new["bundle_id"] = FOURTH_BUNDLE.into();
+            let (status, answer) = locks.ask(path, new).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+            assert_eq!(answer["error"]["code"], "invalid_request");
         }
         locks.stop().await;
         world.database.cleanup().await;

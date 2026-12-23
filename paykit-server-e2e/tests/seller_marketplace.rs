@@ -16,7 +16,7 @@ use paykit_server::{
 use paykit_server_e2e::bitkit::approve_setup_link;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::Running as Shop;
-use sellers::{Buyer, SellerWallet, World, run, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, run, stored_account};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use usdt::{Account, Arbitrum, account_of, report_transfer};
@@ -652,6 +652,7 @@ fn a_seller_sells_orders_in_usdt() {
         let mut config = world.config();
         config.usdt = Some(UsdtConfig {
             rpc_url: arbitrum.url.clone(),
+            new_invoices: true,
         });
         let shop = Shop::start_with(&world, Arc::default(), config).await;
         let takes_usdt = json!({
@@ -730,6 +731,82 @@ fn a_seller_sells_orders_in_usdt() {
             }
         );
         assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// How the operator lets USDT orders run out, for example before maintenance.
+#[test]
+fn an_open_order_is_still_paid_in_usdt_when_new_ones_no_longer_offer_it() {
+    let in_usdt = Terms {
+        amount: 5_000_000,
+        asset: "USDT",
+        accepted_assets: &["USDT"],
+        ..TERMS
+    };
+    let in_both = Terms {
+        accepted_assets: &["BTC", "USDT"],
+        ..in_usdt
+    };
+    run(async move |mut world| {
+        pay_with(&world, USDT_ENDPOINT);
+        world.setups.usdt = true;
+        let mut seller = world.seller("seller", 0).await;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        let mut setup = world.begin(None).await;
+        world
+            .answer_in(&bitkit, &mut seller, setup.url(), Some(&[0x22; 20]))
+            .await;
+        world.setups.complete(&mut setup, WAIT).await.unwrap();
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
+        let reader = buyer.reader.to_string();
+        let arbitrum = Arbitrum::start().await;
+        let config = |new_invoices| {
+            let mut config = world.config();
+            config.usdt = Some(UsdtConfig {
+                rpc_url: arbitrum.url.clone(),
+                new_invoices,
+            });
+            config
+        };
+        let shop = Shop::start_with(&world, Arc::default(), config(true)).await;
+        let open = shop.order_for(&seller, &buyer, "order-1", in_usdt).await;
+        let open = open["invoice_id"].as_str().unwrap();
+        let chain = shop.stop().await;
+
+        let shop = Shop::start_with(&world, chain, config(false)).await;
+        let (status, answer) = shop
+            .prepare_as(&seller, &reader, "order-2", "bind-2", in_usdt)
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], error("asset_unsupported"));
+        let (status, answer) = shop
+            .prepare_as(&seller, &reader, "order-3", "bind-3", in_both)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["accepted_assets"], json!(["BTC"]));
+        let (status, answer) = shop
+            .prepare_as(&seller, &reader, "order-1", "bind-order-1", in_usdt)
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["invoice_id"], *open);
+        let takes_usdt = json!({
+            "creator": seller.creator.to_string(), "accepted_asset": "USDT"
+        });
+        let (_, answer) = shop.ask(SETUP_STATUS, takes_usdt).await;
+        assert_eq!(answer["status"], "ready");
+
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        shop.wait_for(&seller, open, sent, SOON).await;
+        let request = buyer.open_request().await;
+        let (account, address) = (Account::new(1), account_of(&request));
+        let transfer = arbitrum.transfer(&account, address, in_usdt.amount, now());
+        let reference = request.payment_reference;
+        report_transfer(&world, &mut buyer, &seller, &reference, &account, transfer).await;
+        let paid = json!({"payment_state": "confirmed", "paid_asset": "USDT"});
+        shop.wait_for(&seller, open, paid, SOON).await;
         shop.stop().await;
         world.database.cleanup().await;
     });
