@@ -587,7 +587,7 @@ impl InvoiceStore {
     }
 
     /// Loads non-final observation targets after durably expiring invoices whose
-    /// inclusive payment deadline has passed without an amount-matched observation.
+    /// inclusive payment deadline has passed without an amount-matched observation in time.
     /// Expiry is a business decision and does not stop factual reconciliation.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn observation_targets_at(
@@ -609,7 +609,8 @@ impl InvoiceStore {
         sqlx::query(
             "SELECT id FROM invoices
              WHERE payment_expired_at IS NULL
-               AND first_amount_matched_observed_at IS NULL
+               AND (first_amount_matched_observed_at IS NULL
+                    OR first_amount_matched_observed_at > payment_deadline)
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
              ORDER BY id FOR UPDATE",
         )
@@ -626,7 +627,8 @@ impl InvoiceStore {
         sqlx::query(&format!(
             "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
-               AND first_amount_matched_observed_at IS NULL
+               AND (first_amount_matched_observed_at IS NULL
+                    OR first_amount_matched_observed_at > payment_deadline)
                AND payment_deadline < $1
                AND NOT {TRANSFER_PENDING}
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",

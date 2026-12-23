@@ -356,6 +356,36 @@ fn an_invoice_whose_transfer_never_shows_up_expires_after_a_day() {
     });
 }
 
+/// Once such a payment is final, the server doesn't look at it any more.
+#[test]
+fn a_bitcoin_payment_that_comes_too_late_keeps_no_invoice_open() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask(&world, FIRST).await;
+        shop.ask_v2(&world, SECOND).await;
+        let empty = shop.arbitrum.show(Value::Null);
+        shop.arbitrum.show(empty.clone());
+        for bundle in [FIRST, SECOND] {
+            shop.pay(&world, bundle).await;
+        }
+        shop.arbitrum.show(empty);
+        shop.look(&world).await;
+        end_payment(&world).await;
+        let late = [(FIRST, AMOUNT), (SECOND, AMOUNT)];
+        for confirmations in [1, 6] {
+            let payment = Payment(1, &late);
+            payment.seen(&world, Some(confirmations), now()).await;
+        }
+        assert_eq!(shop.drain(&world).await, (2, 0));
+        end_waiting(&world).await;
+        for bundle in [FIRST, SECOND] {
+            assert_eq!(shop.told(&world, bundle).await, expired(None));
+        }
+        assert_eq!(shop.drain(&world).await, (0, 2));
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_transfer_that_nobody_can_credit_any_more_opens_no_lock() {
     run(async |world| {
