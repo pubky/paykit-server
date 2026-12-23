@@ -225,13 +225,21 @@ impl SellerFeeds {
     /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's own
     /// [`SellerFeedError::App`], also when the seller has to connect again.
     pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
-        let creator = self.host.apps().load(id).await?.creator;
+        let app = self.host.apps().load(id).await?;
+        let creator = app.creator.clone();
         self.on_seat(&creator, move |feeds, creator, seat| {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_readable(creator, &connected);
+                // An app that is in use ends at its next use. Nobody uses one that never joined.
+                if let Err(error) = &connected
+                    && error.needs_reconnect()
+                    && !error.is_unreadable()
+                {
+                    feeds.host.apps().never_joins(&app).await?;
+                }
                 connected.map_err(SellerFeedError::App)
             })
         })

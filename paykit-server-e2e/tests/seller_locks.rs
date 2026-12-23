@@ -596,7 +596,7 @@ fn a_creator_can_give_up_a_lock_with_an_app_that_never_joins() {
         let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
         assert_eq!(status, StatusCode::OK, "{drain}");
         assert_eq!(drain["status"], "completed");
-        assert_eq!(world.apps().await[0].1, "approved");
+        assert_eq!(world.apps().await[0].1, "ended");
         locks.stop().await;
         world.database.cleanup().await;
     });

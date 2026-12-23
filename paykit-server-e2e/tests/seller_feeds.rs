@@ -247,6 +247,36 @@ fn a_seller_who_removed_the_app_has_to_connect_again() {
     });
 }
 
+#[test]
+fn an_app_that_is_lost_before_it_has_joined_has_ended() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        // The app's record, with which it joins, doesn't reach the Dispatch.
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        let (id, stage) = world.apps().await[0].clone();
+        assert_eq!(stage, "approved");
+        assert_eq!(status(&world, &seller).await, SetupStatus::Unavailable);
+
+        seller.remove(world.app_id(id).await).await;
+        let feeds = &world.setups.feeds;
+        feeds.resume().await.unwrap();
+        assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        assert_eq!(feeds.resume().await.unwrap(), 0);
+        assert_eq!(
+            status(&world, &seller).await,
+            SetupStatus::ReconnectRequired
+        );
+
+        world.connect_again(&mut seller).await;
+        assert_ne!(world.assert_one_working_app().await, id);
+        world.database.cleanup().await;
+    });
+}
+
 /// `error` while a batch that the app keeps goes out again.
 fn kept(error: AppError) -> AppError {
     AppError::Kept {
