@@ -147,8 +147,10 @@ authenticated request-bound ERC-20 transfer proof with exact amount, timely
 observation, verified Arbitrum inclusion, and existing reorg/finality handling;
 a transaction hash alone is not proof.
 Exact replay is local and returns the persisted `invoice_created_at`, separate
-`proposal_expires_at`, and exact accepted `deadline`; a changed binding, a v1/v2
-handle collision, or a new request at or after its deadline returns `409`. A
+`proposal_expires_at`, and exact accepted `deadline`. That expiry lies right before
+the deadline, because the proof of a payment that began in time can come until then; the
+request itself lets the reader start to pay until a minute before the deadline. A
+changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. A
 successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
 won the database order are included; later new creates return `409`. Exact replay

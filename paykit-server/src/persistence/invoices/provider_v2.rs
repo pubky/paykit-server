@@ -291,6 +291,10 @@ impl InvoiceStore {
         let proposal_expires_at = proposal_expires_at
             .replace_nanosecond(proposal_expires_at.nanosecond() / 1_000 * 1_000)
             .map_err(|_| PersistenceError::InvalidInput)?;
+        // Locks ends a purchase for good if the request is still open by the time it is told, but the
+        // proof of a payment that began in time can come until the deadline. Only the request's terms
+        // hold the time by which the reader has to start.
+        let told_expiry = input.deadline - Duration::microseconds(1);
         if input
             .invoice_payloads
             .expected_bitcoin_account_generation()
@@ -454,7 +458,7 @@ impl InvoiceStore {
         )
         .bind(derivation_hash.as_bytes().as_slice())
         .bind(now)
-        .bind(proposal_expires_at)
+        .bind(told_expiry)
         .bind(input.deadline)
         .bind(creator.bitcoin_account_generation)
         .execute(&mut *tx)
@@ -471,7 +475,7 @@ impl InvoiceStore {
         .bind(input.deadline)
         .bind(asset.as_str())
         .bind(i16::from(input.minimum_confirmations))
-        .bind(proposal_expires_at)
+        .bind(told_expiry)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;
@@ -503,7 +507,7 @@ impl InvoiceStore {
         Ok(ProviderV2CreateResult {
             invoice_id,
             invoice_created_at: now,
-            proposal_expires_at,
+            proposal_expires_at: told_expiry,
             deadline: input.deadline,
             replayed: false,
         })

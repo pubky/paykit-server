@@ -672,7 +672,7 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     .fetch_one(database.pool())
     .await
     .unwrap();
-    let start_by = deadline - time::Duration::minutes(1);
+    let told_expiry = deadline - time::Duration::microseconds(1);
     let deadline = deadline.format(&Rfc3339).unwrap();
     let create_body = serde_json_canonicalizer::to_vec(&serde_json::json!({
         "bundle_id": PROVIDER_V2_BUNDLE,
@@ -715,7 +715,10 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert_eq!(replay, created);
     let terms: serde_json::Value = serde_json::from_str(&created).unwrap();
     let expiry = terms["proposal_expires_at"].as_str().unwrap();
-    assert_eq!(OffsetDateTime::parse(expiry, &Rfc3339).unwrap(), start_by);
+    assert_eq!(
+        OffsetDateTime::parse(expiry, &Rfc3339).unwrap(),
+        told_expiry
+    );
 
     let mut changed: serde_json::Value = serde_json::from_slice(&create_body).unwrap();
     changed["payment"]["amount"] = serde_json::Value::String("5000002".into());
