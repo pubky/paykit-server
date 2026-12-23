@@ -331,7 +331,7 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 `POST /setup/status` is the readiness check for an authenticated Creator. Its closed body is `{"creator":"pubky..."}` with optional `asset: "BTC"`, `"USD"`, or `"USDT"` to check whether approved receiving details can accept that denomination, and optional `accepted_asset: "BTC"` or `"USDT"` to check whether the Creator has approved receiving details for that payment asset (see [Direct USDT0 invoices](#direct-usdt0-invoices)). Every signed route verifies Ed25519 over `b"paykit-http-signature-v1\0" + uppercase_method + b"\0" + exact_query_free_path + b"\0" + exact_raw_body`; there is no body-only fallback. It returns one coarse state from what the server has stored, and reads nothing over the network:
 
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
-- `setup_required`: the seller is unknown, or has to connect again and the question named an asset. The setup doesn't ask for a USDT address yet, so a question for USDT gets this answer unless the seller has shared one with an earlier version.
+- `setup_required`: the seller is unknown, or has to connect again and the question named an asset, or hasn't shared what was asked for. A seller adds a USDT address by connecting again.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
@@ -400,23 +400,28 @@ link:
   their Dispatch (`paykit_contacts`). The server can't change those lists or pay, and never
   receives the Creator's identity key or Bitcoin spending keys.
 - **The watch-only Bitcoin account** (`x-bitkit-claim=watch-only-account-v1`), a BIP84
-  account xpub for `bitcoin.network`. Orders get their addresses from it. Bitkit signs it as
-  one of the Creator's apps, also when another app, such as Pubky Ring, approves the server.
-  The Creator has to have approved Bitkit before. See the
-  [companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
+  account xpub for `bitcoin.network`. Orders get their addresses from it.
+- **The USDT address on Arbitrum One**, if this deployment has `[usdt]` (then
+  `x-bitkit-claim=watch-only-account-v1.usdt-address-v1`). The Creator can leave it out and
+  sell for Bitcoin only.
+
+Bitkit signs what it shares as one of the Creator's apps, also when another app, such as Pubky
+Ring, approves the server. The Creator has to have approved Bitkit before. See the
+[companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
 
 A link can be approved for five minutes. If it was approved in an app that can't share an
 account, it stays open until Bitkit shares one or it expires. A pending setup lives in
 memory, so after a restart the Creator scans a new link. Once an approval is stored, the
 server finishes joining by itself, also after a restart.
 
-`GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for both
-again. The approval renews the same app, so open requests stay payable. A Creator who removed
+`GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
+it again. The approval renews the same app, so open requests stay payable. A Creator who removed
 the app gets a new one, and the server can still answer for the requests of the old one. A
 Creator from Paykit v0.1 connects the same way and keeps their Bitcoin account and address
-counter. A Creator's Bitcoin account can't be changed: an approval with another one fails and
-leaves everything as it was. `asset=USDT` is refused. A rejected or abandoned approval stores
-nothing.
+counter. A Creator can add a USDT address at a reconnect; if they leave out one that they shared
+before, it stays. Neither the Bitcoin account nor the USDT address can be changed: an approval
+with another one fails and leaves everything as it was. `asset=USDT` is refused, because Bitkit
+shares no USDT address without an account. A rejected or abandoned approval stores nothing.
 
 The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
 example is built and installed only by `Dockerfile.local`; it is not a normal
@@ -957,10 +962,8 @@ the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` (including `finalized`) and
 `eth_blockNumber`; archive history scanning is unnecessary.
 
-Setup requests the existing Bitcoin account plus `usdt-address-v1`. The user can
-skip USDT without blocking Bitcoin. Reconnect can add a previously omitted USDT
-address but cannot change an already-approved USDT address. The Bitcoin account cannot
-be changed.
+With `[usdt]`, every setup link also asks for the seller's USDT address, see
+[Setup iframe](#setup-iframe).
 Signed `POST /setup/status` accepts two optional fields that answer different
 questions and return the same `{status}` response:
 
@@ -973,7 +976,7 @@ questions and return the same `{status}` response:
 - `accepted_asset: "BTC"` or `"USDT"` is the payment asset. It is `ready` only when
   the Creator has approved receiving details for that asset: `BTC` needs the
   Bitcoin account and `USDT` needs the `usdt-address-v1` address, on a deployment
-  with `[usdt]` configured. A Bitcoin-only Creator who declined the USDT address
+  with `[usdt]` configured. A Bitcoin-only Creator who left the USDT address out
   gets `setup_required` for `accepted_asset: "USDT"`, and a reconnect that adds
   the address makes it `ready`. `USD` is a denomination, not a payment asset, and
   any other value is `400 invalid_request`. An explicit `"accepted_asset": null`

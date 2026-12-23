@@ -1,14 +1,19 @@
 # Bitkit companion claim contract
 
-The setup page connects sellers with Paykit v0.2 and asks for one claim only, next to the
-Dispatch approval: `x-bitkit-claim=watch-only-account-v1`, at the first setup and at every
-reconnect. The next section describes its answer. Everything after that section, about
-`paykit-access-v1` and `usdt-address-v1` too, belongs to the setup of Paykit v0.1, which only
-the local demo's helper still uses.
+The setup page connects sellers with Paykit v0.2 and asks for one claim next to the Dispatch
+approval, the same at the first setup and at every reconnect:
 
-## The account for Paykit v0.2
+- `x-bitkit-claim=watch-only-account-v1` on a deployment without `[usdt]`,
+- `x-bitkit-claim=watch-only-account-v1.usdt-address-v1` on one with it. The seller may leave the
+  USDT address out.
 
-Bitkit signs the account with the key of its own app. So it can also share one when another
+The next section describes the answer. Everything after that section, about `paykit-access-v1`
+and `usdt-address-v1` alone too, belongs to the setup of Paykit v0.1, which only the local
+demo's helper still uses.
+
+## The account and the USDT address for Paykit v0.2
+
+Bitkit signs both with the key of its own app. So it can also share them when another
 app, such as Pubky Ring, holds the seller's identity key and approves the server. The message
 is these bytes, one after the other:
 
@@ -22,8 +27,7 @@ is these bytes, one after the other:
 | 64 | Ed25519 signature of the USDT address, only if shared |
 
 The certificate is the body and the 64-byte signature, each after its length, so it says itself
-where it ends. After it comes nothing, or the 84 bytes of the USDT address. The setup page
-doesn't ask for that address yet: the server checks one and doesn't store it.
+where it ends. After it comes nothing, or the 84 bytes of the USDT address.
 
 A signature covers a label and then each field, all of them after their length as 4 bytes,
 big-endian (Dispatch wire 1.4 and 2.1). Paykit's `signStatement` returns it together with the
@@ -43,7 +47,8 @@ The server takes the account if all of this holds:
 - The seller who approved the link signed the certificate, and it hasn't expired.
 - The certificate holds the plain `paykit_request` right. Any app of the seller can sign such a
   message, and another shop's server is one of them, but it only holds `paykit_request:<label>`.
-- The key in the certificate signed the account for this link and this seller.
+- The key in the certificate signed the account for this link and this seller, and the USDT
+  address too if there is one.
 - The `identity.json` in the approval lists this certificate, or a renewed one while Bitkit
   may still use this one (Dispatch wire 3.8). The seller therefore approves Bitkit itself
   before they approve a shop.

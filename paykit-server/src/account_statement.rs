@@ -1,4 +1,5 @@
-//! The account that a seller's Bitkit shares with an approval, signed by Bitkit's own app.
+//! What a seller's Bitkit shares with an approval, signed by Bitkit's own app: the account and,
+//! if the seller agreed, the USDT address.
 //!
 //! Another app may hold the seller's identity key, so Bitkit signs with the key of its app and
 //! sends the certificate that the seller gave this app. The signature covers the app request
@@ -10,8 +11,9 @@ use pubky_dispatch_core::{
     sig::{SignedDoc, verify},
 };
 
-use crate::bitkit_claim::{
-    ACCOUNT_PAYLOAD_LEN, ClaimBitcoinAccount, ClaimError, parse_account_payload,
+use crate::{
+    bitkit_claim::{ACCOUNT_PAYLOAD_LEN, ClaimBitcoinAccount, ClaimError, parse_account_payload},
+    domain::receiving::UsdtAddress,
 };
 
 /// The first byte of the message.
@@ -67,16 +69,14 @@ fn split_part(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     rest.split_at_checked(u32::from_be_bytes(*length).try_into().ok()?)
 }
 
-/// Reads the account from the message for the app request with the hash `request`. `identity`
-/// is the seller's `identity.json` from the approval of the same request.
-///
-/// The USDT address is checked like the account, and then left out: no link asks for it yet.
+/// Reads the message for the app request with the hash `request`. `identity` is the seller's
+/// `identity.json` from the approval of the same request.
 pub(crate) fn read(
     message: &[u8],
     request: &[u8; 32],
     identity: &IdentityDoc,
     now_ms: u64,
-) -> Result<ClaimBitcoinAccount, ClaimError> {
+) -> Result<(ClaimBitcoinAccount, Option<UsdtAddress>), ClaimError> {
     let message = Message::split(message).ok_or(ClaimError::InvalidPayload)?;
     let seller = identity.identity();
     let bitkit = verify_certificate(&message.certificate, &seller).map_err(refused)?;
@@ -99,7 +99,11 @@ pub(crate) fn read(
     {
         return Err(ClaimError::AuthenticationFailed);
     }
-    parse_account_payload(message.account)
+    let usdt = message
+        .usdt
+        .map(|(address, _)| UsdtAddress::from_bytes(address));
+    let usdt = usdt.transpose().map_err(|_| ClaimError::InvalidPayload)?;
+    Ok((parse_account_payload(message.account)?, usdt))
 }
 
 fn refused<E>(_: E) -> ClaimError {
@@ -136,6 +140,8 @@ mod tests {
         scopes::SETTLEMENTS,
         scopes::CONTACTS,
     ];
+
+    type Read = Result<(ClaimBitcoinAccount, Option<UsdtAddress>), ClaimError>;
 
     /// A seller with one app.
     struct Seller {
@@ -204,22 +210,26 @@ mod tests {
             message
         }
 
-        fn read(&self, message: &[u8]) -> Result<ClaimBitcoinAccount, ClaimError> {
+        fn read(&self, message: &[u8]) -> Read {
             read(message, &REQUEST, &self.identity(|_| {}), START_MS)
         }
     }
 
-    const NOT_SIGNED: Result<ClaimBitcoinAccount, ClaimError> =
-        Err(ClaimError::AuthenticationFailed);
-    const NOT_READ: Result<ClaimBitcoinAccount, ClaimError> = Err(ClaimError::InvalidPayload);
+    const NOT_SIGNED: Read = Err(ClaimError::AuthenticationFailed);
+    const NOT_READ: Read = Err(ClaimError::InvalidPayload);
 
     #[test]
     fn a_seller_s_bitkit_shares_the_account() {
         let seller = Seller::new("seller", &WALLET);
-        for message in [seller.message(), seller.message_with_usdt()] {
-            let account = seller.read(&message).unwrap();
+        let address = UsdtAddress::from_bytes(&ADDRESS).unwrap();
+        for (message, shared) in [
+            (seller.message(), None),
+            (seller.message_with_usdt(), Some(address)),
+        ] {
+            let (account, usdt) = seller.read(&message).unwrap();
             assert_eq!(account.account_index, 3);
             assert_eq!(account.serialized_xpub, [9; 78]);
+            assert_eq!(usdt, shared);
         }
     }
 
@@ -242,8 +252,14 @@ mod tests {
         let identity = IdentityDoc::verify(&signed, &seller).unwrap();
         let request = bytes("request_hash_hex").try_into().unwrap();
         let now_ms = fixture["read_at_ms"].as_u64().unwrap();
-        for message in ["message_hex", "message_with_usdt_address_hex"] {
-            let account = read(&bytes(message), &request, &identity, now_ms).unwrap();
+        let address: [u8; 20] = bytes("usdt_address_hex").try_into().unwrap();
+        let address = UsdtAddress::from_bytes(&address).unwrap();
+        for (message, shared) in [
+            ("message_hex", None),
+            ("message_with_usdt_address_hex", Some(address)),
+        ] {
+            let (account, usdt) = read(&bytes(message), &request, &identity, now_ms).unwrap();
+            assert_eq!(usdt, shared);
             assert_eq!(fixture["account_index"], account.account_index);
             assert_eq!(
                 account.serialized_xpub[..],

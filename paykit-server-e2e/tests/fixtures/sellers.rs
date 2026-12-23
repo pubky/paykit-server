@@ -33,7 +33,9 @@ use paykit_server::{
 };
 use paykit_server_e2e::{
     auth_relay_inbox,
-    bitkit::{Account, approve_setup_link, post_account, post_approval},
+    bitkit::{
+        Account, approve_setup_link, post_account, post_approval, post_message, signed_account,
+    },
     postgres::TestDatabase,
 };
 use pubky_dispatch_client::{
@@ -89,6 +91,7 @@ impl World {
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
+            usdt: false,
             http: http.clone(),
             companion: Arc::new(PubkyCompanionRelay::new(
                 pubky::PubkyHttpClient::new().unwrap(),
@@ -312,15 +315,34 @@ signed_burst = 5000
 
     /// The seller approves the link in an app that shares no account.
     pub async fn approve_only(&self, seller: &mut SellerWallet, setup: &SellerSetup) {
-        let asked = ApprovalLink::parse(setup.url()).unwrap();
+        self.approve_link(seller, setup.url()).await;
+    }
+
+    async fn approve_link(&self, seller: &mut SellerWallet, link: &str) {
+        let asked = ApprovalLink::parse(link).unwrap();
         let review = seller
             .signer
             .review(asked.request().signed(), asked.auth())
             .unwrap();
         let answer = Box::pin(seller.signer.approve(review)).await.unwrap();
-        post_approval(&self.http, setup.url(), &answer.claim)
+        post_approval(&self.http, link, &answer.claim)
             .await
             .unwrap();
+    }
+
+    /// The seller approves the link in `bitkit`, which shares the account and maybe the USDT
+    /// address. The server hasn't looked yet.
+    pub async fn answer_in(
+        &self,
+        bitkit: &Paykit,
+        seller: &mut SellerWallet,
+        link: &str,
+        usdt_address: Option<&[u8; 20]>,
+    ) {
+        let message = signed_account(bitkit.app(), link, &seller.account, usdt_address).unwrap();
+        post_message(&self.http, link, &message).await.unwrap();
+        self.approve_link(seller, link).await;
+        self.dispatch.advance_ms(1_000);
     }
 
     /// Lets the seller's Dispatch lose their account, or find it again.

@@ -6,9 +6,7 @@ use crypto_secretbox::{
     aead::{Aead, OsRng, rand_core::RngCore},
 };
 use ed25519_dalek::{Signer as _, SigningKey};
-use paykit_server::bitkit_claim::{
-    AuthRequest, QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM, derive_channel_id,
-};
+use paykit_server::bitkit_claim::{AuthRequest, QUERY_PARAMETER, derive_channel_id};
 use pubky_dispatch_client::{app::App, approval::ApprovalLink};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_signer::{ApprovedRequest, Signer};
@@ -76,7 +74,8 @@ pub async fn post_account(
 ) -> Result<()> {
     let secret = ApprovalLink::parse(link)?.auth().secret;
     let mut claim = account.payload();
-    let mut signed = format!("{QUERY_PARAMETER}|{WATCH_ONLY_ACCOUNT_CLAIM}|").into_bytes();
+    let asked = query(link, QUERY_PARAMETER)?;
+    let mut signed = format!("{QUERY_PARAMETER}|{asked}|").into_bytes();
     signed.extend(Sha256::digest(secret));
     signed.extend(&claim);
     let key = SigningKey::from_bytes(&key.secret_bytes());
@@ -108,20 +107,24 @@ pub fn signed_account(
     Ok(message)
 }
 
+fn query(link: &str, name: &str) -> Result<String> {
+    Url::parse(link)?
+        .query_pairs()
+        .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+        .with_context(|| format!("a setup link has `{name}`"))
+}
+
 /// Posts a message that holds the account where the server waits for the one of `link`.
 pub async fn post_message(http: &reqwest::Client, link: &str, message: &[u8]) -> Result<()> {
     let secret = ApprovalLink::parse(link)?.auth().secret;
-    let relay = Url::parse(link)?
-        .query_pairs()
-        .find_map(|(name, value)| (name == "relay").then(|| Url::parse(&value)))
-        .context("a setup link names its relay")??;
+    let relay = Url::parse(&query(link, "relay")?)?;
 
     let mut nonce = [0; 24];
     OsRng.fill_bytes(&mut nonce);
     let sealed = XSalsa20Poly1305::new((&secret).into())
         .encrypt((&nonce).into(), message)
         .map_err(|_| anyhow::anyhow!("the message does not encrypt"))?;
-    let request = AuthRequest::watch_only_account(relay.clone(), secret);
+    let request = AuthRequest::with_approval(relay.clone(), secret, &query(link, QUERY_PARAMETER)?);
     let channel = format!(
         "{}/{}",
         relay.as_str().trim_end_matches('/'),

@@ -41,6 +41,7 @@ fn routes(world: &World) -> Router {
         client_id: world.setups.client_id.clone(),
         relay: world.setups.relay.clone(),
         network: world.setups.network.clone(),
+        usdt: world.setups.usdt,
         http: world.http.clone(),
         companion: Arc::clone(&world.setups.companion),
     };
