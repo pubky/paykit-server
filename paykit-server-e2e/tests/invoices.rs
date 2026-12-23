@@ -1641,6 +1641,16 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
     .execute(database.pool())
     .await
     .unwrap();
+    // Without an app a drain waits for every request that has gone out.
+    sqlx::query(
+        "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
+         SELECT GEN_RANDOM_UUID(), creator_id, 'ready', 'encrypted-app'
+         FROM invoices WHERE id = $1",
+    )
+    .bind(created.invoice_id())
+    .execute(database.pool())
+    .await
+    .unwrap();
 
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
     let drain = drains.create(&lock_resource).await.unwrap();
