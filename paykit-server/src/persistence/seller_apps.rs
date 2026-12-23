@@ -294,6 +294,9 @@ impl SellerApps {
 
     /// Records that an app has joined or goes on with a renewal, and forgets its approval;
     /// `false`, and nothing recorded, if a later opening than `store` has taken it over.
+    ///
+    /// An app that had ended counts as a new one from then on, because the payments of the orders
+    /// that it was sending have counted without it.
     pub async fn connected(
         &self,
         app: &SellerApp,
@@ -309,7 +312,9 @@ impl SellerApps {
             },
         )?;
         sqlx::query(
-            "UPDATE seller_apps SET stage = 'ready', app_envelope = $2
+            "UPDATE seller_apps
+             SET stage = 'ready', app_envelope = $2,
+                 created_at = CASE stage WHEN 'ended' THEN NOW() ELSE created_at END
              WHERE id = $1 AND writer = $3",
         )
         .bind(app.id)

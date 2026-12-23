@@ -496,9 +496,11 @@ impl Buyer {
         self.app.app_mut().invite(&seller).await.unwrap();
     }
 
-    /// What the buyer has received so far.
+    /// What the buyer has received so far. As in Bitkit, what still waits in their app is tried
+    /// again after each read.
     pub async fn requests(&mut self) -> Vec<RequestView> {
         read_all(&mut self.app).await;
+        Box::pin(self.app.flush()).await.unwrap();
         self.app.requests().await.unwrap()
     }
 
