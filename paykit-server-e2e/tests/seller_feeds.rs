@@ -35,7 +35,7 @@ async fn opening(world: &World) -> Uuid {
 
 /// What the Shop learns about the seller.
 async fn status(world: &World, seller: &SellerWallet) -> SetupStatus {
-    let status = seller_status(Arc::clone(&world.setups.feeds));
+    let status = seller_status(Arc::clone(&world.setups.feeds), false);
     status.status(&seller.creator).await
 }
 

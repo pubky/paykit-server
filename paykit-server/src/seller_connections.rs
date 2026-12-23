@@ -160,9 +160,9 @@ fn emit_failure(stage: SetupStage, error: SellerSetupError) {
 struct KnownSellers(Arc<SellerFeeds>);
 
 /// `POST /setup/status` for sellers on Paykit v0.2.
-pub fn seller_status(feeds: Arc<SellerFeeds>) -> SetupStatusService {
+pub fn seller_status(feeds: Arc<SellerFeeds>, usdt: bool) -> SetupStatusService {
     let sellers = Arc::new(KnownSellers(feeds));
-    SetupStatusService::new(Arc::clone(&sellers) as _).with_receiving(sellers, false)
+    SetupStatusService::new(Arc::clone(&sellers) as _).with_receiving(sellers, usdt)
 }
 
 /// `POST /connections/status` for creators on Paykit v0.2.
@@ -173,7 +173,7 @@ pub fn seller_connection_status(
     ConnectionStatusService::new(Arc::new(invoices), Arc::new(KnownSellers(feeds)))
 }
 
-/// `POST /marketplace/payment-requests/prepare` for sellers on Paykit v0.2, in Bitcoin.
+/// `POST /marketplace/payment-requests/prepare` for sellers on Paykit v0.2.
 pub fn seller_preparation(
     feeds: Arc<SellerFeeds>,
     orders: Arc<MarketplacePreparationStore>,

@@ -11,7 +11,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use paykit_server::{
     Server,
     bitcoin::{ObservationTarget, ObservedOutput},
-    config::BitcoinNetwork,
+    config::{BitcoinNetwork, Config},
     http::auth::signature_preimage,
     workers::observer::{ElectrumPort, ObserverError},
 };
@@ -76,8 +76,11 @@ impl Running {
 
 impl<C: ElectrumPort + 'static> Running<C> {
     pub async fn start_on(world: &World, chain: Arc<C>) -> Self {
+        Self::start_with(world, chain, world.config()).await
+    }
+
+    pub async fn start_with(world: &World, chain: Arc<C>, mut config: Config) -> Self {
         let pool = world.database.pool().clone();
-        let mut config = world.config();
         config.exchange_rate.url = exchange_rates().await.parse().unwrap();
         let server =
             Server::build_with_sellers(config, pool, world.host(), Arc::clone(&chain) as _)

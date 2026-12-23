@@ -11,7 +11,7 @@ use paykit_lib_v02::{Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
-    RequestDestination, RequestDraft,
+    RequestDestination, RequestDraft, SettlementSubject,
 };
 use pubky_dispatch_client::{app::AppError, error::ClientError, transport::TransportError};
 use pubky_dispatch_core::http::ErrorCode;
@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     bitcoin_proof::is_bitcoin,
+    dispatch_answers::observe,
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, parse_reader},
@@ -33,6 +34,7 @@ use crate::{
     seller_app::{PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_payments::is_refused,
+    usdt_proof::is_usdt,
 };
 
 /// How often the server looks for new orders, and tries a new request again.
@@ -43,9 +45,10 @@ const YOUNG: Duration = Duration::from_secs(120);
 /// One call sends at most this many waiting messages. A use of an app also gives at most this
 /// many buyers what they are owed, so that others get to use it in between.
 const MESSAGES_PER_FLUSH: usize = 4;
-/// How long after an order's deadline the block with its payment can come. An order is paid in time
-/// if the server first sees the payment before that deadline, but Paykit goes by the block's time:
-/// the payment can be mined much later, and a block can be dated two hours ahead.
+/// How long after an order's deadline the block with its Bitcoin payment can come. An order is paid
+/// in time if the server first sees that payment before the deadline, but Paykit goes by the
+/// block's time: the payment can be mined much later, and a block can be dated two hours ahead. For
+/// USDT the server goes by the block's time too.
 const MINED_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
 /// What the buyer's app gets to show for a request that was paid without a proof.
 const PAID_OUTSIDE: &str = "Paid outside Paykit";
@@ -254,42 +257,54 @@ impl SellerOrders {
         if owed.is_empty() {
             return Ok(());
         }
-        let closes = owed.iter().any(|request| request.owed == Owed::Closing);
-        if closes {
-            // The proof may have come in the meantime.
-            self.feeds.read(creator).await?;
-        }
+        let read_first =
+            |request: &OwedRequest| request.owed == Owed::Closing || request.uncredited;
+        let read = if owed.iter().any(read_first) {
+            // The proof may have come in the meantime. For a USDT transfer this shows how an earlier
+            // try ended, and without its Dispatch, Paykit can't tell whether the transfer has paid for
+            // something else.
+            let (finished, _) = self.feeds.read(creator).await?;
+            Some(finished)
+        } else {
+            None
+        };
         for _ in owed.chunks(MESSAGES_PER_FLUSH) {
-            self.give_some(creator, closes).await?;
+            self.give_some(creator, read).await?;
         }
         Ok(())
     }
 
+    /// `read` says whether the feed was read just before, and if so, whether to its end. What
+    /// needed that and has become due only after it waits for the next time.
     async fn give_some(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-        closes: bool,
+        read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
         let given = self.feeds.with(creator, move |paykit| {
             Box::pin(async move {
                 let mut owed = requests.owed(&seller).await?;
-                owed.retain(|request| closes || request.owed != Owed::Closing);
+                owed.retain(|request| match request.owed {
+                    Owed::Closing => read.is_some(),
+                    _ => read == Some(true) || !request.uncredited,
+                });
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
-                        requests.give_later(&request).await?;
+                        requests.refused(&request).await?;
                         continue;
                     };
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
                     match give(paykit, &requests, &seller, sale, &request).await {
-                        Ok(true) => requests.given(&request).await?,
+                        Ok(Given::Done) => requests.given(&request).await?,
+                        Ok(Given::Refused) => requests.refused(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
-                        Ok(false) | Err(_) => requests.give_later(&request).await?,
+                        Ok(Given::Later) | Err(_) => requests.give_later(&request).await?,
                     }
                 }
                 Ok(())
@@ -338,6 +353,7 @@ async fn send_order(
                 proposal_expires_at: expires_at,
                 delivery: (&sent.delivery).into(),
                 answer: None,
+                transfer: None,
             };
             Ok(requests.sent(creator, attempt, &request).await?)
         }
@@ -391,31 +407,78 @@ fn can_go_later(error: &PaykitError) -> bool {
     )
 }
 
-/// Gives a buyer what they are owed; `false` if it still has to be tried again. It is in the
-/// app's own records before it goes out, so a repeat gives nothing twice.
+/// How a try to give a buyer what they are owed has ended.
+enum Given {
+    /// They have it, or never get it.
+    Done,
+    Later,
+    /// Paykit doesn't credit the payment now, although it could ask the seller's Dispatch.
+    Refused,
+}
+
+/// Gives a buyer what they are owed. It is in the app's own records before it goes out, so a
+/// repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     sale: &PayeeActivity,
     request: &OwedRequest,
-) -> Result<bool, SellerAppError> {
+) -> Result<Given, SellerAppError> {
     let message = match request.owed {
-        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
-            Ok(Some(receipt)) => receipt,
-            // A request takes only one proof, so one that doesn't fit the order ends it.
-            Ok(None) => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
-            // The block came too late for a receipt, although the order is paid.
-            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
-            Err(error) => return Err(error.into()),
-        },
+        Owed::Receipt => {
+            // One that Paykit has already stands, also if the chain takes the payment back.
+            let given = activity(paykit, &sale.record).await?.receipt;
+            let (receipt, all_answered) = match given {
+                Some(receipt) => (Ok(Some(receipt.message().msg_id.clone())), true),
+                None if request.uncredited && !requests.start_credit(request).await? => {
+                    return Ok(Given::Later);
+                }
+                None => observe(Box::pin(paykit.confirm_payment(&sale.record))).await,
+            };
+            match receipt {
+                Ok(Some(receipt)) => {
+                    // After a failure here, the next try gets the same receipt. In Bitcoin the
+                    // payment itself made the order paid.
+                    if request.uncredited {
+                        requests.credited(request).await?;
+                    }
+                    receipt
+                }
+                // A request takes only one proof, so one that doesn't fit the order ends it.
+                Ok(None) => {
+                    let never = is_refused(&activity(paykit, &sale.record).await?)
+                        || credited_elsewhere(paykit, &sale.record).await?;
+                    return Ok(match never {
+                        true => Given::Done,
+                        false if all_answered => Given::Refused,
+                        false => Given::Later,
+                    });
+                }
+                // The block came too late for a receipt, although an order in Bitcoin is paid.
+                Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => {
+                    return Ok(Given::Done);
+                }
+                // Whether the transfer has paid for something already can stay unclear.
+                Err(PaykitError::Refused(refusal))
+                    if all_answered && is_for_the_seller(&refusal) =>
+                {
+                    return Ok(Given::Refused);
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
         Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
     if request.tried && waits(paykit, &message).await? {
         send_waiting(paykit, requests, creator).await?;
     }
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
-    Ok(!waits(paykit, &message).await?)
+    Ok(if waits(paykit, &message).await? {
+        Given::Later
+    } else {
+        Given::Done
+    })
 }
 
 /// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns
@@ -478,6 +541,30 @@ async fn waits(paykit: &Paykit, message: &str) -> Result<bool, SellerAppError> {
     Ok(queued.iter().any(|queued| queued.msg_id == message))
 }
 
+/// Whether Paykit credits a payment after this refusal only if the seller says so.
+const fn is_for_the_seller(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::MaybeCredited
+            | Refusal::CreditHistoryLost
+            | Refusal::SettlementBucketFull { .. }
+            | Refusal::HeldForUser(_)
+            | Refusal::Divergent { .. }
+    )
+}
+
+/// Whether the seller already has the payment in this record for something else, maybe in another
+/// of their apps.
+async fn credited_elsewhere(paykit: &Paykit, record: &[u8; 32]) -> Result<bool, SellerAppError> {
+    let notices = paykit.notices().await?;
+    Ok(notices.iter().any(|notice| {
+        matches!(
+            notice.settlement,
+            Some(SettlementSubject::CreditedElsewhere { record: of, .. }) if of == *record
+        )
+    }))
+}
+
 /// The buyer and the request of an order.
 ///
 /// It always names where to pay. An order that can be paid in one way asks for the exact amount
@@ -485,7 +572,7 @@ async fn waits(paykit: &Paykit, message: &str) -> Result<bool, SellerAppError> {
 /// each other currency: a buyer's app offers no currency without one.
 ///
 /// A buyer can start to pay it until the proposal expires, which is always before the deadline of
-/// its order. Its own payment deadline is later, see [`MINED_WITHIN`].
+/// its order. In Bitcoin its own payment deadline is later, see [`MINED_WITHIN`].
 fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), PersistenceError> {
     let terms = intent.terms().map_err(corrupt)?;
     let buyer = parse_reader(intent.reader_pubky()).map_err(corrupt)?;
@@ -510,15 +597,18 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
         }
         (false, false) => return Err(PersistenceError::CorruptOrMissing),
     };
-    let endpoints = terms.payment_endpoints.iter().map(|(identifier, payload)| {
+    let endpoints = terms.payment_endpoints.keys().map(|identifier| {
         let identifier = PaymentEndpointIdentifier::new(identifier).map_err(corrupt)?;
-        // An order keeps every address in an object. A buyer's app takes a Bitcoin address alone.
+        // An order keeps every address in an object. A buyer's app takes the address alone.
         let payload = if is_bitcoin(&identifier) {
-            record.bitcoin_address()?
+            record.bitcoin_address()?.to_owned()
+        } else if !is_usdt(&identifier) {
+            return Err(PersistenceError::CorruptOrMissing);
         } else {
-            payload
+            let address = record.usdt_address()?;
+            address.ok_or(PersistenceError::CorruptOrMissing)?.payload()
         };
-        let payload = PaymentEndpointPayload::new(payload).map_err(corrupt)?;
+        let payload = PaymentEndpointPayload::new(&payload).map_err(corrupt)?;
         Ok((identifier, payload))
     });
     let endpoints = endpoints.collect::<Result<BTreeMap<_, _>, PersistenceError>>()?;
@@ -529,8 +619,13 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
     );
     draft.conversion = rates.map(Conversion::Fixed);
     draft.proposal_expires_at_ms = milliseconds(terms.proposal_expires_at.as_deref())?;
+    let mined_within = if record.has_bitcoin() {
+        MINED_WITHIN
+    } else {
+        Duration::ZERO
+    };
     let deadline = milliseconds(terms.payment_deadline.as_deref())?;
-    draft.payment_deadline_ms = deadline.map(|at| at + MINED_WITHIN.as_millis() as u64);
+    draft.payment_deadline_ms = deadline.map(|at| at + mined_within.as_millis() as u64);
     if !terms.metadata.is_empty() {
         draft.metadata = Some(terms.metadata.clone());
     }
@@ -597,6 +692,8 @@ mod tests {
 
     const BITCOIN: &str = "btc-bitcoin-p2wpkh";
     const USDT: &str = "usdt-arbitrum-address";
+    /// The address of the test orders with its EIP-55 checksum.
+    const USDT_ADDRESS: &str = "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69";
 
     fn draft(
         amount: &str,
@@ -646,13 +743,14 @@ mod tests {
     }
 
     /// The deadline of an order is the end of its rate, so it has to be there also when the
-    /// request carries no rate. A block can come up to 24 hours later.
+    /// request carries no rate. The block with a Bitcoin payment can come up to 24 hours later.
     #[test]
     fn a_request_can_be_paid_until_the_deadline_of_its_order() {
-        let bitcoin = ("btc", "0.000012345679012346");
-        for (endpoints, rates) in [
-            (&[BITCOIN][..], &[bitcoin][..]),
-            (&[BITCOIN, USDT], &[bitcoin, ("usdt", "1")]),
+        let (bitcoin, usdt) = (("btc", "0.000012345679012346"), ("usdt", "1"));
+        for (endpoints, rates, deadline) in [
+            (&[BITCOIN][..], &[bitcoin][..], 1_797_944_400_000),
+            (&[BITCOIN, USDT], &[bitcoin, usdt], 1_797_944_400_000),
+            (&[USDT], &[usdt], 1_797_858_000_000),
         ] {
             let mut order = intent("5.00", "usd", endpoints, rates);
             order
@@ -661,7 +759,7 @@ mod tests {
             let draft = request(&order).unwrap().1;
             assert_eq!(draft.conversion.is_some(), endpoints.len() > 1);
             assert_eq!(draft.proposal_expires_at_ms, Some(1_797_856_200_000));
-            assert_eq!(draft.payment_deadline_ms, Some(1_797_944_400_000));
+            assert_eq!(draft.payment_deadline_ms, Some(deadline));
         }
     }
 
@@ -692,13 +790,15 @@ mod tests {
             let named = named
                 .iter()
                 .map(|(identifier, payload)| (identifier.as_str(), payload.as_str()));
-            let offered = &offered.terms().unwrap().payment_endpoints;
-            assert!(named.eq(offered.iter().map(|(id, payload)| {
-                // The address alone, although the order keeps it in an object.
-                let is_bitcoin = id == BITCOIN;
-                (id.as_str(), if is_bitcoin { BTC_ADDRESS } else { payload })
+            // The address alone, although the order keeps it in an object.
+            assert!(named.eq(endpoints.iter().map(|id| {
+                let address = if *id == BITCOIN {
+                    BTC_ADDRESS
+                } else {
+                    USDT_ADDRESS
+                };
+                (*id, address)
             })));
-            assert_eq!(offered.len(), endpoints.len());
         }
     }
 

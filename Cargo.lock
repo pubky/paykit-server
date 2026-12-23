@@ -4230,6 +4230,8 @@ dependencies = [
 name = "paykit-server-e2e"
 version = "0.1.1-rc4"
 dependencies = [
+ "alloy-primitives",
+ "alloy-sol-types",
  "anyhow",
  "async-trait",
  "axum",

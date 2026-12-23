@@ -308,6 +308,58 @@ mod tests {
         );
     }
 
+    /// A wallet pays what Paykit computes from the published rates, so a difference of one unit
+    /// would make a correct payment look wrong.
+    #[test]
+    fn payment_units_match_the_amount_paykit_computes() {
+        use CriterionAsset::{Btc, Usd, Usdt};
+        use paykit_lib_v02::{
+            Asset, Decimal, EndpointAmount, PaymentAmount, PaymentEndpointIdentifier, Rate,
+            amount_for_endpoint,
+        };
+
+        for (requested, amounts) in [
+            (Usd, ["0.01", "12.34", "99999.99"]),
+            (Usdt, ["0.000001", "5.000001", "99999.999999"]),
+            (Btc, ["0.00000001", "0.00012345", "1.99999999"]),
+        ] {
+            for price in ["81000.12", "0.03", "123456789.123456789"] {
+                let rates = conversion_rates(requested, true, true, Some(price)).unwrap();
+                let published: Vec<_> = rates
+                    .iter()
+                    .map(|rate| {
+                        let value = Decimal::new(&rate.value).unwrap();
+                        Rate::new(Asset::new(&rate.asset).unwrap(), value).unwrap()
+                    })
+                    .collect();
+                for (paid, endpoint) in
+                    [(Btc, "btc-bitcoin-p2wpkh"), (Usdt, "usdt-arbitrum-address")]
+                {
+                    for amount in amounts {
+                        let asked = PaymentAmount {
+                            value: Decimal::new(amount).unwrap(),
+                            asset: Asset::new(&requested.as_str().to_ascii_lowercase()).unwrap(),
+                        };
+                        let endpoint = PaymentEndpointIdentifier::new(endpoint).unwrap();
+                        let digits = paid.decimals();
+                        let (EndpointAmount::ByRate { amount: due, .. }
+                        | EndpointAmount::RequestedAsset(due)) =
+                            amount_for_endpoint(&asked, Some(&published), &endpoint, digits)
+                                .unwrap()
+                        else {
+                            panic!("no price for {endpoint}");
+                        };
+                        assert_eq!(
+                            U256::from(payment_units(amount, requested, paid, &rates).unwrap()),
+                            decimal_units(due.value.as_str(), digits).unwrap(),
+                            "{amount} {requested:?} paid in {paid:?} at {price}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn feed_requires_one_positive_fresh_btc_usd_rate() {
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();

@@ -180,7 +180,10 @@ impl MarketplacePreparationStore {
                     continue;
                 }
             }
-            let verified = match verifier.verify_candidate(&context, candidate).await {
+            let verified = match verifier
+                .verify_candidate(context.recipient, candidate)
+                .await
+            {
                 Ok(value) => value,
                 Err(VerificationError::InvalidProof) => None,
                 Err(VerificationError::Unavailable) => return Err(PersistenceError::Unavailable),
@@ -483,6 +486,12 @@ impl MarketplacePreparationStore {
         activated_at: OffsetDateTime,
         payment_deadline: OffsetDateTime,
     ) -> Result<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>, PersistenceError> {
+        if let Some(status) = self
+            .status_usdt_proof(tx, creator_hash, preparation_id, payment, payment_deadline)
+            .await?
+        {
+            return Ok(status);
+        }
         let rows: Vec<UsdtObservationRow> = sqlx::query_as(
             "SELECT id, observation_envelope, transfer_lookup_hash, confirmations, finalized
              FROM usdt_observations
@@ -567,7 +576,7 @@ async fn lock_active_settlement(
 }
 
 /// `chain:0xtransaction:log_index` to the canonical lowercase transaction hash.
-fn transaction_hash(identity: &str) -> Result<String, PersistenceError> {
+pub(super) fn transaction_hash(identity: &str) -> Result<String, PersistenceError> {
     let mut parts = identity.split(':');
     match (parts.next(), parts.next(), parts.next(), parts.next()) {
         (Some(chain), Some(hash), Some(_), None)

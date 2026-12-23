@@ -330,7 +330,7 @@ fn the_status_tells_a_new_seller_from_one_who_has_to_reconnect() {
         let mut seller = world.seller("seller", 0).await;
         let earlier = world.seller("earlier", 1).await;
         world.add_v01_seller(&earlier).await;
-        let status = seller_status(Arc::clone(&world.setups.feeds));
+        let status = seller_status(Arc::clone(&world.setups.feeds), false);
         let bitcoin = AcceptedAsset::Btc;
 
         assert_eq!(

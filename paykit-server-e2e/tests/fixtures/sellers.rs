@@ -22,7 +22,7 @@ use paykit_server::{
     crypto::Crypto,
     domain::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
-        receiving::BitcoinAccount,
+        receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost},
@@ -217,6 +217,24 @@ signed_burst = 5000
         let path = app_record_path(&cert.app_id());
         self.dispatch.files().put(cert.identity(), &path, file);
         parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
+    }
+
+    /// Paykit in the seller's own Bitkit, which reads payments as the server does.
+    pub async fn sellers_bitkit(&self, seller: &mut SellerWallet) -> Paykit {
+        let rail = SellerPayments::new(self.database.pool(), Arc::clone(&self.crypto));
+        self.sellers_bitkit_on(seller, rail).await
+    }
+
+    /// Paykit in the seller's own Bitkit, which reads payments its own way.
+    pub async fn sellers_bitkit_on(
+        &self,
+        seller: &mut SellerWallet,
+        rail: impl Rail + 'static,
+    ) -> Paykit {
+        let rights = AppScopes::new().pay().request().build().unwrap();
+        let (identity, signer) = (&seller.identity, &mut seller.signer);
+        self.wallet_app(identity, signer, rights, Arc::new(rail))
+            .await
     }
 
     async fn wallet_app(
@@ -446,13 +464,23 @@ signed_burst = 5000
 
     /// Adds a seller as Paykit v0.1 connected them.
     pub async fn add_v01_seller(&self, seller: &SellerWallet) {
+        self.add_v01_seller_in(seller, None).await;
+    }
+
+    /// The same for a seller who takes USDT too.
+    pub async fn add_v01_seller_with_usdt(&self, seller: &SellerWallet, address: &str) {
+        let address = address.to_owned().try_into().unwrap();
+        self.add_v01_seller_in(seller, Some(address)).await;
+    }
+
+    async fn add_v01_seller_in(&self, seller: &SellerWallet, usdt: Option<UsdtAddress>) {
         CreatorStore::new(self.database.pool(), Arc::clone(&self.crypto))
             .create(&CreatorCredentials::new(
                 seller.creator.clone(),
                 "session".into(),
                 PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
                 Some(stored_account(&seller.account)),
-                None,
+                usdt,
             ))
             .await
             .unwrap();
