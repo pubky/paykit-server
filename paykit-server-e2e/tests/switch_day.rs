@@ -705,6 +705,12 @@ fn a_transfer_that_the_old_server_saw_becomes_final() {
             .says(&world, &left.orders["locks-usdt-paid"], paid)
             .await;
         assert_eq!(status["usdt_arbitrum"]["finalized"], true, "{status}");
+
+        // With nothing left to look at, the server goes on.
+        let server = restarted(&world, server, &arbitrum).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let paid = json!({"paid_asset": "USDT"});
+        server.says(&world, order, paid).await;
         server.stop().await;
         world.database.cleanup().await;
     });

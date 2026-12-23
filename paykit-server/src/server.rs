@@ -1475,7 +1475,11 @@ async fn usdt_observations_loop(
             () = runtime.admission_revoked() => {}
             left = orders.check_usdt_observations(&verifier) => match left {
                 Ok(true) => {}
-                Ok(false) => break,
+                // The server stops when one of its workers ends.
+                Ok(false) => {
+                    runtime.cancelled().await;
+                    break;
+                }
                 Err(_) => tracing::warn!(
                     event = "usdt_transfers_unavailable",
                     "The USDT transfers from Paykit v0.1 can't be looked up"
