@@ -851,19 +851,25 @@ impl SellerRequests {
     }
 
     /// Records which requests the buyer can no longer accept, and which orders can no longer
-    /// go out: nobody could pay them any more, or their seller has to connect again.
+    /// go out: nobody could pay them any more, or their seller has to connect again. One that is in
+    /// use, as while its payment is recorded, is left for the next call.
     pub async fn expire(&self) -> Result<(), PersistenceError> {
         for statement in [
             "UPDATE payment_request_lifecycles
              SET request_state = 'proposal_expired', last_event_at = NOW(), updated_at = NOW()
-             WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
+             WHERE sdk_payment_request_id IN (
+                 SELECT sdk_payment_request_id FROM payment_request_lifecycles
+                 WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()
+                 FOR UPDATE SKIP LOCKED
+             )",
             &format!(
                 "UPDATE outbox
                  SET status = 'permanently_failed', error_class = '{EXPIRED}',
                      maybe_sent = maybe_sent OR status = 'leased', updated_at = NOW()
-                 FROM seller_apps
-                 WHERE seller_apps.creator_id = outbox.creator_id
-                   AND (({UNSENT} AND seller_apps.stage = 'ended' AND NOT seller_apps.account_due)
+                 WHERE id IN (
+                     SELECT outbox.id FROM outbox
+                     JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
+                     WHERE ({UNSENT} AND seller_apps.stage = 'ended' AND NOT seller_apps.account_due)
                         OR (({UNSENT} OR {MAYBE_SENT}) AND (EXISTS (
                             SELECT 1 FROM marketplace_payment_preparations preparation
                             WHERE preparation.id = outbox.marketplace_preparation_id
@@ -872,7 +878,9 @@ impl SellerRequests {
                             SELECT 1 FROM invoices
                             WHERE invoices.id = outbox.invoice_id
                               AND invoices.payment_deadline <= NOW()
-                        ))))"
+                        )))
+                     FOR UPDATE OF outbox SKIP LOCKED
+                 )"
             ),
         ] {
             sqlx::query(statement)
