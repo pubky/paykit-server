@@ -16,7 +16,7 @@ use paykit_server_e2e::bitkit::{
 };
 use pubky_dispatch_core::{
     keys::AppKeys,
-    records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH},
+    records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, app_record_path},
 };
 use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
 use tokio::time::Instant;
@@ -977,7 +977,7 @@ fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
     let auth = AuthRequest {
         client_id: "app.paykit.server".into(),
         client_key: [1; 32],
-        caps: String::new(),
+        caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
         secret: [2; 32],
     };
     let request = AppRequestBody::new(&keys, vec!["paykit_contacts".into()], &auth);

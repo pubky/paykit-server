@@ -9,7 +9,10 @@ use paykit_lib_v02::{
     Label,
     records::{ActivityRecord, ActivitySide},
 };
-use paykit_sdk_v02::{AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
+use paykit_sdk_v02::{
+    AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, Refusal as PaykitRefusal, Timer,
+    rail::Rail,
+};
 use pubky_dispatch_client::{
     app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
     clock::Clock,
@@ -49,8 +52,6 @@ const RIGHT_TO_PAY: &str = "paykit_pay";
 pub enum SellerAppError {
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
-    #[error("the seller has removed the app")]
-    Removed,
     /// The app misses a key, its newest certificate or a list of the seller's requests, or can't
     /// use that certificate, or the seller's Dispatch is moving or lost their account. A later
     /// read goes on from there.
@@ -64,24 +65,41 @@ impl SellerAppError {
     /// Whether the app can't go on before the seller connects again.
     pub(crate) fn needs_reconnect(&self) -> bool {
         let Self::Paykit(error) = self else {
-            return matches!(self, Self::Removed);
+            return false;
         };
         // An expired certificate, or an app that has left its seller or stopped on an alarm.
-        has_expired(error)
+        self.is_removal()
+            || has_expired(error)
             || matches!(
                 error,
                 PaykitError::Client(
-                    AppError::Alarm(_)
-                        | AppError::Refused(Refusal::Gone | Refusal::Left | Refusal::Stopped)
+                    AppError::Alarm(_) | AppError::Refused(Refusal::Left | Refusal::Stopped)
                 )
             )
             || self.is_unreadable()
     }
 
+    /// Whether the seller has removed the app. A Dispatch that only refuses it may have lost the
+    /// seller's data.
+    pub(crate) fn is_removal(&self) -> bool {
+        matches!(
+            self,
+            Self::Paykit(PaykitError::Refused(PaykitRefusal::AppRemoved))
+        )
+    }
+
     /// Whether nothing more can be done with the app as it is open.
     pub(crate) fn ends_use(&self) -> bool {
-        self.needs_reconnect()
-            || matches!(self, Self::Paykit(PaykitError::Client(AppError::Store(_))))
+        self.needs_reconnect() || self.is_store_failure()
+    }
+
+    /// Whether the app's store failed. It takes nothing more from an app whose last write is in
+    /// doubt.
+    pub(crate) fn is_store_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Paykit(PaykitError::Client(AppError::Store(_)) | PaykitError::MaybeSent(_))
+        )
     }
 
     /// Whether the same call can go well later, without anybody doing something.
@@ -90,7 +108,6 @@ impl SellerAppError {
             Self::Persistence(error) => *error == PersistenceError::Unavailable,
             Self::Unfinished => true,
             Self::Paykit(error) => error.is_wait(),
-            Self::Removed => false,
         }
     }
 
@@ -166,8 +183,8 @@ impl SellerAppHost {
     }
 
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
-    /// the app's feed. Returns the app, and whether it has sent all that was left to send again. It
-    /// still has to be [`SellerApps::connected`].
+    /// the app's feed. Returns the app, and whether that read left nothing waiting, as [`read`]
+    /// says. It still has to be [`SellerApps::connected`].
     pub(crate) async fn connect(
         &self,
         id: Uuid,
@@ -182,7 +199,7 @@ impl SellerAppHost {
         if !store.is_writer().await? {
             return Err(in_use());
         }
-        let all_sent = match read {
+        let complete = match read {
             // An app that has joined goes on once a renewal is in its feed.
             Err(SellerAppError::Paykit(error)) if app.join.is_none() && has_expired(&error) => {
                 return Err(SellerAppError::Unfinished);
@@ -196,7 +213,7 @@ impl SellerAppHost {
         {
             return Err(SellerAppError::Unfinished);
         }
-        Ok((app, paykit, store, all_sent))
+        Ok((app, paykit, store, complete))
     }
 
     /// Whether the seller's public `identity.json` still lists an app. A seller without that
@@ -414,39 +431,22 @@ fn has_expired(error: &PaykitError) -> bool {
 /// the seller's requests under it.
 ///
 /// A read first sends again what the app couldn't send earlier. Returns whether all of that got
-/// through.
+/// through and the app has taken in all that it read. Until then something that its lists don't
+/// have may still exist.
 pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
-    let mut refused = false;
     let mut read_again = false;
     loop {
         // The app takes over these events and those that the read reports. One that comes up
         // later in the read has to wait for the next one.
         let mut events = paykit.unacknowledged_events().await?;
-        let received = Box::pin(paykit.receive(None)).await;
+        let summary = Box::pin(paykit.receive(None)).await?;
         let app = paykit.app();
         let listed = app.own_identity().listed_cert(&app.app_id());
-        // Even if the read failed, because the app can learn this from the seller's Homeserver.
-        if listed.is_none() {
-            return Err(SellerAppError::Removed);
-        }
-        let summary = match received {
-            Ok(summary) => summary,
-            // Once the seller has removed the app, one read fails like this, and the next one
-            // reports it.
-            Err(error) if !refused && is_not_current(&error) => {
-                refused = true;
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        };
         let report = &summary.report;
         // The app reports this only once.
         let differ = |event: &&AppEvent| matches!(event, AppEvent::ListsDiffer { .. });
         report.events.iter().filter(differ).for_each(note);
         let has = |event: &AppEvent| report.events.contains(event);
-        if has(&AppEvent::Removed) {
-            return Err(SellerAppError::Removed);
-        }
         // A read that waits for a key says so only with the event.
         if summary.account_gone || report.stopped || has(&AppEvent::ListingWaitsForKey) {
             return Err(SellerAppError::Unfinished);
@@ -465,17 +465,25 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
             {
                 return Err(SellerAppError::Unfinished);
             }
-            let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
-            let all_sent = !report.events.iter().any(waits);
+            let complete = !report.events.iter().any(tells_of_waiting);
             events.extend(summary.report.events);
             acknowledge(paykit, &events).await?;
-            return Ok(all_sent);
+            return Ok(complete);
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
         }
         read_again = true;
     }
+}
+
+/// Whether an event says that the app still has to send something, or to take in something that it
+/// has read.
+const fn tells_of_waiting(event: &AppEvent) -> bool {
+    matches!(
+        event,
+        AppEvent::KeptBatchesWaiting { .. } | AppEvent::ProtocolDeferred { .. }
+    )
 }
 
 /// Notes in the log what the app tells its host until that is acknowledged, also what a read that
@@ -572,6 +580,22 @@ mod tests {
                 write!(self.0, "{field}={value:?} ").unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_message_that_the_app_has_not_taken_in_waits_like_one_it_could_not_send() {
+        let deferred = AppEvent::ProtocolDeferred {
+            seq: 1,
+            stored_id: None,
+            protocol: PAYKIT.to_owned(),
+            reason: "records not listed",
+        };
+        let kept = AppEvent::KeptBatchesWaiting {
+            kept: 1,
+            code: None,
+        };
+        assert!(tells_of_waiting(&deferred) && tells_of_waiting(&kept));
+        assert!(!tells_of_waiting(&AppEvent::RenewalSeen));
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::{sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use common::marketplace_rig::Batch;
 use orders::{
-    HOUR, address, ask, assert_order, lock, locks_order, market, pass_payment_deadlines,
-    pass_proposal_expiry, payable_script, references, shop_order, wait_for,
+    HOUR, address, ask, assert_order, lock, locks_order, market, pass_pause,
+    pass_payment_deadlines, pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
@@ -18,8 +18,10 @@ use paykit_server::{
     },
     seller_app::SellerAppError,
     seller_feeds::SellerFeedError,
+    seller_orders::SellerOrders,
     startup::{StartupError, initialize_database},
 };
+use pubky_dispatch_signer::UserConfirmed;
 use sellers::{Buyer, SellerWallet, World, run};
 use time::OffsetDateTime;
 use tokio::{sync::oneshot, task::JoinSet};
@@ -385,6 +387,116 @@ fn a_send_with_an_unclear_end_holds_up_no_other_order() {
         orders.send(creator).await.unwrap();
         assert_order(&world, unclear, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["next", "unclear"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Sends the seller's new order while their Dispatch can't be reached. The app keeps its request,
+/// and has to get it through before it can send another one.
+async fn send_unreachable(world: &World, orders: &Arc<SellerOrders>, creator: &CreatorPubky) {
+    world.dispatch.unreachable("POST", "/ops");
+    orders.send(creator).await.unwrap();
+    assert_eq!(world.dispatch.faults_left(), 0);
+}
+
+/// What the Dispatch refuses the app concerns all of its orders.
+#[test]
+fn orders_whose_request_was_refused_go_out_in_the_next_round() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        for (status, code) in [(403, "not_current"), (503, "recovery_required")] {
+            shop_order(&world, creator, &buyer, &format!("{code} kept"), HOUR).await;
+            send_unreachable(&world, &orders, creator).await;
+            let mut refused = Vec::new();
+            for number in 1..=2 {
+                let reference = format!("{code} {number}");
+                refused.push(shop_order(&world, creator, &buyer, &reference, HOUR).await);
+                world.dispatch.refuse("POST", "/ops", status, code);
+            }
+            orders.send(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 0);
+            for &id in &refused {
+                assert_order(&world, id, "queued", None).await;
+            }
+            for _ in 0..2 {
+                orders.send(creator).await.unwrap();
+                for &id in &refused {
+                    assert_order(&world, id, "delivered", Some("proposed")).await;
+                }
+            }
+        }
+        // The kept ones are not tried again here.
+        let expected = [
+            "not_current 1",
+            "not_current 2",
+            "recovery_required 1",
+            "recovery_required 2",
+        ];
+        assert_eq!(references(&buyer.requests().await), expected);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_request_that_is_refused_again_and_again_is_tried_less_often_until_its_order_ends() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "kept", HOUR).await;
+        send_unreachable(&world, &orders, creator).await;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        let refuse = || world.dispatch.refuse("POST", "/ops", 403, "not_current");
+        refuse();
+        orders.send(creator).await.unwrap();
+        for _ in 0..3 {
+            refuse();
+            orders.send(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 0);
+            // The next try has to wait.
+            refuse();
+            orders.send(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 1);
+            pass_pause(&world).await;
+            orders.send(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 0);
+            assert_order(&world, id, "queued", None).await;
+            pass_pause(&world).await;
+        }
+        pass_payment_deadlines(&world).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "permanently_failed", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The Dispatch refuses a removed app before the seller's signer has published the removal, and
+/// also when it has lost the seller's data. Only what is published ends the app, at its first use.
+#[test]
+fn an_app_ends_once_its_removal_is_published() {
+    run(async |world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        let app = seller.app();
+        // The signer is cut off once the Dispatch has taken the removal.
+        world.dispatch.unreachable("PUT", "/identity");
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let removed = Box::pin(seller.signer.revoke(app, None, confirmed)).await;
+        assert!(removed.is_err());
+        assert_eq!(world.dispatch.faults_left(), 0);
+        for _ in 0..2 {
+            let _ = orders.send(&creator).await;
+            let _ = orders.feeds().read(&creator).await;
+            assert_eq!(world.apps().await[0].1, "ready");
+            assert_order(&world, id, "queued", None).await;
+        }
+
+        seller.signer.resume().await.unwrap();
+        shop_order(&world, &creator, &buyer, "next", HOUR).await;
+        let sent = orders.send(&creator).await;
+        assert!(matches!(sent, Err(SellerFeedError::ReconnectRequired)));
+        assert_eq!(world.apps().await[0].1, "ended");
         world.database.cleanup().await;
     });
 }

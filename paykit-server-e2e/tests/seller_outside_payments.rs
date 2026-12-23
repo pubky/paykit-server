@@ -539,7 +539,7 @@ fn a_payment_under_way_goes_on_after_the_closing() {
 
 /// The buyer pays their only request before their app reads anything new.
 async fn pay_unread(world: &World, buyer: &mut Buyer, reference: &str) {
-    let request = buyer.app.requests().await.unwrap().remove(0);
+    let request = buyer.app.requests().await.unwrap().entries.remove(0);
     assert_eq!(prove_payment_of(world, &request), address(reference));
     let paid = Box::pin(buyer.app.pay_request(&request.request, Default::default())).await;
     paid.outcome.unwrap();

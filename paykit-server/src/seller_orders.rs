@@ -13,8 +13,6 @@ use paykit_sdk_v02::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
     RequestDestination, RequestDraft, SettlementSubject,
 };
-use pubky_dispatch_client::{app::AppError, error::ClientError, transport::TransportError};
-use pubky_dispatch_core::http::ErrorCode;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::Notify, task::JoinSet};
 use uuid::Uuid;
@@ -360,7 +358,8 @@ async fn send_order(
             Ok(requests.sent(creator, attempt, &request).await?)
         }
         Err(error) => {
-            if nothing_went_out(&error) {
+            // After any other error there is no request.
+            if !matches!(error, PaykitError::MaybeSent(_)) {
                 requests.not_sent(attempt, can_go_later(&error)).await?;
             }
             let error = SellerAppError::from(error);
@@ -370,42 +369,13 @@ async fn send_order(
     }
 }
 
-/// Whether it is certain after this error that nothing of a request is on its way. It isn't if
-/// the store failed, the app has to recover first, or an answer didn't come or doesn't verify.
-fn nothing_went_out(error: &PaykitError) -> bool {
-    match error {
-        PaykitError::Refused(refusal) => !matches!(
-            refusal,
-            Refusal::NotCurrent(_) | Refusal::RecoveryNeeded(_) | Refusal::CertificateRefused(_)
-        ),
-        PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
-        | PaykitError::Conflict(_)
-        | PaykitError::Homeserver(_) => true,
-        PaykitError::Client(error) => {
-            let recovers = matches!(
-                error.code(),
-                Some(ErrorCode::NotCurrent | ErrorCode::CertExpired | ErrorCode::RecoveryRequired)
-            );
-            !recovers
-                && matches!(
-                    error,
-                    AppError::ExpiredUnsent
-                        | AppError::Ahead { .. }
-                        | AppError::NotAnsweringAsAccount { .. }
-                        | AppError::Transport(TransportError::Connect(_))
-                        | AppError::Dispatch(ClientError::Dispatch { .. })
-                )
-        }
-        _ => false,
-    }
-}
-
 /// Whether a request that didn't go out can go another time. Paykit always refuses one that breaks
 /// its rules.
 fn can_go_later(error: &PaykitError) -> bool {
     !matches!(
         error,
-        PaykitError::Lib(_) | PaykitError::Refused(Refusal::MessageTooLarge { .. })
+        PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
+            | PaykitError::Refused(Refusal::MessageTooLarge { .. })
     )
 }
 
@@ -732,7 +702,7 @@ fn corrupt<E>(_: E) -> PersistenceError {
 
 #[cfg(test)]
 mod tests {
-    use pubky_dispatch_client::{app::Refusal as ClientRefusal, store::StoreError};
+    use pubky_dispatch_client::app::AppError;
 
     use super::*;
     use crate::application::marketplace_terms::tests::{BTC_ADDRESS, intent};
@@ -850,50 +820,17 @@ mod tests {
     }
 
     #[test]
-    fn a_send_counts_as_failed_only_if_nothing_can_be_on_its_way() {
-        let answer = |status, code| {
-            PaykitError::from(AppError::Dispatch(ClientError::Dispatch {
-                status,
-                code,
-                message: String::new(),
-                current: serde_json::Value::Null,
-                known_version: None,
-                retry_after: None,
-            }))
-        };
-        for failed in [
-            answer(429, ErrorCode::RateLimited),
-            answer(503, ErrorCode::Unavailable),
-            AppError::Transport(TransportError::Connect(String::new())).into(),
-            AppError::ExpiredUnsent.into(),
-            PaykitError::Homeserver(TransportError::Timeout),
-            PaykitError::Refused(Refusal::DispatchUnavailable(String::new())),
-        ] {
-            assert!(
-                nothing_went_out(&failed) && can_go_later(&failed),
-                "{failed:?}"
-            );
-        }
-        let kind = "paykit.payment_request".to_owned();
-        let too_large = PaykitError::Refused(Refusal::MessageTooLarge {
-            kind,
+    fn a_request_that_breaks_the_rules_is_not_tried_again() {
+        let validation = paykit_lib_v02::Error::Validation(String::new());
+        let too_large = Refusal::MessageTooLarge {
+            kind: "paykit.payment_request".to_owned(),
             rule: String::new(),
-        });
-        assert!(nothing_went_out(&too_large) && !can_go_later(&too_large));
-        for unclear in [
-            answer(403, ErrorCode::NotCurrent),
-            answer(503, ErrorCode::RecoveryRequired),
-            PaykitError::Refused(Refusal::NotCurrent(String::new())),
-            AppError::Transport(TransportError::Timeout).into(),
-            AppError::Transport(TransportError::Other(String::new())).into(),
-            AppError::Dispatch(ClientError::BadServiceSignature { status: 503 }).into(),
-            AppError::InvalidData(String::new()).into(),
-            AppError::Store(StoreError::Unknown).into(),
-            AppError::Refused(ClientRefusal::RestoreQuestionOpen).into(),
-            AppError::Refused(ClientRefusal::Stopped).into(),
-        ] {
-            assert!(!nothing_went_out(&unclear), "{unclear:?}");
-        }
+        };
+        assert!(!can_go_later(&PaykitError::Lib(validation)));
+        assert!(!can_go_later(&PaykitError::Refused(too_large)));
+        let unreadable = paykit_lib_v02::Error::Invalid(String::new());
+        assert!(can_go_later(&PaykitError::Lib(unreadable)));
+        assert!(can_go_later(&AppError::ExpiredUnsent.into()));
     }
 
     #[test]

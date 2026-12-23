@@ -581,7 +581,7 @@ impl Buyer {
     pub async fn requests(&mut self) -> Vec<RequestView> {
         read_all(&mut self.app).await;
         Box::pin(self.app.flush()).await.unwrap();
-        self.app.requests().await.unwrap()
+        self.app.requests().await.unwrap().entries
     }
 
     /// The only request that is still open.

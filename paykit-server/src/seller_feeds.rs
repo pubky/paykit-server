@@ -13,7 +13,7 @@ use paykit_sdk_v02::{
     PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination,
 };
 use pubky_dispatch_client::{
-    app::{AppError, FeedWait, WaitPace},
+    app::{FeedWait, WaitPace},
     transport::BoxFuture,
 };
 use thiserror::Error;
@@ -201,8 +201,7 @@ impl SellerFeeds {
         let mut app = Box::pin(self.open(creator, seat)).await?;
         let result = work(&mut app).await;
         match &result {
-            // The store takes nothing more from an app whose last write is in doubt.
-            Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+            Err(error) if error.is_store_failure() => {}
             // To an app that is out of date, what a later opening did can look like an
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
@@ -242,12 +241,12 @@ impl SellerFeeds {
     /// something, some of the orders end now, so what the buyers have answered and what became of
     /// the unclear requests is recorded first.
     async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<(), SellerAppError> {
-        let (app, paykit, store, all_sent) = Box::pin(self.host.connect(id)).await?;
+        let (app, paykit, store, complete) = Box::pin(self.host.connect(id)).await?;
         let mut open = OpenApp::new(id, paykit, store);
         let requests = self.host.requests();
         let unclear = requests.unclear(creator).await?;
-        let recorded = record_news(&mut open, requests, creator, unclear, all_sent).await?;
-        let complete = all_sent && recorded;
+        let recorded = record_news(&mut open, requests, creator, unclear, complete).await?;
+        let complete = complete && recorded;
         let activity = open.paykit.payee_activity().await?;
         let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
@@ -494,15 +493,15 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
-        let (unclear, all_sent) = match &read {
+        let (unclear, complete) = match &read {
             // Nothing is being sent now, because that takes the app as well.
-            Ok(all_sent) => (requests.unclear(&creator).await?, *all_sent),
+            Ok(complete) => (requests.unclear(&creator).await?, *complete),
             // The buyer's answer can be in what the app hasn't read. And what a removed app
             // couldn't send is gone with it, although it has a record of it.
             Err(_) => (Vec::new(), false),
         };
         // Also after a failed read, which can have taken some answers before it failed.
-        let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
+        let recorded = record_news(app, &requests, &creator, unclear, complete).await;
         let finished = match read {
             Ok(_) => true,
             // The wait says when it's worth reading on.
@@ -522,7 +521,7 @@ async fn record_news(
     requests: &SellerRequests,
     creator: &CreatorPubky,
     unclear: Vec<UnclearRequest>,
-    all_sent: bool,
+    complete: bool,
 ) -> Result<bool, SellerAppError> {
     let mut activity = match app.paykit.payee_activity().await {
         Ok(activity) => activity,
@@ -532,10 +531,8 @@ async fn record_news(
     };
     // The request of an order can still wait, or be in a record that the app can't open and
     // doesn't list. Another one could look like it until then.
-    let complete =
-        all_sent && !unclear.is_empty() && app.paykit.payee_activity_left_out().await? == 0;
-    let decided = if complete {
-        look_up(&mut app.paykit, unclear, &mut activity).await
+    let decided = if complete && !unclear.is_empty() && activity.left_out == 0 {
+        look_up(&mut app.paykit, unclear, &mut activity.entries).await
     } else {
         Ok((Vec::new(), true))
     };
@@ -575,12 +572,12 @@ async fn record_news(
         app.recorded = answers;
     }
     app.proven = proven;
-    // Another app of the seller can have credited a transfer. And what this one couldn't send can
-    // still become a credit, so until then a missing receipt says nothing.
+    // Another app of the seller can have credited a transfer. And what waits in this one can still
+    // become a credit, so until then a missing receipt says nothing.
     let credits: Vec<_> = activity
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
-        .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
+        .filter(|(request, credited)| app.proven.contains(request) && (*credited || complete))
         .collect();
     requests.settle_credits(creator, &credits).await?;
     decided.map(|(_, looked_up_all)| looked_up_all && recorded_all)
