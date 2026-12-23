@@ -628,7 +628,7 @@ fn bitkit_shares_the_account_with_its_own_key() {
 
 #[test]
 fn bitkit_shares_the_account_after_another_app_approved_the_shop() {
-    run(async |world| {
+    run(async |mut world| {
         let mut seller = world.seller("seller", 0).await;
         let bitkit = world.sellers_bitkit(&mut seller).await;
         let mut setup = world.begin(None).await;
@@ -636,7 +636,8 @@ fn bitkit_shares_the_account_after_another_app_approved_the_shop() {
         assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
         assert_eq!(world.stored(&seller.creator).await, None);
 
-        // The link didn't ask for the USDT address, so the server keeps nothing of it.
+        // This link didn't ask for the USDT address, so the server keeps nothing of it.
+        world.setups.usdt = true;
         let usdt = Some(&[0x22; 20]);
         let message = signed_account(bitkit.app(), setup.url(), &seller.account, usdt).unwrap();
         post_message(&world.http, setup.url(), &message)
