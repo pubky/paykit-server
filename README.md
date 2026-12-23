@@ -151,7 +151,7 @@ successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
 won the database order are included; later new creates return `409`. The drain withdraws
 the requests that are still open, and ends once those that the Reader has accepted or begun
-to pay are paid or past their deadline. The drain first reads the
+to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
 A Creator who has removed the app can drain a lock without that. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps

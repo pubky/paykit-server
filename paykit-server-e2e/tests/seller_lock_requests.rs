@@ -37,6 +37,15 @@ async fn told(world: &World, creator: &CreatorPubky, bundle: &str) -> &'static s
     summary.unwrap().request_state().as_str()
 }
 
+/// How many invoices the server asks the chain about.
+async fn watched(world: &World) -> usize {
+    let invoices = invoices(world);
+    let targets = invoices.observation_targets().await.unwrap();
+    let fenced = invoices.fence_observation_targets(&targets).await.unwrap();
+    assert_eq!(fenced.1.len(), targets.len());
+    targets.len()
+}
+
 /// Lets two days pass for every invoice, more than any of them has to be paid.
 async fn pass_deadlines(world: &World) {
     sqlx::query(
@@ -297,6 +306,44 @@ fn a_drain_waits_for_requests_from_before_the_creator_moved() {
         assert_eq!(told(&world, &creator, FIRST).await, "accepted");
         assert_eq!(told(&world, &creator, SECOND).await, "proposal_expired");
         assert_eq!(progress(&drain(&world, &lock).await), (0, 2, true));
+        world.database.cleanup().await;
+    });
+}
+
+/// Its reader may have it already, or get it any moment.
+#[test]
+fn a_drain_waits_for_a_request_that_is_on_its_way() {
+    run(async |world| {
+        let (mut seller, reader, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [lock_g, lock_0] = ['G', '0'].map(|last| lock(&creator, last));
+        for (bundle, lock) in [(FIRST, &lock_g), (SECOND, &lock_0)] {
+            let id = locks_order(&world, &creator, &reader, lock, bundle).await;
+            let requests = world.setups.feeds.host().requests();
+            let unsent = requests.unsent(&creator).await.unwrap()[0];
+            assert!(requests.start(&creator, unsent).await.unwrap().is_some());
+            assert_eq!(order(&world, id).await.0, "sending");
+            assert_eq!(progress(&drain(&world, lock).await), (1, 0, false));
+            assert_eq!(told(&world, &creator, bundle).await, "proposed");
+            if bundle == FIRST {
+                // Nothing went out, and nothing does while the lock is drained.
+                world.setups.feeds.read(&creator).await.unwrap();
+                orders.send(&creator).await.unwrap();
+                assert_order(&world, id, "permanently_failed", None).await;
+            } else {
+                // Without the app, nobody finds that out.
+                seller.remove(seller.app()).await;
+                assert!(world.setups.feeds.read(&creator).await.is_err());
+                assert_eq!(order(&world, id).await.0, "sending");
+            }
+            assert_eq!(progress(&drain(&world, lock).await), (1, 0, false));
+        }
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        for (bundle, lock) in [(FIRST, &lock_g), (SECOND, &lock_0)] {
+            assert_eq!(told(&world, &creator, bundle).await, "proposal_expired");
+            assert_eq!(progress(&drain(&world, lock).await), (0, 1, true));
+        }
         world.database.cleanup().await;
     });
 }

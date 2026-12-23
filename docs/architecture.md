@@ -31,8 +31,8 @@ order waiting.
 
 The status routes answer from PostgreSQL, which the server keeps up to date from the seller's
 Dispatch feed and the chain. Draining a lock withdraws the requests that are still open and waits
-for those that the reader has accepted or begun to pay. A request that went out through v0.1 can't
-be withdrawn, so the drain waits for its payment or its deadline.
+for those that the reader has accepted or begun to pay. A request that is just going out, or that
+went out through v0.1, can't be withdrawn, so the drain waits for its payment or its deadline.
 
 One seller's trouble, such as an unreachable Dispatch, delays only that seller's orders. It
 shows in `POST /setup/status` and on the orders, not in `GET /health/ready`.
