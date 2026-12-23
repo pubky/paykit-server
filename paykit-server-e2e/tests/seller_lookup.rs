@@ -420,6 +420,54 @@ fn a_new_app_finds_out_what_the_removed_one_sent() {
     });
 }
 
+/// With the app that was sending, nobody may be left who finds out about the request.
+#[test]
+fn a_payment_counts_once_the_app_that_was_sending_has_ended() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let sent = shop_order(&world, &creator, &buyer, "sent", HOUR).await;
+        crash_before_saving(&world, &creator, sent).await;
+        assert_eq!(references(&buyer.requests().await), ["sent"]);
+        let unsent = shop_order(&world, &creator, &buyer, "unsent", HOUR).await;
+        crash_while_sending(&world, &creator, unsent).await;
+        let paid = ["sent", "unsent"].map(|reference| (reference, AMOUNT));
+        Payment(1, &paid).seen(&world, Some(1), now()).await;
+        let assert_state = async |state: Value| {
+            for id in [sent, unsent] {
+                let status = shop_status(&world, &creator, id).await;
+                assert_eq!(status, [state.clone(), "confirmed".into()]);
+            }
+        };
+        assert_state(Value::Null).await;
+
+        let (app, _) = world.apps().await[0].clone();
+        seller.remove(world.app_id(app).await).await;
+        restarted(&world).feeds().follow(&creator).await;
+        assert_eq!(world.apps().await, [(app, "ended".to_owned())]);
+        assert_state("accepted".into()).await;
+
+        // The Shop has heard that, so a new app doesn't take it back until it has read.
+        world.connect_again(&mut seller).await;
+        for id in [sent, unsent] {
+            assert_order(&world, id, "sending", None).await;
+        }
+        assert_state("accepted".into()).await;
+
+        // It finds one request, and doesn't ask for the other payment a second time.
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(&creator).await.unwrap();
+            orders.send(&creator).await.unwrap();
+            assert_order(&world, sent, "sent", Some("accepted")).await;
+            assert_order(&world, unsent, "queued", None).await;
+            assert_eq!(references(&buyer.requests().await), ["sent"]);
+            assert_state("accepted".into()).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// The Shop's next try is an order of its own, so neither takes the other's request for its own.
 #[test]
 fn a_new_try_after_a_cancellation_is_told_apart_from_the_first() {
