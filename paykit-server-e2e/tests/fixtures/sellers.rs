@@ -38,6 +38,7 @@ use paykit_server_e2e::{
     },
     postgres::TestDatabase,
 };
+use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::{
     app::{HomeserverReader, Protocol as _},
     approval::ApprovalLink,
@@ -184,7 +185,12 @@ signed_burst = 5000
     }
 
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
-        let (identity, origin, signer) = self.signer(name).await;
+        self.seller_on(name, account_index, Limits::default()).await
+    }
+
+    /// A seller whose Dispatch has these limits.
+    pub async fn seller_on(&self, name: &str, account_index: u32, limits: Limits) -> SellerWallet {
+        let (identity, origin, signer) = self.signer(name, limits).await;
         SellerWallet {
             creator: parse_creator(&format!("pubky{}", identity.key().id())).unwrap(),
             identity,
@@ -196,7 +202,7 @@ signed_burst = 5000
 
     /// A buyer's Bitkit.
     pub async fn buyer(&self, name: &str) -> Buyer {
-        let (identity, _, mut signer) = self.signer(name).await;
+        let (identity, _, mut signer) = self.signer(name, Limits::default()).await;
         let rights = AppScopes::new().pay().manage_contacts().build().unwrap();
         let rail = Arc::clone(&self.rail) as _;
         let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
@@ -226,7 +232,7 @@ signed_burst = 5000
 
     /// Somebody whose only app may not pay, as its public record says.
     pub async fn requester(&self, name: &str) -> ReaderPubky {
-        let (identity, _, mut signer) = self.signer(name).await;
+        let (identity, _, mut signer) = self.signer(name, Limits::default()).await;
         let rights = AppScopes::new().request().build().unwrap();
         let rail = Arc::clone(&self.rail) as _;
         let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
@@ -276,11 +282,11 @@ signed_burst = 5000
         app
     }
 
-    async fn signer(&self, name: &str) -> (TestIdentity, String, Signer) {
+    async fn signer(&self, name: &str, limits: Limits) -> (TestIdentity, String, Signer) {
         let identity = self.dispatch.identity(name).unwrap();
         let origin = format!("https://{name}.public.test");
         self.dispatch
-            .add_dispatch(&origin, &[&identity])
+            .add_dispatch_with(&origin, &[&identity], limits)
             .await
             .unwrap();
         let mut env = self

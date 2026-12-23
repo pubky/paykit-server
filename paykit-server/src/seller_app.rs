@@ -10,8 +10,8 @@ use paykit_lib_v02::{
     records::{ActivityRecord, ActivitySide},
 };
 use paykit_sdk_v02::{
-    AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, Refusal as PaykitRefusal, Timer,
-    rail::Rail,
+    AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, ReconcileFinish,
+    Refusal as PaykitRefusal, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
     app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
@@ -465,10 +465,14 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
             {
                 return Err(SellerAppError::Unfinished);
             }
-            let complete = !report.events.iter().any(tells_of_waiting);
-            events.extend(summary.report.events);
-            acknowledge(paykit, &events).await?;
-            return Ok(complete);
+            // After a loss, or more than 30 days away, the app counts what it knows as uncertain
+            // and credits no payment, until this says that it has caught up.
+            if paykit.finish_reconcile().await? != ReconcileFinish::Later {
+                let complete = !summary.report.events.iter().any(tells_of_waiting);
+                events.extend(summary.report.events);
+                acknowledge(paykit, &events).await?;
+                return Ok(complete);
+            }
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
