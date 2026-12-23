@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use sqlx::{PgPool, migrate::Migrator};
 use uuid::Uuid;
 
-use crate::sellers::World;
+use crate::{sellers::World, usdt::Transfer};
 
 /// The last migration of that server.
 pub const LAST_MIGRATION: i64 = 30;
@@ -53,6 +53,11 @@ impl Order {
 }
 
 impl Left {
+    /// The USDT transfer that the old server has seen for this order.
+    pub fn usdt_transfer(&self, order: &str) -> Transfer {
+        Transfer::in_receipt(&self.transfers[order]["receipt"])
+    }
+
     /// The chain with the USDT transfers that the old server has seen, none of them final.
     pub fn usdt_transfers(&self) -> Value {
         let mut chain = json!({

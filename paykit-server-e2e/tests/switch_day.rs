@@ -5,18 +5,18 @@ use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
-use orders::{BITCOIN, pay_request, pay_with, references};
+use orders::{BITCOIN, now, pay_request, pay_with, references};
 use paykit_server::{
     config::{Config, OPEN_USDT_ORDERS, UsdtConfig},
     crypto::{EncryptedEnvelope, EnvelopeContext},
-    domain::locks::parse_creator,
+    domain::{locks::parse_creator, receiving::USDT_ENDPOINT},
     persistence::Seller,
     startup::{StartupError, initialize_database},
 };
 use running::{Chain, Running};
-use sellers::{Buyer, SellerWallet, World, account, run_in, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, run_in, stored_account};
 use serde_json::{Value, json};
-use usdt::Arbitrum;
+use usdt::{Account, Arbitrum, PRICE, account_of, report_transfer};
 use uuid::Uuid;
 use v01::{LAST_MIGRATION, Left, Order, everything, old_migrator};
 
@@ -136,22 +136,33 @@ impl Running {
         self.wait_for_answer(path, body, expected).await
     }
 
-    /// Prepares and activates an order over 50,000 sats, and waits until its request has gone out.
+    /// Sells an order over 50,000 sats, see [`Self::sell_for`].
     async fn sell(&self, seller: &SellerWallet, buyer: &Buyer, name: &str) -> Uuid {
+        self.sell_for(seller, buyer, name, ("50000", "BTC")).await
+    }
+
+    /// Prepares and activates an order at this price, and waits until its request has gone out.
+    async fn sell_for(
+        &self,
+        seller: &SellerWallet,
+        buyer: &Buyer,
+        name: &str,
+        (amount, asset): (&str, &str),
+    ) -> Uuid {
         let mut reference = [0; 16];
         reference[..name.len()].copy_from_slice(name.as_bytes());
         let reference = uuid::Builder::from_random_bytes(reference).into_uuid();
         let creator = seller.creator.to_string();
         let prepare = json!({
             "creator": creator, "reader": buyer.reader.to_string(), "reference": reference,
-            "operation_id": name, "amount": "50000", "asset": "BTC", "accepted_assets": ["BTC"],
+            "operation_id": name, "amount": amount, "asset": asset, "accepted_assets": [asset],
             "payment_window_seconds": 1_800,
         });
         let (status, prepared) = self.ask(PREPARE, prepare).await;
         assert_eq!(status, StatusCode::OK, "{prepared}");
         let id = &prepared["invoice_id"];
         let activate =
-            json!({"creator": creator, "invoice_id": id, "amount": "50000", "asset": "BTC"});
+            json!({"creator": creator, "invoice_id": id, "amount": amount, "asset": asset});
         let (status, activated) = self.ask(ACTIVATE, activate).await;
         assert_eq!(status, StatusCode::OK, "{activated}");
         let order = json!({"creator": creator, "invoice_id": id});
@@ -579,6 +590,70 @@ fn a_number_without_an_open_usdt_order_stops_nothing() {
         let arbitrum = Arbitrum::start().await;
         let config = config(&world, &arbitrum, Some("9"));
         assert_eq!(initialize(&config).await, Ok(()));
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit v0.2 doesn't know what the old server has taken.
+#[test]
+fn a_transfer_of_an_old_order_pays_no_new_one() {
+    before(async |mut world, left| {
+        pay_with(&world, USDT_ENDPOINT);
+        world.setups.usdt = true;
+        let (server, arbitrum) = switch(&world, &left).await;
+        let chain = server.stop().await;
+        // A transfer from long before an order wouldn't pay it anyway.
+        let mut transfers = left.usdt_transfers();
+        for block in transfers["blocks"].as_object_mut().unwrap().values_mut() {
+            block["timestamp"] = format!("0x{:x}", now().unix_timestamp()).into();
+        }
+        arbitrum.show(transfers);
+        let mut seller = world.seller("seller", 0).await;
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world
+            .answer_in(&bitkit, &mut seller, setup.url(), Some(&[0x22; 20]))
+            .await;
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        let config = config(&world, &arbitrum, None);
+        let server = Running::start_with(&world, chain, config).await;
+
+        // The account that made the old ones.
+        let account = Account::new(7);
+        let mut orders = Vec::new();
+        let old = ["usdt-paid", "usdt-final", "locks-usdt-paid"];
+        for paid in old.into_iter().map(Some).chain([None]) {
+            let price = (&*PRICE.to_string(), "USDT");
+            let name = format!("new-{}", orders.len());
+            let id = server.sell_for(&seller, &buyer, &name, price).await;
+            let request = buyer.open_request().await;
+            let transfer = match paid {
+                Some(paid) => left.usdt_transfer(paid),
+                None => arbitrum.transfer(&account, account_of(&request), PRICE, now()),
+            };
+            let reference = request.payment_reference;
+            report_transfer(&world, &mut buyer, &seller, &reference, &account, transfer).await;
+            orders.push(json!({"creator": seller.creator.to_string(), "invoice_id": id}));
+        }
+        // The server looks up the proofs in the order in which they came.
+        let paid = json!({"payment_state": "confirmed", "paid_asset": "USDT"});
+        let new = orders.pop().unwrap();
+        server.wait_for_answer(STATUS, new, paid).await;
+        for order in orders {
+            let unpaid = json!({
+                "request_state": "proof_submitted", "payment_state": "undetected",
+                "paid_asset": null, "usdt_arbitrum": null,
+            });
+            server.wait_for_answer(STATUS, order, unpaid).await;
+        }
+        for name in ["usdt-paid", "usdt-final"] {
+            let paid = json!({"payment_state": "confirmed", "paid_asset": "USDT"});
+            server.says(&world, &left.orders[name], paid).await;
+        }
+        server.stop().await;
         world.database.cleanup().await;
     });
 }
