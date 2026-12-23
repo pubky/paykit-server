@@ -8,6 +8,9 @@ use paykit_server::{
 use serde_json::{Map, Value, json};
 use sqlx::PgPool;
 
+/// The payer and the payee. The records that say who they are can't be read here.
+const PARTIES: [[u8; 32]; 2] = [[1; 32], [2; 32]];
+
 /// Paykit's own examples, see the file.
 fn vectors(member: &str) -> Vec<Value> {
     let vectors = include_str!("fixtures/bitcoin-payment-proofs.json");
@@ -86,10 +89,13 @@ fn a_payment_is_one_settlement_however_its_transaction_is_spelled() {
 #[tokio::test]
 async fn a_proof_is_refused_only_if_it_does_not_name_the_requested_address() {
     let proofs = proofs().await;
+    let [payer, payee] = &PARTIES;
     let mut refused = 0;
     for vector in vectors("cases") {
         let (endpoint, payload, proof) = (endpoint(&vector), payload(&vector), proof(&vector));
-        let answer = proofs.verify(&endpoint, Some(&payload), &proof).await;
+        let answer = proofs
+            .verify(&endpoint, Some(&payload), &proof, payer, payee)
+            .await;
         if vector["result"] == "refused" && matches!(vector["check"].as_u64(), Some(1 | 2)) {
             assert_eq!(answer, Ok(None), "{vector}");
             refused += 1;
@@ -105,8 +111,11 @@ async fn a_proof_is_refused_only_if_it_does_not_name_the_requested_address() {
 #[tokio::test]
 async fn a_proof_is_refused_if_no_address_was_offered() {
     let vector = &vectors("cases")[0];
-    let answer = proofs().await;
-    let answer = answer.verify(&endpoint(vector), None, &proof(vector)).await;
+    let [payer, payee] = &PARTIES;
+    let proofs = proofs().await;
+    let answer = proofs
+        .verify(&endpoint(vector), None, &proof(vector), payer, payee)
+        .await;
     assert_eq!(answer, Ok(None));
 }
 

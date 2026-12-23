@@ -1,9 +1,12 @@
-//! A payer's Bitcoin proof for Paykit v0.2 holds exactly while the order's status says paid.
+//! A payer's Bitcoin proof for Paykit v0.2 holds exactly while the order's status says paid, and
+//! only from its buyer and for its seller.
 
 use std::str::FromStr;
 
 use bitcoin::Address;
-use common::marketplace_rig::{BOTH_RAILS, Batch, Rig, crypto, invoice_id, json, outpoint, rig};
+use common::marketplace_rig::{
+    BOTH_RAILS, Batch, PREPARE, REFERENCE, Rig, crypto, invoice_id, json, outpoint, rig,
+};
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
 use paykit_server::{
@@ -17,7 +20,7 @@ use paykit_server::{
     },
     persistence::{
         AtomicInvoiceInput, CreatorCredentials, CreatorStore, InvoicePayloadFactory,
-        InvoicePayloads, InvoiceStore, PersistenceError, run_migrations,
+        InvoicePayloads, InvoiceStore, PersistenceError, identity_key, run_migrations,
     },
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
@@ -28,6 +31,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 mod common;
 
 const CREATOR: &str = common::marketplace_rig::CREATOR;
+const BUYER: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
 const LOCKS_ADDRESS: &str = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
 /// An address that no order has.
@@ -44,13 +48,32 @@ trait Order {
     /// What the status answer says to the Shop or to Locks.
     async fn is_paid(&self) -> bool;
 
-    /// Asks about the proof of a payment to the order's address.
+    /// Asks about the proof of a payment to the order's address, from its buyer.
     async fn check(&self) -> Result<Option<u64>, RailError> {
+        self.check_between(&buyer(), &seller()).await
+    }
+
+    async fn check_between(
+        &self,
+        payer: &[u8; 32],
+        payee: &[u8; 32],
+    ) -> Result<Option<u64>, RailError> {
         let (endpoint, payload, proof) = proof_of(self.address());
-        self.proofs()
-            .verify(&endpoint, Some(&payload), &proof)
+        let proofs = self.proofs();
+        proofs
+            .verify(&endpoint, Some(&payload), &proof, payer, payee)
             .await
     }
+}
+
+/// The identity key of the seller of every order here.
+fn seller() -> [u8; 32] {
+    identity_key(&parse_creator(CREATOR).unwrap()).unwrap()
+}
+
+/// The identity key of the buyer of every order here.
+fn buyer() -> [u8; 32] {
+    identity_key(&parse_reader(BUYER).unwrap()).unwrap()
 }
 
 /// The endpoint a request offers at `address`, and a payer's proof for it.
@@ -89,8 +112,17 @@ struct ShopOrder {
 impl ShopOrder {
     async fn create() -> Self {
         let rig = rig(BOTH_RAILS, true).await;
-        let assets = ["BTC", "USDT"];
-        let (_, prepared) = rig.prepare("order", "500", "USD", &assets, 1_800).await;
+        let order = serde_json::json!({
+            "creator": CREATOR,
+            "reader": BUYER,
+            "reference": REFERENCE,
+            "operation_id": "order",
+            "amount": "500",
+            "asset": "USD",
+            "accepted_assets": ["BTC", "USDT"],
+            "payment_window_seconds": 1_800,
+        });
+        let (_, prepared) = rig.post(PREPARE, order).await;
         let invoice = invoice_id(&prepared);
         let (_, activated) = rig.activate(&invoice, "500", "USD").await;
         let deadline = json(&activated)["payment_deadline"].clone();
@@ -153,7 +185,7 @@ struct LocksPayloads;
 
 impl InvoicePayloadFactory for LocksPayloads {
     fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
-        let reader = parse_reader(CREATOR).unwrap();
+        let reader = parse_reader(BUYER).unwrap();
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(&reader, LOCKS_ADDRESS.to_owned()),
         })
@@ -182,7 +214,7 @@ impl LocksOrder {
         let created = store
             .create_atomic(AtomicInvoiceInput {
                 creator: &creator,
-                reader: &parse_reader(CREATOR).unwrap(),
+                reader: &parse_reader(BUYER).unwrap(),
                 bundle_binding: BUNDLE.as_bytes(),
                 lock_resource_binding: b"lock",
                 payment_request_binding: b"request",
@@ -324,6 +356,11 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
         let answer = order.check().await;
         if paid {
             assert_eq!(answer, Ok(block_time.map(unix_ms)), "{what}");
+            let (buyer, seller, another) = (&buyer(), &seller(), &[7; 32]);
+            for (payer, payee) in [(another, seller), (buyer, another), (seller, buyer)] {
+                let answer = order.check_between(payer, payee).await;
+                assert_eq!(answer, Ok(None), "{what}");
+            }
         } else {
             assert!(is_unsure(&answer), "{what}: {answer:?}");
         }
@@ -332,7 +369,9 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
     // The books were read, and nothing was ever to be paid there.
     let (endpoint, payload, proof) = proof_of(UNKNOWN_ADDRESS);
     let proofs = order.proofs();
-    let answer = proofs.verify(&endpoint, Some(&payload), &proof).await;
+    let answer = proofs
+        .verify(&endpoint, Some(&payload), &proof, &buyer(), &seller())
+        .await;
     assert_eq!(answer, Ok(None));
 }
 
@@ -370,7 +409,9 @@ async fn a_proof_of_one_order_is_refused_for_another() {
     let (endpoint, _, proof) = proof_of(order.address());
     let (_, another, _) = proof_of(LOCKS_ADDRESS);
     let proofs = order.proofs();
-    let answer = proofs.verify(&endpoint, Some(&another), &proof).await;
+    let answer = proofs
+        .verify(&endpoint, Some(&another), &proof, &buyer(), &seller())
+        .await;
     assert_eq!(answer, Ok(None));
     order.rig.cleanup().await;
 }

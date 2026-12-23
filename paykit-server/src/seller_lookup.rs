@@ -21,13 +21,12 @@ use crate::{
 /// out, or `None` if nothing did. An order that this can't tell of yet is left out, and the next
 /// read decides.
 ///
-/// `sales` are the requests in the app's records after a read to the end of its feed. `all_sent`
-/// says that the app has nothing left to send again.
+/// `sales` are the requests in the app's records. The app must have read its feed to the end, have
+/// nothing left to send again and be able to open every record.
 pub(crate) async fn look_up(
     paykit: &mut Paykit,
     unclear: Vec<UnclearRequest>,
     sales: &mut [PayeeActivity],
-    all_sent: bool,
 ) -> Result<Vec<(UnclearRequest, Option<SentRequest>)>, SellerAppError> {
     let mut decided = Vec::new();
     for order in &unclear {
@@ -50,8 +49,7 @@ pub(crate) async fn look_up(
                 event = "paykit_unclear_request_ambiguous",
                 "A request in a seller's app could be the one of an order, or belong to another"
             ),
-            (None, _) if all_sent => decided.push((order.clone(), None)),
-            (None, _) => {}
+            (None, _) => decided.push((order.clone(), None)),
         }
     }
     Ok(decided)
@@ -78,7 +76,8 @@ async fn recorded(
     let request = activity(paykit, &sale.record).await?.request;
     let request = request.ok_or(PersistenceError::CorruptOrMissing)?;
     let message_id = request.message().msg_id.clone();
-    // The app forgets a message after 30 days, and has none of an earlier app of the seller.
+    // The app forgets a message after 30 days, and a canceled request that never went out at
+    // once. It has none of an earlier app of the seller.
     let delivery = paykit.message_delivery(&message_id).await?;
     let delivery = delivery.map_or(RequestDelivery::OnItsWay, |at| RequestDelivery::from(&at));
     if delivery == RequestDelivery::Failed && sale.status == PayeeStatus::Requested {

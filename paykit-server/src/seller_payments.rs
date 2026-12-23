@@ -106,8 +106,9 @@ impl Rail for SellerPayments {
         Box::pin(async move {
             if is_bitcoin(&check.endpoint_id) {
                 let payload = check.payload.as_ref();
+                let (payer, payee) = (&check.payer, &check.payee);
                 self.bitcoin
-                    .verify(&check.endpoint_id, payload, &check.proof)
+                    .verify(&check.endpoint_id, payload, &check.proof, payer, payee)
                     .await
             } else {
                 Err(RailError::Unavailable(

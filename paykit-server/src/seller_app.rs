@@ -11,7 +11,7 @@ use paykit_lib_v02::{
 };
 use paykit_sdk_v02::{AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, Timer, rail::Rail};
 use pubky_dispatch_client::{
-    app::{AppError, AppEvent, HomeserverReader, RecordContent, Refusal},
+    app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
     clock::Clock,
     store::{StoreError, StoreHandle, client_namespace},
     transport::Transport,
@@ -35,6 +35,9 @@ use crate::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
     },
 };
+
+/// The name of Paykit among an app's protocols.
+pub(crate) const PAYKIT: &str = "paykit";
 
 #[derive(Debug, Error)]
 pub enum SellerAppError {
@@ -340,6 +343,9 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
     loop {
+        // The app takes over these events and those that the read reports. One that comes up
+        // later in the read has to wait for the next one.
+        let mut events = paykit.unacknowledged_events().await?;
         let received = Box::pin(paykit.receive(None)).await;
         let app = paykit.app();
         let listed = app.own_identity().listed_cert(&app.app_id());
@@ -381,11 +387,35 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
                 return Err(SellerAppError::Unfinished);
             }
             let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
-            return Ok(!report.events.iter().any(waits));
+            let all_sent = !report.events.iter().any(waits);
+            events.extend(summary.report.events);
+            acknowledge(paykit, &events).await?;
+            return Ok(all_sent);
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
         }
         read_again = true;
     }
+}
+
+/// Notes in the log what the app tells its host until that is acknowledged, also what a read that
+/// failed or an earlier run of the server left. The server acts on none of it: it goes by the
+/// app's records, and nobody is there to be shown anything.
+async fn acknowledge(paykit: &mut Paykit, events: &[AppEvent]) -> Result<(), SellerAppError> {
+    let ids = events.iter().filter_map(AppEvent::id);
+    let Some(last) = ids.max_by_key(EventId::counter) else {
+        return Ok(());
+    };
+    for event in events.iter().filter(|event| event.is_duty()) {
+        // Only its name: the rest can tell who the seller's buyers are.
+        let event = format!("{event:?}");
+        let name = event.split(|c: char| !c.is_alphanumeric()).next();
+        tracing::info!(
+            event = "paykit_seller_app_event",
+            name,
+            "A seller's app has reported something"
+        );
+    }
+    Ok(paykit.app_mut().ack_events_for(PAYKIT, last).await?)
 }

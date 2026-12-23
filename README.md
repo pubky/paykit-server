@@ -60,7 +60,7 @@ payment-method tolerance, as paying the request
 Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
 The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
-`paykit-sdk-v02` (`v0.2.0-rc3`). Setup and Marketplace orders run on v0.2: each seller
+`paykit-sdk-v02` (`v0.2.0-rc5`). Setup and Marketplace orders run on v0.2: each seller
 has an app of their own on their Dispatch, and new orders need a seller who connected
 that way. Locks invoices, their status and drain routes still run on v0.1. They are
 refused for sellers who connected with v0.2, and the local Locks demo can't connect a
@@ -824,8 +824,8 @@ response fixtures for Locks are published under
 The server receives and durably projects Paykit Payment Request acceptance, rejection, proof, and cancellation records, for Marketplace orders from the seller's Dispatch feed and for Locks invoices from the identity's shared SDK state. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
 
 Paykit Server sends Receipts only for a seller with a Paykit v0.2 app. It checks each
-Bitcoin proof against its own record of the order, and sends the Receipt once
-the order is paid. An order that is paid before its request goes out isn't asked for,
+Bitcoin proof against its own record of the order, its buyer and its seller, and sends the
+Receipt once the order is paid. An order that is paid before its request goes out isn't asked for,
 unless the payment is undone. A request that is paid in time without a proof, as from another
 wallet, is reported as `accepted`. The server takes it back at the payment's first
 confirmation, so that nobody pays it again. It isn't reported as `canceled`, and a proof that
