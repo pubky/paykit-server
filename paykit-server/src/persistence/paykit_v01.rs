@@ -94,12 +94,27 @@ pub(super) async fn convert_sellers(
     Ok(())
 }
 
+/// The orders whose buyers the server has lost touch with. Whether one of them had sent a proof
+/// isn't known any more. To be asked before the migration that leaves Paykit v0.1.
+pub(super) async fn orders_out_of_reach(
+    database: &mut PgConnection,
+) -> Result<Vec<Uuid>, PersistenceError> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(invoice_id, marketplace_preparation_id) FROM payment_request_lifecycles
+         WHERE request_state = 'recovery_required'",
+    )
+    .fetch_all(database)
+    .await
+    .map_err(unavailable)
+}
+
 /// How many orders a buyer can still pay in USDT, or may have paid without the server's knowledge.
 /// Only the buyer's proof tells of such a payment, it can come a day later, and nobody receives
 /// those of Paykit v0.1 any more. An order that isn't certain to be paid or over counts.
 pub(super) async fn open_usdt_orders(
     tx: &mut Transaction<'_, Postgres>,
     crypto: &Crypto,
+    out_of_reach: &[Uuid],
 ) -> Result<u64, PersistenceError> {
     let orders: Vec<OpenOrder> = sqlx::query_as(&format!(
         "WITH {PAID_ORDERS}
@@ -127,9 +142,11 @@ pub(super) async fn open_usdt_orders(
                SELECT 1 FROM paid_orders WHERE order_id = COALESCE(invoice.id, preparation.id)
            )
            AND ('proof_submitted' = ANY(request.states)
-                OR COALESCE(invoice.payment_deadline, preparation.payment_deadline) > NOW() - $1
+                OR COALESCE(invoice.id, preparation.id) = ANY($1)
+                OR COALESCE(invoice.payment_deadline, preparation.payment_deadline) > NOW() - $2
                    AND NOT COALESCE(request.states <@ ARRAY['rejected', 'canceled'], FALSE))"
     ))
+    .bind(out_of_reach)
     .bind(LATE_USDT_PROOF)
     .fetch_all(&mut **tx)
     .await

@@ -589,6 +589,11 @@ async fn change(world: &World, left: &Left, name: &str, change: &str) {
     assert_eq!(changed.rows_affected(), 1, "{name}: {change}");
 }
 
+/// What the old server stored for every request of a buyer that it couldn't reach for a while,
+/// unless they had declined it.
+const OUT_OF_REACH: &str = "UPDATE payment_request_lifecycles
+    SET request_state = 'recovery_required' WHERE $1 IN (invoice_id, marketplace_preparation_id)";
+
 /// How many orders have to be confirmed. Finding that out changes nothing.
 async fn open_usdt_orders(world: &World, arbitrum: &Arbitrum) -> u64 {
     match initialize(&config(world, arbitrum, None)).await {
@@ -654,7 +659,8 @@ fn an_order_is_open_until_a_day_after_its_deadline() {
 }
 
 /// The server knows of a payment in USDT only from the buyer's proof. One that it had, for a
-/// transfer that the node didn't show, may be of an order whose time is over.
+/// transfer that the node didn't show, may be of an order whose time is over. So may one that the
+/// old server had before it lost touch with the buyer.
 #[test]
 fn an_order_that_may_have_a_proof_counts_long_after_its_deadline() {
     before(async |world, left| {
@@ -662,6 +668,19 @@ fn an_order_that_may_have_a_proof_counts_long_after_its_deadline() {
         let arbitrum = Arbitrum::start().await;
         // `usdt-unproven`.
         assert_eq!(open_usdt_orders(&world, &arbitrum).await, 1);
+        for (name, open) in [
+            ("usdt-unproven", 1),
+            ("usdt-open", 2),
+            ("locks-usdt-open", 3),
+            // Paid, or not for USDT.
+            ("usdt-paid", 3),
+            ("locks-usdt-paid", 3),
+            ("usdt-paid-in-bitcoin", 3),
+            ("accepted", 3),
+        ] {
+            change(&world, &left, name, OUT_OF_REACH).await;
+            assert_eq!(open_usdt_orders(&world, &arbitrum).await, open, "{name}");
+        }
         world.database.cleanup().await;
     });
 }
@@ -759,6 +778,53 @@ fn only_a_payment_that_counts_makes_an_order_not_open() {
         let expected = [0, 1, 2, 3, 4, 5, 5, 5, 4].map(|more| open + more);
         let numbers: Vec<_> = counted.iter().map(|(_, number)| *number).collect();
         assert_eq!(numbers, expected, "{counted:#?}");
+        world.database.cleanup().await;
+    });
+}
+
+/// Nobody asks the old server again once it has stopped.
+#[test]
+fn an_order_goes_on_if_the_old_server_had_lost_touch_with_its_buyer() {
+    before(async |world, left| {
+        for name in [
+            "accepted",
+            "paid",
+            "overdue",
+            "usdt-open",
+            "usdt-paid",
+            "locks-proposed",
+            "locks-paid",
+            "locks-usdt-paid",
+        ] {
+            change(&world, &left, name, OUT_OF_REACH).await;
+        }
+        let (server, _arbitrum) = switch(&world, &left).await;
+        for (name, request, payment, asset) in [
+            ("accepted", "proposed", "undetected", None),
+            ("paid", "accepted", "confirmed", Some("BTC")),
+            ("overdue", "proposal_expired", "expired", None),
+            ("usdt-open", "proposed", "undetected", None),
+            ("usdt-paid", "proof_submitted", "confirmed", Some("USDT")),
+        ] {
+            let expected =
+                json!({"request_state": request, "payment_state": payment, "paid_asset": asset});
+            server.says(&world, &left.orders[name], expected).await;
+        }
+        for (name, request, payment) in [
+            ("locks-proposed", "proposed", "undetected"),
+            ("locks-paid", "accepted", "confirmed"),
+            ("locks-usdt-paid", "accepted", "confirmed"),
+        ] {
+            let expected = json!({"request_state": request, "payment_state": payment});
+            server.says(&world, &left.orders[name], expected).await;
+        }
+        for name in ["accepted", "usdt-open", "locks-proposed"] {
+            let order = &left.orders[name];
+            server.chain.pay(address(order), order.sats());
+            let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
+            server.says(&world, order, paid).await;
+        }
+        server.stop().await;
         world.database.cleanup().await;
     });
 }

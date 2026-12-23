@@ -84,9 +84,10 @@ impl MigrationLock {
         }
         migrate_to(LAST_ON_V01, &mut self.connection).await?;
         let mut tx = self.connection.begin().await?;
+        let out_of_reach = paykit_v01::orders_out_of_reach(&mut tx).await?;
         migrate_to(LEAVES_V01, &mut tx).await?;
         paykit_v01::convert_sellers(&mut tx, crypto).await?;
-        let open = paykit_v01::open_usdt_orders(&mut tx, crypto).await?;
+        let open = paykit_v01::open_usdt_orders(&mut tx, crypto, &out_of_reach).await?;
         let confirmed = confirmed.and_then(|number| number.trim().parse().ok());
         if open > confirmed.unwrap_or(0) {
             return Err(MigrationError::OpenUsdtOrders { open, confirmed });

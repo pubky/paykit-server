@@ -36,13 +36,25 @@ WHERE status IN ('queued', 'retryable', 'leased');
 UPDATE marketplace_payment_preparations SET state = 'voided', voided_at = NOW()
 WHERE state = 'prepared';
 
+-- While the server couldn't reach a buyer, it kept this instead of what they had answered, and
+-- replaced it later. Nobody does that any more. A USDT transfer was only found with their proof.
+UPDATE payment_request_lifecycles lifecycle
+SET request_state = CASE WHEN EXISTS (
+        SELECT 1 FROM usdt_observations transfer
+        WHERE transfer.marketplace_preparation_id = lifecycle.marketplace_preparation_id
+           OR transfer.invoice_id = lifecycle.invoice_id
+    ) THEN 'proof_submitted' ELSE 'proposed' END,
+    updated_at = NOW()
+WHERE request_state = 'recovery_required';
+
 -- Nobody reads the buyers' answers any more, so an open request ends with its order.
 UPDATE payment_request_lifecycles lifecycle
 SET proposal_expires_at = COALESCE(
-    (SELECT payment_deadline FROM marketplace_payment_preparations
-     WHERE id = lifecycle.marketplace_preparation_id),
-    (SELECT payment_deadline FROM invoices WHERE id = lifecycle.invoice_id)
-)
+        (SELECT payment_deadline FROM marketplace_payment_preparations
+         WHERE id = lifecycle.marketplace_preparation_id),
+        (SELECT payment_deadline FROM invoices WHERE id = lifecycle.invoice_id)
+    ),
+    updated_at = NOW()
 WHERE request_state = 'proposed' AND proposal_expires_at IS NULL;
 
 -- The seller's Bitkit adds the buyers to their contacts now.
