@@ -785,6 +785,16 @@ fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
         assert_eq!(owed(&world, id).await, None);
         assert!(receipted(&mut buyer).await.is_empty());
         assert_eq!(cancel(&world, creator, id).await, StatusCode::OK);
+        assert_eq!(proof_of(&world, id).await, (false, false));
+
+        // Only the credit is given up. The buyer still has to learn of the cancellation.
+        damage(&world, creator, "order").await;
+        sqlx::query("UPDATE outbox SET failure_count = 8 WHERE owed IS NOT NULL")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await.as_deref(), Some("cancellation"));
         world.database.cleanup().await;
     });
 }
@@ -1042,6 +1052,58 @@ fn a_transfer_pays_only_one_of_two_sellers_with_the_same_address() {
         states.sort_by_key(|state| state.paid);
         assert_eq!(states, [used_elsewhere(), paid(PRICE, false)]);
         assert_eq!(receipted(&mut buyer).await.len(), 1);
+        world.database.cleanup().await;
+    });
+}
+
+/// It can pay an order of another seller with the same address then.
+#[test]
+fn an_ended_order_no_longer_takes_its_transfer() {
+    run(async |world| {
+        let (first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        for (ended, name) in ["canceled", "declined"]
+            .into_iter()
+            .zip(["second", "third"])
+        {
+            let mut other = world.seller(name, 1).await;
+            world.connect(&mut other).await;
+            buyer.allow(&other).await;
+            let account = Account::new(1);
+            let id = offer(&world, &orders, &first, &buyer, ended).await;
+            let theirs = offer(&world, &orders, &other, &buyer, name).await;
+            let sent = transfer(&arbitrum, &mut buyer, ended, &account, PRICE, now()).await;
+            report_transfer(&world, &mut buyer, &first, ended, &account, sent).await;
+            world.setups.feeds.read(&first.creator).await.unwrap();
+            arbitrum.finalize();
+            if ended == "declined" {
+                sqlx::query(
+                    "UPDATE payment_request_lifecycles SET request_state = 'rejected'
+                     WHERE marketplace_preparation_id = $1",
+                )
+                .bind(id)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+            }
+            look(&world, &arbitrum).await;
+            // As after the last try.
+            sqlx::query("UPDATE outbox SET owed = NULL WHERE marketplace_preparation_id = $1")
+                .bind(id)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+            if ended == "canceled" {
+                assert_eq!(cancel(&world, &first.creator, id).await, StatusCode::OK);
+            }
+            assert_eq!(proof_of(&world, id).await, (false, false), "{ended}");
+
+            report_transfer(&world, &mut buyer, &other, name, &account, sent).await;
+            settle(&world, &orders, &arbitrum, &other.creator).await;
+            assert_eq!(
+                seen(&world, &other.creator, theirs).await,
+                paid(PRICE, true)
+            );
+        }
         world.database.cleanup().await;
     });
 }

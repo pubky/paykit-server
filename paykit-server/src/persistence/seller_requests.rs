@@ -90,7 +90,7 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
 const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
-           proof.pays AND NOT proof.credited AS uncredited
+           outbox.owed = 'receipt' AND proof.pays AND NOT proof.credited AS uncredited
     FROM outbox LEFT JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
     WHERE outbox.owed IS NOT NULL
       AND CASE

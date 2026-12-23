@@ -1581,6 +1581,15 @@ impl MarketplacePreparationStore {
             // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
+        // From now on its transfer can pay an order of another seller with the same address.
+        sqlx::query(
+            "UPDATE usdt_proofs SET pays = FALSE FROM outbox
+             WHERE outbox.id = outbox_id AND marketplace_preparation_id = $1",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         let canceled_at = sqlx::query_scalar(
             "UPDATE outbox
              SET canceled_at = CLOCK_TIMESTAMP(),

@@ -157,7 +157,10 @@ impl MarketplacePreparationStore {
             "UPDATE usdt_proofs proof
              SET proof_envelope = $2,
                  pays = $3 AND EXISTS (
-                     SELECT 1 FROM outbox WHERE id = proof.outbox_id AND canceled_at IS NULL
+                     SELECT 1 FROM outbox JOIN payment_request_lifecycles lifecycle
+                       ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                     WHERE outbox.id = proof.outbox_id AND outbox.canceled_at IS NULL
+                       AND lifecycle.request_state NOT IN ('rejected', 'canceled')
                  ) AND NOT EXISTS (
                      SELECT 1 FROM usdt_proofs other
                      JOIN outbox theirs ON theirs.id = other.outbox_id
