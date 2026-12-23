@@ -330,8 +330,11 @@ impl ReaderWallets for SellerAppHost {
         let Some(identity) = identity.filter(|identity| !identity.body().apps.is_empty()) else {
             return Ok(ReaderWallet::Missing);
         };
+        // The one with which this server sells for them can't pay, and nothing public says so.
+        let selling = self.selling_app(reader).await;
+        let selling = selling.map_err(|_| ReaderWalletError::Unavailable)?;
         for app in &identity.body().apps {
-            if self.may_pay(&identity, app).await {
+            if Some(app.app_id) != selling && self.may_pay(&identity, app).await {
                 return Ok(ReaderWallet::Ready);
             }
         }

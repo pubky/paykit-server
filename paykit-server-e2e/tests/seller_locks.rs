@@ -118,15 +118,14 @@ fn a_reader_needs_a_wallet_that_pays() {
     run(async |world| {
         let (creator, reader, _) = market(&world).await;
         let lock = publish_lock(&world, &creator);
-        let [(app, _)] = world.apps().await.try_into().unwrap();
         let locks = Locks::start(&world).await;
         // The creator's only app is the server's, which asks for payments and makes none.
-        world.publish_record(app).await;
         let seller = creator.creator.to_string();
         let seller = parse_reader(&seller).unwrap();
         let newcomer = world.dispatch.identity("newcomer").unwrap();
         let newcomer = format!("pubky{}", newcomer.key().id());
         let newcomer = parse_reader(&newcomer).unwrap();
+        let requester = world.requester("requester").await;
         for (reader, status, code) in [
             (
                 &newcomer,
@@ -134,6 +133,7 @@ fn a_reader_needs_a_wallet_that_pays() {
                 "reader_setup_pending",
             ),
             (&seller, StatusCode::CONFLICT, "reader_not_payable"),
+            (&requester, StatusCode::CONFLICT, "reader_not_payable"),
         ] {
             for (path, asked) in [
                 (INVOICES, invoice(&lock, reader)),

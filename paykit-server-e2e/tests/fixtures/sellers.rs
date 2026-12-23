@@ -14,7 +14,8 @@ use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
-    RequestView, Timer, rail::FakeRail,
+    RequestView, RequestedScopes, Timer,
+    rail::{FakeRail, Rail},
 };
 use paykit_server::{
     config::{BitcoinNetwork, Config, ConfigEnvironment},
@@ -181,8 +182,39 @@ signed_burst = 5000
     pub async fn buyer(&self, name: &str) -> Buyer {
         let (identity, _, mut signer) = self.signer(name).await;
         let rights = AppScopes::new().pay().manage_contacts().build().unwrap();
-        let rights: Vec<_> = rights.scopes.iter().map(String::as_str).collect();
+        let rail = Arc::clone(&self.rail) as _;
+        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
+        Buyer {
+            reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
+            app,
+        }
+    }
+
+    /// Somebody whose only app may not pay, as its public record says.
+    pub async fn requester(&self, name: &str) -> ReaderPubky {
+        let (identity, _, mut signer) = self.signer(name).await;
+        let rights = AppScopes::new().request().build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
+        let cert = app.app().cert();
+        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
         let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
+        let record = AppRecord::sign(&keys, record).unwrap();
+        let file = serde_json::to_vec(record.signed()).unwrap();
+        let path = app_record_path(&cert.app_id());
+        self.dispatch.files().put(cert.identity(), &path, file);
+        parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
+    }
+
+    async fn wallet_app(
+        &self,
+        identity: &TestIdentity,
+        signer: &mut Signer,
+        rights: RequestedScopes,
+        rail: Arc<dyn Rail>,
+    ) -> Paykit {
+        let rights: Vec<_> = rights.scopes.iter().map(String::as_str).collect();
+        let keys = self.dispatch.app_keys(identity, "bitkit").unwrap();
         let asking = Asking::for_scopes(keys, &rights).unwrap();
         let review = signer
             .review(asking.request.signed(), &asking.auth)
@@ -192,16 +224,13 @@ signed_burst = 5000
             self.dispatch.app_env(Arc::new(MemoryStore::new())),
             PaykitConfig::default(),
             asking.join_request(identity.public(), &approved).unwrap(),
-            Arc::clone(&self.rail) as _,
+            rail,
             Arc::new(TestTimer(Arc::clone(self.dispatch.clock()))),
         ))
         .await
         .unwrap();
         read_all(&mut app).await;
-        Buyer {
-            reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
-            app,
-        }
+        app
     }
 
     async fn signer(&self, name: &str) -> (TestIdentity, String, Signer) {
@@ -363,18 +392,6 @@ signed_burst = 5000
     /// The hash of the certificate that an app has taken, without a read.
     pub async fn certificate(&self, id: Uuid) -> [u8; 32] {
         self.open(id).await.app().cert().hash()
-    }
-
-    /// Publishes the record of an app, which shows everybody its rights.
-    pub async fn publish_record(&self, id: Uuid) {
-        let app = self.setups.feeds.host().apps().load(id).await.unwrap();
-        let paykit = self.open(id).await;
-        let cert = paykit.app().cert();
-        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
-        let record = AppRecord::sign(&app.keys, record).unwrap();
-        let file = serde_json::to_vec(record.signed()).unwrap();
-        let path = app_record_path(&cert.app_id());
-        self.dispatch.files().put(cert.identity(), &path, file);
     }
 
     async fn open(&self, id: Uuid) -> Paykit {
