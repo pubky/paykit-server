@@ -42,9 +42,11 @@ struct ProofStatusRow {
     ended: bool,
     /// Whether the seller has an app that can credit it.
     connected: bool,
-    /// Whether Paykit never credits the transfer to it any more.
-    given_up: bool,
-    /// Whether the transfer has paid an order or may have paid something, or can still do so here.
+    /// Whether the transfer could pay the order, whatever has become of its credit.
+    pays: bool,
+    /// Whether the transfer has paid for something else.
+    elsewhere: bool,
+    /// Whether the transfer may have paid for something, or can still pay an order here.
     claimed: bool,
 }
 
@@ -202,6 +204,10 @@ impl MarketplacePreparationStore {
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
                        AND (other.pays OR other.crediting OR other.credited)
+                 ) AND NOT EXISTS (
+                     -- Orders and invoices on Paykit v0.1.
+                     SELECT 1 FROM usdt_observations
+                     WHERE transfer_lookup_hash = proof.transfer_lookup_hash
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
@@ -255,8 +261,9 @@ impl MarketplacePreparationStore {
     ///
     /// Paykit's credit makes the order paid. The Shop settles an order by a transfer that has a
     /// confirmation: one that still waits for its credit shows none, and one that Paykit can't
-    /// credit to this order never matches, because it may have paid for something else. If it is
-    /// large enough, the status says why.
+    /// credit to this order never matches. If it is large enough, the status says why, and the
+    /// seller decides. A transfer that belongs to something else isn't shown at all, so the order is
+    /// like one without a payment.
     pub(super) async fn status_usdt_proof(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -268,18 +275,22 @@ impl MarketplacePreparationStore {
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.transfer_lookup_hash,
-                    proof.credited,
-                    proof.refusals >= $2 AS given_up,
-                    EXISTS (
-                        SELECT 1 FROM usdt_proofs same
-                        WHERE same.transfer_lookup_hash = proof.transfer_lookup_hash
-                          AND (same.pays OR same.crediting OR same.credited OR same.refusals > 0
-                               OR same.outbox_id <> proof.outbox_id
-                                  AND same.next_check_at IS NOT NULL)
+                    proof.credited, proof.pays OR proof.crediting AS pays,
+                    proof.credited_elsewhere OR EXISTS (
+                        SELECT 1 FROM usdt_proofs other
+                        WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                          AND other.outbox_id <> proof.outbox_id AND other.credited
                     ) OR EXISTS (
                         -- Orders and invoices on Paykit v0.1.
                         SELECT 1 FROM usdt_observations
                         WHERE transfer_lookup_hash = proof.transfer_lookup_hash
+                    ) AS elsewhere,
+                    EXISTS (
+                        SELECT 1 FROM usdt_proofs same
+                        WHERE same.transfer_lookup_hash = proof.transfer_lookup_hash
+                          AND (same.pays OR same.crediting OR same.refusals > 0
+                               OR same.outbox_id <> proof.outbox_id
+                                  AND same.next_check_at IS NOT NULL)
                     ) AS claimed,
                     (proof.pays OR proof.crediting) AND NOT proof.credited
                         AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
@@ -296,7 +307,6 @@ impl MarketplacePreparationStore {
              WHERE outbox.marketplace_preparation_id = $1",
         )
         .bind(preparation_id)
-        .bind(CREDIT_REFUSALS)
         .fetch_optional(&mut **tx)
         .await
         .map_err(unavailable)?;
@@ -315,6 +325,11 @@ impl MarketplacePreparationStore {
         };
         let waits = row.uncredited && row.connected;
         let pays = row.credited || waits;
+        // The buyer can name one transfer for several orders. One that pays none of them belongs to
+        // the order that it was found for first, so the seller decides about it once.
+        if !row.credited && (row.elsewhere || !waits && !proof.found_first) {
+            return Ok(Some(None));
+        }
         let status = MarketplaceUsdtStatus::new(
             transaction_hash(&proof.signed.identity)?,
             transfer.amount,
@@ -326,21 +341,18 @@ impl MarketplacePreparationStore {
         );
         let not_credited = if pays || transfer.amount < payment.usdt_required_amount()? {
             None
-        } else if row.given_up {
-            // A cancellation doesn't change that.
-            Some(NotCredited::UsedElsewhere)
         } else if transfer.timestamp > payment_deadline {
             Some(NotCredited::Late)
         } else if row.ended {
             Some(NotCredited::RequestEnded)
-        } else if row.uncredited {
+        } else if row.pays {
             Some(NotCredited::SellerDisconnected)
         } else {
-            Some(NotCredited::UsedElsewhere)
+            // It pays another seller with the same address.
+            return Ok(Some(None));
         };
-        // The Shop offers it for a refund, so it is left out in any doubt. The buyer can name one
-        // transfer for several orders, and only one of them has it.
-        let refundable = row.credited || proof.found_first && !row.claimed;
+        // The Shop offers it for a refund, so it is left out in any doubt.
+        let refundable = row.credited || !row.claimed;
         let sender = refundable.then(|| format!("{:#x}", Address::from(proof.signed.sender)));
         let paid_at = row.credited.then_some(transfer.timestamp);
         Ok(Some(Some((
