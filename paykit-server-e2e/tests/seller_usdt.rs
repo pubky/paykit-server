@@ -870,6 +870,37 @@ fn a_transfer_proves_no_larger_payment_and_none_to_another_address() {
             assert_eq!(matches!(paid, Ok(Some(_))), holds, "{address} {value}");
             assert_eq!(matches!(paid, Err(RailError::Unavailable(_))), !holds);
         }
+
+        // The buyer has named the account that signed the order's proof, and no other.
+        let payload = PaymentEndpointPayload::new(address).unwrap();
+        let amount = PaymentAmount {
+            asset: Asset::new("usdt").unwrap(),
+            value: Decimal::new("5").unwrap(),
+        };
+        let proof = Account::new(2).proof(&payer, &payee, sent);
+        let paid = proofs.verify(&endpoint, Some(&payload), &amount, &proof, &payer, &payee);
+        assert!(matches!(paid.await, Err(RailError::Unavailable(_))));
+        world.database.cleanup().await;
+    });
+}
+
+/// Which orders a transfer was named for is looked up by its hash.
+#[test]
+fn a_proof_with_the_hash_of_another_transfer_is_not_read() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(ask(&world, creator, id, "status").await.0, StatusCode::OK);
+        sqlx::query("UPDATE usdt_proofs SET transfer_lookup_hash = $1")
+            .bind([7_u8; 32].as_slice())
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        let (status, _) = ask(&world, creator, id, "status").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         world.database.cleanup().await;
     });
 }
