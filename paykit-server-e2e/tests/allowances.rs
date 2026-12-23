@@ -15,13 +15,11 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::{
     Network,
     bip32::{ChildNumber, Xpriv, Xpub},
     secp256k1::Secp256k1,
 };
-use ed25519_dalek::{Signer, SigningKey};
 use locks_core::{
     ids::CreatorPubky as RawCreatorPubky,
     lock_policy::{
@@ -31,7 +29,7 @@ use locks_core::{
 };
 use paykit_lib::{
     AllowanceAmountRange, AllowanceId, AllowancePeriod, AllowancePeriodLimit, AllowancePeriodUnit,
-    AllowanceTerms, PaymentAmount, PaymentEndpointIdentifier, PaymentRequestId,
+    AllowanceTerms, PaykitAppId, PaymentAmount, PaymentEndpointIdentifier, PaymentRequestId,
 };
 use paykit_sdk::{
     AllowanceAccountingBlock, AllowanceAccountingReconciliation, AllowanceFilter,
@@ -43,12 +41,21 @@ use paykit_sdk::{
 };
 use paykit_server::{
     Server,
+    application::create_invoice::{
+        CreateInvoiceRequest, CreateInvoiceService, LockFetchError, LockFetcher,
+        PaykitIntentBuilder,
+    },
     bitcoin::{ObservationTarget, ObservedOutput},
-    config::{Config, ConfigEnvironment},
+    config::{BitcoinNetwork, Config, ConfigEnvironment},
     crypto::Crypto,
-    domain::locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
-    http::auth::signature_preimage,
-    persistence::{CreatorCredentials, CreatorStore},
+    domain::{
+        invoice::CriterionPaymentWindowHours,
+        locks::{
+            CreatorPubky, PubkyLockResource, ReaderPubky, parse_addressed_lock_resource,
+            parse_bundle_id, parse_creator, parse_reader,
+        },
+    },
+    persistence::{CreatorCredentials, CreatorStore, InvoiceStore},
     startup::initialize_database,
     workers::observer::{ElectrumPort, ObserverError},
 };
@@ -57,9 +64,11 @@ use pubky_testnet::{EphemeralTestnet, pubky::Keypair};
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod common;
 #[path = "fixtures/sdk.rs"]
 mod sdk_fixtures;
 
+use common::marketplace_rig::{ReadyReader, ReadySession};
 use sdk_fixtures::{HostedSdk, TestSessionProvider, hosted_sdk};
 
 const MASTER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
@@ -71,6 +80,16 @@ const REGTEST_ONCHAIN: &str = "btc-regtest-p2wpkh";
 static PUBKY_TESTNET_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 type ReaderSdk = HostedSdk;
+
+/// The creator's homeserver.
+struct PublishedLock(ContentLock);
+
+#[async_trait]
+impl LockFetcher for PublishedLock {
+    async fn fetch(&self, _resource: &PubkyLockResource) -> Result<ContentLock, LockFetchError> {
+        Ok(self.0.clone())
+    }
+}
 
 /// No payment is observed in this test.
 struct EmptyElectrum;
@@ -90,11 +109,9 @@ impl ElectrumPort for EmptyElectrum {
 /// is the production default: a handoff here is a link handshake with the
 /// wallet, an intake and a send over an in-process Pubky testnet, and under
 /// load it outlasts a short lease, which makes the outbox claim the row again.
-fn config(database_url: &str, signing_key: &SigningKey, allowance_intake: bool) -> Config {
-    let trusted_key = pubky::PublicKey::from(
-        pubky::pkarr::PublicKey::try_from(signing_key.verifying_key().as_bytes()).unwrap(),
-    )
-    .to_string();
+fn config(database_url: &str, allowance_intake: bool) -> Config {
+    // No service asks the server for anything here.
+    let trusted_key = Keypair::random().public_key();
     Config::from_toml_and_environment(
         &format!(
             r#"
@@ -178,13 +195,12 @@ fn content_lock(creator: &CreatorPubky) -> ContentLock {
 }
 
 struct Stack {
-    address: SocketAddr,
     pool: PgPool,
-    signing_key: SigningKey,
     creator_key: PubkyPublicKey,
     /// The creator identity's shared state, read through the same hosted
     /// storage the server writes.
     creator_sdk: HostedSdk,
+    lock: ContentLock,
     lock_resource: String,
     reader: ReaderPubky,
     reader_key: PubkyPublicKey,
@@ -216,8 +232,7 @@ async fn boot(seed: u8) -> Stack {
 
 async fn boot_with_intake(seed: u8, allowance_intake: bool) -> Stack {
     let database = TestDatabase::create().await;
-    let signing_key = SigningKey::from_bytes(&[seed; 32]);
-    let server_config = config(database.database_url(), &signing_key, allowance_intake);
+    let server_config = config(database.database_url(), allowance_intake);
     let pool = initialize_database(&server_config).await.unwrap();
     let testnet = EphemeralTestnet::builder()
         .postgres(
@@ -331,10 +346,9 @@ async fn boot_with_intake(seed: u8, allowance_intake: bool) -> Stack {
     wait_until_ready(address).await;
 
     Stack {
-        address,
         pool,
-        signing_key,
         lock_resource: format!("{creator}{lock_path}"),
+        lock,
         creator_key,
         creator_sdk,
         reader,
@@ -400,45 +414,32 @@ async fn wait_until_ready(address: SocketAddr) {
     }
 }
 
-/// What the Lock Server sends when Pubky App opens the unlock:
-/// `{bundle_id, lock_resource, reader}`, signed. The Lock Server retries a
-/// `503`: the server answers it when validating the creator's session fails
-/// in a way it cannot tell from an outage, which an ambiguous Pubky request
-/// failure under load does, and an exact replay of the invoice changes nothing.
-async fn post_locks_invoice(stack: &Stack, bundle: &str) {
-    post_locks_invoice_for(stack, bundle, &stack.reader).await;
+/// An invoice of a creator who hasn't moved to Paykit v0.2, whose request the server still has to
+/// send.
+async fn create_invoice(stack: &Stack, bundle: &str) {
+    create_invoice_for(stack, bundle, &stack.reader).await;
 }
 
-async fn post_locks_invoice_for(stack: &Stack, bundle: &str, reader: &ReaderPubky) {
-    let body = format!(
-        r#"{{"bundle_id":"{bundle}","lock_resource":"{}","reader":"{reader}"}}"#,
-        stack.lock_resource
-    );
-    let preimage = signature_preimage("POST", "/invoices", body.as_bytes());
-    let mut attempt = 1;
-    loop {
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/invoices")
-            .header(
-                "X-Paykit-Signature",
-                URL_SAFE_NO_PAD.encode(stack.signing_key.sign(&preimage).to_bytes()),
-            )
-            .body(Body::from(body.clone()))
-            .unwrap();
-        let (status, response) = send_http(stack.address, request).await;
-        if status == StatusCode::SERVICE_UNAVAILABLE && attempt < 5 {
-            attempt += 1;
-            tokio::time::sleep(Duration::from_secs(1)).await;
-            continue;
-        }
-        assert_eq!(
-            status,
-            StatusCode::OK,
-            "Locks invoice, attempt {attempt}: {response}"
-        );
-        return;
-    }
+async fn create_invoice_for(stack: &Stack, bundle: &str, reader: &ReaderPubky) {
+    let crypto = Arc::new(Crypto::from_master_key(&[1; 32]).unwrap());
+    CreateInvoiceService::new(
+        Arc::new(ReadySession),
+        Arc::new(PublishedLock(stack.lock.clone())),
+        Arc::new(ReadyReader),
+        PaykitAppId::new("paykit-server").unwrap(),
+        Arc::new(CreatorStore::new(&stack.pool, Arc::clone(&crypto))),
+        BitcoinNetwork::Regtest,
+        Arc::new(InvoiceStore::new(&stack.pool, crypto)),
+        Arc::new(PaykitIntentBuilder::new(BitcoinNetwork::Regtest)),
+    )
+    .create(CreateInvoiceRequest {
+        bundle_id: parse_bundle_id(bundle).unwrap(),
+        lock_resource: parse_addressed_lock_resource(&stack.lock_resource).unwrap(),
+        reader: reader.clone(),
+        payment_in: CriterionPaymentWindowHours::new(24).unwrap(),
+    })
+    .await
+    .unwrap();
 }
 
 /// The reader's Bitkit: keeps its side of the handshake moving, reads the
@@ -654,7 +655,7 @@ async fn allowance_proposed_on_the_server_link_covers_the_next_locks_invoice() {
 
     // An earlier unlock creates the server link. No Allowance exists yet, and
     // the server's intake on an empty link changes nothing.
-    post_locks_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
+    create_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
     let before = wait_for_request(&stack, BUNDLE_BEFORE_GRANT).await;
     assert_eq!(before.counterparty, stack.creator_key);
     assert!(
@@ -713,7 +714,7 @@ async fn allowance_proposed_on_the_server_link_covers_the_next_locks_invoice() {
     }
 
     // The next unlock: the server proposes the request after the acceptances.
-    post_locks_invoice(&stack, BUNDLE_AFTER_GRANT).await;
+    create_invoice(&stack, BUNDLE_AFTER_GRANT).await;
     let request = wait_for_request(&stack, BUNDLE_AFTER_GRANT).await;
 
     // The request is the lock price on the regtest on-chain endpoint.
@@ -980,7 +981,7 @@ async fn a_backlog_of_proposals_is_drained_without_holding_up_requests() {
     let stack = boot(72).await;
     let reader = &stack.reader_sdk;
 
-    post_locks_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
+    create_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
     wait_for_request(&stack, BUNDLE_BEFORE_GRANT).await;
 
     let mut proposals = Vec::new();
@@ -1008,7 +1009,7 @@ async fn a_backlog_of_proposals_is_drained_without_holding_up_requests() {
     );
 
     // The request arrives while the backlog is still being accepted.
-    post_locks_invoice(&stack, BUNDLE_AFTER_GRANT).await;
+    create_invoice(&stack, BUNDLE_AFTER_GRANT).await;
     wait_for_request(&stack, BUNDLE_AFTER_GRANT).await;
 
     // Every proposal is accepted once: four per intake, the rest on the next.
@@ -1033,7 +1034,7 @@ async fn a_linked_peer_is_accepted_only_once_the_server_invoices_it() {
     let _testnet_guard = PUBKY_TESTNET_LOCK.lock().await;
     let stack = boot(73).await;
 
-    post_locks_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
+    create_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
     wait_for_request(&stack, BUNDLE_BEFORE_GRANT).await;
 
     // A contact the Creator's wallet linked on the shared identity.
@@ -1142,7 +1143,7 @@ async fn a_linked_peer_is_accepted_only_once_the_server_invoices_it() {
     // The server invoices the stranger. The stranger sends nothing more, and
     // the proposal the intake skipped is accepted.
     let stranger_reader = parse_reader(&format!("pubky{stranger_key}")).unwrap();
-    post_locks_invoice_for(&stack, BUNDLE_AFTER_GRANT, &stranger_reader).await;
+    create_invoice_for(&stack, BUNDLE_AFTER_GRANT, &stranger_reader).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
     loop {
         let record = creator_record().await.unwrap();
@@ -1166,7 +1167,7 @@ async fn with_intake_off_a_proposal_is_never_accepted() {
     let _testnet_guard = PUBKY_TESTNET_LOCK.lock().await;
     let stack = boot_with_intake(74, false).await;
 
-    post_locks_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
+    create_invoice(&stack, BUNDLE_BEFORE_GRANT).await;
     wait_for_request(&stack, BUNDLE_BEFORE_GRANT).await;
 
     let proposal = stack
