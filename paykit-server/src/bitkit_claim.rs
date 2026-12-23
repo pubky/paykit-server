@@ -20,6 +20,7 @@ pub const QUERY_PARAMETER: &str = "x-bitkit-claim";
 pub const PAYKIT_ACCESS_CLAIM: &str = "paykit-access-v1";
 pub const WATCH_ONLY_ACCOUNT_CLAIM: &str = "watch-only-account-v1";
 pub const LOCAL_DEMO_CAPABILITIES: &str = PAYKIT_SESSION_CAPABILITIES;
+const ACCOUNT_PAYLOAD_LEN: usize = 84;
 pub const UNSIGNED_PAYLOAD_LEN: usize = 124;
 pub const RECONNECT_PAYLOAD_LEN: usize = 41;
 pub const USDT_ADDRESS_CLAIM: &str = "usdt-address-v1";
@@ -45,6 +46,17 @@ impl core::fmt::Debug for AuthRequest {
 }
 
 impl AuthRequest {
+    /// The request for a watch-only account alone, which accompanies a Paykit v0.2 approval
+    /// with the same `secret`.
+    pub fn watch_only_account(relay: Url, secret: [u8; 32]) -> Self {
+        Self {
+            relay,
+            secret: Zeroizing::new(secret),
+            claim_type: WATCH_ONLY_ACCOUNT_CLAIM.to_owned(),
+            reconnect: false,
+        }
+    }
+
     pub fn relay(&self) -> &Url {
         &self.relay
     }
@@ -240,27 +252,44 @@ pub fn encode_unsigned_payload(
     payload
 }
 
-pub fn parse_unsigned_payload(value: &[u8]) -> Result<SetupCompanionClaim, ClaimError> {
-    if value.len() != UNSIGNED_PAYLOAD_LEN || value[0] != 1 || value[5] != 0 {
+/// Reads a payload that holds the watch-only account and nothing else.
+fn parse_account_payload(value: &[u8]) -> Result<ClaimBitcoinAccount, ClaimError> {
+    if value.len() != ACCOUNT_PAYLOAD_LEN || value[0] != 1 || value[5] != 0 {
         return Err(ClaimError::InvalidPayload);
     }
     let account_index = u32::from_be_bytes(value[1..5].try_into().expect("checked length"));
     if account_index >= (1 << 31) {
         return Err(ClaimError::InvalidPayload);
     }
-    let serialized_xpub = value[6..84].try_into().expect("checked length");
+    Ok(ClaimBitcoinAccount {
+        account_index,
+        serialized_xpub: value[6..].try_into().expect("checked length"),
+    })
+}
+
+pub fn parse_unsigned_payload(value: &[u8]) -> Result<SetupCompanionClaim, ClaimError> {
+    if value.len() != UNSIGNED_PAYLOAD_LEN {
+        return Err(ClaimError::InvalidPayload);
+    }
+    let bitcoin_account = parse_account_payload(&value[..ACCOUNT_PAYLOAD_LEN])?;
     let generation = u64::from_be_bytes(value[84..92].try_into().expect("checked length"));
     let paykit_identity_secret_key =
         PaykitIdentitySecretKey::new(value[92..].try_into().expect("checked length"), generation)
             .map_err(|_| ClaimError::InvalidPayload)?;
     Ok(SetupCompanionClaim {
-        bitcoin_account: Some(ClaimBitcoinAccount {
-            account_index,
-            serialized_xpub,
-        }),
+        bitcoin_account: Some(bitcoin_account),
         paykit_identity_secret_key,
         usdt_address: None,
     })
+}
+
+/// Decrypts and verifies the answer to an [`AuthRequest::watch_only_account`].
+pub fn decrypt_and_verify_account(
+    relay_body: &[u8],
+    request: &AuthRequest,
+    creator: &VerifyingKey,
+) -> Result<ClaimBitcoinAccount, ClaimError> {
+    parse_account_payload(&verify_envelope(relay_body, request, creator)?)
 }
 
 /// Decrypts and verifies the complete Bitkit relay body before callers can

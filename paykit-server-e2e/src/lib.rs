@@ -1,5 +1,7 @@
 //! Black-box end-to-end test scaffold for `paykit-server`.
 
+/// Bitkit's part of connecting a seller on Paykit v0.2.
+pub mod bitkit;
 /// PostgreSQL fixtures used by E2E integration tests.
 pub mod postgres;
 

@@ -122,7 +122,7 @@ impl CreatorCredentials {
             .map_err(|_| PersistenceError::CorruptOrMissing)
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, PersistenceError> {
+    pub(super) fn decode(bytes: &[u8]) -> Result<Self, PersistenceError> {
         let wire: CreatorCredentialsV1 =
             postcard::from_bytes(bytes).map_err(|_| PersistenceError::CorruptOrMissing)?;
         if wire.version != 1 {

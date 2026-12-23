@@ -1,0 +1,702 @@
+//! Connecting a seller for Paykit v0.2: one link that the seller approves in Bitkit.
+//!
+//! The link asks for two things at once. The Dispatch approval makes this server one of the
+//! seller's apps, which may sell under one label and nothing else. The watch-only account
+//! claim says where the seller's money goes. A reconnect asks for both again and renews the
+//! same app, so its open requests can still be paid.
+//!
+//! Bitkit signs both answers with the seller's key over the secret of exactly this link.
+
+use std::{sync::Arc, time::Duration};
+
+use ed25519_dalek::VerifyingKey;
+use paykit_lib_v02::{Label, scopes::check_certificate};
+use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
+use pubky::{
+    Capabilities, ClientId, Keypair,
+    deep_links::{DeepLinkScheme, SigninGrantDeepLink, SigninGrantParams},
+};
+use pubky_dispatch_client::{
+    app::Protocol,
+    approval::{ApprovalLink, Error as ApprovalError, Receipt},
+};
+use pubky_dispatch_core::{
+    enc::{pubky_id, random_bytes, zbase32_encode},
+    keys::AppKeys,
+    records::{
+        AppCertBody, AppRequest, AppRequestBody, Approval, ApprovalClaim, AuthRequest,
+        app_record_path,
+    },
+    sig::SignedDoc,
+};
+use serde::Deserialize;
+use thiserror::Error;
+use url::Url;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    bitkit_claim::{self, QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM, decrypt_and_verify_account},
+    config::BitcoinNetwork,
+    domain::{
+        locks::{CreatorPubky, parse_creator},
+        receiving::BitcoinAccount,
+    },
+    persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
+    real_setup::validate_xpub,
+    seller_app::{EarlierApp, SellerAppHost, rights, same_rights},
+    setup_orchestration::CompanionRelay,
+};
+
+/// How long a link can be approved.
+const LIFETIME: Duration = Duration::from_secs(5 * 60);
+
+/// Why a setup failed. The seller starts again with a new link, except after
+/// [`SellerSetupError::Unavailable`].
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum SellerSetupError {
+    #[error("the approval doesn't answer this link")]
+    InvalidApproval,
+    #[error("another seller approved the link")]
+    OtherSeller,
+    #[error("the approved rights are not the ones asked for")]
+    OtherRights,
+    #[error("the seller's account is invalid")]
+    InvalidAccount,
+    #[error("the seller is connected with another account or label")]
+    OtherBinding,
+    #[error("the seller has to remove the earlier connection first")]
+    StillConnected,
+    #[error("the link can't be used any more")]
+    AlreadyUsed,
+    #[error("the link has expired")]
+    Expired,
+    #[error("the setup is unavailable")]
+    Unavailable,
+}
+
+impl From<PersistenceError> for SellerSetupError {
+    fn from(error: PersistenceError) -> Self {
+        match error {
+            PersistenceError::Conflict => Self::AlreadyUsed,
+            PersistenceError::ReauthenticationMismatch => Self::OtherBinding,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+/// Connects sellers.
+pub struct SellerSetups {
+    pub host: SellerAppHost,
+    pub client_id: ClientId,
+    pub relay: Url,
+    pub network: BitcoinNetwork,
+    /// Reads approvals from the relay. It must not follow redirects.
+    pub http: reqwest::Client,
+    pub companion: Arc<dyn CompanionRelay>,
+}
+
+impl SellerSetups {
+    /// Makes a link for one seller, new or known, or for whoever approves it.
+    ///
+    /// A known seller renews their app. After they removed it, they get a new one under the
+    /// same label, which can still answer for the requests of the old one.
+    pub async fn begin(
+        &self,
+        creator: Option<&CreatorPubky>,
+    ) -> Result<SellerSetup, SellerSetupError> {
+        let (known, earlier) = match creator {
+            Some(creator) => (
+                self.host.apps().seller(creator).await?,
+                self.host.earlier_app(creator).await.map_err(unavailable)?,
+            ),
+            None => (None, None),
+        };
+        let expires_at_ms = self.host.now_ms() + LIFETIME.as_millis() as u64;
+        SellerSetup::new(
+            &self.client_id,
+            &self.relay,
+            creator,
+            known.as_ref(),
+            earlier,
+            expires_at_ms,
+        )
+    }
+
+    /// Waits for the seller's answers and connects the seller; `None` if one of them isn't
+    /// there yet. `wait` bounds the wait for each.
+    ///
+    /// A seller may approve in an app that can't share an account. The link then stays open,
+    /// and nothing is stored, until Bitkit shares the account or the link expires.
+    ///
+    /// Once the approval is recorded, a failure ends only this call: the next one goes on
+    /// from there, unless the seller has removed the app meanwhile. If no call follows, a new
+    /// app joins at [`SellerAppHost::resume`], and a renewed one takes its certificate at its
+    /// next read.
+    pub async fn complete(
+        &self,
+        setup: &mut SellerSetup,
+        wait: Duration,
+    ) -> Result<Option<CreatorPubky>, SellerSetupError> {
+        if setup.connected {
+            return Err(SellerSetupError::AlreadyUsed);
+        }
+        if setup.recorded.is_none() && !self.record(setup, wait).await? {
+            return Ok(None);
+        }
+        let connected = self.host.connect(setup.app).await;
+        let issued_at = connected.map_err(|error| match error.is_final() {
+            true => SellerSetupError::AlreadyUsed,
+            false => SellerSetupError::Unavailable,
+        })?;
+        // The app can read its feed to the end before a renewal is in it.
+        if Some(issued_at) < setup.recorded {
+            return Err(SellerSetupError::Unavailable);
+        }
+        setup.connected = true;
+        Ok(setup.approved_by.clone())
+    }
+
+    /// Checks and records the seller's answers; `false` if one of them isn't there yet.
+    async fn record(
+        &self,
+        setup: &mut SellerSetup,
+        wait: Duration,
+    ) -> Result<bool, SellerSetupError> {
+        let expired = || self.host.now_ms() >= setup.expires_at_ms;
+        if expired() {
+            return Err(SellerSetupError::Expired);
+        }
+        let received = Box::pin(setup.receive(self, wait)).await?;
+        if expired() {
+            return Err(SellerSetupError::Expired);
+        }
+        let Some(received) = received else {
+            return Ok(false);
+        };
+        setup.approved_by = Some(received.approved.creator.clone());
+        self.host.apps().accept(&received.approved).await?;
+        setup.recorded = Some(received.issued_at);
+        setup
+            .acknowledge(&self.http, self.companion.as_ref(), received)
+            .await;
+        Ok(true)
+    }
+}
+
+/// One link and what it takes to check the answers. It lives in memory: after a restart the
+/// seller scans a new link.
+pub struct SellerSetup {
+    app: Uuid,
+    earlier: Option<Uuid>,
+    /// The App ID of an app that is over. It must not be one of the seller's apps any more:
+    /// two apps with one label could cancel each other's requests.
+    ended: Option<[u8; 16]>,
+    /// Who approved the link, once the answers have passed their checks.
+    approved_by: Option<CreatorPubky>,
+    /// When the certificate of the recorded approval was issued.
+    recorded: Option<u64>,
+    connected: bool,
+    url: Zeroizing<String>,
+    link: ApprovalLink,
+    keys: AppKeys,
+    label: Label,
+    /// The only seller who may approve; `None` if anyone may connect with this link.
+    creator: Option<CreatorPubky>,
+    account: bitkit_claim::AuthRequest,
+    expires_at_ms: u64,
+}
+
+/// An approval that passed the link's checks, and the relay messages to delete once it is
+/// recorded.
+struct ReceivedApproval {
+    approved: ApprovedApp,
+    issued_at: u64,
+    receipt: Receipt,
+}
+
+impl SellerSetup {
+    fn new(
+        client_id: &ClientId,
+        relay: &Url,
+        creator: Option<&CreatorPubky>,
+        known: Option<&Seller>,
+        earlier: Option<EarlierApp>,
+        expires_at_ms: u64,
+    ) -> Result<Self, SellerSetupError> {
+        let label = match known.and_then(|seller| seller.label.as_deref()) {
+            Some(label) => Label::parse(label).map_err(unavailable)?,
+            None => new_label()?,
+        };
+        let earlier_id = earlier.as_ref().map(|app| app.id);
+        let (app, keys, ended) = match earlier {
+            Some(app) if app.renewable => (app.id, app.keys, None),
+            earlier => (
+                Uuid::new_v4(),
+                AppKeys::generate().map_err(unavailable)?,
+                earlier.map(|app| app.keys.app_id_bytes()),
+            ),
+        };
+        // Every approval link has to name the app's own record (Dispatch wire 3.9).
+        let capabilities = Capabilities::builder()
+            .read_write(app_record_path(&keys.app_id_bytes()))
+            .map_err(unavailable)?
+            .finish();
+        let auth = AuthRequest {
+            client_id: client_id.to_string(),
+            // The server never redeems the grant that Bitkit sends with the approval, so
+            // nobody keeps the secret of this key.
+            client_key: *Keypair::random().public_key().as_bytes(),
+            caps: capabilities.to_string(),
+            secret: random_bytes().map_err(unavailable)?,
+        };
+        let params = SigninGrantParams::new(
+            capabilities,
+            relay.clone(),
+            auth.secret,
+            client_id.clone(),
+            pubky::pkarr::PublicKey::try_from(&auth.client_key)
+                .map_err(unavailable)?
+                .into(),
+        );
+        let mut url = SigninGrantDeepLink::new(DeepLinkScheme::PubkyAuth, params).to_url();
+        if let Some(creator) = creator {
+            url.query_pairs_mut()
+                .append_pair("spk", &pubky_id(&identity_key(creator)?));
+        }
+        url.query_pairs_mut()
+            .append_pair(QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM);
+        let account = bitkit_claim::AuthRequest::watch_only_account(relay.clone(), auth.secret);
+
+        let request =
+            AppRequestBody::new(&keys, rights(label.as_str()).map_err(unavailable)?, &auth);
+        let request = AppRequest::sign(&keys, request).map_err(unavailable)?;
+        let signed = serde_json::to_vec(request.signed()).map_err(unavailable)?;
+        let url = ApprovalLink::attach(url.as_str(), &signed, None)
+            .map(Zeroizing::new)
+            .map_err(unavailable)?;
+        Ok(Self {
+            app,
+            earlier: earlier_id,
+            ended,
+            approved_by: None,
+            recorded: None,
+            connected: false,
+            link: ApprovalLink::parse(&url).map_err(unavailable)?,
+            url,
+            keys,
+            label,
+            creator: creator.cloned(),
+            account,
+            expires_at_ms,
+        })
+    }
+
+    /// The link to show to the seller. It holds the secret of this setup.
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// The seller who approved the link, also if the server then refused to connect them.
+    pub fn approved_by(&self) -> Option<&CreatorPubky> {
+        self.approved_by.as_ref()
+    }
+
+    /// Waits for the approval and the account, and checks both; `None` if one isn't there yet.
+    async fn receive(
+        &self,
+        setups: &SellerSetups,
+        wait: Duration,
+    ) -> Result<Option<ReceivedApproval>, SellerSetupError> {
+        let delivery = match self.link.inbox().read(&setups.http, wait).await {
+            Ok(Some(delivery)) => delivery,
+            Ok(None) => return Ok(None),
+            Err(
+                ApprovalError::InvalidMessage
+                | ApprovalError::InvalidClaim
+                | ApprovalError::Oversized { .. },
+            ) => return Err(SellerSetupError::InvalidApproval),
+            Err(_) => return Err(SellerSetupError::Unavailable),
+        };
+        let now_ms = setups.host.now_ms();
+        let (creator, join, issued_at) = self.check_approval(&delivery.claim, now_ms)?;
+        let received = setups.companion.receive(&self.account, wait).await;
+        let Some(body) = received.map_err(unavailable)? else {
+            return Ok(None);
+        };
+        let bitcoin_account = check_account(&body, &self.account, &join.identity, &setups.network)?;
+        Ok(Some(ReceivedApproval {
+            approved: ApprovedApp {
+                id: self.app,
+                earlier: self.earlier,
+                creator,
+                label: self.label.to_string(),
+                bitcoin_account,
+                join,
+            },
+            issued_at,
+            receipt: delivery.receipt,
+        }))
+    }
+
+    /// Deletes the answers from the relay once the approval is recorded. They expire there
+    /// by themselves, so a failure costs nothing.
+    async fn acknowledge(
+        &self,
+        http: &reqwest::Client,
+        companion: &dyn CompanionRelay,
+        mut received: ReceivedApproval,
+    ) {
+        let _ = self
+            .link
+            .inbox()
+            .acknowledge(http, &mut received.receipt)
+            .await;
+        let _ = companion.acknowledge(&self.account).await;
+    }
+
+    /// Who approved, what the app joins with, and when its certificate was issued.
+    fn check_approval(
+        &self,
+        claim: &[u8],
+        now_ms: u64,
+    ) -> Result<(CreatorPubky, JoinRequest, u64), SellerSetupError> {
+        let claim = ApprovalClaim::from_plaintext(claim).map_err(invalid)?;
+        let identity = self.approver(&claim)?;
+        let creator = parse_creator(&format!("pubky{}", pubky_id(&identity))).map_err(invalid)?;
+        if self.creator.as_ref().is_some_and(|only| *only != creator) {
+            return Err(SellerSetupError::OtherSeller);
+        }
+        let paykit = PaykitProtocol::new();
+        let approved = Approval::read(
+            claim.json(),
+            self.link.request(),
+            &identity,
+            &self.keys.bundle_secret(),
+            &|scope| paykit.has_keys(scope),
+        )
+        .map_err(invalid)?;
+        // An app can't use another certificate, so nothing may be stored for one.
+        if !same_rights(approved.cert.scopes(), &self.link.request().body().scopes)
+            || check_certificate(&approved.cert).is_err()
+        {
+            return Err(SellerSetupError::OtherRights);
+        }
+        if approved.cert.expired_at(now_ms) {
+            return Err(SellerSetupError::InvalidApproval);
+        }
+        if self
+            .ended
+            .is_some_and(|app| approved.identity.listed_cert(&app).is_some())
+        {
+            return Err(SellerSetupError::StillConnected);
+        }
+        let join = JoinRequest {
+            identity,
+            keys: self.keys.clone(),
+            request: self.link.request().clone(),
+            approval: claim.json().to_vec(),
+        };
+        Ok((creator, join, approved.cert.issued_at()))
+    }
+
+    /// Who approved the link: the seller that the certificate names, whose signature covers
+    /// this link's secret. Nothing else says so. In particular the server doesn't look at the
+    /// Pubky grant, as it neither reads nor writes on the seller's Homeserver as the seller.
+    fn approver(&self, claim: &ApprovalClaim) -> Result<[u8; 32], SellerSetupError> {
+        #[derive(Deserialize)]
+        struct Approved {
+            cert: SignedDoc,
+        }
+        let approved: Approved = serde_json::from_slice(claim.json()).map_err(invalid)?;
+        let certificate: AppCertBody = approved.cert.peek().map_err(invalid)?;
+        claim
+            .verify(&certificate.identity, self.link.auth())
+            .map_err(invalid)?;
+        Ok(certificate.identity)
+    }
+}
+
+/// Buyers see the label, so it says nothing. It is random because the seller's apps on two
+/// servers must not see each other's orders.
+fn new_label() -> Result<Label, SellerSetupError> {
+    let random: [u8; 10] = random_bytes().map_err(unavailable)?;
+    Label::parse(&zbase32_encode(&random)).map_err(unavailable)
+}
+
+/// The only place that decides whose account it is: the claim carries the seller's signature
+/// over this link's secret.
+fn check_account(
+    body: &[u8],
+    request: &bitkit_claim::AuthRequest,
+    identity: &[u8; 32],
+    network: &BitcoinNetwork,
+) -> Result<BitcoinAccount, SellerSetupError> {
+    let invalid = |_| SellerSetupError::InvalidAccount;
+    let seller =
+        VerifyingKey::from_bytes(identity).map_err(|_| SellerSetupError::InvalidApproval)?;
+    let account = decrypt_and_verify_account(body, request, &seller).map_err(invalid)?;
+    let xpub =
+        validate_xpub(&account.serialized_xpub, account.account_index, network).map_err(invalid)?;
+    Ok(BitcoinAccount {
+        xpub: Zeroizing::new(xpub),
+        account_index: account.account_index,
+    })
+}
+
+fn unavailable<E>(_: E) -> SellerSetupError {
+    SellerSetupError::Unavailable
+}
+
+fn invalid<E>(_: E) -> SellerSetupError {
+    SellerSetupError::InvalidApproval
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use ed25519_dalek::{Signer as _, SigningKey};
+    use paykit_lib_v02::scopes::permissions_for;
+    use pubky_dispatch_client::{
+        clock::TestClock,
+        testing::{
+            AppSpec, ProtocolSpec, START_MS, Seeds, TestHomeserver, TestIdentity, TestSigner,
+        },
+    };
+    use pubky_dispatch_core::{records::claim_signed_bytes, scopes::Permission};
+
+    use super::*;
+
+    fn names(rights: &[&str]) -> Vec<String> {
+        rights.iter().map(|right| (*right).to_owned()).collect()
+    }
+
+    /// A link for a new seller, or for a known one who sells under `label`.
+    fn setup(label: Option<&str>) -> SellerSetup {
+        let known = label.map(|label| Seller {
+            label: Some(label.to_owned()),
+            bitcoin_account: None,
+            usdt_address: None,
+        });
+        SellerSetup::new(
+            &ClientId::new("paykit.server").unwrap(),
+            &Url::parse("https://relay.example/inbox").unwrap(),
+            None,
+            known.as_ref(),
+            None,
+            u64::MAX,
+        )
+        .unwrap()
+    }
+
+    fn has_keys(scope: &str) -> bool {
+        PaykitProtocol::new().has_keys(scope)
+    }
+
+    fn signer(name: &str, rights: &[String]) -> TestSigner {
+        TestSigner::at(
+            TestIdentity::new(&Seeds::default(), name),
+            "https://seller-dispatch.example",
+            Arc::new(TestClock::new(START_MS)),
+            Arc::new(TestHomeserver::new()),
+            ProtocolSpec {
+                keyed_scopes: rights.iter().filter(|r| has_keys(r)).cloned().collect(),
+                ..ProtocolSpec::default()
+            },
+        )
+    }
+
+    /// An approval of `setup` by `name` whose certificate grants `rights`, whatever the link
+    /// asked for.
+    fn approval(setup: &SellerSetup, name: &str, rights: &[String]) -> Vec<u8> {
+        approval_by(&signer(name, rights), setup, rights)
+    }
+
+    fn approval_by(signer: &TestSigner, setup: &SellerSetup, rights: &[String]) -> Vec<u8> {
+        approval_with(signer, setup, rights, &permissions_for(rights))
+    }
+
+    fn approval_with(
+        signer: &TestSigner,
+        setup: &SellerSetup,
+        rights: &[String],
+        permissions: &[Permission],
+    ) -> Vec<u8> {
+        let rights: Vec<&str> = rights.iter().map(String::as_str).collect();
+        let app = AppSpec::new(&rights).with_permissions(permissions);
+        let own = signer.approve(&setup.keys, &app).unwrap();
+        let key = signer.identity().key();
+        let approved = Approval::read(
+            &own.approval,
+            &own.request,
+            &key.public(),
+            &setup.keys.bundle_secret(),
+            &has_keys,
+        )
+        .unwrap();
+        let request = setup.link.request();
+        let approval =
+            Approval::issue(key, request, approved.cert, approved.identity, &has_keys).unwrap();
+        ApprovalClaim::sign(key, setup.link.auth(), &approval)
+            .unwrap()
+            .plaintext()
+    }
+
+    #[test]
+    fn the_link_names_no_path_but_the_app_s_own_record() {
+        let setup = setup(Some("one"));
+        let url = Url::parse(setup.url()).unwrap();
+        let paths: Vec<_> = url
+            .query_pairs()
+            .filter_map(|(name, value)| (name == "caps").then(|| value.into_owned()))
+            .collect();
+        let app_id = zbase32_encode(&setup.keys.app_id_bytes());
+        assert_eq!(
+            paths,
+            [format!("/pub/pubky-dispatch/v1/apps/{app_id}.json:rw")]
+        );
+    }
+
+    #[test]
+    fn the_server_asks_for_three_rights_and_takes_no_others() {
+        let setup = setup(Some("one"));
+        let asked = names(&[
+            "paykit_request:one",
+            "paykit_settlements",
+            "paykit_contacts",
+        ]);
+        assert_eq!(setup.link.request().body().scopes, asked);
+        assert!(
+            setup
+                .check_approval(&approval(&setup, "seller", &asked), START_MS)
+                .is_ok()
+        );
+        for other in [
+            names(&["paykit_request:one", "paykit_settlements"]),
+            names(&[
+                "paykit_request:two",
+                "paykit_settlements",
+                "paykit_contacts",
+            ]),
+            names(&["paykit_request", "paykit_settlements", "paykit_contacts"]),
+            [asked.clone(), names(&["paykit_manage_contacts"])].concat(),
+        ] {
+            let checked = setup.check_approval(&approval(&setup, "seller", &other), START_MS);
+            assert_eq!(
+                checked.err(),
+                Some(SellerSetupError::OtherRights),
+                "{other:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_certificate_that_the_app_could_not_use_is_refused() {
+        let setup = setup(Some("one"));
+        let rights = setup.link.request().body().scopes.clone();
+        let needed = permissions_for(&rights);
+        for permissions in [&needed[1..], &Permission::ALL] {
+            let approval = approval_with(&signer("seller", &rights), &setup, &rights, permissions);
+            assert_eq!(
+                setup.check_approval(&approval, START_MS).err(),
+                Some(SellerSetupError::OtherRights),
+                "{permissions:?}"
+            );
+        }
+
+        let approval = approval(&setup, "seller", &rights);
+        assert!(setup.check_approval(&approval, START_MS).is_ok());
+        assert_eq!(
+            setup.check_approval(&approval, u64::MAX).err(),
+            Some(SellerSetupError::InvalidApproval)
+        );
+    }
+
+    /// `json` as a claim that `name` signs for `setup`.
+    fn claim(setup: &SellerSetup, name: &str, json: &[u8]) -> Vec<u8> {
+        let identity = TestIdentity::new(&Seeds::default(), name);
+        let signed = claim_signed_bytes(&setup.link.auth().secret, json);
+        let signature = SigningKey::from_bytes(&identity.key().secret_bytes()).sign(&signed);
+        [json, signature.to_bytes().as_slice()].concat()
+    }
+
+    #[test]
+    fn one_seller_signs_every_part_of_an_approval() {
+        let setup = setup(Some("one"));
+        let rights = setup.link.request().body().scopes.clone();
+        let [own, foreign] = ["seller", "other"].map(|name| {
+            let approval = approval(&setup, name, &rights);
+            ApprovalClaim::from_plaintext(&approval)
+                .unwrap()
+                .json()
+                .to_vec()
+        });
+        assert!(
+            setup
+                .check_approval(&claim(&setup, "seller", &own), START_MS)
+                .is_ok()
+        );
+
+        let mut mixed: serde_json::Value = serde_json::from_slice(&own).unwrap();
+        let other: serde_json::Value = serde_json::from_slice(&foreign).unwrap();
+        mixed["identity"] = other["identity"].clone();
+        let mixed = serde_json::to_vec(&mixed).unwrap();
+        for refused in [
+            claim(&setup, "other", &own),
+            claim(&setup, "seller", &mixed),
+            claim(&setup, "other", &mixed),
+        ] {
+            assert_eq!(
+                setup.check_approval(&refused, START_MS).err(),
+                Some(SellerSetupError::InvalidApproval)
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_app_waits_until_the_ended_one_is_disconnected() {
+        let ended = AppKeys::generate().unwrap();
+        let known = Seller {
+            label: Some("one".to_owned()),
+            bitcoin_account: None,
+            usdt_address: None,
+        };
+        let setup = SellerSetup::new(
+            &ClientId::new("paykit.server").unwrap(),
+            &Url::parse("https://relay.example/inbox").unwrap(),
+            None,
+            Some(&known),
+            Some(EarlierApp {
+                id: Uuid::new_v4(),
+                keys: ended.clone(),
+                renewable: false,
+            }),
+            u64::MAX,
+        )
+        .unwrap();
+        assert_eq!(setup.label.as_str(), "one");
+        assert_ne!(setup.keys.app_id_bytes(), ended.app_id_bytes());
+
+        let rights = setup.link.request().body().scopes.clone();
+        let approved = approval(&setup, "seller", &rights);
+        assert!(setup.check_approval(&approved, START_MS).is_ok());
+
+        let signer = signer("seller", &rights);
+        let names: Vec<&str> = rights.iter().map(String::as_str).collect();
+        signer.approve(&ended, &AppSpec::new(&names)).unwrap();
+        let approved = approval_by(&signer, &setup, &rights);
+        assert_eq!(
+            setup.check_approval(&approved, START_MS).err(),
+            Some(SellerSetupError::StillConnected)
+        );
+    }
+
+    #[test]
+    fn every_new_seller_gets_a_label_of_their_own() {
+        let labels: HashSet<_> = (0..100).map(|_| setup(None).label.to_string()).collect();
+        assert_eq!(labels.len(), 100);
+        assert!(labels.iter().all(|label| label.len() == 16));
+        assert_eq!(setup(Some("one")).label.as_str(), "one");
+    }
+}

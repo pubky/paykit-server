@@ -10,6 +10,7 @@ mod payment_drains;
 mod payment_request_lifecycles;
 mod process_lock;
 mod seller_app_state;
+mod seller_apps;
 mod usdt_attempts;
 
 pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
@@ -39,3 +40,4 @@ pub use process_lock::{
     release_process_ownership,
 };
 pub use seller_app_state::SellerAppStore;
+pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerApps, identity_key};

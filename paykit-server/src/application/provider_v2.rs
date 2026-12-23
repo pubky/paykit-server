@@ -140,7 +140,9 @@ impl ProviderV2Service {
             .validate(&creator)
             .await
             .map_err(|error| match error {
-                SessionValidationError::Invalid => ProviderV2Error::CreatorSessionInvalid,
+                SessionValidationError::Invalid | SessionValidationError::ReconnectRequired => {
+                    ProviderV2Error::CreatorSessionInvalid
+                }
                 SessionValidationError::Unavailable => ProviderV2Error::CreatorSessionUnavailable,
             })?;
 

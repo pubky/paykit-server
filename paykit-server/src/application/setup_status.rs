@@ -14,6 +14,9 @@ const STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 pub enum SetupStatus {
     Ready,
     SetupRequired,
+    /// The server holds the Creator's account, and the Creator has to approve the server again.
+    /// Only a question that names no asset gets this answer.
+    ReconnectRequired,
     Unavailable,
 }
 
@@ -22,6 +25,7 @@ impl SetupStatus {
         match self {
             Self::Ready => "ready",
             Self::SetupRequired => "setup_required",
+            Self::ReconnectRequired => "reconnect_required",
             Self::Unavailable => "unavailable",
         }
     }
@@ -147,9 +151,10 @@ impl SetupStatusService {
         asset: Option<crate::domain::invoice::CriterionAsset>,
         accepted: Option<AcceptedAsset>,
     ) -> SetupStatus {
-        let status = self.status(creator).await;
-        if status != SetupStatus::Ready {
-            return status;
+        match self.status(creator).await {
+            SetupStatus::Ready => {}
+            SetupStatus::ReconnectRequired => return SetupStatus::SetupRequired,
+            status => return status,
         }
         let asks_usdt = asset == Some(crate::domain::invoice::CriterionAsset::Usdt)
             || accepted == Some(AcceptedAsset::Usdt);
@@ -183,6 +188,7 @@ impl SetupStatusService {
         match tokio::time::timeout(self.timeout, self.sessions.validate(creator)).await {
             Ok(Ok(())) => SetupStatus::Ready,
             Ok(Err(SessionValidationError::Invalid)) => SetupStatus::SetupRequired,
+            Ok(Err(SessionValidationError::ReconnectRequired)) => SetupStatus::ReconnectRequired,
             Ok(Err(SessionValidationError::Unavailable)) => {
                 crate::diagnostics::failure(
                     "setup_status",

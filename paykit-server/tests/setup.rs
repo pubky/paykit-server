@@ -154,11 +154,46 @@ impl SetupCompleter for PresenceCompleter {
         _creator: &paykit_server::domain::locks::CreatorPubky,
     ) -> Result<bool, Completion> {
         self.presence_calls.fetch_add(1, Ordering::SeqCst);
-        self.result
+        self.result.clone()
     }
 
     async fn complete(&self, _: Box<dyn SetupAttempt>) -> Completion {
         Completion::DurableSuccess
+    }
+}
+
+/// Starts setups for anyone and for the creator it knows.
+struct KnownCreatorCompleter(paykit_server::domain::locks::CreatorPubky);
+
+#[async_trait]
+impl SetupCompleter for KnownCreatorCompleter {
+    async fn start(&self) -> Result<StartedSetup, Completion> {
+        Ok(StartedSetup::new(
+            "pubkyauth://signin_grant?for=anyone".to_owned(),
+            Box::new(MockAttempt),
+        ))
+    }
+
+    async fn start_for(
+        &self,
+        creator: &paykit_server::domain::locks::CreatorPubky,
+    ) -> Result<StartedSetup, Completion> {
+        assert_eq!(creator, &self.0);
+        Ok(StartedSetup::new(
+            "pubkyauth://signin_grant?for=creator".to_owned(),
+            Box::new(MockAttempt),
+        ))
+    }
+
+    async fn creator_held(
+        &self,
+        _creator: &paykit_server::domain::locks::CreatorPubky,
+    ) -> Result<bool, Completion> {
+        Ok(true)
+    }
+
+    async fn complete(&self, _: Box<dyn SetupAttempt>) -> Completion {
+        Completion::ReconnectRequired(self.0.clone())
     }
 }
 
@@ -247,6 +282,196 @@ async fn reconnect_route_requires_one_explicit_canonical_creator() {
     )
     .unwrap();
     assert!(body.contains("x-bitkit-claim=paykit-access-v1.usdt-address-v1"));
+}
+
+const CREATOR: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
+const SETUP_QUERY: &str = "return_to=https%3A%2F%2Fapp.example%2Fsettings&state=state-1";
+
+fn known_creator() -> Arc<KnownCreatorCompleter> {
+    let creator = paykit_server::domain::locks::parse_creator(CREATOR).unwrap();
+    Arc::new(KnownCreatorCompleter(creator))
+}
+
+#[tokio::test]
+async fn setup_takes_the_creator_who_has_to_approve_it() {
+    let router = setup_router(service(known_creator(), Arc::new(ManualClock::default())));
+    for uri in [
+        format!("/setup?{SETUP_QUERY}&creator=invalid"),
+        format!("/setup?{SETUP_QUERY}&creator={}", &CREATOR["pubky".len()..]),
+        format!("/setup?{SETUP_QUERY}&creator={CREATOR}&creator={CREATOR}"),
+        format!("/setup?{SETUP_QUERY}&creator={CREATOR}&asset=USDT"),
+        format!("/setup?creator={CREATOR}"),
+    ] {
+        let response = request(router.clone(), Method::GET, &uri).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+    }
+    for (query, link) in [
+        (SETUP_QUERY.to_owned(), "for=anyone"),
+        (format!("creator={CREATOR}&{SETUP_QUERY}"), "for=creator"),
+    ] {
+        let response = request(router.clone(), Method::GET, &format!("/setup?{query}")).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-security-policy"],
+            "frame-ancestors https://app.example"
+        );
+        let shell = body(response).await;
+        assert!(shell.contains(link));
+        assert!(!shell.contains(CREATOR));
+    }
+}
+
+#[tokio::test]
+async fn a_setup_for_a_creator_counts_against_both_budgets() {
+    let service = |setup_per_ip_per_minute, creator_held_per_ip_per_minute| {
+        setup_router(SetupService::with_poll_timeout(
+            vec!["https://app.example".to_owned()],
+            known_creator(),
+            Arc::new(ManualClock::default()),
+            SetupLimits {
+                max_polls_per_flow: 2,
+                max_polls: 4,
+                setup_per_ip_per_minute,
+                creator_held_per_ip_per_minute,
+                max_pending_setup_flows: 100,
+            },
+            Duration::ZERO,
+        ))
+    };
+    let anyone = format!("/setup?{SETUP_QUERY}");
+    let creator = format!("/setup?{SETUP_QUERY}&creator={CREATOR}");
+    let held = format!("/setup/creator-held?creator={CREATOR}");
+    let refused = format!("/setup?return_to=https://other.example&state=s&creator={CREATOR}");
+    use StatusCode as Status;
+    for (router, requests) in [
+        (
+            service(100, 2),
+            [
+                (&refused, Status::BAD_REQUEST),
+                (&held, Status::OK),
+                (&creator, Status::OK),
+                (&creator, Status::TOO_MANY_REQUESTS),
+                (&held, Status::TOO_MANY_REQUESTS),
+                (&anyone, Status::OK),
+            ],
+        ),
+        (
+            service(2, 100),
+            [
+                (&refused, Status::BAD_REQUEST),
+                (&creator, Status::OK),
+                (&anyone, Status::OK),
+                (&creator, Status::TOO_MANY_REQUESTS),
+                (&anyone, Status::TOO_MANY_REQUESTS),
+                (&held, Status::OK),
+            ],
+        ),
+    ] {
+        for (uri, status) in requests {
+            let response = request(router.clone(), Method::GET, uri).await;
+            assert_eq!(response.status(), status, "{uri}");
+            if status == Status::TOO_MANY_REQUESTS {
+                assert_eq!(response.headers()["retry-after"], "60");
+                assert_eq!(body(response).await, r#"{"error":"rate_limited"}"#);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_known_creator_who_approves_a_link_for_anyone_goes_on_with_one_for_them() {
+    let setup = service(known_creator(), Arc::new(ManualClock::default()));
+    let flow = setup
+        .begin(peer(), "https://app.example/settings", "state-1")
+        .await
+        .unwrap();
+    let router = setup_router(setup);
+    // The page may ask again, for example after its browser was in the background.
+    for _ in 0..2 {
+        let response = request(
+            router.clone(),
+            Method::POST,
+            &format!("/setup/{}/complete", flow.flow_id),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body(response).await).unwrap(),
+            serde_json::json!({"error": "reconnect_required", "creator": CREATOR})
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_page_that_goes_on_for_a_known_creator_counts_once_against_the_limits() {
+    let setup = limited_service(known_creator(), Arc::new(ManualClock::default()), 1, 2);
+    let return_to = "https://app.example/settings";
+    let flow = setup.begin(peer(), return_to, "state-1").await.unwrap();
+    let router = setup_router(setup);
+    let next = |flow: &str| {
+        format!(
+            "/setup?return_to=https%3A%2F%2Fapp.example%2Fsettings&state=state-1&creator={CREATOR}&after={flow}"
+        )
+    };
+    let get = |uri: String| {
+        let router = router.clone();
+        async move { request(router, Method::GET, &uri).await.status() }
+    };
+    // The flow hasn't ended yet, and an unknown one never does.
+    assert_eq!(
+        get(next(&flow.flow_id)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    assert_eq!(get(next("unknown")).await, StatusCode::TOO_MANY_REQUESTS);
+
+    let complete = format!("/setup/{}/complete", flow.flow_id);
+    let ended = request(router.clone(), Method::POST, &complete).await;
+    assert_eq!(ended.status(), StatusCode::CONFLICT);
+    assert_eq!(get(next(&flow.flow_id)).await, StatusCode::OK);
+    assert_eq!(
+        get(next(&flow.flow_id)).await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+/// The page before it is visible already, so its embedder has to hear of the failure.
+#[tokio::test]
+async fn a_page_that_can_not_go_on_tells_its_embedder() {
+    let setup = limited_service(known_creator(), Arc::new(ManualClock::default()), 1, 2);
+    setup
+        .begin(peer(), "https://app.example/settings", "state-1")
+        .await
+        .unwrap();
+    let router = setup_router(setup);
+    let get = |origin: &str, after: &str| {
+        let uri = format!("/setup?return_to={origin}&state=%3C1&creator={CREATOR}{after}");
+        let router = router.clone();
+        async move { request(router, Method::GET, &uri).await }
+    };
+    let failed = get("https://app.example", "&after=flow").await;
+    assert_eq!(failed.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(failed.headers()["retry-after"], "60");
+    assert_eq!(failed.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(
+        failed.headers()["content-security-policy"],
+        "frame-ancestors https://app.example"
+    );
+    let page = body(failed).await;
+    assert!(
+        page.contains(
+            r#"window.parent.postMessage({type:'paykit-setup-callback',state:"\u003c1",error:'setup-failed'},"https://app.example")"#
+        ),
+        "{page}"
+    );
+
+    // Nobody waits for a first page like that, and nothing goes to an origin that isn't allowed.
+    for response in [
+        get("https://app.example", "").await,
+        get("https://other.example", "&after=flow").await,
+    ] {
+        assert_eq!(response.headers()["content-type"], "application/json");
+    }
 }
 
 #[tokio::test]
@@ -751,7 +976,7 @@ async fn request_json(router: axum::Router, uri: &str, payload: serde_json::Valu
 
 async fn body(response: Response) -> String {
     String::from_utf8(
-        to_bytes(response.into_body(), 64 * 1024)
+        to_bytes(response.into_body(), 512 * 1024)
             .await
             .unwrap()
             .to_vec(),
@@ -1510,8 +1735,8 @@ async fn completion_survives_a_cancelled_request_and_then_releases_reservation()
 #[tokio::test]
 async fn setup_shell_renders_a_scannable_qr_for_a_full_length_auth_url() {
     // Real Bitkit setup URLs carry the shared capability and permission list, so they are far
-    // longer than the mock ones elsewhere in this file. High error correction shrinks QR capacity,
-    // so assert a realistic URL still fits instead of panicking at request time.
+    // longer than the mock ones elsewhere in this file. Assert that a realistic URL fits instead
+    // of panicking at request time.
     let auth_request = paykit_sdk::PubkySessionBootstrap::new(PAYKIT_CLIENT_ID)
         .unwrap()
         .start_sign_in_auth(LOCAL_DEMO_CAPABILITIES)
@@ -1535,6 +1760,14 @@ async fn setup_shell_renders_a_scannable_qr_for_a_full_length_auth_url() {
     // The same URL stays in the DOM as a deep link for touch devices, HTML-escaped.
     assert!(shell.contains("x-bitkit-claim=paykit-access-v1.watch-only-account-v1"));
     assert!(shell.contains(r#"class="bitkit-btn""#));
+}
+
+#[tokio::test]
+async fn setup_shell_renders_a_qr_for_a_link_with_a_signed_approval_request() {
+    let request = "A".repeat(1_500);
+    let link = format!("pubkyauth://signin_grant?x-pubky-dispatch-request={request}");
+    let shell = setup_shell(service_with_authorization_url(&link)).await;
+    assert!(shell.contains(r#"<svg aria-label="Bitkit authorization QR code""#));
 }
 
 #[tokio::test]
@@ -1587,7 +1820,15 @@ async fn valid_setup_preserves_polling_and_secret_free_callback_shell() {
         .split_once("<script>")
         .expect("setup shell contains polling script")
         .1;
-    for forbidden in ["pubkyauth://", "response.json", "response.text", "console."] {
+    // The only answer the page reads names the creator that the next setup is for.
+    assert_eq!(
+        script
+            .matches("if(response.status===409){const {creator}=await response.json();")
+            .count(),
+        1
+    );
+    assert_eq!(script.matches("response.json").count(), 1);
+    for forbidden in ["pubkyauth://", "response.text", "console."] {
         assert!(
             !script.contains(forbidden),
             "setup script contained forbidden value {forbidden}"
@@ -1633,7 +1874,7 @@ async fn setup_shell_matches_the_bitkit_qr_and_touch_deep_link_shape() {
     assert!(
         shell.contains("main{width:100%;display:flex;align-items:center;justify-content:center}")
     );
-    assert!(shell.contains("@media (hover:none) and (pointer:coarse)"));
+    assert!(shell.contains("@media (pointer:coarse){.qr-wrap{display:none}"));
     assert!(!shell.contains("companion"));
     assert!(!shell.contains("authenticate-paykit"));
     assert!(!shell.contains("xpub"));

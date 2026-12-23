@@ -55,14 +55,27 @@ async fn begin(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response<Body> {
-    let Some((return_to, state, None, _)) = parse_setup_query(query.as_deref(), false) else {
+    let Some(query) = parse_setup_query(query.as_deref(), false) else {
         return invalid_request();
     };
+    let (return_to, state) = (query.return_to, query.state);
     let client = client_ip(peer, &headers, trusted_proxy_hops);
-    response_for_begin(
-        service.begin(client, &return_to, &state).await,
-        service.bitcoin_network(),
-    )
+    let started = match query.creator {
+        Some(creator) => {
+            let after = query.after.as_deref();
+            service
+                .begin_for_creator(client, &return_to, &state, &creator, after)
+                .await
+        }
+        None => service.begin(client, &return_to, &state).await,
+    };
+    let goes_on = query.after.is_some() && started.is_err();
+    let response = response_for_begin(started, service.bitcoin_network());
+    // A page that was on screen already went on with this one, so its embedder waits for an end.
+    match service.allowed_origin(&return_to).filter(|_| goes_on) {
+        Some(origin) => failure_page(response, &state, &origin),
+        None => response,
+    }
 }
 
 async fn reconnect(
@@ -74,7 +87,13 @@ async fn reconnect(
     headers: HeaderMap,
     RawQuery(query): RawQuery,
 ) -> Response<Body> {
-    let Some((return_to, state, Some(creator), scope)) = parse_setup_query(query.as_deref(), true)
+    let Some(SetupQuery {
+        return_to,
+        state,
+        creator: Some(creator),
+        scope,
+        ..
+    }) = parse_setup_query(query.as_deref(), true)
     else {
         return invalid_request();
     };
@@ -142,29 +161,41 @@ async fn complete(
     response_for_poll(service.complete_and_poll(&flow_id).await)
 }
 
-fn parse_setup_query(
-    query: Option<&str>,
-    reconnect: bool,
-) -> Option<(String, String, Option<CreatorPubky>, ReconnectScope)> {
+struct SetupQuery {
+    return_to: String,
+    state: String,
+    creator: Option<CreatorPubky>,
+    scope: ReconnectScope,
+    /// The flow whose page goes on with this setup.
+    after: Option<String>,
+}
+
+fn parse_setup_query(query: Option<&str>, reconnect: bool) -> Option<SetupQuery> {
     let mut return_to = None;
     let mut state = None;
     let mut creator = None;
     let mut scope = None;
+    let mut after = None;
     for (key, value) in url::form_urlencoded::parse(query?.as_bytes()) {
         match key.as_ref() {
             "return_to" if return_to.is_none() => return_to = Some(value.into_owned()),
             "state" if state.is_none() => state = Some(value.into_owned()),
-            "creator" if reconnect && creator.is_none() => {
-                creator = Some(parse_creator(&value).ok()?)
-            }
+            "creator" if creator.is_none() => creator = Some(parse_creator(&value).ok()?),
             // `asset=USDT` asks Bitkit for the USDT address alone.
             "asset" if reconnect && scope.is_none() && value == "USDT" => {
                 scope = Some(ReconnectScope::UsdtOnly)
             }
+            "after" if !reconnect && after.is_none() => after = Some(value.into_owned()),
             _ => return None,
         }
     }
-    Some((return_to?, state?, creator, scope.unwrap_or_default()))
+    Some(SetupQuery {
+        return_to: return_to?,
+        state: state?,
+        creator,
+        scope: scope.unwrap_or_default(),
+        after,
+    })
 }
 
 fn parse_creator_held_query(query: Option<&str>) -> Option<CreatorPubky> {
@@ -202,21 +233,35 @@ fn iframe_response(flow: StartedFlow, bitcoin_network: Option<&BitcoinNetwork>) 
     // It is a separate type because a `paykit-setup-callback` without `error` means setup completed.
     // A QR click copies its `data-url`. `writeText` runs before any await: Safari rejects the write
     // once the click's activation is gone. Embedded, Chromium also needs `allow="clipboard-write"`.
+    // A 409 names a known creator who approved a link for anyone: the page goes on with a link for them.
     let shell = format!(
-        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{css}</style><main><div class=\"qr-wrap\"><button type=\"button\" class=\"qr\" data-testid=\"paykit-auth-qr\" data-url=\"{authorization_url}\" aria-label=\"Copy authorization link\">{qr_svg}</button><span class=\"qr-status\" role=\"status\"></span></div><a class=\"bitkit-btn\" href=\"{authorization_url}\"{android_href}{ios_href}>Continue with Bitkit</a></main><script>\nconst flowId={flow_id};const state={state};const targetOrigin={origin};\nwindow.parent.postMessage({{type:'paykit-setup-ready',state}},targetOrigin);\nconst bitkitButton=document.querySelector('.bitkit-btn');const userAgent=navigator.userAgent;if(bitkitButton.dataset.androidHref&&/Android/i.test(userAgent)){{bitkitButton.href=bitkitButton.dataset.androidHref;}}else if(bitkitButton.dataset.iosHref&&(/iPhone|iPad|iPod/i.test(userAgent)||(/Macintosh/i.test(userAgent)&&navigator.maxTouchPoints>1))){{bitkitButton.href=bitkitButton.dataset.iosHref;bitkitButton.target='_top';}}\nconst qr=document.querySelector('.qr');const qrStatus=document.querySelector('.qr-status');let qrStatusTimer;qr.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(qr.dataset.url);qrStatus.textContent='Copied';}}catch(_error){{qrStatus.textContent='Could not copy';}}clearTimeout(qrStatusTimer);qrStatusTimer=setTimeout(()=>{{qrStatus.textContent='';}},2000);}});\nconst retryable=new Set([408,425,429,502,503,504]);let delay=500;\nasync function poll(){{try{{const response=await fetch('/setup/'+flowId+'/complete',{{method:'POST'}});if(response.status===200){{window.parent.postMessage({{type:'paykit-setup-callback',state}},targetOrigin);return;}}if(!retryable.has(response.status)){{window.parent.postMessage({{type:'paykit-setup-callback',state,error:'setup-failed'}},targetOrigin);return;}}}}catch(_error){{}}setTimeout(poll,delay);delay=Math.min(delay*2,5000);}}setTimeout(poll,delay);\n</script>"
+        "<!doctype html><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><style>{css}</style><main><div class=\"qr-wrap\"><button type=\"button\" class=\"qr\" data-testid=\"paykit-auth-qr\" data-url=\"{authorization_url}\" aria-label=\"Copy authorization link\">{qr_svg}</button><span class=\"qr-status\" role=\"status\"></span></div><a class=\"bitkit-btn\" href=\"{authorization_url}\"{android_href}{ios_href}>Continue with Bitkit</a></main><script>\nconst flowId={flow_id};const state={state};const targetOrigin={origin};\nwindow.parent.postMessage({{type:'paykit-setup-ready',state}},targetOrigin);\nconst bitkitButton=document.querySelector('.bitkit-btn');const userAgent=navigator.userAgent;if(bitkitButton.dataset.androidHref&&/Android/i.test(userAgent)){{bitkitButton.href=bitkitButton.dataset.androidHref;}}else if(bitkitButton.dataset.iosHref&&(/iPhone|iPad|iPod/i.test(userAgent)||(/Macintosh/i.test(userAgent)&&navigator.maxTouchPoints>1))){{bitkitButton.href=bitkitButton.dataset.iosHref;bitkitButton.target='_top';}}\nconst qr=document.querySelector('.qr');const qrStatus=document.querySelector('.qr-status');let qrStatusTimer;qr.addEventListener('click',async()=>{{try{{await navigator.clipboard.writeText(qr.dataset.url);qrStatus.textContent='Copied';}}catch(_error){{qrStatus.textContent='Could not copy';}}clearTimeout(qrStatusTimer);qrStatusTimer=setTimeout(()=>{{qrStatus.textContent='';}},2000);}});\nconst retryable=new Set([408,425,429,502,503,504]);let delay=500;\nasync function poll(){{try{{const response=await fetch('/setup/'+flowId+'/complete',{{method:'POST'}});if(response.status===200){{window.parent.postMessage({{type:'paykit-setup-callback',state}},targetOrigin);return;}}if(response.status===409){{const {{creator}}=await response.json();location.replace('/setup?'+new URLSearchParams({{creator,return_to:targetOrigin,state,after:flowId}}));return;}}if(!retryable.has(response.status)){{window.parent.postMessage({{type:'paykit-setup-callback',state,error:'setup-failed'}},targetOrigin);return;}}}}catch(_error){{}}setTimeout(poll,delay);delay=Math.min(delay*2,5000);}}setTimeout(poll,delay);\n</script>"
     );
-    let mut response = Response::new(Body::from(shell));
-    *response.status_mut() = StatusCode::OK;
-    response.headers_mut().insert(
+    page_in(Response::new(Body::empty()), shell, &flow.origin)
+}
+
+/// Turns the answer to a setup that failed into a page that tells its embedder so.
+fn failure_page(response: Response<Body>, state: &str, origin: &str) -> Response<Body> {
+    let state = json_for_script(state);
+    let target_origin = json_for_script(origin);
+    let page = format!(
+        "<!doctype html><meta charset=\"utf-8\"><script>window.parent.postMessage({{type:'paykit-setup-callback',state:{state},error:'setup-failed'}},{target_origin});</script>"
+    );
+    page_in(response, page, origin)
+}
+
+/// Puts a page that only `origin` can embed into a response.
+fn page_in(mut response: Response<Body>, page: String, origin: &str) -> Response<Body> {
+    *response.body_mut() = Body::from(page);
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response.headers_mut().insert(
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
         header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_str(&format!("frame-ancestors {}", flow.origin))
+        HeaderValue::from_str(&format!("frame-ancestors {origin}"))
             .expect("validated origin is a header value"),
     );
     response
@@ -229,7 +274,7 @@ body{display:flex;align-items:center;justify-content:center;background:transpare
 /* Without this the flex item shrinks to its content, so the touch button's width:100% only
    reaches the QR panel's width instead of the frame's. */
 main{width:100%;display:flex;align-items:center;justify-content:center}
-.qr{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:192px;height:192px;padding:12px;border:0;border-radius:8px;background:#fff;font:inherit;cursor:pointer}
+.qr{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:var(--side);height:var(--side);--side:clamp(192px,min(100vw,100vh),320px);padding:8px;border:0;border-radius:8px;background:#fff;font:inherit;cursor:pointer}
 /* Inside the QR: pubky.app sizes its frame to the QR's 192px, which cuts off a ring drawn outside. */
 .qr:focus-visible{outline-offset:-3px}
 .qr svg{display:block;width:100%;height:100%;transition:opacity .15s}.qr:hover svg{opacity:.9}.qr:active svg{opacity:.8}
@@ -241,14 +286,15 @@ main{width:100%;display:flex;align-items:center;justify-content:center}
 
 /* Touch devices cannot scan their own screen, so they get the same URL as a deep link. Keyed on the
    pointer type, not viewport width: this page renders inside a small parent iframe, which would
-   always read as narrow. */
-@media (hover:none) and (pointer:coarse){.qr-wrap{display:none}.bitkit-btn{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;height:60px;padding:20px 32px;border-radius:9999px;background:#303034;color:#d4d4db;text-decoration:none}}
+   always read as narrow. pubky.app makes its frame low on the same condition. */
+@media (pointer:coarse){.qr-wrap{display:none}.bitkit-btn{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;height:60px;padding:20px 32px;border-radius:9999px;background:#303034;color:#d4d4db;text-decoration:none}}
 "#;
 
-/// The QR a creator scans with Bitkit. High error correction so a centered brand badge added by the
-/// embedder stays scannable.
+/// The QR a creator scans with Bitkit. A link that carries a signed approval request is long: the
+/// lowest error correction keeps its modules as large as the panel allows. So nothing may cover a
+/// part of the code.
 fn render_authorization_qr_svg(authorization_url: &str) -> String {
-    QrCode::with_error_correction_level(authorization_url.as_bytes(), qrcode::EcLevel::H)
+    QrCode::with_error_correction_level(authorization_url.as_bytes(), qrcode::EcLevel::L)
         .expect("Pubky authorization URL fits QR capacity")
         .render::<svg::Color>()
         .min_dimensions(192, 192)
@@ -360,6 +406,10 @@ fn json_for_script(value: &str) -> String {
 fn response_for_poll(result: PollResult) -> Response<Body> {
     match result {
         PollResult::Complete => safe_response(StatusCode::OK, json!({"status":"complete"})),
+        PollResult::ReconnectRequired(creator) => safe_response(
+            StatusCode::CONFLICT,
+            json!({"error":"reconnect_required","creator":creator.to_string()}),
+        ),
         PollResult::PendingTimeout => {
             safe_response(StatusCode::REQUEST_TIMEOUT, json!({"status":"pending"}))
         }

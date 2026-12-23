@@ -75,28 +75,6 @@ pub struct SellerAppStore {
 }
 
 impl SellerAppStore {
-    /// Adds an app without state for a known seller and returns its ID.
-    pub async fn add_app(
-        pool: &PgPool,
-        crypto: &Crypto,
-        creator: &CreatorPubky,
-    ) -> Result<Uuid, PersistenceError> {
-        let id = Uuid::new_v4();
-        let added = sqlx::query(
-            "INSERT INTO seller_apps (id, creator_id)
-             SELECT $1, id FROM creators WHERE creator_lookup_hash = $2",
-        )
-        .bind(id)
-        .bind(creator_hash(crypto, creator).as_bytes().as_slice())
-        .execute(pool)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        if added.rows_affected() == 0 {
-            return Err(PersistenceError::CorruptOrMissing);
-        }
-        Ok(id)
-    }
-
     /// Opens the state of the seller's app `seller_app_id`, which the SDK keeps in
     /// `namespace`. A store opened before for the same app can't write any more.
     pub async fn open(
