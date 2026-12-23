@@ -5,7 +5,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgConnectOptions};
 use uuid::Uuid;
 
-const REQUIRED_TABLES: [&str; 18] = [
+const REQUIRED_TABLES: [&str; 17] = [
     "deployment_metadata",
     "creators",
     "reader_assignments",
@@ -13,7 +13,6 @@ const REQUIRED_TABLES: [&str; 18] = [
     "outbox",
     "bitcoin_observations",
     "usdt_observations",
-    "buyer_contacts",
     "marketplace_payment_preparations",
     "marketplace_settlements",
     "bitcoin_address_owners",

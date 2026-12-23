@@ -950,14 +950,6 @@ async fn provider_v2_usdt_create_replay_conflict_and_restart_status_use_canonica
     assert!(terminal.usdt_arbitrum.unwrap().finalized);
     assert!(terminal.bitcoin.is_none());
 
-    let buyer_contact_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM buyer_contacts WHERE invoice_id = $1")
-            .bind(created.invoice_id())
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(buyer_contact_count, 1);
-
     // A later Bitcoin observation sweep must not expire timely canonical USDT settlement.
     restarted
         .observation_targets_at(deadline + time::Duration::seconds(1))

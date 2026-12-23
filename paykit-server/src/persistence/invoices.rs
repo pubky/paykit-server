@@ -4,7 +4,6 @@
 //! repository persists those complete SDK inputs inside Creator-bound AEAD
 //! envelopes before reporting invoice success.
 
-mod buyer_contacts;
 mod provider_v2;
 mod readers;
 mod settlement;
@@ -12,7 +11,6 @@ mod usdt;
 
 use usdt::TRANSFER_PENDING;
 
-pub use buyer_contacts::PendingBuyerContact;
 pub use provider_v2::{ProviderV2AtomicInvoiceInput, ProviderV2CreateResult, ProviderV2Status};
 
 use std::sync::Arc;
@@ -40,7 +38,7 @@ use crate::{
     bitcoin::{DirectBinding, ObservationAction, ObservationTarget, TrackedOutput},
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
-        locks::{BundleId, CreatorPubky, ReaderPubky, parse_reader},
+        locks::{BundleId, CreatorPubky, ReaderPubky},
         payment::BitcoinOutpoint,
         payment_request_lifecycle::PaymentRequestLifecycleState,
     },

@@ -1,7 +1,6 @@
 //! Concrete per-Creator Paykit SDK boundary used by durable outbox workers.
 
 mod allowances;
-mod buyer_contacts;
 mod payment_status;
 
 pub use allowances::{

@@ -44,3 +44,6 @@ SET proposal_expires_at = COALESCE(
     (SELECT payment_deadline FROM invoices WHERE id = lifecycle.invoice_id)
 )
 WHERE request_state = 'proposed' AND proposal_expires_at IS NULL;
+
+-- The seller's Bitkit adds the buyers to their contacts now.
+DROP TABLE buyer_contacts;

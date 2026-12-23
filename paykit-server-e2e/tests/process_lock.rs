@@ -12,7 +12,6 @@ mod common;
 
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bitcoin::hashes::{Hash, sha256};
 use ed25519_dalek::{Signer, SigningKey};
 use paykit_sdk::{
     PAYKIT_AUTHORIZER_SESSION_CAPABILITIES, PAYKIT_SESSION_CAPABILITIES, PaykitIdentitySecretKey,
@@ -27,7 +26,6 @@ use paykit_server::{
     crypto::Crypto,
     domain::{
         locks::{ReaderPubky, parse_creator, parse_reader},
-        payment::BitcoinOutpoint,
         receiving::UsdtAddress,
     },
     http::auth::signature_preimage,
@@ -3155,7 +3153,6 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
     }
 
     const OUTBOX_BARRIER_KEY: i64 = 7_111_222_333_444_001;
-    const BUYER_CONTACT_BARRIER_KEY: i64 = 7_111_222_333_444_002;
 
     let database = TestDatabase::create().await;
     let config = config_with_poll_and_drain(database.database_url(), TRUSTED_KEY, "50ms", "5s");
@@ -3206,11 +3203,11 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
         .await
         .unwrap();
 
-    // Install BEFORE UPDATE triggers on outbox and buyer_contacts that count every
-    // committed UPDATE and wait on advisory locks while our test holds them.
+    // Install a BEFORE UPDATE trigger on outbox that counts every committed UPDATE and
+    // waits on an advisory lock while our test holds it.
     sqlx::raw_sql(&format!(
         "CREATE TABLE test_claim_trigger_hits (name TEXT PRIMARY KEY, hits INTEGER NOT NULL); \
-         INSERT INTO test_claim_trigger_hits (name, hits) VALUES ('outbox', 0), ('buyer_contacts', 0); \
+         INSERT INTO test_claim_trigger_hits (name, hits) VALUES ('outbox', 0); \
          CREATE FUNCTION delay_outbox_claim() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN \
              PERFORM pg_advisory_xact_lock({OUTBOX_BARRIER_KEY}); \
@@ -3218,15 +3215,7 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
              RETURN NEW; \
          END $$; \
          CREATE TRIGGER delay_outbox_claim BEFORE UPDATE ON outbox \
-         FOR EACH ROW EXECUTE FUNCTION delay_outbox_claim(); \
-         CREATE FUNCTION delay_buyer_contact_claim() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN \
-             PERFORM pg_advisory_xact_lock({BUYER_CONTACT_BARRIER_KEY}); \
-             UPDATE test_claim_trigger_hits SET hits = hits + 1 WHERE name = 'buyer_contacts'; \
-             RETURN NEW; \
-         END $$; \
-         CREATE TRIGGER delay_buyer_contact_claim BEFORE UPDATE ON buyer_contacts \
-         FOR EACH ROW EXECUTE FUNCTION delay_buyer_contact_claim();"
+         FOR EACH ROW EXECUTE FUNCTION delay_outbox_claim();"
     ))
     .execute(&pool)
     .await
@@ -3388,75 +3377,6 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
             .await
             .unwrap()
     );
-    // Keep outbox row delivered so Class 3 isolates buyer_contacts cleanly.
-    sqlx::query(
-        "UPDATE outbox SET status = 'delivered', lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL WHERE id = $1",
-    )
-    .bind(rec_claim.id())
-    .execute(&pool)
-    .await
-    .unwrap();
-
-    // Class 3: Barrier-held buyer_contacts claim (buyer_contacts_loop).
-    let outpoint =
-        BitcoinOutpoint::new(&sha256::Hash::hash(binding.as_bytes()).to_string(), 0).unwrap();
-    invoices
-        .apply_bitcoin_observation(&address, &outpoint, 100, 0, true)
-        .await
-        .unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(BUYER_CONTACT_BARRIER_KEY)
-        .execute(&mut barrier_conn)
-        .await
-        .unwrap();
-    server
-        .runtime
-        .grant_ownership_until(tokio::time::Instant::now() + Duration::from_secs(30));
-
-    wait_for_xact_lock_waiter(&pool, BUYER_CONTACT_BARRIER_KEY).await;
-    server.runtime.suspend_admission();
-    sqlx::query("SELECT pg_advisory_unlock($1)")
-        .bind(BUYER_CONTACT_BARRIER_KEY)
-        .execute(&mut barrier_conn)
-        .await
-        .unwrap();
-    wait_for_trigger_hits(&pool, "buyer_contacts", 2).await;
-    let (is_due, completed): (bool, bool) = sqlx::query_as(
-        "SELECT next_attempt_at <= clock_timestamp() + INTERVAL '5 seconds', \
-                completed_at IS NOT NULL \
-         FROM buyer_contacts LIMIT 1",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(
-        is_due,
-        "suspended buyer_contact claim must restore next_attempt_at immediately"
-    );
-    assert!(!completed);
-
-    // Verify CAS-fenced safety: a stale buyer_contact release never overwrites a replacement update.
-    let bc_claim = invoices.claim_buyer_contact().await.unwrap().unwrap();
-    sqlx::query("UPDATE buyer_contacts SET completed_at = clock_timestamp() WHERE invoice_id = $1")
-        .bind(bc_claim.invoice_id)
-        .execute(&pool)
-        .await
-        .unwrap();
-    assert!(
-        !invoices
-            .release_unstarted_buyer_contact(&bc_claim)
-            .await
-            .unwrap()
-    );
-    let completed_after: bool = sqlx::query_scalar(
-        "SELECT completed_at IS NOT NULL FROM buyer_contacts WHERE invoice_id = $1",
-    )
-    .bind(bc_claim.invoice_id)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    assert!(completed_after);
-
     barrier_conn.close().await.unwrap();
     server.stop.send(()).unwrap();
     let _ = server.run.await.unwrap();

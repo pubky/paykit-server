@@ -1273,7 +1273,6 @@ fn spawn_owned_workers(
     for worker in extra_settling {
         settling.spawn(worker(runtime.clone()));
     }
-    tasks.spawn(buyer_contacts_loop(workers.clone(), runtime.clone()));
     if let Some(verifier) = workers.usdt.clone() {
         tasks.spawn(usdt_observations_loop(
             verifier.clone(),
@@ -1310,63 +1309,6 @@ async fn seller_apps_loop(orders: Arc<SellerOrders>, runtime: Arc<Runtime>) {
     tokio::select! {
         () = runtime.force_abort_settling() => {}
         () = orders.feeds().settle() => {}
-    }
-}
-
-async fn buyer_contacts_loop(workers: Arc<WorkerComponents>, runtime: Arc<Runtime>) {
-    let mut interval = tokio::time::interval(workers.outbox_poll_interval);
-    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            biased;
-            _ = runtime.cancelled() => break,
-            _ = interval.tick() => {}
-        }
-        if !runtime.may_start_worker_claim() {
-            if runtime.stopping() {
-                break;
-            }
-            continue;
-        }
-        for _ in 0..workers.outbox_batch_size {
-            if !runtime.may_start_worker_claim() {
-                if runtime.stopping() {
-                    return;
-                }
-                break;
-            }
-            let pending = match workers.invoices.claim_buyer_contact().await {
-                Ok(Some(pending)) => pending,
-                Ok(None) => break,
-                Err(_) => {
-                    tracing::warn!(
-                        stage = "buyer_contact_claim",
-                        "Buyer contact work unavailable"
-                    );
-                    break;
-                }
-            };
-            if !runtime.may_start_worker_claim() {
-                let _ = workers
-                    .invoices
-                    .release_unstarted_buyer_contact(&pending)
-                    .await;
-                if runtime.stopping() {
-                    return;
-                }
-                break;
-            }
-            let saved = match creator_adapter(&workers, pending.creator_id).await {
-                Ok(adapter) => adapter
-                    .save_buyer_contact(&workers.invoices, &pending)
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
-            if !saved {
-                tracing::warn!(stage = "buyer_contact_save", "Buyer contact save deferred");
-            }
-        }
     }
 }
 
@@ -3282,7 +3224,7 @@ mod tests {
             #[cfg(feature = "test-utils")]
             Vec::new(),
         );
-        assert_eq!(tasks.len(), 6);
+        assert_eq!(tasks.len(), 5);
         // The sellers' apps run outside the abortable set.
         assert_eq!(settling.len(), 1);
         runtime.begin_shutdown();
@@ -3305,7 +3247,7 @@ mod tests {
             Vec::new(),
         );
         // Intake runs outside the abortable set.
-        assert_eq!(tasks.len(), 6);
+        assert_eq!(tasks.len(), 5);
         assert_eq!(settling.len(), 2);
         runtime.begin_shutdown();
         abort_owned_workers(&runtime, &mut tasks, &mut settling).await;
