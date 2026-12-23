@@ -14,14 +14,15 @@ use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
-    RequestView, RequestedScopes, Timer, rail::FakeRail,
+    RequestView, RequestedScopes, Timer,
+    rail::{FakeRail, Rail},
 };
 use paykit_server::{
     config::{BitcoinNetwork, Config, ConfigEnvironment},
     crypto::Crypto,
     domain::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
-        receiving::BitcoinAccount,
+        receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost},
@@ -178,17 +179,20 @@ signed_burst = 5000
     pub async fn buyer(&self, name: &str) -> Buyer {
         let (identity, _, mut signer) = self.signer(name).await;
         let rights = AppScopes::new().pay().manage_contacts().build().unwrap();
-        let app = self.wallet_app(&identity, &mut signer, rights).await;
+        let rail = Arc::clone(&self.rail) as _;
+        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
         Buyer {
             reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
             app,
         }
     }
 
-    /// Paykit in the seller's own Bitkit.
+    /// Paykit in the seller's own Bitkit, which reads payments as the server does.
     pub async fn sellers_bitkit(&self, seller: &mut SellerWallet) -> Paykit {
         let rights = AppScopes::new().pay().request().build().unwrap();
-        self.wallet_app(&seller.identity, &mut seller.signer, rights)
+        let rail = SellerPayments::new(self.database.pool(), Arc::clone(&self.crypto));
+        let (identity, signer) = (&seller.identity, &mut seller.signer);
+        self.wallet_app(identity, signer, rights, Arc::new(rail))
             .await
     }
 
@@ -197,6 +201,7 @@ signed_burst = 5000
         identity: &TestIdentity,
         signer: &mut Signer,
         rights: RequestedScopes,
+        rail: Arc<dyn Rail>,
     ) -> Paykit {
         let rights: Vec<_> = rights.scopes.iter().map(String::as_str).collect();
         let keys = self.dispatch.app_keys(identity, "bitkit").unwrap();
@@ -209,7 +214,7 @@ signed_burst = 5000
             self.dispatch.app_env(Arc::new(MemoryStore::new())),
             PaykitConfig::default(),
             asking.join_request(identity.public(), &approved).unwrap(),
-            Arc::clone(&self.rail) as _,
+            rail,
             Arc::new(TestTimer(Arc::clone(self.dispatch.clock()))),
         ))
         .await
@@ -403,13 +408,23 @@ signed_burst = 5000
 
     /// Adds a seller as Paykit v0.1 connected them.
     pub async fn add_v01_seller(&self, seller: &SellerWallet) {
+        self.add_v01_seller_in(seller, None).await;
+    }
+
+    /// The same for a seller who takes USDT too.
+    pub async fn add_v01_seller_with_usdt(&self, seller: &SellerWallet, address: &str) {
+        let address = address.to_owned().try_into().unwrap();
+        self.add_v01_seller_in(seller, Some(address)).await;
+    }
+
+    async fn add_v01_seller_in(&self, seller: &SellerWallet, usdt: Option<UsdtAddress>) {
         CreatorStore::new(self.database.pool(), Arc::clone(&self.crypto))
             .create(&CreatorCredentials::new(
                 seller.creator.clone(),
                 "session".into(),
                 PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
                 Some(stored_account(&seller.account)),
-                None,
+                usdt,
             ))
             .await
             .unwrap();

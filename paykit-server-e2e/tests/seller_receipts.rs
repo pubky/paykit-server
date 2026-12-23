@@ -5,10 +5,9 @@ use std::{sync::Arc, time::Duration};
 
 use orders::{
     AMOUNT, HOUR, Payment, assert_order, lock, locks_order, market, now, order, owed, pass_pause,
-    pass_payment_deadlines, pay, pay_with, proof, receipted, receipts, restarted, shop_order,
-    shop_status, usdt_order,
+    pass_payment_deadlines, pay, proof, receipted, receipts, restarted, shop_order, shop_status,
 };
-use paykit_server::{domain::receiving::USDT_ENDPOINT, seller_orders::SellerOrders};
+use paykit_server::seller_orders::SellerOrders;
 use sellers::run;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -388,30 +387,6 @@ fn a_proof_that_does_not_fit_its_order_gets_no_receipt() {
         assert_eq!(owed(&world, other).await.as_deref(), Some("receipt"));
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["other"]);
-        world.database.cleanup().await;
-    });
-}
-
-#[test]
-fn a_proof_that_the_server_cannot_check_yet_is_not_forgotten() {
-    run(async |world| {
-        let (seller, mut buyer, orders) = market(&world).await;
-        let creator = &seller.creator;
-        let id = usdt_order(&world, creator, &buyer, "order").await;
-        orders.send(creator).await.unwrap();
-        pay_with(&world, USDT_ENDPOINT);
-        buyer.pay().await;
-        // Bitcoin came as well, so the order is paid.
-        let payment = Payment(1, &[("order", AMOUNT)]);
-        payment.seen(&world, Some(1), now()).await;
-        world.setups.feeds.read(creator).await.unwrap();
-        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
-        for _ in 0..2 {
-            pass_pause(&world).await;
-            orders.give(creator).await.unwrap();
-            assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
-        }
-        assert!(receipted(&mut buyer).await.is_empty());
         world.database.cleanup().await;
     });
 }

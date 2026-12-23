@@ -146,7 +146,8 @@ impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
     }
 }
 
-fn shop(world: &World) -> MarketplacePreparationStore {
+/// The server's records of the Shop's orders.
+pub fn shop(world: &World) -> MarketplacePreparationStore {
     MarketplacePreparationStore::new(world.database.pool(), Arc::clone(&world.crypto))
 }
 
