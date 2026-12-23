@@ -619,6 +619,53 @@ Persisted application and schema compatibility across releases is intentionally 
 
 The cryptographic envelope version, domain-separated KDF/AAD labels, and private payload format discriminators remain enforced. They detect unsupported or corrupt bytes; they are not compatibility readers.
 
+### A database put back to an earlier copy
+
+A copy of the database is older than what the Creators' apps have done since: requests went out,
+addresses were given out, buyers paid. So the server has to be told that the database was put back.
+It then restores each Creator's app before it goes on with it.
+
+1. **Stop the old server** for good. Nothing else may go on with this database, or with another copy
+   of it.
+2. **Put the database back**, to the latest moment you can. The master key and the config file stay
+   the same.
+3. **Start the server with `PAYKIT_DATABASE_RESTORED_AT`** set to a time after step 2 and before this
+   start, such as `2027-01-31T18:00:00Z`. Write the time down as it is: a command that gives another
+   one at every start would restore everybody again. If the time is in the future or can't be read,
+   the server doesn't start and changes nothing. If the server has already run on this copy without
+   it, stop it and take a time after that.
+4. **Wait until every Creator is restored.** The log says at the start how many there are
+   (`paykit_database_restored`), then `paykit_seller_restored` for each of them, and once a minute
+   how many still wait (`paykit_sellers_not_restored`). One who waits, because their Dispatch or the
+   Electrum server doesn't answer, holds up nobody else, but can't get new orders until then. One
+   whose app can't go on has to connect again.
+5. **Remove `PAYKIT_DATABASE_RESTORED_AT`.** A further start with the same time restores nobody
+   again. The next time that the database is put back needs a time of its own.
+
+What becomes of the orders:
+
+| In the copy | After |
+| --- | --- |
+| A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
+| A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
+| A prepared order | Is voided. |
+| The next address of a Creator | Is 20 after the last one that the copy, a request in the Creator's app or a payment on the chain knows, so no two orders share one. |
+
+What the copy doesn't have stays lost:
+
+- **An order from after the copy.** The server answers `404` for it. If its request went out, the
+  buyer can still pay it: the money reaches the Creator, but no order shows it and the buyer gets no
+  Receipt. `requests_without_order` in `paykit_seller_restored` says how many requests of a Creator
+  have no order here. Settle them by hand with the Creator's wallet. A service that prepares and
+  activates such an order again makes a new one, and its buyer gets a second request.
+- **A Creator who connected after the copy** connects again. First they remove the shop's app in
+  Bitkit.
+- **Another account or USDT address** that a Creator has given since. New orders name the earlier
+  one until they connect again.
+
+So keep the copies young: archive the write-ahead log continuously, and the database can be put back
+to minutes before the loss. A copy from before the move to Paykit v0.2 can't be restored like this.
+
 ## Configuration and secrets
 
 Copy [`config/paykit-server.example.toml`](config/paykit-server.example.toml) to an operator-controlled path. The TOML schema is closed: unknown sections and keys are rejected. Durations are strings such as `"10s"` and `"5m"`. The exception is `outbox.rapid_link_retry_interval_ms`, an integer millisecond count so operators can configure subsecond Encrypted Link retries.
@@ -640,6 +687,9 @@ Required environment variables:
 - `PAYKIT_CONFIG` — path to the TOML file;
 - `PAYKIT_DATABASE_URL` — PostgreSQL connection URL;
 - `PAYKIT_MASTER_KEY` — unpadded base64url encoding of exactly 32 bytes.
+
+`PAYKIT_DATABASE_RESTORED_AT` is only for a start with
+[a database put back to an earlier copy](#a-database-put-back-to-an-earlier-copy).
 
 Do not put database credentials or the master key in TOML, logs, shell history, or source control. Effective-config debug output redacts secret values.
 
@@ -942,12 +992,10 @@ For a live recovery, stop the old instance before starting its replacement.
 Other authorized apps can still change hosted state while the server is stopped.
 Do not reset a database or generate a new master key to bypass a decode or
 integrity failure; retain the original data and investigate with its matching
-release. Restoring an older snapshot is not automatically safe to resume:
-addresses may have been allocated, invoices paid, or Noise messages sent since
-the snapshot. Those differences need reconciliation before delivery resumes to
-avoid address reuse, duplicate requests, or stale Encrypted Link state. Backup
-preservation does not implement that reconciliation. Do not overwrite current
-hosted state with an older blob; coordinate recovery with the identity owner and
+release. Never just start the server with an older snapshot: addresses were given out, orders
+paid and requests sent since, and it would do some of that again. Follow
+[A database put back to an earlier copy](#a-database-put-back-to-an-earlier-copy). Do not overwrite
+current hosted state with an older blob; coordinate recovery with the identity owner and
 other authorized apps through the SDK's recovery flow.
 
 ## Known limitations
