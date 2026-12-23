@@ -231,8 +231,8 @@ pub struct OwedRequest {
 }
 
 /// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
-/// seller has to decide what becomes of it. A proof also gets this count when Paykit says that it
-/// never credits the transfer, or when nobody can find out any more whether it did.
+/// seller has to decide what becomes of it. A proof also gets this count when Paykit never credits
+/// the transfer, or when nobody can find out any more whether it did.
 pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
@@ -1075,6 +1075,16 @@ impl SellerRequests {
         }
         tx.commit().await.map_err(unavailable)?;
         Ok(changed)
+    }
+
+    /// Records that Paykit has credited the USDT transfer for an order to something else.
+    pub async fn credited_elsewhere(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query("UPDATE usdt_proofs SET credited_elsewhere = TRUE WHERE outbox_id = $1")
+            .bind(request.id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
     }
 
     /// Records that a buyer has got what they were owed, or never gets it.
