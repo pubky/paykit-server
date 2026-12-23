@@ -101,13 +101,21 @@ impl OpenApp {
 /// What the buyer of a request has answered.
 type Answer = ([u8; 32], PaymentRequestLifecycleState);
 
+/// Why a seller's app could do nothing the last time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unusable {
+    /// This version can't read its state, however often it tries.
+    State,
+    /// Paykit refuses its certificate. The seller can give the app another one at any time.
+    Certificate,
+}
+
 pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
-    /// The sellers whose app could do nothing the last time, because this version can't read its
-    /// state or Paykit refuses its certificate. It isn't stored, so another version still serves
-    /// them.
-    unusable: StdMutex<HashSet<CreatorPubky>>,
+    /// The sellers whose app could do nothing the last time. It isn't stored, so another version
+    /// still serves them.
+    unusable: StdMutex<HashMap<CreatorPubky, Unusable>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -399,12 +407,19 @@ impl SellerFeeds {
     /// Reads the feed of every seller whose last read is a day old. Between two orders nothing
     /// in it is urgent: the Dispatch keeps it, and the app only renews its keys and learns
     /// whether the seller has removed it.
+    ///
+    /// A seller whose certificate Paykit refuses is read each time. Nobody tells the server when
+    /// they give the app its rights back, and until it knows they get no orders.
     pub async fn read_quiet_sellers(self: &Arc<Self>) -> Result<(), SellerFeedError> {
+        let refused = self.refused();
+        for creator in &refused {
+            self.read_in_turn(creator).await;
+        }
         for id in self.host.apps().unread_for_a_day().await? {
-            // A seller whose app or Dispatch fails or takes too long is due again at the next
-            // call, and holds up nobody else.
-            if let Ok(app) = self.host.apps().load(id).await {
-                let _ = tokio::time::timeout(TURN, self.read_quiet(&app.creator)).await;
+            if let Ok(app) = self.host.apps().load(id).await
+                && !refused.contains(&app.creator)
+            {
+                self.read_in_turn(&app.creator).await;
             }
         }
         let sellers = self.unusable();
@@ -419,6 +434,21 @@ impl SellerFeeds {
         Ok(())
     }
 
+    /// A seller whose app or Dispatch fails or takes too long is due again at the next call, and
+    /// holds up nobody else.
+    async fn read_in_turn(self: &Arc<Self>, creator: &CreatorPubky) {
+        let _ = tokio::time::timeout(TURN, self.read_quiet(creator)).await;
+    }
+
+    /// The sellers whose certificate Paykit refused the last time.
+    fn refused(&self) -> HashSet<CreatorPubky> {
+        let unusable = lock(&self.unusable);
+        let refused = unusable
+            .iter()
+            .filter(|(_, why)| **why == Unusable::Certificate);
+        refused.map(|(creator, _)| creator.clone()).collect()
+    }
+
     /// How many sellers have to connect again because this version can't use the state or the
     /// certificate of their app. The daily read finds them all.
     pub fn unusable(&self) -> usize {
@@ -427,7 +457,7 @@ impl SellerFeeds {
 
     /// Whether the seller is one of [`Self::unusable`].
     pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unusable).contains(creator)
+        lock(&self.unusable).contains_key(creator)
     }
 
     /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. With a
@@ -438,13 +468,17 @@ impl SellerFeeds {
         result: &Result<T, SellerAppError>,
         app: Option<&Paykit>,
     ) {
-        let unreadable = matches!(result, Err(error) if error.is_unreadable());
-        let refused = app.is_some_and(|app| app.certificate_refused().is_some());
-        if unreadable || refused {
-            lock(&self.unusable).insert(creator.clone());
-        } else if result.is_ok() {
-            lock(&self.unusable).remove(creator);
-        }
+        let why = if app.is_some_and(|app| app.certificate_refused().is_some()) {
+            Unusable::Certificate
+        } else if matches!(result, Err(error) if error.is_unreadable()) {
+            Unusable::State
+        } else {
+            if result.is_ok() {
+                lock(&self.unusable).remove(creator);
+            }
+            return;
+        };
+        lock(&self.unusable).insert(creator.clone(), why);
     }
 
     /// Closes every app that nobody has used for `idle`, and forgets the seats without one.

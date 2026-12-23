@@ -316,6 +316,9 @@ fn what_ends_the_use_of_an_app_does_so_also_from_a_batch_it_has_kept() {
             let told = status(&world, &seller).await;
             assert_eq!(told, SetupStatus::ReconnectRequired);
             assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+            // The server doesn't look again every minute, because that makes no state readable.
+            feeds.read_quiet_sellers().await.unwrap();
+            assert_eq!(feeds.unusable(), 1);
             feeds.read(&seller.creator).await.unwrap();
             assert_eq!(feeds.unusable(), 0);
         }

@@ -240,14 +240,19 @@ pub fn seller_invoices_v2(
 }
 
 /// Whether a new order can go to a seller. Their feed is read first, because it shows whether
-/// they have removed the app, or whether it can't send anything for now.
+/// they have removed the app, or whether it can't send anything for now. It also shows whether an
+/// app that could do nothing the last time goes on, as when the seller has given it its rights back.
 struct SellingSellers(Arc<SellerFeeds>);
 
 #[async_trait]
 impl SessionValidator for SellingSellers {
     async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
-        KnownSellers(Arc::clone(&self.0)).validate(creator).await?;
+        match KnownSellers(Arc::clone(&self.0)).validate(creator).await {
+            Err(SessionValidationError::ReconnectRequired) if self.0.is_unusable(creator) => {}
+            known => known?,
+        }
         match self.0.read(creator).await {
+            _ if self.0.is_unusable(creator) => Err(SessionValidationError::ReconnectRequired),
             Ok((true, _)) => Ok(()),
             Err(SellerFeedError::ReconnectRequired) => {
                 Err(SessionValidationError::ReconnectRequired)
