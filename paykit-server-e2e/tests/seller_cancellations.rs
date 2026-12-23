@@ -17,6 +17,7 @@ use paykit_server::{
 use pubky_dispatch_client::{app::AppError, store::StoreError};
 use sellers::{Buyer, World, run};
 use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -51,6 +52,48 @@ fn assert_taken_over(used: Result<(), SellerFeedError>) {
         ),
         "{used:?}"
     );
+}
+
+/// Holds back the next statement that can change what a buyer is owed, until the answer is dropped.
+async fn hold_back_next_owed(world: &World) -> Transaction<'static, Postgres> {
+    let pool = world.database.pool();
+    sqlx::raw_sql(
+        "CREATE SEQUENCE owed_changes;
+         CREATE FUNCTION hold_back_owed() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEXTVAL('owed_changes') = 1 THEN
+                 PERFORM PG_ADVISORY_XACT_LOCK(168);
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER hold_back_owed BEFORE UPDATE OF owed ON outbox
+             FOR EACH STATEMENT EXECUTE FUNCTION hold_back_owed()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT PG_ADVISORY_XACT_LOCK(168)")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    held
+}
+
+/// Waits until [`hold_back_next_owed`] holds a statement back.
+async fn owed_held_back(world: &World) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (
+             SELECT 1 FROM pg_locks JOIN pg_database ON pg_database.oid = pg_locks.database
+             WHERE locktype = 'advisory' AND NOT granted AND datname = CURRENT_DATABASE()
+         )",
+    )
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// What the buyer's app shows of each request, by the references of their orders.
@@ -633,6 +676,83 @@ fn a_server_that_is_out_of_date_issues_no_receipt() {
         later.give(creator).await.unwrap();
         assert_eq!(owed(&world, id).await, None);
         assert!(receipted(&mut buyer).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// Another server takes over the app while this one records that there will be no receipt, and
+/// stops right before it finds out the same.
+#[test]
+fn an_order_without_a_receipt_can_be_canceled_after_another_server_took_over() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "unfit", HOUR).await;
+        orders.send(creator).await.unwrap();
+        world.rail.set_next_proof(proof("no order"));
+        buyer.pay().await;
+        orders.feeds().read(creator).await.unwrap();
+        let payment = Payment(1, &[("unfit", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        let held = hold_back_next_owed(&world).await;
+        let (given, ()) = tokio::join!(orders.give(creator), async {
+            owed_held_back(&world).await;
+            let host = world.host();
+            let requests = host.requests();
+            let receipt = requests.owed(creator).await.unwrap().remove(0);
+            let (app, _) = world.apps().await[0].clone();
+            let app = host.apps().load(app).await.unwrap();
+            let (_, store) = host.open(&app).await.unwrap();
+            let issued = requests.issue_receipt(&store, &receipt).await.unwrap();
+            assert_eq!(issued, Some(true));
+            drop(held);
+        });
+        assert_taken_over(given);
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+
+        let orders = restarted(&world);
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        payment.seen(&world, None, now()).await;
+        cancel(&world, creator, id).await;
+        orders.give(creator).await.unwrap();
+        assert!(receipted(&mut buyer).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// This server saw the payment in a block that came too late for a receipt. The chain then has it
+/// in an earlier one, and another server takes over the app and makes the receipt.
+#[test]
+fn a_receipt_that_another_server_issued_is_still_delivered() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        orders.feeds().read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        payment.seen(&world, Some(1), now() + 26 * HOUR).await;
+        let held = hold_back_next_owed(&world).await;
+        let later = restarted(&world);
+        let (given, ()) = tokio::join!(orders.give(creator), async {
+            owed_held_back(&world).await;
+            payment.seen(&world, None, now()).await;
+            payment.seen(&world, Some(1), now()).await;
+            world.dispatch.unreachable("POST", "/inbox");
+            later.give(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 0);
+            drop(held);
+        });
+        assert_taken_over(given);
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+
+        pass_pause(&world).await;
+        later.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
         world.database.cleanup().await;
     });
 }

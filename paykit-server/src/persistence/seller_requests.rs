@@ -707,20 +707,23 @@ impl SellerRequests {
         Ok(store.commit_changes(tx).await?.then_some(issuing))
     }
 
-    /// Records that a buyer has no receipt after all, although [`Self::issue_receipt`] said so;
-    /// `false`, and nothing recorded, if a later opening than `store` has taken over the seller's
-    /// app.
+    /// Records that a buyer has no receipt after all, although [`Self::issue_receipt`] said so. If
+    /// it is `over`, they are owed none any more. `false`, and nothing recorded, if a later opening
+    /// than `store` has taken over the seller's app.
     pub async fn no_receipt(
         &self,
         store: &SellerAppStore,
         request: &OwedRequest,
+        over: bool,
     ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         sqlx::query(
-            "UPDATE outbox SET receipted_at = NULL, updated_at = NOW()
+            "UPDATE outbox
+             SET receipted_at = NULL, owed = CASE WHEN NOT $2 THEN owed END, updated_at = NOW()
              WHERE id = $1 AND owed = 'receipt'",
         )
         .bind(request.id)
+        .bind(over)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;

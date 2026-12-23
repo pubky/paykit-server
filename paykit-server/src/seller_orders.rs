@@ -286,7 +286,7 @@ impl SellerOrders {
                         continue;
                     }
                     match give(paykit, store, &requests, &seller, sale, &request).await {
-                        Ok(true) => requests.given(&request).await?,
+                        Ok(true) => {}
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
                         Ok(false) | Err(_) => requests.give_later(&request).await?,
@@ -391,8 +391,8 @@ fn can_go_later(error: &PaykitError) -> bool {
     )
 }
 
-/// Gives a buyer what they are owed; `false` if it still has to be tried again. It is in the
-/// app's own records before it goes out, so a repeat gives nothing twice.
+/// Gives a buyer what they are owed, and records that; `false` if it still has to be tried again.
+/// It is in the app's own records before it goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
     store: &SellerAppStore,
@@ -411,7 +411,7 @@ async fn give(
                 Receipt::Issued(message) => message,
                 Receipt::Unclear => return Ok(false),
                 Receipt::None { over } => {
-                    let recorded = requests.no_receipt(store, request).await?;
+                    let recorded = requests.no_receipt(store, request, over).await?;
                     return recorded.then_some(over).ok_or_else(seller_app::in_use);
                 }
             }
@@ -422,7 +422,11 @@ async fn give(
         send_waiting(paykit, requests, creator).await?;
     }
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
-    Ok(!waits(paykit, &message).await?)
+    if waits(paykit, &message).await? {
+        return Ok(false);
+    }
+    requests.given(request).await?;
+    Ok(true)
 }
 
 /// Whether there is a receipt for a buyer's proof.
