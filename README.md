@@ -152,8 +152,10 @@ won the database order are included; later new creates return `409`. The drain w
 the requests that are still open, and ends once those that the Reader has accepted or begun
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
-A Creator who has removed the app can drain a lock without that, but it waits for every
-request that has gone out, because nobody can tell its Reader any more. Exact replay
+A Creator who has removed the app, or whose app this server can't open, can drain a lock without
+that, but it waits for every request that has gone out, because nobody can tell its Reader. A
+provider-v2 invoice is paid once a full payment that came in time has its `minimum_confirmations`,
+also if it gets them after the deadline. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps
 this provider-v2 tombstone while preserving the existing v1 generation boundary.
 
@@ -166,9 +168,9 @@ while the request is `proposed`.
 Threshold zero still requires a detected amount-matched output. Evidence observed exactly at the
 deadline is timely; later replacement, disappearance, reorg, or confirmation
 decrease may change `current_sample` but never rewrites first evidence. A payment that came in
-time but is in no block at the deadline is watched until it is in one or gone, and the invoice
-isn't `expired` before. The
-status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
+time is watched after the deadline too, until it has its `minimum_confirmations`, at least one, or
+is gone. Only then is `payment_state` `expired`: confirmations after the deadline are no evidence.
+The status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
 
 Marketplace prepare and activate carry one request for every asset the buyer may pay
 with, derived from the seller's Paykit setup exactly as Locks invoices are.

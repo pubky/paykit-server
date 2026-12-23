@@ -470,6 +470,38 @@ fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
     });
 }
 
+/// The app still counts as working, but this server can neither read the reader's answer with it nor
+/// withdraw the request.
+#[test]
+fn a_lock_with_an_unreadable_app_waits_for_what_its_reader_does() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        requested(&mut reader).await;
+        let chain = locks.stop().await;
+        let (app, _) = world.apps().await[0].clone();
+        world.write_other_version(app).await;
+
+        let locks = Locks::start_on(&world, chain).await;
+        let asked = json!({"lock_resource": lock});
+        let (status, drain) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(world.apps().await, [(app, "ready".to_owned())]);
+        assert_eq!(drain["status"], "active");
+        let address = prove_payment_of(&world, &reader.open_request().await);
+        locks.chain.pay(&address, PRICE);
+        let completed = json!({"status": "completed"});
+        locks.wait_for_answer(DRAINED, asked, completed).await;
+        let accepted = json!({"request_state": "accepted"});
+        locks.wait_for(REQUEST, &creator, accepted).await;
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
 /// A reader's answer can be in what the creator's app hasn't read.
 #[test]
 fn a_lock_is_given_up_once_the_creators_feed_is_read_to_its_end() {

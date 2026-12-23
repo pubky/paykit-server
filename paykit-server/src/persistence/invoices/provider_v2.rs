@@ -90,7 +90,7 @@ struct ProviderStatusRow {
     deadline: OffsetDateTime,
     asset: String,
     minimum_confirmations: i16,
-    payment_expired_at: Option<OffsetDateTime>,
+    payment_expired: bool,
     request_state: String,
     current_observed_at: Option<OffsetDateTime>,
     current_status: Option<String>,
@@ -526,7 +526,11 @@ impl InvoiceStore {
             "WITH {PAID_ORDERS}
              SELECT invoices.id AS invoice_id, creators.creator_lookup_hash,
                     invoices.invoice_created_at, provider.proposal_expires_at, provider.deadline,
-                    provider.asset, provider.minimum_confirmations, invoices.payment_expired_at,
+                    provider.asset, provider.minimum_confirmations,
+                    invoices.payment_expired_at IS NOT NULL
+                    OR first_evidence.invoice_id IS NULL
+                       AND invoices.first_amount_matched_outpoint_lookup_hash IS NOT NULL
+                        AS payment_expired,
                     {REQUEST_STATE} AS request_state,
                     current.observed_at AS current_observed_at, current.status AS current_status,
                     current.observation_id AS current_observation_id,
@@ -605,7 +609,10 @@ impl InvoiceStore {
         } else {
             None
         };
-        let payment_state = if row.payment_expired_at.is_some() {
+        // Locks counts only the confirmations that a payment has by the deadline. A payment that
+        // settled the invoice later is expired for it, or else it would never delete a lock whose
+        // drain has waited for that payment.
+        let payment_state = if row.payment_expired {
             "expired"
         } else {
             match asset {

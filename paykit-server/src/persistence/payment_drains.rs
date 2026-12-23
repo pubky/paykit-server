@@ -452,10 +452,13 @@ impl PaymentDrainStore {
     /// Creates or exactly replays the drain of a lock. It waits for the invoices whose requests are
     /// accepted, or whose payment has been seen, and withdraws the requests that are still open. One
     /// that is on its way, or that may have gone out through Paykit v0.1, can't be withdrawn, so the
-    /// drain waits for its payment or its deadline too.
+    /// drain waits for its payment or its deadline too. So it does for every request that went out
+    /// unless `feed_read` says that the creator's app has just read its feed to the end: an app that
+    /// can't do that can't withdraw a request either.
     pub async fn create(
         &self,
         lock_resource: &PubkyLockResource,
+        feed_read: bool,
     ) -> Result<PaymentDrainSnapshot, PersistenceError> {
         self.reconcile_usdt_credits(lock_resource).await?;
         let canonical_lock = lock_resource.to_string();
@@ -571,11 +574,11 @@ impl PaymentDrainStore {
                           AND CASE WHEN outbox.request_hash IS NULL
                               THEN outbox.maybe_sent OR outbox.status IN
                                    ('sending', 'leased', 'handed_off', 'delivered')
-                              ELSE NOT EXISTS (
+                              ELSE NOT ($4 AND EXISTS (
                                   SELECT 1 FROM seller_apps
                                   WHERE seller_apps.creator_id = outbox.creator_id
                                     AND seller_apps.stage = 'ready'
-                              ) END
+                              )) END
                     )
              FROM invoices
              WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
@@ -585,6 +588,7 @@ impl PaymentDrainStore {
         .bind(creator.id)
         .bind(lock_hash.as_bytes().as_slice())
         .bind(lock_resource_generation)
+        .bind(feed_read)
         .fetch_all(&mut *transaction)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;

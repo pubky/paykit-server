@@ -101,11 +101,15 @@ pub(super) const REQUEST_STATE: &str = "(
     ) AS state) AS request
 )";
 
-/// Whether the full payment of an invoice, which is a row of `invoices`, came in time and waits for
-/// its first block, next to [`PAID_ORDERS`].
-const PAYMENT_WAITS: &str = "EXISTS (
-    SELECT 1 FROM timely_payments WHERE order_id = invoices.id AND confirmations = 0
-)";
+/// Whether the full payment of an invoice with a deadline from Locks, which is a row of `invoices`,
+/// came in time and waits for the confirmations that Locks asks for, or for its first block, next to
+/// [`PAID_ORDERS`]. An invoice that has expired waits for nothing.
+const PAYMENT_WAITS: &str = "(invoices.payment_expired_at IS NULL AND EXISTS (
+    SELECT 1 FROM timely_payments
+    JOIN invoice_provider_v2 provider ON provider.invoice_id = timely_payments.order_id
+    WHERE timely_payments.order_id = invoices.id
+      AND timely_payments.confirmations < GREATEST(provider.minimum_confirmations, 1)
+))";
 
 /// Opaque inputs for one transactional invoice-allocation operation.
 ///
@@ -533,7 +537,7 @@ impl InvoiceStore {
     }
 
     /// Revalidates provider-v2 observation deadlines immediately before Electrum I/O. A payment
-    /// that came in time is watched until it is in a block or gone.
+    /// that came in time is watched until it has its confirmations or is gone.
     /// The returned timestamp proves call-start eligibility only. Observation
     /// samples use a fresh authoritative timestamp after response validation and
     /// decisive invoice-row serialization.
@@ -639,8 +643,8 @@ impl InvoiceStore {
                AND NOT {TRANSFER_PENDING}
                AND EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
                AND first_amount_matched_observed_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id)
-               AND NOT {PAYMENT_WAITS}"
+               AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id AND evidence.confirmations > 0)
+               AND NOT EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id)"
         ))
         .bind(observed_at)
         .execute(&mut *tx)
@@ -1281,9 +1285,9 @@ impl InvoiceStore {
         let invoice = sqlx::query_as::<_, BitcoinInvoiceRow>(
             "SELECT invoices.id, invoices.payment_record_envelope,
                     invoices.bitcoin_address_lookup_hash, invoices.payment_deadline,
-                    creators.creator_lookup_hash,
-                    EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id) AS provider_v2
+                    creators.creator_lookup_hash, provider.minimum_confirmations
              FROM invoices JOIN creators ON creators.id = invoices.creator_id
+             LEFT JOIN invoice_provider_v2 provider ON provider.invoice_id = invoices.id
              WHERE invoices.bitcoin_address_lookup_hash = $1 FOR UPDATE OF invoices",
         )
         .bind(address_lookup_hash.as_bytes().as_slice())
@@ -1370,7 +1374,7 @@ impl InvoiceStore {
             .transpose()?;
 
         // Final matching Bitcoin outputs stay immutable independently of the other payment option.
-        if !invoice.provider_v2
+        if invoice.minimum_confirmations.is_none()
             && active
                 .as_ref()
                 .zip(active_record.as_ref())
@@ -1396,7 +1400,7 @@ impl InvoiceStore {
             .as_ref()
             .zip(active_record.as_ref())
             .map(|(row, record)| {
-                if invoice.provider_v2 {
+                if invoice.minimum_confirmations.is_some() {
                     return if record.outpoint == outpoint || !present {
                         ObservationAction::Update
                     } else if row.present && record.observed_sats >= required && !in_time {
@@ -1496,13 +1500,15 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         }
         super::seller_requests::note_payment(tx, invoice.id).await?;
-        // With a deadline from Locks, enough confirmations in time settle an invoice. After it there
-        // can't be any, so the first block does.
-        let settled_late = in_time && confirmations > 0 && observed_at > invoice.payment_deadline;
-        let first_matched = if invoice.provider_v2 {
-            settled_late.then_some(invoice.payment_deadline)
-        } else {
-            amount_matched.then_some(observed_at)
+        // With a deadline from Locks, a payment settles an invoice with the confirmations that Locks
+        // asks for. Those that it gets in time are the evidence for Locks. If it came in time and
+        // gets them later, it settles the invoice all the same.
+        let first_matched = match invoice.minimum_confirmations {
+            Some(minimum) => (in_time
+                && confirmations >= i32::from(minimum.max(1))
+                && observed_at > invoice.payment_deadline)
+                .then_some(invoice.payment_deadline),
+            None => amount_matched.then_some(observed_at),
         };
         if let Some(first_matched) = first_matched {
             sqlx::query("UPDATE invoices SET first_amount_matched_observed_at = COALESCE(first_amount_matched_observed_at, $2),
@@ -2049,7 +2055,8 @@ struct BitcoinInvoiceRow {
     bitcoin_address_lookup_hash: Vec<u8>,
     payment_deadline: OffsetDateTime,
     creator_lookup_hash: Vec<u8>,
-    provider_v2: bool,
+    /// What Locks asks for, on an invoice with a deadline from Locks.
+    minimum_confirmations: Option<i16>,
 }
 
 #[derive(sqlx::FromRow)]

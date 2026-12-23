@@ -123,7 +123,7 @@ impl Shop {
     /// How many invoices a drain of the lock still waits for, and how many have ended.
     async fn drain(&self, world: &World) -> (u64, u64) {
         let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
-        let drain = drains.create(&self.lock).await.unwrap();
+        let drain = drains.create(&self.lock, true).await.unwrap();
         assert_eq!(drain.completed(), drain.accepted_count() == 0);
         (drain.accepted_count(), drain.terminal_count())
     }
