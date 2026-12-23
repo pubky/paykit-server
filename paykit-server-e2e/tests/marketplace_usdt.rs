@@ -1058,8 +1058,13 @@ async fn a_transfer_that_pays_an_order_on_paykit_v02_pays_no_request() {
     let order = offered(&rig, 1, &[]).await;
     let order = Uuid::parse_str(&order.invoice).unwrap();
     chain(&rpc, |chain| chain.timestamp = request.at(10));
-    for (pays_there, paid_asset) in [(true, Value::Null), (false, json!("USDT"))] {
-        name_on_v02(rig.database.pool(), order, pays_there).await;
+    for (there, paid_asset) in [
+        ("pays", Value::Null),
+        ("crediting", Value::Null),
+        ("credited", Value::Null),
+        ("", json!("USDT")),
+    ] {
+        name_on_v02(rig.database.pool(), order, there).await;
         submit(&rig, &rpc, 0).await;
         assert_eq!(rig.status(&request.invoice).await["paid_asset"], paid_asset);
     }

@@ -2213,8 +2213,13 @@ async fn a_transfer_that_pays_an_order_on_paykit_v02_pays_no_invoice() {
     record_proposal_time(&database, 0, Some(requested)).await;
     let rpc = Rpc::start().await;
     rpc.chain.lock().unwrap().timestamp = attempt_bound(requested);
-    for (pays_there, seen) in [(true, (false, 0)), (false, (true, 2))] {
-        name_on_v02(database.pool(), order.invoice_id(), pays_there).await;
+    for (there, seen) in [
+        ("pays", (false, 0)),
+        ("crediting", (false, 0)),
+        ("credited", (false, 0)),
+        ("", (true, 2)),
+    ] {
+        name_on_v02(database.pool(), order.invoice_id(), there).await;
         let verifier = ArbitrumVerifier::new(rpc.url.clone()).unwrap();
         store
             .observe_usdt_request(creator_id, &creator, &record(0), &verifier, Some(&bundle))

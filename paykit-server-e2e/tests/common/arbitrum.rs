@@ -45,16 +45,19 @@ pub fn record(index: usize) -> PaymentRequestRecord {
     .unwrap()
 }
 
-/// The proof for this order on Paykit v0.2 names the transfer that all the proofs here name, which
-/// can pay it or not.
-pub async fn name_on_v02(pool: &PgPool, order: Uuid, pays: bool) {
+/// The proof for this order on Paykit v0.2 names the transfer that all the proofs here name. `state`
+/// is the only column of `usdt_proofs` that is true then, or nothing if it doesn't pay the order.
+pub async fn name_on_v02(pool: &PgPool, order: Uuid, state: &str) {
     let crypto = Crypto::from_master_key(&[7; 32]).unwrap();
     let transaction = fixture(0)["proof"]["transaction_hash"].clone();
     let transfer = format!("42161:{}:1", transaction.as_str().unwrap());
     let named = sqlx::query(
-        "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope, pays)
-         SELECT id, $2, '', $3 FROM outbox WHERE $1 IN (invoice_id, marketplace_preparation_id)
-         ON CONFLICT (outbox_id) DO UPDATE SET pays = EXCLUDED.pays",
+        "INSERT INTO usdt_proofs
+             (outbox_id, transfer_lookup_hash, proof_envelope, pays, crediting, credited)
+         SELECT id, $2, '', $3 = 'pays', $3 = 'crediting', $3 = 'credited'
+         FROM outbox WHERE $1 IN (invoice_id, marketplace_preparation_id)
+         ON CONFLICT (outbox_id) DO UPDATE SET pays = EXCLUDED.pays,
+             crediting = EXCLUDED.crediting, credited = EXCLUDED.credited",
     )
     .bind(order)
     .bind(
@@ -63,7 +66,7 @@ pub async fn name_on_v02(pool: &PgPool, order: Uuid, pays: bool) {
             .as_bytes()
             .as_slice(),
     )
-    .bind(pays)
+    .bind(state)
     .execute(pool)
     .await
     .unwrap();

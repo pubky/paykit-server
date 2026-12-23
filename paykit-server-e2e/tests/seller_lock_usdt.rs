@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use orders::{
     AMOUNT, HOUR, Payment, invoices, lock, locks_usdt_order, locks_usdt_order_v2, market, now,
-    pay_with, receipted, usdt_order,
+    pass_pause, pay_with, receipted, usdt_order,
 };
 use paykit_server::{
     application::payment_request_status::{PaymentRequestStatusOperations, UsdtPaymentStatus},
@@ -428,6 +428,44 @@ fn a_drain_waits_until_the_transfers_are_credited() {
         assert_eq!(shop.drain(&world).await, (0, 2));
         world.database.cleanup().await;
     });
+}
+
+/// Paykit may have the credit before the server knows of it, and the chain can take the block back in
+/// between.
+#[test]
+fn an_invoice_waits_until_an_unclear_credit_is_known() {
+    for locks_sets_the_deadline in [false, true] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            if locks_sets_the_deadline {
+                shop.ask_v2(&world, FIRST).await;
+            } else {
+                shop.ask(&world, FIRST).await;
+            }
+            let empty = shop.arbitrum.show(Value::Null);
+            shop.arbitrum.show(empty.clone());
+            shop.pay(&world, FIRST).await;
+            shop.look(&world).await;
+            world.dispatch.lose_answer("POST", "/ops");
+            shop.credit().await;
+            assert_eq!(world.dispatch.faults_left(), 0);
+            let chain = shop.arbitrum.show(empty);
+            shop.look(&world).await;
+            end_payment(&world).await;
+            end_waiting(&world).await;
+            assert_eq!(shop.told(&world, FIRST).await, ANSWERED);
+            assert_eq!(shop.drain(&world).await, (1, 0));
+
+            pass_pause(&world).await;
+            shop.credit().await;
+            assert_eq!(shop.drain(&world).await, (0, 1));
+            shop.arbitrum.show(chain);
+            shop.look(&world).await;
+            assert_eq!(shop.told(&world, FIRST).await, PAID);
+            assert_eq!(receipted(&mut shop.reader).await, [FIRST]);
+            world.database.cleanup().await;
+        });
+    }
 }
 
 /// A drain and the check of a transfer that ran at the same time.
