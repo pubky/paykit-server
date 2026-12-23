@@ -77,7 +77,7 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
 /// makes the order paid. From then on it is owed, whatever becomes of the transfer.
 const OWED_REQUESTS: &str = "owed_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
-           outbox.next_attempt_at
+           outbox.next_attempt_at, proof.pays AND NOT proof.credited AS uncredited
     FROM outbox LEFT JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
     WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
       AND CASE
@@ -197,7 +197,13 @@ pub struct OwedRequest {
     pub owed: Owed,
     /// Whether an earlier try failed.
     pub tried: bool,
+    /// Whether the seller has to decide what becomes of a USDT transfer if Paykit doesn't credit
+    /// it now either.
+    pub last_try: bool,
 }
+
+/// How often Paykit is asked to credit a USDT transfer, within about 45 minutes.
+const CREDIT_TRIES: i32 = 9;
 
 #[derive(Clone, Debug)]
 pub struct SellerRequests {
@@ -633,9 +639,10 @@ impl SellerRequests {
 
     /// The seller's requests whose buyer is owed something that can be sent now.
     pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, Vec<u8>, String, i32)> = sqlx::query_as(&format!(
+        let rows: Vec<(Uuid, Vec<u8>, String, i32, bool)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
-             SELECT owed_requests.id, request_hash, owed, failure_count
+             SELECT owed_requests.id, request_hash, owed, failure_count,
+                    COALESCE(uncredited, FALSE)
              FROM owed_requests JOIN creators ON creators.id = creator_id
              WHERE creators.creator_lookup_hash = $1
              ORDER BY owed_requests.next_attempt_at, owed_requests.id"
@@ -645,12 +652,13 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         rows.into_iter()
-            .map(|(id, request_hash, owed, failures)| {
+            .map(|(id, request_hash, owed, failures, uncredited)| {
                 Ok(OwedRequest {
                     id,
                     request_hash: request_hash.try_into().map_err(corrupt)?,
                     owed: Owed::parse(&owed)?,
                     tried: failures > 0,
+                    last_try: uncredited && failures + 1 >= CREDIT_TRIES,
                 })
             })
             .collect()

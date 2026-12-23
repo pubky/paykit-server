@@ -281,7 +281,7 @@ impl SellerOrders {
                     let hash = Some(request.request_hash);
                     let given = match sales.iter().find(|sale| sale.request_hash == hash) {
                         Some(sale) => give(paykit, &requests, sale, &request).await,
-                        None => Ok(false),
+                        None => Ok(request.last_try),
                     };
                     match given {
                         Ok(true) => requests.given(&request).await?,
@@ -417,11 +417,18 @@ async fn give(
                 }
                 // A request takes only one proof, so one that doesn't fit the order ends it.
                 Ok(None) => {
-                    return Ok(is_refused(&activity(paykit, &sale.record).await?)
+                    return Ok(request.last_try
+                        || is_refused(&activity(paykit, &sale.record).await?)
                         || credited_elsewhere(paykit, &sale.record).await?);
                 }
                 // The block came too late for a receipt, although an order in Bitcoin is paid.
                 Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
+                // Whether the transfer has paid for something already can stay unclear.
+                Err(PaykitError::Refused(refusal))
+                    if request.last_try && is_for_the_seller(&refusal) =>
+                {
+                    return Ok(true);
+                }
                 Err(error) => return Err(error.into()),
             }
         }
@@ -441,6 +448,18 @@ async fn give(
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
     let queued = paykit.app().queued_messages(PAYKIT).await?;
     Ok(!queued.iter().any(|queued| queued.msg_id == message))
+}
+
+/// Whether Paykit credits a payment after this refusal only if the seller says so.
+const fn is_for_the_seller(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::MaybeCredited
+            | Refusal::CreditHistoryLost
+            | Refusal::SettlementBucketFull { .. }
+            | Refusal::HeldForUser(_)
+            | Refusal::Divergent { .. }
+    )
 }
 
 /// Whether the seller already has the payment in this record for something else, maybe in another

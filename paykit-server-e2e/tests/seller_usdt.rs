@@ -22,6 +22,7 @@ use paykit_server::{
     usdt::{Fit, OrderTerms, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
+use pubky_dispatch_client::app::OpBatch;
 use sellers::{Buyer, SellerWallet, World, read_all, run};
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -503,6 +504,49 @@ fn one_transfer_pays_one_order() {
             let expected = [StatusCode::OK, StatusCode::CONFLICT][usize::from(is_paid)];
             assert_eq!(cancel(&world, creator, id).await, expected);
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// While the seller's app can't read one of its records, it can't rule out that the transfer has
+/// paid for something already. That can pass, or last until the seller decides.
+#[test]
+fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        offer(&world, &orders, &seller, &buyer, "damaged").await;
+        let damaged = world.setups.feeds.with(creator, |paykit| {
+            Box::pin(async move {
+                let sale = paykit.payee_activity().await?.remove(0);
+                let app = paykit.app_mut();
+                let unknown = Some(br#"{"v":99}"#.as_slice());
+                let write = app.held_record_op(&sale.record, unknown, Vec::new());
+                let write = write.await?;
+                app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
+                    .await?;
+                Ok(())
+            })
+        });
+        damaged.await.unwrap();
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(seen(&world, creator, id).await, detected());
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        assert_eq!(cancel(&world, creator, id).await, StatusCode::CONFLICT);
+
+        // The ninth try.
+        sqlx::query("UPDATE outbox SET failure_count = 8 WHERE owed IS NOT NULL")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, id).await, used_elsewhere());
+        assert_eq!(owed(&world, id).await, None);
+        assert!(receipted(&mut buyer).await.is_empty());
+        assert_eq!(cancel(&world, creator, id).await, StatusCode::OK);
         world.database.cleanup().await;
     });
 }

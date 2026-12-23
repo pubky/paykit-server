@@ -291,7 +291,8 @@ small, and otherwise one of:
 - `late`: its block came after the payment deadline.
 - `request_ended`: the order was canceled or declined before the credit.
 - `seller_disconnected`: the seller removed the app that could credit it.
-- `used_elsewhere`: Paykit has credited it to something else instead.
+- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out for about
+  45 minutes. An order that isn't paid otherwise can still be canceled then.
 
 A transfer from more than two hours before the activation isn't shown, because it paid something
 else. The time of the block counts, not the time of the credit, so a payment in time stays
