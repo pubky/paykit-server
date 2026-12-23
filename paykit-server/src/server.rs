@@ -250,7 +250,7 @@ impl Server {
         let seller_env = SellerAppEnv::new(config.paykit.network, &pubky, seller_payments)
             .map_err(|_| ServerBuildError::Dispatch)?;
         let seller_apps = SellerAppHost::new(&pool, crypto.clone(), seller_env);
-        let seller_feeds = SellerFeeds::new(seller_apps).with_runtime(&runtime);
+        let seller_feeds = SellerFeeds::new(seller_apps).with_runtime(runtime.clone());
         let seller_orders = Arc::new(SellerOrders::new(Arc::new(seller_feeds)));
         let creators = CreatorStore::new(&pool, crypto.clone());
         let invoices = InvoiceStore::new(&pool, crypto.clone());
@@ -501,7 +501,7 @@ impl Server {
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub fn with_test_sellers(mut self, sellers: SellerAppHost) -> Self {
-        let feeds = SellerFeeds::new(sellers).with_runtime(&self.runtime);
+        let feeds = SellerFeeds::new(sellers).with_runtime(self.runtime.clone());
         self.workers.seller_orders = Arc::new(SellerOrders::new(Arc::new(feeds)));
         self
     }
