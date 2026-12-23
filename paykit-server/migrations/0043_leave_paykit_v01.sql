@@ -40,7 +40,7 @@ WHERE status IN ('queued', 'retryable', 'leased')
            AND EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = outbox.creator_id));
 
 UPDATE marketplace_payment_preparations preparation
-SET state = 'voided', voided_at = NOW()
+SET state = 'voided', voided_at = NOW(), updated_at = NOW()
 WHERE state = 'prepared'
   AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = preparation.creator_id);
 

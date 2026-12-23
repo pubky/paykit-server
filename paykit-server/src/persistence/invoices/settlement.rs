@@ -31,7 +31,7 @@ impl InvoiceStore {
         now: OffsetDateTime,
     ) -> Result<(), PersistenceError> {
         let row: super::usdt::UsdtInvoiceRow = sqlx::query_as(
-            "SELECT i.id, c.creator_lookup_hash, i.payment_record_envelope, i.invoice_envelope,
+            "SELECT i.id, c.creator_lookup_hash, i.payment_record_envelope,
                 i.invoice_created_at, i.payment_deadline FROM invoices i JOIN creators c ON c.id = i.creator_id WHERE i.id = $1")
             .bind(invoice).fetch_one(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;
         let mut bitcoin = ObservedPayment {
