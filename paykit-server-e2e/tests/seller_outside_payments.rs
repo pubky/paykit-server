@@ -6,7 +6,7 @@ use std::time::Duration;
 use orders::{
     AMOUNT, HOUR, Payment, address, assert_order, lock, locks_order, market, now, owed, pass_pause,
     pass_payment_deadlines, pass_proposal_expiry, pay, proof, prove_payment_of, receipted,
-    references, restarted, shop_order, shop_status,
+    references, restarted, shop_order, shop_status, waiting,
 };
 use paykit_sdk_v02::{PayOutcome, RequestStatus, rail::Behaviour};
 use sellers::{Buyer, World, run};
@@ -25,27 +25,6 @@ async fn shown(buyer: &mut Buyer, reference: &str) -> RequestStatus {
         .iter()
         .find(|request| request.payment_reference == reference);
     request.unwrap().status.clone()
-}
-
-/// Waits until this many of the server's statements wait for a lock.
-async fn waiting(world: &World, statements: i64) {
-    let wait = async {
-        loop {
-            let waiting: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM pg_stat_activity
-                 WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock'",
-            )
-            .fetch_one(world.database.pool())
-            .await
-            .unwrap();
-            if waiting >= statements {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
-    waited.expect("they wait");
 }
 
 async fn assert_owed(world: &World, id: Uuid, expected: Option<&str>) {

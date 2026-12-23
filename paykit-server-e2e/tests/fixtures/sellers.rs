@@ -10,7 +10,7 @@ use bitcoin::{
     secp256k1::Secp256k1,
 };
 use http_relay::HttpRelay;
-use paykit_lib_v02::signer::PaykitProtocol;
+use paykit_lib_v02::{Label, signer::PaykitProtocol};
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
@@ -51,7 +51,9 @@ use pubky_dispatch_core::{
     scopes::Permission,
 };
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
-use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
+use pubky_dispatch_signer::{
+    AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
+};
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
@@ -196,6 +198,15 @@ signed_burst = 5000
         let rail = SellerPayments::new(self.database.pool(), Arc::clone(&self.crypto));
         let (identity, signer) = (&seller.identity, &mut seller.signer);
         self.wallet_app(identity, signer, rights, Arc::new(rail))
+            .await
+    }
+
+    /// Another shop's server that sells for the seller, under a label of its own.
+    pub async fn other_shop(&self, seller: &mut SellerWallet) -> Paykit {
+        let label = Label::parse("other-shop").unwrap();
+        let rights = AppScopes::new().request_label(&label).build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        self.wallet_app(&seller.identity, &mut seller.signer, rights, rail)
             .await
     }
 
@@ -464,9 +475,11 @@ pub struct SellerWallet {
 }
 
 impl SellerWallet {
-    /// The only app that the seller has approved.
+    /// The only app that the seller has approved and not removed.
     pub fn app(&self) -> [u8; 16] {
-        let [app] = self.signer.apps().unwrap().try_into().unwrap();
+        let mut apps = self.signer.apps().unwrap();
+        apps.retain(|app| app.standing == AppStanding::Listed);
+        let [app] = apps.try_into().unwrap();
         app.app_id
     }
 

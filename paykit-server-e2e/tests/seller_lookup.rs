@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, market, now, owed,
+    AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, damage_record, market, now, owed,
     pass_payment_deadlines, pay, receipted, references, repeated_order, restarted, shop_order,
     shop_status,
 };
@@ -19,7 +19,7 @@ use paykit_server::{
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
 };
-use pubky_dispatch_client::app::{KEPT_BATCH_ANSWER_MS, OpBatch};
+use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
 use sellers::{Buyer, World, run};
 use serde_json::Value;
 use sqlx::PgPool;
@@ -164,26 +164,6 @@ async fn ask_elsewhere(world: &World, creator: &CreatorPubky, buyer: &Buyer, ref
         })
     });
     sent.await.unwrap();
-}
-
-/// The app can't open its record of the seller's only request any more, and doesn't list it.
-async fn damage_record(world: &World, creator: &CreatorPubky) {
-    world.setups.feeds.close_idle(Duration::ZERO);
-    let damaged = world.setups.feeds.with(creator, |paykit| {
-        Box::pin(async move {
-            Box::pin(paykit.receive(None)).await?;
-            let sale = paykit.payee_activity().await?.remove(0);
-            let app = paykit.app_mut();
-            let unknown = Some(br#"{"v":99}"#.as_slice());
-            let write = app.held_record_op(&sale.record, unknown, Vec::new());
-            let write = write.await?;
-            app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
-                .await?;
-            assert_eq!(paykit.payee_activity().await?.len(), 0);
-            Ok(())
-        })
-    });
-    damaged.await.unwrap();
 }
 
 async fn reject(buyer: &mut Buyer, reference: &str) {
