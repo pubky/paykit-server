@@ -166,6 +166,9 @@ impl SellerFeeds {
             // To an app that is out of date, what a later opening did can look like an
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
+                // Nobody opens an app that has ended, so the answers it knows come first.
+                let requests = self.host.requests();
+                record_news(&mut app, requests, creator, Vec::new(), false).await?;
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
@@ -436,14 +439,14 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
-        let unclear = match &read {
+        let (unclear, all_sent) = match &read {
             // Nothing is being sent now, because that takes the app as well.
-            Ok(_) | Err(SellerAppError::Unfinished) => requests.unclear(&creator).await?,
-            // What a removed app couldn't send is gone with it, although it has a record of it.
-            Err(_) => Vec::new(),
+            Ok(all_sent) => (requests.unclear(&creator).await?, *all_sent),
+            // The buyer's answer can be in what the app hasn't read. And what a removed app
+            // couldn't send is gone with it, although it has a record of it.
+            Err(_) => (Vec::new(), false),
         };
-        // An app that the seller has removed still knows what came before that.
-        let all_sent = matches!(read, Ok(true));
+        // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
         let finished = match read {
             Ok(_) => true,

@@ -413,19 +413,30 @@ fn only_an_activated_order_of_the_seller_can_be_canceled() {
             let (status, _) = ask(&world, creator, id, "cancel").await;
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
-        // Requests that went out through Paykit v0.1 can't be withdrawn.
-        sqlx::query(
-            "UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = '1'
-             WHERE marketplace_preparation_id = $1",
-        )
-        .bind(theirs)
-        .execute(world.database.pool())
-        .await
-        .unwrap();
-        assert_eq!(
-            refusal(&world, &older.creator, theirs, "cancel").await,
-            "invoice_active"
-        );
+        // Requests that may have gone out through Paykit v0.1 can't be withdrawn.
+        for (status, sent, maybe_sent) in [
+            ("handed_off", Some("1"), false),
+            ("permanently_failed", Some("1"), false),
+            ("permanently_failed", None, true),
+        ] {
+            sqlx::query(
+                "UPDATE outbox
+                 SET status = $2, sdk_outbound_message_id = $3, sdk_event_id = $3,
+                     sdk_payment_request_id = $3, maybe_sent = $4
+                 WHERE marketplace_preparation_id = $1",
+            )
+            .bind(theirs)
+            .bind(status)
+            .bind(sent)
+            .bind(maybe_sent)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                refusal(&world, &older.creator, theirs, "cancel").await,
+                "invoice_active"
+            );
+        }
         world.database.cleanup().await;
     });
 }

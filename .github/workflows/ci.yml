@@ -76,9 +76,13 @@ jobs:
         run: cargo test --locked -p paykit-server --example paykit-companion-auth -- --test-threads=1
 
   postgres-e2e:
-    name: PostgreSQL E2E
+    name: PostgreSQL E2E (${{ matrix.part }} of 4)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     services:
       postgres:
         image: postgres:16-bookworm
@@ -108,12 +112,31 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         continue-on-error: true
 
+      # Cargo lists the unit tests and every test file, and each goes to one of the parts.
       - name: Run PostgreSQL E2E tests
-        run: cargo test --locked --no-fail-fast -p paykit-server-e2e -- --test-threads=1
+        shell: bash
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          targets=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
+            [.packages[] | select(.name == "paykit-server-e2e").targets[] | select(.test)
+              | if .kind == ["lib"] then "--lib" else "--\(.kind[0])=\(.name)" end]
+            | sort | to_entries[] | select(.key % 4 + 1 == (env.PART | tonumber)) | .value')
+          cargo test --locked --no-fail-fast -p paykit-server-e2e $targets -- --test-threads=1
 
       - name: Print PostgreSQL logs after failure
         if: failure()
         run: docker logs "${{ job.services.postgres.id }}"
+
+  postgres-e2e-result:
+    name: PostgreSQL E2E
+    needs: postgres-e2e
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check that every part succeeded
+        run: test "${{ needs.postgres-e2e.result }}" = success
 
   release-workflow:
     name: Release workflow
