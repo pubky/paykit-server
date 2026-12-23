@@ -10,8 +10,8 @@ use crate::{
     config::{Config, OPEN_USDT_ORDERS},
     crypto::Crypto,
     persistence::{
-        CreatorStore, DeploymentStore, InvoiceStore, MarketplacePreparationStore, MigrationError,
-        ProcessLock, ProcessLockLoss, ProcessLockTiming, migrate,
+        DeploymentStore, InvoiceStore, MarketplacePreparationStore, MigrationError, ProcessLock,
+        ProcessLockLoss, ProcessLockTiming, SellerApps, migrate,
     },
     server::LOST_PROCESS_LOCK_DRAIN_LIMIT,
 };
@@ -287,7 +287,7 @@ async fn finalize_database_initialization(
         .map_err(|_| StartupError::Deployment)?;
 
     let crypto = Arc::new(crypto(config)?);
-    CreatorStore::new(pool, crypto.clone())
+    SellerApps::new(pool, crypto.clone())
         .scan_integrity()
         .await
         .map_err(|_| StartupError::CreatorIntegrity)?;

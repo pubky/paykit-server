@@ -849,28 +849,27 @@ fn only_an_activated_order_of_the_seller_can_be_canceled() {
         );
 
         let older = world.seller("older", 1).await;
-        world.add_v01_seller(&older).await;
+        world.add_seller(&older).await;
         let theirs = shop_order(&world, &older.creator, &buyer, "theirs", HOUR).await;
         for (creator, id) in [(creator, Uuid::new_v4()), (creator, theirs)] {
             let (status, _) = ask(&world, creator, id, "cancel").await;
             assert_eq!(status, StatusCode::NOT_FOUND);
         }
         // Requests that may have gone out through Paykit v0.1 can't be withdrawn.
-        for (status, sent, maybe_sent) in [
-            ("handed_off", Some("1"), false),
-            ("permanently_failed", Some("1"), false),
-            ("permanently_failed", None, true),
+        for (status, sent) in [
+            ("handed_off", Some("1")),
+            ("handed_off", None),
+            ("permanently_failed", Some("1")),
         ] {
             sqlx::query(
                 "UPDATE outbox
                  SET status = $2, sdk_outbound_message_id = $3, sdk_event_id = $3,
-                     sdk_payment_request_id = $3, maybe_sent = $4
+                     sdk_payment_request_id = $3
                  WHERE marketplace_preparation_id = $1",
             )
             .bind(theirs)
             .bind(status)
             .bind(sent)
-            .bind(maybe_sent)
             .execute(world.database.pool())
             .await
             .unwrap();

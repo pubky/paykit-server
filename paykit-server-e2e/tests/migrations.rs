@@ -1291,10 +1291,6 @@ async fn maybe_sent_migration_marks_requests_whose_earlier_tries_are_unknown() {
     let database = TestDatabase::create().await;
     let pool = database.pool();
     run_migrations(pool).await.unwrap();
-    sqlx::query("ALTER TABLE outbox DROP COLUMN maybe_sent")
-        .execute(pool)
-        .await
-        .unwrap();
     let creator_id = insert_creator(pool).await;
     let mut requests = Vec::new();
     for (status, tries, error, maybe_sent) in [

@@ -13,6 +13,7 @@
 
 use std::{sync::Arc, time::Duration};
 
+use bitcoin::bip32::Xpub;
 use ed25519_dalek::VerifyingKey;
 use paykit_lib_v02::{Label, scopes::check_certificate};
 use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
@@ -41,8 +42,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     account_statement,
+    application::create_invoice::derive_bip84_p2wpkh_address,
     bitkit_claim::{
-        self, ACCOUNT_AND_USDT_CLAIM, QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM,
+        self, ACCOUNT_AND_USDT_CLAIM, ClaimError, QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM,
         decrypt_and_verify_account,
     },
     config::BitcoinNetwork,
@@ -51,7 +53,6 @@ use crate::{
         receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
-    real_setup::validate_xpub,
     seller_app::{EarlierApp, SellerAppError, rights, same_rights},
     seller_feeds::{SellerFeedError, SellerFeeds},
     setup_orchestration::CompanionRelay,
@@ -504,10 +505,28 @@ fn invalid_account<E>(_: E) -> SellerSetupError {
     SellerSetupError::InvalidAccount
 }
 
+/// The account as text, if its key belongs to `configured_network` and to that account.
+fn validate_xpub(
+    serialized_xpub: &[u8; 78],
+    account_index: u32,
+    configured_network: &BitcoinNetwork,
+) -> Result<String, ClaimError> {
+    let xpub = Xpub::decode(serialized_xpub).map_err(|_| ClaimError::InvalidPayload)?;
+    let canonical = xpub.to_string();
+    derive_bip84_p2wpkh_address(&canonical, account_index, configured_network, 0)
+        .map_err(|_| ClaimError::InvalidPayload)?;
+    Ok(canonical)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
+    use bitcoin::{
+        Network,
+        bip32::{ChildNumber, Xpriv},
+        secp256k1::Secp256k1,
+    };
     use ed25519_dalek::{Signer as _, SigningKey};
     use paykit_lib_v02::scopes::permissions_for;
     use pubky_dispatch_client::{
@@ -744,6 +763,51 @@ mod tests {
             setup.check_approval(&approved, START_MS).err(),
             Some(SellerSetupError::StillConnected)
         );
+    }
+
+    fn account_xpub(network: Network, coin_type: u32, account_index: u32) -> Xpub {
+        let path = [84, coin_type, account_index]
+            .map(|index| ChildNumber::from_hardened_idx(index).unwrap());
+        let secp = Secp256k1::new();
+        let master = Xpriv::new_master(network, &[42; 32]).unwrap();
+        Xpub::from_priv(&secp, &master.derive_priv(&secp, &path).unwrap())
+    }
+
+    #[test]
+    fn only_the_named_bip84_account_of_the_right_network_is_taken() {
+        let account = account_xpub(Network::Bitcoin, 0, 7);
+        let testnet = account_xpub(Network::Testnet, 1, 0);
+        let taken = validate_xpub(&account.encode(), 7, &BitcoinNetwork::Mainnet).unwrap();
+        assert_eq!(taken, account.to_string());
+
+        let master = Xpriv::new_master(Network::Bitcoin, &[42; 32]).unwrap();
+        let master = Xpub::from_priv(&Secp256k1::new(), &master);
+        let mut malformed = account.encode();
+        malformed[45..78].fill(0);
+        for (label, key, index, network) in [
+            (
+                "another index",
+                account.encode(),
+                0,
+                BitcoinNetwork::Mainnet,
+            ),
+            (
+                "a testnet key",
+                testnet.encode(),
+                0,
+                BitcoinNetwork::Mainnet,
+            ),
+            (
+                "a mainnet key",
+                account.encode(),
+                7,
+                BitcoinNetwork::Testnet,
+            ),
+            ("no account", master.encode(), 0, BitcoinNetwork::Mainnet),
+            ("no key", malformed, 7, BitcoinNetwork::Mainnet),
+        ] {
+            assert!(validate_xpub(&key, index, &network).is_err(), "{label}");
+        }
     }
 
     #[test]

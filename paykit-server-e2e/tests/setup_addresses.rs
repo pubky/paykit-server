@@ -150,7 +150,7 @@ fn pubky_app_learns_whether_the_server_holds_a_creator() {
         let routes = routes(&world);
         let mut seller = world.seller("seller", 0).await;
         let earlier = world.seller("earlier", 1).await;
-        world.add_v01_seller(&earlier).await;
+        world.add_seller(&earlier).await;
         let answer = |held: bool| (StatusCode::OK, json!({"held": held}));
 
         assert_eq!(held(&routes, &seller.creator).await, answer(false));
@@ -214,7 +214,7 @@ fn pubky_app_reconnects_a_creator_from_paykit_v01() {
     run(async |world| {
         let routes = routes(&world);
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         let page = open_page(&routes, &pubky_app_reconnect(&seller.creator)).await;
         approve(&world, &mut seller, &page).await;
         assert_eq!(outcome(&routes, &page).await, completed());
@@ -335,7 +335,7 @@ fn the_status_tells_a_new_seller_from_one_who_has_to_reconnect() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
         let earlier = world.seller("earlier", 1).await;
-        world.add_v01_seller(&earlier).await;
+        world.add_seller(&earlier).await;
         let status = seller_status(Arc::clone(&world.setups.feeds), false);
         let bitcoin = AcceptedAsset::Btc;
 

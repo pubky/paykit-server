@@ -224,7 +224,7 @@ fn orders_from_before_a_seller_moved_are_still_credited() {
     run(async |world| {
         let mut buyer = world.buyer("buyer").await;
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         let creator = seller.creator.clone();
         let mut ids = Vec::new();
         for reference in ["proposed", "unread", "declined", "unpaid"] {

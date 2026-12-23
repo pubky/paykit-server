@@ -1,18 +1,21 @@
-//! Fake Arbitrum One JSON-RPC and the signed ERC-20 proofs used to verify USDT receipts.
+//! Fake Arbitrum One JSON-RPC, and the USDT transfers that the server saw on Paykit v0.1.
 
 use std::sync::{Arc, Mutex};
 
 use axum::{Json, Router, extract::State, routing::post};
-use paykit_sdk::{PaymentProofRecord, PaymentRequestRecord};
 use paykit_server::{
-    domain::receiving::{USDT_ENDPOINT, USDT_TOKEN},
+    crypto::{Crypto, EnvelopeContext},
+    domain::receiving::USDT_TOKEN,
+    persistence::MarketplacePreparationStore,
     usdt::ArbitrumVerifier,
 };
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 pub const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
+pub const SENDER: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 pub const RECIPIENT: &str = "0x2222222222222222222222222222222222222222";
 pub const BLOCK: &str = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
@@ -22,25 +25,118 @@ pub fn fixture(index: usize) -> Value {
         .clone()
 }
 
-pub fn proof(index: usize) -> PaymentProofRecord {
-    let fixture = fixture(index);
-    serde_json::from_value(json!({
-        "event_id": Uuid::new_v4().to_string(), "stream_item_id":1,
-        "payment_reference": fixture["binding"]["paymentReference"],
-        "payment_app_id":"paykit-server", "payment_endpoint_identifier":USDT_ENDPOINT,
-        "proof":fixture["proof"], "recorded_at":"2026-10-07T00:00:00Z"
-    }))
-    .unwrap()
+/// The request that proof `index` is for.
+pub fn request_id(index: usize) -> String {
+    let request = &fixture(index)["binding"]["paymentRequestId"];
+    request.as_str().unwrap().to_owned()
 }
 
-pub fn record(index: usize) -> PaymentRequestRecord {
-    serde_json::from_value(json!({
-        "counterparty":CREATOR.trim_start_matches("pubky"),
-        "payment_request_id":fixture(index)["binding"]["paymentRequestId"],
-        "local_role":"Payee", "state":"ProofSubmitted", "conversion_quotes":[],
-        "payment_proofs":[proof(index)],
-    }))
-    .unwrap()
+/// The transfer that proof `index` names.
+pub fn identity(index: usize) -> String {
+    let proof = &fixture(index)["proof"];
+    let part = |name: &str| proof[name].as_str().unwrap().to_owned();
+    let (transaction, log) = (part("transaction_hash"), part("receipt_log_index"));
+    format!("42161:{transaction}:{log}")
+}
+
+/// A transfer as the server stored it on Paykit v0.1.
+pub struct StoredTransfer {
+    pub identity: String,
+    pub amount: u64,
+    pub timestamp: OffsetDateTime,
+    pub confirmations: i32,
+    pub finalized: bool,
+}
+
+/// Stores that `transfer` was proven for `request`, unless that is stored already.
+pub async fn store_transfer(
+    pool: &PgPool,
+    crypto: &Crypto,
+    request: &str,
+    transfer: StoredTransfer,
+) {
+    let creator = crypto.lookup_hash(CREATOR.as_bytes());
+    let (invoice, order): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT invoice_id, marketplace_preparation_id FROM payment_request_lifecycles
+         WHERE sdk_payment_request_id = $1",
+    )
+    .bind(request)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let owner = invoice.or(order).unwrap();
+    let hash = crypto.usdt_transfer_lookup_hash(transfer.identity.as_bytes());
+    let id = Uuid::new_v4();
+    let context = if invoice.is_some() {
+        EnvelopeContext::usdt_observation(creator, id, owner)
+    } else {
+        EnvelopeContext::usdt_observation_for_marketplace(creator, id, owner)
+    };
+    let sender: [u8; 20] = alloy_primitives::hex::decode_to_array(SENDER).unwrap();
+    let facts = (
+        transfer.identity,
+        transfer.amount,
+        transfer.timestamp,
+        sender,
+    );
+    let facts = postcard::to_allocvec(&facts).unwrap();
+    sqlx::query(
+        "INSERT INTO usdt_observations (id, invoice_id, marketplace_preparation_id,
+             transfer_lookup_hash, observation_envelope, confirmations, present, finalized)
+         VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(invoice)
+    .bind(order)
+    .bind(hash.as_bytes().as_slice())
+    .bind(crypto.encrypt(&context, &facts).unwrap().as_bytes())
+    .bind(transfer.confirmations)
+    .bind(transfer.finalized)
+    .execute(pool)
+    .await
+    .unwrap();
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM usdt_observations WHERE transfer_lookup_hash = $1")
+            .bind(hash.as_bytes().as_slice())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let context = EnvelopeContext::usdt_observation_attempt(creator, id, owner);
+    let attempt = [b"usdt-observation-attempt\0", request.as_bytes()].concat();
+    sqlx::query(
+        "INSERT INTO usdt_observation_attempts
+             (observation_id, attempt_lookup_hash, attempt_envelope)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(crypto.lookup_hash(&attempt).as_bytes().as_slice())
+    .bind(
+        crypto
+            .encrypt(&context, request.as_bytes())
+            .unwrap()
+            .as_bytes(),
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The server knows the transfer of proof `index` from Paykit v0.1, and looks it up again.
+pub async fn see_transfer(pool: &PgPool, crypto: &Arc<Crypto>, index: usize, rpc: &Rpc) {
+    let transfer = StoredTransfer {
+        identity: identity(index),
+        amount: 1,
+        timestamp: OffsetDateTime::now_utc(),
+        confirmations: 0,
+        finalized: false,
+    };
+    store_transfer(pool, crypto, &request_id(index), transfer).await;
+    // One verifier keeps the tip of the chain for five seconds.
+    let verifier = ArbitrumVerifier::new(rpc.url.clone()).unwrap();
+    MarketplacePreparationStore::new(pool, crypto.clone())
+        .check_usdt_observations(&verifier)
+        .await
+        .unwrap();
 }
 
 #[derive(Clone)]

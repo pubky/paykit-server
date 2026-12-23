@@ -127,27 +127,6 @@ impl DeliveryIntentV1 {
         Ok(intent)
     }
 
-    pub fn payment_request_cancellation(
-        proposal: &Self,
-        payment_request_id: String,
-    ) -> Result<Self, DeliveryIntentError> {
-        if !matches!(
-            proposal.operation,
-            DeliveryOperationV1::PaymentRequestProposal { .. }
-        ) || PaymentRequestId::new(payment_request_id.clone()).is_err()
-        {
-            return Err(DeliveryIntentError::Invalid);
-        }
-        let intent = Self {
-            version: 2,
-            reader_pubky: proposal.reader_pubky.clone(),
-            app_id: proposal.app_id.clone(),
-            operation: DeliveryOperationV1::PaymentRequestCancellation { payment_request_id },
-        };
-        intent.validate()?;
-        Ok(intent)
-    }
-
     pub fn proposal_payment_reference(&self) -> Result<&str, DeliveryIntentError> {
         match &self.operation {
             DeliveryOperationV1::PaymentRequestProposal { terms } => {
@@ -252,22 +231,6 @@ impl DeliveryIntentV1 {
                 .transpose(),
             DeliveryOperationV1::PaymentRequestCancellation { .. } => Ok(None),
         }
-    }
-
-    pub fn matches_proposal(
-        &self,
-        reader_pubky: &str,
-        proposal_app_id: &str,
-        expected_terms: &PaymentTermsV1,
-    ) -> bool {
-        self.reader_pubky == reader_pubky
-            && self.app_id == proposal_app_id
-            && matches!(
-                &self.operation,
-                DeliveryOperationV1::PaymentRequestProposal { terms }
-                    if terms.payment_reference == expected_terms.payment_reference
-                        && terms == expected_terms
-            )
     }
 }
 

@@ -56,11 +56,10 @@ fn stored_deadlines_equal_the_sdk_projection_for_every_subsecond_shape() {
         let sdk_terms = stored.terms().unwrap().to_sdk().unwrap();
         let projected =
             DeliveryIntentV1::payment_request(READER.to_owned(), app_id(), &sdk_terms).unwrap();
-        assert!(
-            projected.matches_proposal(READER, "paykit-server", stored.terms().unwrap()),
-            "{micros} µs: stored {:?} vs projected {:?}",
-            stored.terms().unwrap().payment_deadline,
-            projected.terms().unwrap().payment_deadline,
+        assert_eq!(
+            projected.terms().unwrap(),
+            stored.terms().unwrap(),
+            "{micros} µs"
         );
 
         let terms = stored.terms().unwrap();

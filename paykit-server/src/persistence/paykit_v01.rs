@@ -7,9 +7,8 @@ use zeroize::Zeroizing;
 
 use super::{
     PersistenceError,
-    creators::CreatorRow,
     invoices::InvoicePaymentRecordV1,
-    seller_apps::{SELLER_VERSION, StoredSeller},
+    seller_apps::{CreatorRow, SELLER_VERSION, StoredSeller},
 };
 use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},

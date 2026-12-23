@@ -20,7 +20,6 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::{OutPoint, Txid};
 use ed25519_dalek::{Signer, SigningKey};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::{
         create_invoice::{
@@ -42,7 +41,7 @@ use paykit_server::{
         marketplace_preparation::marketplace_preparation_router,
         marketplace_status::marketplace_status_router,
     },
-    persistence::{CreatorCredentials, CreatorStore, MarketplacePreparationStore, run_migrations},
+    persistence::{MarketplacePreparationStore, SellerApps, run_migrations},
     workers::observer::{ElectrumPort, ObserverError},
 };
 use paykit_server_e2e::postgres::TestDatabase;
@@ -211,34 +210,22 @@ pub async fn rig_with(
     prepare_ttl: Duration,
     request_deadline: Option<Duration>,
 ) -> Rig {
-    let credentials = CreatorCredentials::new(
-        creator(),
-        "session-secret".into(),
-        PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
-        seller
-            .bitcoin
-            .then(|| paykit_server::domain::receiving::BitcoinAccount {
-                xpub: account_xpub().into(),
-                account_index: 0,
-            }),
-        seller
-            .usdt
-            .then(|| USDT_ADDRESS.to_owned().try_into().unwrap()),
-    );
-    rig_for(credentials, usdt_enabled, prepare_ttl, request_deadline).await
-}
-
-/// A rig for any Creator, such as one with live Pubky credentials.
-pub async fn rig_for(
-    credentials: CreatorCredentials,
-    usdt_enabled: bool,
-    prepare_ttl: Duration,
-    request_deadline: Option<Duration>,
-) -> Rig {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let creators = CreatorStore::new(database.pool(), crypto());
-    creators.create(&credentials).await.unwrap();
+    let creators = SellerApps::new(database.pool(), crypto());
+    let bitcoin = seller
+        .bitcoin
+        .then(|| paykit_server::domain::receiving::BitcoinAccount {
+            xpub: account_xpub().into(),
+            account_index: 0,
+        });
+    let usdt = seller
+        .usdt
+        .then(|| USDT_ADDRESS.to_owned().try_into().unwrap());
+    creators
+        .add_seller(&creator(), bitcoin, usdt)
+        .await
+        .unwrap();
     let store = Arc::new(MarketplacePreparationStore::new(database.pool(), crypto()));
     let feed = Arc::new(Feed {
         price: std::sync::Mutex::new("81000"),

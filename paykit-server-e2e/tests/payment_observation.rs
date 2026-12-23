@@ -5,7 +5,6 @@ use std::sync::{
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid, hashes::Hash};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     bitcoin::{ObservationTarget, ObservedOutput, TrackedOutput},
     config::BitcoinNetwork,
@@ -13,9 +12,8 @@ use paykit_server::{
     domain::locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     domain::payment::BitcoinOutpoint,
     persistence::{
-        AtomicInvoiceInput, CreatorCredentials, CreatorStore, InvoicePayloadFactory,
-        InvoicePayloads, InvoiceStore, PersistenceError, ProviderV2AtomicInvoiceInput,
-        run_migrations,
+        AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore, PersistenceError,
+        ProviderV2AtomicInvoiceInput, SellerApps, run_migrations,
     },
     workers::observer::{ElectrumPort, ObserverError, observe_once, observe_once_at},
 };
@@ -77,17 +75,15 @@ fn reader() -> ReaderPubky {
 async fn store(database: &TestDatabase) -> InvoiceStore {
     run_migrations(database.pool()).await.unwrap();
     let crypto = crypto();
-    CreatorStore::new(database.pool(), crypto.clone())
-        .create(&CreatorCredentials::new(
-            creator(),
-            "session".into(),
-            PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto.clone())
+        .add_seller(
+            &creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "xpub".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
     InvoiceStore::new(database.pool(), crypto)
@@ -734,17 +730,15 @@ impl InvoicePayloadFactory for FixedPayloads {
 }
 
 async fn create_other_creator(database: &TestDatabase) {
-    CreatorStore::new(database.pool(), crypto())
-        .create(&CreatorCredentials::new(
-            other_creator(),
-            "other-session".into(),
-            PaykitIdentitySecretKey::new([8; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto())
+        .add_seller(
+            &other_creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "other-xpub".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
 }

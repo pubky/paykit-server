@@ -1530,7 +1530,7 @@ impl MarketplacePreparationStore {
             bool,
         ) = sqlx::query_as(
             "SELECT outbox.status, outbox.request_hash IS NOT NULL,
-                    outbox.maybe_sent OR outbox.sdk_payment_request_id IS NOT NULL,
+                    outbox.sdk_payment_request_id IS NOT NULL,
                     outbox.canceled_at,
                     EXISTS (
                         SELECT 1 FROM bitcoin_observations observation
@@ -2749,7 +2749,7 @@ impl MarketplaceStatusPersistence for MarketplacePreparationStore {
 
 fn publication_state(value: &str) -> Result<&'static str, PersistenceError> {
     match value {
-        "queued" | "leased" | "retryable" | "sending" | "sent" | "handed_off" => Ok("pending"),
+        "queued" | "sending" | "sent" | "handed_off" => Ok("pending"),
         "waiting_for_buyer" => Ok("waiting_for_buyer"),
         "delivered" => Ok("delivered"),
         "permanently_failed" => Ok("failed"),

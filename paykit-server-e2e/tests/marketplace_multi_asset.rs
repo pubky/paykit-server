@@ -8,7 +8,6 @@ use paykit_server::{
     bitcoin::ObservedOutput,
     config::BitcoinNetwork,
     crypto::{EncryptedEnvelope, EnvelopeContext},
-    persistence::OutboxStore,
     workers::observer::observe_marketplace_once_at,
 };
 use serde::{Deserialize, Serialize};
@@ -250,16 +249,11 @@ async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
         assert_eq!(status, StatusCode::OK, "{operation}");
         own_references.push(crypto().shop_payment_reference(invoice.parse().unwrap()));
     }
-    let outbox = OutboxStore::new(rig.database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 4, Duration::from_secs(30))
-        .await
-        .unwrap();
-    assert_eq!(claims.len(), 4);
+    let requests = common::queued_requests(rig.database.pool(), &crypto(), &creator()).await;
+    assert_eq!(requests.len(), 4);
     let mut seen = Vec::new();
     let mut references = Vec::new();
-    for claim in &claims {
-        let intent = outbox.delivery_intent(claim).unwrap();
+    for intent in &requests {
         let terms = intent.terms().unwrap();
         references.push(terms.payment_reference.clone());
         let mut endpoints: Vec<_> = terms.payment_endpoints.keys().cloned().collect();
@@ -334,12 +328,8 @@ async fn rate_is_fixed_at_prepare_and_activation_never_refetches_it() {
         "activation must not read the feed"
     );
 
-    let proposal = OutboxStore::new(rig.database.pool(), crypto());
-    let claims = proposal
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap();
-    let intent = proposal.delivery_intent(&claims[0]).unwrap();
+    let requests = common::queued_requests(rig.database.pool(), &crypto(), &creator()).await;
+    let [intent] = requests.try_into().unwrap();
     assert_eq!(
         intent
             .terms()
@@ -524,17 +514,9 @@ async fn a_buyer_can_start_to_pay_until_a_minute_before_the_deadline() {
     )
     .unwrap();
     assert_eq!(deadline - activated_at, time::Duration::minutes(30));
-    let outbox = OutboxStore::new(rig.database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap();
-    let terms = outbox
-        .delivery_intent(&claims[0])
-        .unwrap()
-        .terms()
-        .unwrap()
-        .clone();
+    let requests = common::queued_requests(rig.database.pool(), &crypto(), &creator()).await;
+    let [intent] = requests.try_into().unwrap();
+    let terms = intent.terms().unwrap();
     let start_by =
         OffsetDateTime::parse(terms.proposal_expires_at.as_deref().unwrap(), &Rfc3339).unwrap();
     assert_eq!(start_by, deadline - time::Duration::minutes(1));

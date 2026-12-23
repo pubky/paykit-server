@@ -96,7 +96,9 @@ impl SellerOrders {
     /// end.
     pub async fn serve(self: &Arc<Self>, sellers: &mut JoinSet<()>) {
         loop {
-            if self.serve_new(sellers).await.is_err() {
+            let available = self.serve_new(sellers).await.is_ok();
+            self.feeds.report_available(available);
+            if !available {
                 tracing::warn!(
                     event = "paykit_seller_orders_unavailable",
                     "The sellers' open orders can't be looked up"

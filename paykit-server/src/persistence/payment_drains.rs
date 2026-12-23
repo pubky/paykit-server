@@ -572,8 +572,7 @@ impl PaymentDrainStore {
                         WHERE outbox.invoice_id = invoices.id
                           AND outbox.intent_kind = 'payment_request_proposal'
                           AND CASE WHEN outbox.request_hash IS NULL
-                              THEN outbox.maybe_sent OR outbox.status IN
-                                   ('sending', 'leased', 'handed_off', 'delivered')
+                              THEN outbox.status IN ('sending', 'handed_off', 'delivered')
                               ELSE NOT ($4 AND EXISTS (
                                   SELECT 1 FROM seller_apps
                                   WHERE seller_apps.creator_id = outbox.creator_id

@@ -11,7 +11,6 @@ use bitcoin::{
 };
 use http_relay::HttpRelay;
 use paykit_lib_v02::{Label, signer::PaykitProtocol};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus,
     RequestView, RequestedScopes, Timer,
@@ -24,7 +23,7 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
         receiving::{BitcoinAccount, UsdtAddress},
     },
-    persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
+    persistence::{Seller, SellerApps, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost},
     seller_feeds::SellerFeeds,
     seller_payments::SellerPayments,
@@ -497,26 +496,20 @@ signed_burst = 5000
             .unwrap()
     }
 
-    /// Adds a seller as Paykit v0.1 connected them.
-    pub async fn add_v01_seller(&self, seller: &SellerWallet) {
-        self.add_v01_seller_in(seller, None).await;
+    /// Adds a seller whom the server knows, and who hasn't connected.
+    pub async fn add_seller(&self, seller: &SellerWallet) {
+        self.add_seller_in(seller, None).await;
     }
 
     /// The same for a seller who takes USDT too.
-    pub async fn add_v01_seller_with_usdt(&self, seller: &SellerWallet, address: &str) {
+    pub async fn add_seller_with_usdt(&self, seller: &SellerWallet, address: &str) {
         let address = address.to_owned().try_into().unwrap();
-        self.add_v01_seller_in(seller, Some(address)).await;
+        self.add_seller_in(seller, Some(address)).await;
     }
 
-    async fn add_v01_seller_in(&self, seller: &SellerWallet, usdt: Option<UsdtAddress>) {
-        CreatorStore::new(self.database.pool(), Arc::clone(&self.crypto))
-            .create(&CreatorCredentials::new(
-                seller.creator.clone(),
-                "session".into(),
-                PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
-                Some(stored_account(&seller.account)),
-                usdt,
-            ))
+    async fn add_seller_in(&self, seller: &SellerWallet, usdt: Option<UsdtAddress>) {
+        SellerApps::new(self.database.pool(), Arc::clone(&self.crypto))
+            .add_seller(&seller.creator, Some(stored_account(&seller.account)), usdt)
             .await
             .unwrap();
     }

@@ -7,7 +7,6 @@ use bitcoin::Address;
 use common::marketplace_rig::{
     BOTH_RAILS, Batch, PREPARE, REFERENCE, Rig, crypto, invoice_id, json, outpoint, rig,
 };
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
 use paykit_server::{
     application::payment_request_status::PaymentRequestStatusOperations,
@@ -19,8 +18,8 @@ use paykit_server::{
         receiving::BitcoinAccount,
     },
     persistence::{
-        AtomicInvoiceInput, CreatorCredentials, CreatorStore, InvoicePayloadFactory,
-        InvoicePayloads, InvoiceStore, PersistenceError, identity_key, run_migrations,
+        AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore, PersistenceError,
+        SellerApps, identity_key, run_migrations,
     },
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
@@ -201,17 +200,15 @@ impl LocksOrder {
         let database = TestDatabase::create().await;
         run_migrations(database.pool()).await.unwrap();
         let creator = parse_creator(CREATOR).unwrap();
-        CreatorStore::new(database.pool(), crypto())
-            .create(&CreatorCredentials::new(
-                creator.clone(),
-                "session".into(),
-                PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+        SellerApps::new(database.pool(), crypto())
+            .add_seller(
+                &creator,
                 Some(BitcoinAccount {
                     xpub: "xpub".to_owned().into(),
                     account_index: 0,
                 }),
                 None,
-            ))
+            )
             .await
             .unwrap();
         let store = InvoiceStore::new(database.pool(), crypto());

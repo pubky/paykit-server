@@ -661,7 +661,7 @@ fn the_addresses_of_an_account_go_on_where_they_stopped() {
 fn the_addresses_go_on_after_a_switch_on_paykit_v01() {
     run(async |world| {
         let mut seller = world.seller("seller", 1).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         world.set_next_address(7).await;
         for statement in [
             "UPDATE creators SET bitcoin_account_generation = 1",
@@ -687,7 +687,7 @@ fn a_seller_from_v01_can_bring_another_account() {
     run(async |world| {
         let buyer = world.buyer("buyer").await;
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         let creator = seller.creator.clone();
         // Nobody can cancel what went out, or may have gone out, on Paykit v0.1.
         let older = shop_order(&world, &creator, &buyer, "older", HOUR).await;
@@ -699,12 +699,10 @@ fn a_seller_from_v01_can_bring_another_account() {
         .await
         .unwrap();
         let tried = shop_order(&world, &creator, &buyer, "tried", HOUR).await;
-        sqlx::query(
-            "UPDATE outbox SET status = 'retryable', maybe_sent = TRUE WHERE status = 'queued'",
-        )
-        .execute(world.database.pool())
-        .await
-        .unwrap();
+        sqlx::query("UPDATE outbox SET status = 'handed_off' WHERE status = 'queued'")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
         let unsent = shop_order(&world, &creator, &buyer, "unsent", HOUR).await;
         let prepared = prepared_order(&world, &creator, &buyer, "prepared").await;
 
@@ -714,7 +712,7 @@ fn a_seller_from_v01_can_bring_another_account() {
         assert_eq!(stored.bitcoin_account, Some(stored_account(&account(1))));
         assert_eq!(world.next_address().await, 0);
         assert_order(&world, older, "handed_off", None).await;
-        assert_order(&world, tried, "retryable", None).await;
+        assert_order(&world, tried, "handed_off", None).await;
         assert_order(&world, unsent, "permanently_failed", None).await;
         assert_eq!(shop_status(&world, &creator, unsent).await[0], "canceled");
         let (_, status) = ask(&world, &creator, prepared, "status").await;

@@ -1,15 +1,12 @@
 //! PostgreSQL persistence primitives.
 
 mod bitcoin_orders;
-mod creators;
 mod deployment;
 mod invoices;
 mod marketplace_preparations;
 mod migrations;
-mod outbox;
 mod paykit_v01;
 mod payment_drains;
-mod payment_request_lifecycles;
 mod process_lock;
 mod seller_app_state;
 mod seller_apps;
@@ -18,7 +15,6 @@ mod usdt_attempts;
 mod usdt_orders;
 
 pub use bitcoin_orders::{BitcoinOrder, BitcoinOrders};
-pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
 pub use deployment::{DeploymentStore, PersistenceError};
 pub use invoices::{
     AtomicInvoiceInput, AtomicInvoiceResult, InvoicePayloadFactory, InvoicePayloads,
@@ -36,11 +32,7 @@ pub use marketplace_preparations::{
 #[cfg(feature = "test-utils")]
 pub use migrations::run_migrations;
 pub use migrations::{MIGRATION_ADVISORY_LOCK_KEY, MigrationError, migrate};
-pub use outbox::{ClaimedHandoff, ClaimedOutbox, HandoffResult, OutboxRetryClass, OutboxStore};
 pub use payment_drains::{PaymentDrainSnapshot, PaymentDrainStore};
-pub use payment_request_lifecycles::{
-    PaymentRequestLifecycleApply, PaymentRequestLifecycleStore, RequiredReceiveTarget,
-};
 pub use process_lock::{
     PROCESS_ADVISORY_LOCK_KEY, PROCESS_LOCK_APPLICATION_NAME, ProcessLock, ProcessLockLoss,
     ProcessLockState, ProcessLockTiming, ProcessOwnership, clear_process_owner_if_claimed,

@@ -289,23 +289,18 @@ fn a_drain_waits_for_requests_from_before_the_creator_moved() {
     run(async |world| {
         let mut reader = world.buyer("reader").await;
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         let creator = seller.creator.clone();
         let lock = lock(&creator, 'G');
         // The first request went out, and the second one may have.
-        for (bundle, status, sent, maybe_sent) in [
-            (FIRST, "handed_off", Some("1"), false),
-            (SECOND, "retryable", None, true),
-        ] {
+        for (bundle, sent) in [(FIRST, Some("1")), (SECOND, None)] {
             let id = locks_order(&world, &creator, &reader, &lock, bundle).await;
             sqlx::query(
-                "UPDATE outbox SET status = $2, sdk_outbound_message_id = $3, maybe_sent = $4
+                "UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = $2
                  WHERE invoice_id = $1",
             )
             .bind(id)
-            .bind(status)
             .bind(sent)
-            .bind(maybe_sent)
             .execute(world.database.pool())
             .await
             .unwrap();

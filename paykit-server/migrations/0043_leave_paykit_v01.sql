@@ -47,3 +47,7 @@ WHERE request_state = 'proposed' AND proposal_expires_at IS NULL;
 
 -- The seller's Bitkit adds the buyers to their contacts now.
 DROP TABLE buyer_contacts;
+
+-- What only the old sender and the old connection wrote.
+ALTER TABLE outbox DROP COLUMN lease_owner, DROP COLUMN lease_expires_at, DROP COLUMN maybe_sent;
+ALTER TABLE creators DROP COLUMN setup_complete;

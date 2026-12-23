@@ -833,7 +833,7 @@ fn a_seller_from_v01_keeps_the_account_and_the_address_counter() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
         let usdt = usdt_address(&[0x22; 20]);
-        world.add_v01_seller_with_usdt(&seller, usdt.as_str()).await;
+        world.add_seller_with_usdt(&seller, usdt.as_str()).await;
         world.set_next_address(7).await;
 
         let mut setup = world.begin(Some(&seller.creator)).await;

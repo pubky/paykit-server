@@ -7,7 +7,11 @@ use paykit_lib::{
     PaykitAppId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference, PaymentRequestTerms,
 };
-use paykit_server::{application::semantic_intent::DeliveryIntentV1, domain::locks::ReaderPubky};
+use paykit_server::{
+    application::semantic_intent::DeliveryIntentV1,
+    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
+    domain::locks::{CreatorPubky, ReaderPubky},
+};
 use std::collections::HashMap;
 
 pub fn app_id() -> PaykitAppId {
@@ -19,7 +23,27 @@ pub fn payment_intent(reader: &ReaderPubky, address: String) -> DeliveryIntentV1
     payment_intent_with_reference(reader, address, uuid::Uuid::new_v4().to_string())
 }
 
+/// The requests that wait for this seller's app.
 #[allow(dead_code)]
+pub async fn queued_requests(
+    pool: &sqlx::PgPool,
+    crypto: &Crypto,
+    creator: &CreatorPubky,
+) -> Vec<DeliveryIntentV1> {
+    let rows: Vec<(uuid::Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, intent_envelope FROM outbox WHERE status = 'queued'")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    let creator = crypto.lookup_hash(creator.to_string().as_bytes());
+    let read = |(id, envelope)| {
+        let context = EnvelopeContext::outbox_semantic_intent(creator, id);
+        let envelope = EncryptedEnvelope::from_bytes(envelope);
+        postcard::from_bytes(&crypto.decrypt(&context, &envelope).unwrap()).unwrap()
+    };
+    rows.into_iter().map(read).collect()
+}
+
 pub fn payment_intent_with_reference(
     reader: &ReaderPubky,
     address: String,

@@ -17,17 +17,8 @@ use crate::{
     usdt::ProvenTransfer,
 };
 
-/// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
-/// tried one before its seller moved over, and failed before it could send it.
-const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
-    AND outbox.status IN ('queued', 'retryable') AND NOT outbox.maybe_sent";
-
-/// Which rows of `outbox` are requests that the Paykit v0.1 sender may have sent before its seller
-/// moved over: one of its tries failed at the last step, or stopped without a word. An order gets
-/// one request in its life, so these never go out again.
-const MAYBE_SENT: &str = "outbox.intent_kind = 'payment_request_proposal'
-    AND ((outbox.status = 'retryable' AND outbox.maybe_sent)
-         OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
+/// Which rows of `outbox` are requests that still have to go out.
+const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal' AND outbox.status = 'queued'";
 
 /// Which rows of `outbox` belong to an order whose payment has been seen, next to
 /// [`PAID_ORDERS`]. It needn't be in a block yet: a buyer who is asked now would pay twice.
@@ -49,7 +40,7 @@ const UNCLEAR: &str = "outbox.intent_kind = 'payment_request_proposal'
 /// How a row of `outbox` changes when its request is withdrawn. One that hasn't gone out never
 /// does, and the buyer is told of one that has.
 pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
-    status = CASE WHEN status IN ('queued', 'retryable') THEN 'permanently_failed' ELSE status END,
+    status = CASE WHEN status = 'queued' THEN 'permanently_failed' ELSE status END,
     owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
     next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()";
 
@@ -356,12 +347,10 @@ impl SellerRequests {
             ("permanently_failed", Some(EXPIRED))
         };
         let token = Uuid::new_v4();
-        // What the older sender noted about its tries is over.
         sqlx::query(
             "UPDATE outbox
-             SET status = $2, lease_owner = NULL, claim_token = $3, lease_expires_at = NULL,
-                 next_attempt_at = NOW(), failure_count = 0, error_class = $4,
-                 updated_at = NOW()
+             SET status = $2, claim_token = $3, next_attempt_at = NOW(), failure_count = 0,
+                 error_class = $4, updated_at = NOW()
              WHERE id = $1",
         )
         .bind(id)
@@ -796,12 +785,11 @@ impl SellerRequests {
              WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
             &format!(
                 "UPDATE outbox
-                 SET status = 'permanently_failed', error_class = '{EXPIRED}',
-                     maybe_sent = maybe_sent OR status = 'leased', updated_at = NOW()
+                 SET status = 'permanently_failed', error_class = '{EXPIRED}', updated_at = NOW()
                  FROM seller_apps
-                 WHERE seller_apps.creator_id = outbox.creator_id
-                   AND (({UNSENT} AND seller_apps.stage = 'ended')
-                        OR (({UNSENT} OR {MAYBE_SENT}) AND (EXISTS (
+                 WHERE seller_apps.creator_id = outbox.creator_id AND {UNSENT}
+                   AND (seller_apps.stage = 'ended'
+                        OR EXISTS (
                             SELECT 1 FROM marketplace_payment_preparations preparation
                             WHERE preparation.id = outbox.marketplace_preparation_id
                               AND preparation.payment_deadline <= NOW()
@@ -809,7 +797,7 @@ impl SellerRequests {
                             SELECT 1 FROM invoices
                             WHERE invoices.id = outbox.invoice_id
                               AND invoices.payment_deadline <= NOW()
-                        ))))"
+                        ))"
             ),
         ] {
             sqlx::query(statement)

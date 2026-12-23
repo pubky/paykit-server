@@ -858,18 +858,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32637268377fc7b10a8c6d51de3e7fba1ce5dd371a96e342b34e6078db558e7f"
 
 [[package]]
-name = "bip39"
-version = "2.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "90dbd31c98227229239363921e60fcf5e558e43ec69094d46fc4996f08d1d5bc"
-dependencies = [
- "bitcoin_hashes",
- "serde",
- "unicode-normalization",
- "zeroize",
-]
-
-[[package]]
 name = "bitcoin"
 version = "0.32.102"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4127,39 +4115,6 @@ dependencies = [
 
 [[package]]
 name = "paykit-sdk"
-version = "0.1.1-rc9"
-source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.1.1-rc9#0b9c63d25dbd0cd5e7cf6ec577bc170732d350be"
-dependencies = [
- "anyhow",
- "async-trait",
- "base32",
- "base64 0.22.1",
- "bip39",
- "blake3",
- "chacha20poly1305 0.10.1",
- "chrono",
- "crypto_secretbox",
- "futures-util",
- "hex",
- "paykit-lib 0.1.1-rc9",
- "percent-encoding",
- "postcard",
- "pubky 0.16.2",
- "pubky-common 0.16.2",
- "pubky-noise",
- "reqwest 0.13.4",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.20",
- "tokio",
- "tracing",
- "url",
- "zeroize",
-]
-
-[[package]]
-name = "paykit-sdk"
 version = "0.2.0-rc5"
 source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc5#18c3062cb8fa42ddedafd8342ea5511d923aff29"
 dependencies = [
@@ -4195,8 +4150,7 @@ dependencies = [
  "locks-core",
  "paykit-lib 0.1.1-rc9",
  "paykit-lib 0.2.0-rc5",
- "paykit-sdk 0.1.1-rc9",
- "paykit-sdk 0.2.0-rc5",
+ "paykit-sdk",
  "postcard",
  "prometheus-client",
  "pubky 0.16.2",
@@ -4236,15 +4190,13 @@ dependencies = [
  "axum",
  "base64 0.23.1",
  "bitcoin",
- "chrono",
  "crypto_secretbox",
  "ed25519-dalek 2.2.0",
  "http-relay",
  "locks-core",
  "paykit-lib 0.1.1-rc9",
  "paykit-lib 0.2.0-rc5",
- "paykit-sdk 0.1.1-rc9",
- "paykit-sdk 0.2.0-rc5",
+ "paykit-sdk",
  "paykit-server",
  "postcard",
  "pubky 0.16.2",

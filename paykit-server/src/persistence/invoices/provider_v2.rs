@@ -504,7 +504,6 @@ impl InvoiceStore {
         tx.commit()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
-        self.admitted.notify_one();
         Ok(ProviderV2CreateResult {
             invoice_id,
             invoice_created_at: now,

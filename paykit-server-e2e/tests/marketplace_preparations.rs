@@ -1,12 +1,9 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
-use paykit_sdk::{OutboundPrivateMessageStatus, PaykitIdentitySecretKey};
 use paykit_server::{
     application::{
-        create_invoice::{
-            CreatorReceivingProvider, ReaderAuthorization, SessionValidationError, SessionValidator,
-        },
+        create_invoice::{CreatorReceivingProvider, SessionValidationError, SessionValidator},
         marketplace_preparation::{
             PrepareMarketplaceError, PrepareMarketplaceRequest, PrepareMarketplaceService,
         },
@@ -19,13 +16,11 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     },
     persistence::{
-        CreatorCredentials, CreatorStore, MarketplaceActivationInput,
-        MarketplaceLifecyclePersistenceError, MarketplacePreparationInput,
-        MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, MarketplaceResolutionOutcome, OutboxStore,
-        PaymentRequestLifecycleStore, PersistenceError, run_migrations,
+        MarketplaceActivationInput, MarketplaceLifecyclePersistenceError,
+        MarketplacePreparationInput, MarketplacePreparationPayloadFactory,
+        MarketplacePreparationPayloads, MarketplacePreparationStore, MarketplaceResolutionOutcome,
+        PersistenceError, SellerApps, run_migrations,
     },
-    workers::outbox::{Adapter, HandoffError, HandoffResult, process_reconciliation},
 };
 use paykit_server_e2e::postgres::TestDatabase;
 use serde::{Deserialize, Serialize};
@@ -81,61 +76,6 @@ struct ReadySession;
 impl SessionValidator for ReadySession {
     async fn validate(&self, _creator: &CreatorPubky) -> Result<(), SessionValidationError> {
         Ok(())
-    }
-}
-
-struct MarketplaceReconciliationAdapter {
-    sent: bool,
-}
-
-#[async_trait]
-impl Adapter for MarketplaceReconciliationAdapter {
-    async fn fetch_registry(
-        &self,
-        _reader: &str,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, HandoffError> {
-        unreachable!()
-    }
-
-    async fn fetch_authorization(
-        &self,
-        _reader: &str,
-    ) -> Result<ReaderAuthorization, HandoffError> {
-        unreachable!()
-    }
-
-    async fn ensure_link_with_peer(&self, _reader: &str) -> Result<(), HandoffError> {
-        unreachable!()
-    }
-
-    async fn propose_payment_request(
-        &self,
-        _reader: &str,
-        _payment_request_id: paykit_lib::PaymentRequestId,
-        _terms: &paykit_server::application::semantic_intent::PaymentTermsV1,
-    ) -> Result<HandoffResult, HandoffError> {
-        unreachable!()
-    }
-
-    async fn cancel_payment_request(
-        &self,
-        _reader: &str,
-        _payment_request_id: &str,
-    ) -> Result<HandoffResult, HandoffError> {
-        unreachable!()
-    }
-
-    async fn outbound_status(
-        &self,
-        _outbound_message_id: u64,
-    ) -> Result<Option<OutboundPrivateMessageStatus>, HandoffError> {
-        if self.sent {
-            Ok(Some(OutboundPrivateMessageStatus::Sent))
-        } else {
-            Err(HandoffError::Retryable(
-                paykit_server::workers::outbox::RetryableHandoffCause::Transport,
-            ))
-        }
     }
 }
 
@@ -249,27 +189,20 @@ impl MarketplacePreparationPayloadFactory for DescribedPayloads {
 
 async fn store(database: &TestDatabase) -> MarketplacePreparationStore {
     run_migrations(database.pool()).await.unwrap();
-    create_creator(database, creator(), "session-secret", 9).await;
+    create_creator(database, creator()).await;
     MarketplacePreparationStore::new(database.pool(), crypto())
 }
 
-async fn create_creator(
-    database: &TestDatabase,
-    creator: CreatorPubky,
-    session_secret: &str,
-    key_byte: u8,
-) {
-    CreatorStore::new(database.pool(), crypto())
-        .create(&CreatorCredentials::new(
-            creator,
-            session_secret.into(),
-            PaykitIdentitySecretKey::new([key_byte; 32], 1).unwrap(),
+async fn create_creator(database: &TestDatabase, creator: CreatorPubky) {
+    SellerApps::new(database.pool(), crypto())
+        .add_seller(
+            &creator,
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: account_xpub().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
 }
@@ -277,7 +210,7 @@ async fn create_creator(
 async fn preparation_service(database: &TestDatabase) -> PrepareMarketplaceService {
     let store = Arc::new(store(database).await);
     let credentials: Arc<dyn CreatorReceivingProvider> =
-        Arc::new(CreatorStore::new(database.pool(), crypto()));
+        Arc::new(SellerApps::new(database.pool(), crypto()));
     PrepareMarketplaceService::new(
         Arc::new(ReadySession),
         Arc::new(common::marketplace_rig::ReadyBuyer),
@@ -442,393 +375,28 @@ fn input_with_payloads<'a>(
 }
 
 #[tokio::test]
-async fn rotation_voids_old_preparation_and_new_operation_uses_current_generation() {
+async fn an_order_for_an_account_that_the_seller_left_is_refused() {
     let database = TestDatabase::create().await;
     let store = store(&database).await;
-    let creator = creator();
-    let reader = reader();
-    let old = store
-        .prepare(input(
-            &creator,
-            &reader,
-            "rotation-old-operation",
-            b"rotation-old-request",
-        ))
-        .await
-        .unwrap();
-    let creators = CreatorStore::new(database.pool(), crypto());
-    let current = creators.load(&creator).await.unwrap();
-    let replacement = CreatorCredentials::new(
-        creator.clone(),
-        "rotated-session".into(),
-        current.paykit_identity_secret().clone(),
-        Some(paykit_server::domain::receiving::BitcoinAccount {
-            xpub: "replacement-xpub".to_owned().into(),
-            account_index: 1,
-        }),
-        None,
-    );
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto());
-    let rotation = creators
-        .rotate_bitcoin_account_after_receive(&lifecycles, &replacement, &[])
-        .await
-        .unwrap();
-    assert_eq!(rotation.voided_preparation_count, 1);
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM marketplace_payment_preparations WHERE id = $1")
-            .bind(old.invoice_id())
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(state, "voided");
-    assert_eq!(
-        store
-            .activate(MarketplaceActivationInput {
-                creator: &creator,
-                invoice_id: old.invoice_id(),
-                amount: 100,
-                asset: CriterionAsset::Btc,
-            })
-            .await,
-        Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
-    );
-
-    assert!(
-        store
-            .prepare(input_with_payloads(
-                &creator,
-                &reader,
-                "rotation-stale-operation",
-                b"rotation-stale-request",
-                &GenerationPayloads(0),
-            ))
-            .await
-            .is_err()
-    );
-    let new = store
-        .prepare(input_with_payloads(
-            &creator,
-            &reader,
-            "rotation-new-operation",
-            b"rotation-new-request",
-            &GenerationPayloads(1),
-        ))
-        .await
-        .unwrap();
-    assert_ne!(new.invoice_id(), old.invoice_id());
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn rotation_preserves_accepted_marketplace_owner_and_durably_cancels_proposed_sibling() {
-    let database = TestDatabase::create().await;
-    let preparations = store(&database).await;
-    let creator = creator();
-    let prepared = preparations
-        .prepare(input(
-            &creator,
-            &reader(),
-            "rotation-ambiguous-marketplace",
-            b"rotation-ambiguous-marketplace",
-        ))
-        .await
-        .unwrap();
-    preparations
-        .activate(MarketplaceActivationInput {
-            creator: &creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-
-    let outbox = OutboxStore::new(database.pool(), crypto());
-    let proposal_claim = outbox
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .remove(0);
-    let accepted_request_id = uuid::Uuid::new_v4().to_string();
-    assert!(
-        outbox
-            .mark_handed_off(
-                &proposal_claim,
-                &HandoffResult::PaymentRequestProposal {
-                    outbound_message_id: 92,
-                    event_id: "ambiguous-marketplace-event".into(),
-                    payment_request_id: accepted_request_id.clone(),
-                },
-            )
-            .await
-            .unwrap()
-    );
-    let proposed_sibling_id = uuid::Uuid::new_v4().to_string();
-    for (request_id, state, cursor) in [
-        (accepted_request_id.as_str(), "accepted", 1_i64),
-        (proposed_sibling_id.as_str(), "proposed", 2_i64),
-    ] {
-        sqlx::query(
-            "INSERT INTO payment_request_lifecycles
-             (marketplace_preparation_id, sdk_payment_request_id, request_state,
-              last_event_at, last_stream_item_id)
-             VALUES ($1, $2, $3, clock_timestamp(), $4)",
-        )
-        .bind(prepared.invoice_id())
-        .bind(request_id)
-        .bind(state)
-        .bind(cursor)
+    sqlx::query("UPDATE creators SET bitcoin_account_generation = 1")
         .execute(database.pool())
         .await
         .unwrap();
+    let (creator, reader) = (creator(), reader());
+    for (generation, accepted) in [(0, false), (1, true)] {
+        let operation = format!("generation-{generation}");
+        let payloads = GenerationPayloads(generation);
+        let prepared = store
+            .prepare(input_with_payloads(
+                &creator,
+                &reader,
+                &operation,
+                operation.as_bytes(),
+                &payloads,
+            ))
+            .await;
+        assert_eq!(prepared.is_ok(), accepted, "{operation}");
     }
-
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto());
-    let evidence = lifecycles
-        .required_receive_targets_for_creator_rotation(&creator)
-        .await
-        .unwrap();
-    assert_eq!(evidence.len(), 1);
-    let creators = CreatorStore::new(database.pool(), crypto());
-    let current = creators.load(&creator).await.unwrap();
-    let replacement = CreatorCredentials::new(
-        creator,
-        "rotated-session".into(),
-        current.paykit_identity_secret().clone(),
-        Some(paykit_server::domain::receiving::BitcoinAccount {
-            xpub: "replacement-xpub".to_owned().into(),
-            account_index: 1,
-        }),
-        None,
-    );
-    let rotation = creators
-        .rotate_bitcoin_account_after_receive(&lifecycles, &replacement, &evidence)
-        .await
-        .unwrap();
-    assert_eq!(rotation.cancellation_pending_count, 1);
-    let classifications: Vec<String> = sqlx::query_scalar(
-        "SELECT classification FROM creator_bitcoin_account_rotation_items
-         WHERE marketplace_preparation_id = $1 ORDER BY classification",
-    )
-    .bind(prepared.invoice_id())
-    .fetch_all(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(classifications, vec!["accepted", "cancellation_pending"]);
-
-    let restarted_outbox = OutboxStore::new(database.pool(), crypto());
-    let cancellation = restarted_outbox
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .remove(0);
-    let (kind, target): (String, String) = sqlx::query_as(
-        "SELECT intent_kind, cancellation_target_payment_request_id
-         FROM outbox WHERE id = $1",
-    )
-    .bind(cancellation.id())
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(kind, "payment_request_cancellation");
-    assert_eq!(target, proposed_sibling_id);
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn legacy_marketplace_rotation_receives_before_classifying_stale_proposed_state() {
-    let database = TestDatabase::create().await;
-    let preparations = store(&database).await;
-    let creator = creator();
-    let prepared = preparations
-        .prepare(input(
-            &creator,
-            &reader(),
-            "rotation-legacy-marketplace",
-            b"rotation-legacy-marketplace",
-        ))
-        .await
-        .unwrap();
-    preparations
-        .activate(MarketplaceActivationInput {
-            creator: &creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let outbox = OutboxStore::new(database.pool(), crypto());
-    let proposal_claim = outbox
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .remove(0);
-    let request_id = uuid::Uuid::new_v4().to_string();
-    assert!(
-        outbox
-            .mark_handed_off(
-                &proposal_claim,
-                &HandoffResult::PaymentRequestProposal {
-                    outbound_message_id: 93,
-                    event_id: "legacy-marketplace-event".into(),
-                    payment_request_id: request_id.clone(),
-                },
-            )
-            .await
-            .unwrap()
-    );
-    sqlx::query(
-        "INSERT INTO payment_request_lifecycles
-         (marketplace_preparation_id, sdk_payment_request_id, request_state,
-          last_event_at, last_stream_item_id)
-         VALUES ($1, $2, 'proposed', clock_timestamp(), 1)",
-    )
-    .bind(prepared.invoice_id())
-    .bind(&request_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE marketplace_payment_preparations
-         SET bitcoin_account_generation = NULL WHERE id = $1",
-    )
-    .bind(prepared.invoice_id())
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto());
-    let evidence = lifecycles
-        .required_receive_targets_for_creator_rotation(&creator)
-        .await
-        .unwrap();
-    assert_eq!(
-        evidence.len(),
-        1,
-        "authenticated legacy Bitcoin work must be visible before remote receive"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT bitcoin_account_generation FROM marketplace_payment_preparations
-             WHERE id = $1",
-        )
-        .bind(prepared.invoice_id())
-        .fetch_one(database.pool())
-        .await
-        .unwrap(),
-        Some(0),
-        "target discovery commits authenticated legacy generation backfill"
-    );
-
-    sqlx::query(
-        "UPDATE payment_request_lifecycles
-         SET request_state = 'accepted', last_stream_item_id = 2,
-             last_event_at = clock_timestamp()
-         WHERE marketplace_preparation_id = $1 AND sdk_payment_request_id = $2",
-    )
-    .bind(prepared.invoice_id())
-    .bind(&request_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    let creators = CreatorStore::new(database.pool(), crypto());
-    let current = creators.load(&creator).await.unwrap();
-    let replacement = CreatorCredentials::new(
-        creator,
-        "rotated-session".into(),
-        current.paykit_identity_secret().clone(),
-        Some(paykit_server::domain::receiving::BitcoinAccount {
-            xpub: "replacement-xpub".to_owned().into(),
-            account_index: 1,
-        }),
-        None,
-    );
-    let rotation = creators
-        .rotate_bitcoin_account_after_receive(&lifecycles, &replacement, &evidence)
-        .await
-        .unwrap();
-    assert_eq!(rotation.cancellation_pending_count, 0);
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(
-            "SELECT classification FROM creator_bitcoin_account_rotation_items
-             WHERE marketplace_preparation_id = $1",
-        )
-        .bind(prepared.invoice_id())
-        .fetch_one(database.pool())
-        .await
-        .unwrap(),
-        "accepted"
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, i64>(
-            "SELECT count(*) FROM outbox
-             WHERE marketplace_preparation_id = $1
-               AND intent_kind = 'payment_request_cancellation'",
-        )
-        .bind(prepared.invoice_id())
-        .fetch_one(database.pool())
-        .await
-        .unwrap(),
-        0
-    );
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn legacy_marketplace_rotation_rejects_unauthenticated_generation_backfill() {
-    let database = TestDatabase::create().await;
-    let preparations = store(&database).await;
-    let creator = creator();
-    let prepared = preparations
-        .prepare(input(
-            &creator,
-            &reader(),
-            "rotation-corrupt-legacy-marketplace",
-            b"rotation-corrupt-legacy-marketplace",
-        ))
-        .await
-        .unwrap();
-    preparations
-        .activate(MarketplaceActivationInput {
-            creator: &creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    sqlx::query(
-        "UPDATE marketplace_payment_preparations
-         SET bitcoin_account_generation = NULL, preparation_envelope = decode('00', 'hex')
-         WHERE id = $1",
-    )
-    .bind(prepared.invoice_id())
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto());
-    assert_eq!(
-        lifecycles
-            .required_receive_targets_for_creator_rotation(&creator)
-            .await,
-        Err(PersistenceError::CorruptOrMissing)
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, Option<i64>>(
-            "SELECT bitcoin_account_generation FROM marketplace_payment_preparations
-             WHERE id = $1",
-        )
-        .bind(prepared.invoice_id())
-        .fetch_one(database.pool())
-        .await
-        .unwrap(),
-        None
-    );
     database.cleanup().await;
 }
 
@@ -853,121 +421,6 @@ async fn stored_preparation_envelope(
         .decrypt(&context, &EncryptedEnvelope::from_bytes(encrypted))
         .unwrap();
     postcard::from_bytes(&plaintext).unwrap()
-}
-
-#[tokio::test]
-async fn marketplace_post_deadline_reconciliation_remains_deliverable_without_degrading_health() {
-    let database = TestDatabase::create().await;
-    let preparations = store(&database).await;
-    let creator = creator();
-    let reader = reader();
-    let prepared = preparations
-        .prepare(input_with_ttl_and_window(
-            &creator,
-            &reader,
-            "marketplace-payment:reconciliation:attempt-1",
-            b"marketplace-reconciliation",
-            60,
-            2,
-        ))
-        .await
-        .unwrap();
-    preparations
-        .activate(MarketplaceActivationInput {
-            creator: &creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-        })
-        .await
-        .unwrap()
-        .unwrap();
-
-    let outbox = OutboxStore::new(database.pool(), crypto());
-    let claim = outbox
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .remove(0);
-    let deadline = outbox
-        .delivery_intent(&claim)
-        .unwrap()
-        .proposal_expires_at()
-        .unwrap()
-        .unwrap();
-    assert!(
-        outbox
-            .mark_handed_off(
-                &claim,
-                &HandoffResult::PaymentRequestProposal {
-                    outbound_message_id: 91,
-                    event_id: "marketplace-event".into(),
-                    payment_request_id: uuid::Uuid::new_v4().to_string(),
-                },
-            )
-            .await
-            .unwrap()
-    );
-    let wait_seconds: f64 = sqlx::query_scalar(
-        "SELECT GREATEST(EXTRACT(EPOCH FROM ($1 - clock_timestamp())), 0)::DOUBLE PRECISION",
-    )
-    .bind(deadline)
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    tokio::time::sleep(Duration::from_secs_f64(wait_seconds + 0.05)).await;
-
-    let retry = outbox
-        .claim_reconciliation(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .remove(0);
-    assert!(
-        process_reconciliation(
-            &outbox,
-            &MarketplaceReconciliationAdapter { sent: false },
-            &retry,
-            Duration::ZERO,
-        )
-        .await
-        .unwrap()
-    );
-    let state: (String, Option<String>) =
-        sqlx::query_as("SELECT status, error_class FROM outbox WHERE id = $1")
-            .bind(retry.id())
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(
-        state,
-        ("handed_off".into(), Some("reconciliation_pending".into()))
-    );
-    assert!(outbox.delivery_available().await.unwrap());
-
-    let sent = outbox
-        .claim_reconciliation(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .remove(0);
-    assert!(
-        process_reconciliation(
-            &outbox,
-            &MarketplaceReconciliationAdapter { sent: true },
-            &sent,
-            Duration::ZERO,
-        )
-        .await
-        .unwrap()
-    );
-    assert_eq!(
-        sqlx::query_scalar::<_, String>("SELECT status FROM outbox WHERE id = $1")
-            .bind(sent.id())
-            .fetch_one(database.pool())
-            .await
-            .unwrap(),
-        "delivered"
-    );
-    database.cleanup().await;
 }
 
 #[tokio::test]
@@ -1411,8 +864,8 @@ async fn same_operation_id_is_independent_across_creators() {
     run_migrations(database.pool()).await.unwrap();
     let first_creator = creator();
     let second_creator = other_creator();
-    create_creator(&database, first_creator.clone(), "first-session", 9).await;
-    create_creator(&database, second_creator.clone(), "second-session", 10).await;
+    create_creator(&database, first_creator.clone()).await;
+    create_creator(&database, second_creator.clone()).await;
     let first_store = MarketplacePreparationStore::new(database.pool(), crypto());
     let second_store = MarketplacePreparationStore::new(database.pool(), crypto());
     let reader = reader();
@@ -1594,13 +1047,8 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
         .await
         .unwrap();
         assert_eq!(settlement, ("undetected".into(), 0, false));
-        let outbox = OutboxStore::new(database.pool(), crypto());
-        let claims = outbox
-            .claim(uuid::Uuid::new_v4(), 10, std::time::Duration::from_secs(30))
-            .await
-            .unwrap();
-        assert_eq!(claims.len(), 1, "active proposal intent must be claimable");
-        let intent = outbox.delivery_intent(&claims[0]).unwrap();
+        let requests = common::queued_requests(database.pool(), &crypto(), &creator).await;
+        let [intent] = requests.try_into().unwrap();
         let terms = intent.terms().unwrap();
         assert!(terms.proposal_expires_at.is_some());
         assert_eq!(
@@ -1624,7 +1072,7 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
 async fn an_order_needs_a_reference_of_its_own() {
     let database = TestDatabase::create().await;
     let store = store(&database).await;
-    create_creator(&database, other_creator(), "other-session", 10).await;
+    create_creator(&database, other_creator()).await;
     let reader = reader();
     let prepare = async |creator: &CreatorPubky, operation: &str| {
         let input = input(creator, &reader, operation, operation.as_bytes());
@@ -1671,8 +1119,8 @@ async fn settlement_address_collision_is_integrity_failure_and_rolls_back_activa
     run_migrations(database.pool()).await.unwrap();
     let first_creator = creator();
     let second_creator = other_creator();
-    create_creator(&database, first_creator.clone(), "first-session", 9).await;
-    create_creator(&database, second_creator.clone(), "second-session", 10).await;
+    create_creator(&database, first_creator.clone()).await;
+    create_creator(&database, second_creator.clone()).await;
     let store = MarketplacePreparationStore::new(database.pool(), crypto());
     let reader = reader();
 
@@ -2316,12 +1764,8 @@ async fn shortest_payment_window_still_has_a_usable_proposal_interval() {
         .await
         .unwrap()
         .unwrap();
-    let outbox = OutboxStore::new(database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 1, std::time::Duration::from_secs(30))
-        .await
-        .unwrap();
-    let intent = outbox.delivery_intent(&claims[0]).unwrap();
+    let requests = common::queued_requests(database.pool(), &crypto(), &creator).await;
+    let [intent] = requests.try_into().unwrap();
     let proposal_expires_at = OffsetDateTime::parse(
         intent
             .terms()

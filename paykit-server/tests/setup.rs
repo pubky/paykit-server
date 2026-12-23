@@ -17,18 +17,10 @@ use axum::{
     response::Response,
 };
 
-use bitcoin::{
-    Network,
-    bip32::{ChildNumber, Xpriv, Xpub},
-    secp256k1::Secp256k1,
-};
 use ed25519_dalek::SigningKey;
 use paykit_server::{
-    bitkit_claim::LOCAL_DEMO_CAPABILITIES,
-    bitkit_setup::append_bitkit_claim,
-    config::{BitcoinNetwork, PAYKIT_CLIENT_ID},
+    config::BitcoinNetwork,
     http::setup::{setup_router, setup_router_with_trusted_proxy_hops},
-    real_setup::validate_xpub,
     setup::{
         BeginError, Completion, ManualClock, PollResult, ReconnectScope, SetupAttempt,
         SetupCompleter, SetupLimits, SetupService, StartedSetup,
@@ -38,75 +30,6 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tower::ServiceExt;
 use tracing::{Event, Subscriber, instrument::WithSubscriber};
 use tracing_subscriber::{Layer, layer::Context, prelude::*};
-
-fn account_xpub(network: Network, coin_type: u32, account_index: u32) -> Xpub {
-    let secp = Secp256k1::new();
-    let account = Xpriv::new_master(network, &[42; 32])
-        .unwrap()
-        .derive_priv(
-            &secp,
-            &[
-                ChildNumber::from_hardened_idx(84).unwrap(),
-                ChildNumber::from_hardened_idx(coin_type).unwrap(),
-                ChildNumber::from_hardened_idx(account_index).unwrap(),
-            ],
-        )
-        .unwrap();
-    Xpub::from_priv(&secp, &account)
-}
-
-#[test]
-fn setup_claim_accepts_only_a_usable_canonical_bip84_account_xpub() {
-    let xpub = account_xpub(Network::Bitcoin, 0, 7);
-
-    let canonical =
-        validate_xpub(&xpub.encode(), 7, &BitcoinNetwork::Mainnet).expect("valid account claim");
-
-    assert_eq!(canonical, xpub.to_string());
-    assert!(
-        paykit_server::application::create_invoice::derive_bip84_p2wpkh_address(
-            &canonical,
-            7,
-            &BitcoinNetwork::Mainnet,
-            0,
-        )
-        .is_ok(),
-        "claim validation must cover external-chain child-zero address derivation"
-    );
-}
-
-#[test]
-fn setup_claim_rejects_xpub_for_the_wrong_configured_network() {
-    let testnet = account_xpub(Network::Testnet, 1, 0);
-    assert!(validate_xpub(&testnet.encode(), 0, &BitcoinNetwork::Mainnet).is_err());
-
-    let mainnet = account_xpub(Network::Bitcoin, 0, 0);
-    assert!(validate_xpub(&mainnet.encode(), 0, &BitcoinNetwork::Testnet).is_err());
-}
-
-#[test]
-fn setup_claim_rejects_non_account_depth_xpub() {
-    let secp = Secp256k1::new();
-    let master = Xpriv::new_master(Network::Bitcoin, &[42; 32]).unwrap();
-    let master_xpub = Xpub::from_priv(&secp, &master);
-
-    assert!(validate_xpub(&master_xpub.encode(), 0, &BitcoinNetwork::Mainnet).is_err());
-}
-
-#[test]
-fn setup_claim_rejects_account_xpub_for_a_different_hardened_account_index() {
-    let account_one = account_xpub(Network::Bitcoin, 0, 1);
-
-    assert!(validate_xpub(&account_one.encode(), 0, &BitcoinNetwork::Mainnet).is_err());
-}
-
-#[test]
-fn setup_claim_rejects_malformed_public_key_bytes() {
-    let mut malformed = account_xpub(Network::Bitcoin, 0, 0).encode();
-    malformed[45..78].fill(0);
-
-    assert!(validate_xpub(&malformed, 0, &BitcoinNetwork::Mainnet).is_err());
-}
 
 struct MockCompleter {
     calls: AtomicUsize,
@@ -1730,36 +1653,6 @@ async fn completion_survives_a_cancelled_request_and_then_releases_reservation()
             .await
             .is_ok()
     );
-}
-
-#[tokio::test]
-async fn setup_shell_renders_a_scannable_qr_for_a_full_length_auth_url() {
-    // Real Bitkit setup URLs carry the shared capability and permission list, so they are far
-    // longer than the mock ones elsewhere in this file. Assert that a realistic URL fits instead
-    // of panicking at request time.
-    let auth_request = paykit_sdk::PubkySessionBootstrap::new(PAYKIT_CLIENT_ID)
-        .unwrap()
-        .start_sign_in_auth(LOCAL_DEMO_CAPABILITIES)
-        .await
-        .unwrap();
-    let authorization_url =
-        append_bitkit_claim(auth_request.authorization_url(), LOCAL_DEMO_CAPABILITIES).unwrap();
-    let response = request(
-        setup_router(service_with_authorization_url(&authorization_url)),
-        Method::GET,
-        "/setup?return_to=https://app.example&state=state-1",
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = to_bytes(response.into_body(), 512 * 1024)
-        .await
-        .expect("setup shell body");
-    let shell = String::from_utf8(bytes.to_vec()).expect("utf8 shell");
-    assert!(shell.contains(r#"<svg aria-label="Bitkit authorization QR code""#));
-    // The same URL stays in the DOM as a deep link for touch devices, HTML-escaped.
-    assert!(shell.contains("x-bitkit-claim=paykit-access-v1.watch-only-account-v1"));
-    assert!(shell.contains(r#"class="bitkit-btn""#));
 }
 
 #[tokio::test]

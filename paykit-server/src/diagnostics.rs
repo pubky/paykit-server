@@ -57,7 +57,6 @@ pub(crate) fn failure(_operation: &'static str, stage: &'static str, category: &
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimingOutcome {
     Completed,
-    Deferred,
     RoutineFailure,
     Failed,
 }
@@ -66,7 +65,6 @@ impl TimingOutcome {
     const fn label(self) -> &'static str {
         match self {
             Self::Completed => "completed",
-            Self::Deferred => "deferred",
             Self::RoutineFailure => "failed",
             Self::Failed => "failed",
         }
@@ -172,7 +170,7 @@ mod tests {
             timing(
                 "worker",
                 "outbox_retry",
-                TimingOutcome::Deferred,
+                TimingOutcome::Completed,
                 std::time::Instant::now(),
             );
             timing(
@@ -203,7 +201,7 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(events[1].level, Level::INFO);
-        assert_eq!(field(&events[1].fields, "outcome"), Some("deferred"));
+        assert_eq!(field(&events[1].fields, "outcome"), Some("completed"));
         assert_eq!(events[2].level, Level::WARN);
         assert_eq!(field(&events[2].fields, "outcome"), Some("failed"));
         for event in events.iter() {

@@ -38,11 +38,9 @@ async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 bitcoin.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 locks-core.workspace = true
 paykit-lib.workspace = true
 paykit-lib-v02 = { workspace = true, features = ["signer"] }
-paykit-sdk.workspace = true
 paykit-sdk-v02 = { workspace = true, features = ["test-support"] }
 pubky.workspace = true
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
