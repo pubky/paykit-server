@@ -459,15 +459,16 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
         }
         (false, false) => return Err(PersistenceError::CorruptOrMissing),
     };
-    let endpoints = terms.payment_endpoints.iter().map(|(identifier, payload)| {
+    let endpoints = terms.payment_endpoints.keys().map(|identifier| {
         let identifier = PaymentEndpointIdentifier::new(identifier).map_err(corrupt)?;
-        // An order keeps every address in an object. A buyer's app takes a Bitcoin address alone.
+        // An order keeps every address in an object. A buyer's app takes the address alone.
         let payload = if is_bitcoin(&identifier) {
-            record.bitcoin_address()?
+            record.bitcoin_address()?.to_owned()
         } else {
-            payload
+            let address = record.usdt_address()?;
+            address.ok_or(PersistenceError::CorruptOrMissing)?.payload()
         };
-        let payload = PaymentEndpointPayload::new(payload).map_err(corrupt)?;
+        let payload = PaymentEndpointPayload::new(&payload).map_err(corrupt)?;
         Ok((identifier, payload))
     });
     let endpoints = endpoints.collect::<Result<BTreeMap<_, _>, PersistenceError>>()?;
@@ -546,6 +547,8 @@ mod tests {
 
     const BITCOIN: &str = "btc-bitcoin-p2wpkh";
     const USDT: &str = "usdt-arbitrum-address";
+    /// The address of the test orders with its EIP-55 checksum.
+    const USDT_ADDRESS: &str = "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69";
 
     fn draft(
         amount: &str,
@@ -641,13 +644,15 @@ mod tests {
             let named = named
                 .iter()
                 .map(|(identifier, payload)| (identifier.as_str(), payload.as_str()));
-            let offered = &offered.terms().unwrap().payment_endpoints;
-            assert!(named.eq(offered.iter().map(|(id, payload)| {
-                // The address alone, although the order keeps it in an object.
-                let is_bitcoin = id == BITCOIN;
-                (id.as_str(), if is_bitcoin { BTC_ADDRESS } else { payload })
+            // The address alone, although the order keeps it in an object.
+            assert!(named.eq(endpoints.iter().map(|id| {
+                let address = if *id == BITCOIN {
+                    BTC_ADDRESS
+                } else {
+                    USDT_ADDRESS
+                };
+                (*id, address)
             })));
-            assert_eq!(offered.len(), endpoints.len());
         }
     }
 

@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use alloy_primitives::Address;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -31,6 +32,17 @@ impl UsdtAddress {
         &self.0
     }
 
+    /// The payload of the USDT endpoint in Paykit v0.2: the address alone, with its EIP-55
+    /// checksum.
+    pub fn payload(&self) -> String {
+        self.address().to_checksum(None)
+    }
+
+    pub(crate) fn address(&self) -> Address {
+        self.0.parse().expect("checked when it was made")
+    }
+
+    /// The form in which an order keeps the address, which was also the payload in Paykit v0.1.
     pub fn endpoint(&self) -> serde_json::Value {
         serde_json::json!({"value": self.0, "chain_id": USDT_CHAIN_ID, "token": USDT_TOKEN})
     }
