@@ -133,6 +133,12 @@ impl MarketplacePreparationStore {
         let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);
         let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        // A cancellation holds this lock too, so one of the two sees the other.
+        sqlx::query("SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE")
+            .bind(due.preparation_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
         // Two sellers can have the same address, and a buyer can sign one transfer for both. It pays
         // only one of them, also when both are checked at the same time.
         sqlx::query(
@@ -147,7 +153,9 @@ impl MarketplacePreparationStore {
         sqlx::query(
             "UPDATE usdt_proofs proof
              SET proof_envelope = $2,
-                 pays = $3 AND NOT EXISTS (
+                 pays = $3 AND EXISTS (
+                     SELECT 1 FROM outbox WHERE id = proof.outbox_id AND canceled_at IS NULL
+                 ) AND NOT EXISTS (
                      SELECT 1 FROM usdt_proofs other
                      JOIN outbox theirs ON theirs.id = other.outbox_id
                      JOIN outbox ours ON ours.id = proof.outbox_id

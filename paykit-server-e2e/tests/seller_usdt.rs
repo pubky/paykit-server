@@ -26,6 +26,7 @@ use paykit_server::{
 use pubky_dispatch_client::app::OpBatch;
 use sellers::{Buyer, SellerWallet, World, read_all, run};
 use serde_json::Value;
+use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
 use usdt::{
@@ -166,6 +167,31 @@ fn used_elsewhere() -> Seen {
 
 async fn cancel(world: &World, creator: &CreatorPubky, id: Uuid) -> StatusCode {
     ask(world, creator, id, "cancel").await.0
+}
+
+/// A cancellation that has begun, with the locks that it takes.
+async fn canceling(world: &World, id: Uuid) -> Transaction<'static, Postgres> {
+    let mut cancellation = world.database.pool().begin().await.unwrap();
+    for lock in [
+        "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
+        "SELECT 1 FROM outbox WHERE marketplace_preparation_id = $1 FOR UPDATE",
+    ] {
+        let lock = sqlx::query(lock).bind(id);
+        lock.execute(&mut *cancellation).await.unwrap();
+    }
+    cancellation
+}
+
+/// Whether the transfer that the buyer's proof names can pay the order, and whether it does.
+async fn proof_of(world: &World, id: Uuid) -> (bool, bool) {
+    sqlx::query_as(
+        "SELECT pays, credited FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+         WHERE marketplace_preparation_id = $1",
+    )
+    .bind(id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
 }
 
 /// A chain that doesn't have the transactions that this one has now.
@@ -534,6 +560,41 @@ fn a_proof_that_paykit_never_credits_does_not_hold_up_its_order() {
             wait_for(&world, id, "delivered", Some("proof_submitted")).await;
             assert_eq!(seen(&world, creator, id).await, nothing(), "{reference}");
             assert_eq!(cancel(&world, creator, id).await, StatusCode::OK);
+        }
+        assert!(receipted(&mut buyer).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller cancels an order while the server reads its proof and looks the transfer up.
+#[test]
+fn an_order_that_is_being_canceled_takes_no_transfer() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        for (reference, proof_is_read) in [("known proof", true), ("new proof", false)] {
+            let id = offer(&world, &orders, &seller, &buyer, reference).await;
+            pay(&world, &arbitrum, &mut buyer, &seller, reference).await;
+            if proof_is_read {
+                world.setups.feeds.read(creator).await.unwrap();
+            }
+            let mut cancellation = canceling(&world, id).await;
+            let commit = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                sqlx::query(
+                    "UPDATE outbox SET canceled_at = NOW(), owed = 'cancellation'
+                     WHERE marketplace_preparation_id = $1",
+                )
+                .bind(id)
+                .execute(&mut *cancellation)
+                .await
+                .unwrap();
+                cancellation.commit().await.unwrap();
+            };
+            tokio::join!(settle(&world, &orders, &arbitrum, creator), commit);
+            let expected = for_the_seller("confirmed", PRICE, Some("request_ended"));
+            assert_eq!(seen(&world, creator, id).await, expected, "{reference}");
+            assert_eq!(proof_of(&world, id).await, (false, false), "{reference}");
         }
         assert!(receipted(&mut buyer).await.is_empty());
         world.database.cleanup().await;

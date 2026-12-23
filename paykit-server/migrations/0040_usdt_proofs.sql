@@ -8,7 +8,8 @@ CREATE TABLE usdt_proofs (
     -- The transfer, the account that signed the proof, and what the chain said last. Encrypted.
     proof_envelope BYTEA NOT NULL,
     -- Whether the transfer can pay the order: the account made it, it is large enough and came in
-    -- time, and it pays no other seller. Two sellers can have the same address.
+    -- time, the order wasn't canceled, and it pays no other seller. Two sellers can have the same
+    -- address.
     pays BOOLEAN NOT NULL DEFAULT FALSE,
     -- Whether Paykit has credited the transfer to the order. Only then is the order paid, because
     -- the seller's other apps can credit a transfer to the same address too.

@@ -931,8 +931,8 @@ other authorized apps through the SDK's recovery flow.
 - Locks invoices don't work for sellers who connected with Paykit v0.2.
 - Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
   has read the proof, the order shows no payment.
-- If two sellers of a deployment have the same USDT address, a transfer that fits an order of one
-  of them never pays an order of the other, also if the first order was canceled.
+- If two sellers of a deployment have the same USDT address, a transfer that fits an open order of
+  one of them never pays an order of the other.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is
   fixed when the order is prepared, and the window opens with the activation.
 - No spending custody, refunds, credits, or change.
