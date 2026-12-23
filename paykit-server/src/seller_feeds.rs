@@ -44,7 +44,7 @@ pub enum SellerFeedError {
     ReconnectRequired,
     #[error(transparent)]
     App(SellerAppError),
-    /// The work on the app panicked, or the server is shutting down.
+    /// The work on the app panicked, or the server is shutting down or has lost its database.
     #[error("the work on the seller's app was stopped")]
     Stopped,
 }
@@ -125,8 +125,8 @@ impl SellerFeeds {
     /// Runs `work` on the seller's app, which is loaded first if it isn't open. One caller at
     /// a time uses an app; the others wait.
     ///
-    /// The work goes on to its end when the caller stops waiting for it, so the next user
-    /// never meets a write that is still under way. Its result counts only if no other server
+    /// Work that has begun goes on to its end when the caller stops waiting for it, so the next
+    /// user never meets a write that is still under way. Its result counts only if no other server
     /// has opened the app meanwhile, because it may rest on what the app has read alone.
     pub async fn with<T, W>(
         self: &Arc<Self>,
@@ -360,7 +360,9 @@ impl SellerFeeds {
         });
     }
 
-    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits.
+    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits. It
+    /// begins once the app is free, unless the server is shutting down or has lost its database
+    /// by then.
     async fn on_seat<T, W>(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -378,11 +380,15 @@ impl SellerFeeds {
     {
         let feeds = Arc::clone(self);
         let creator = creator.clone();
-        let seat = self.seat(&creator);
+        let mut seat = self.seat(&creator).lock_owned().await;
+        // Reserved before the look, so that a server that stops now waits for this work.
         let (id, under_way) = self.work.reserve();
+        let runtime = self.runtime.as_ref();
+        if runtime.is_some_and(|runtime| !runtime.admitting()) {
+            return Err(SellerFeedError::Stopped);
+        }
         let task = tokio::spawn(async move {
             let _under_way = under_way;
-            let mut seat = seat.lock_owned().await;
             work(&feeds, &creator, &mut seat).await
         });
         self.work.attach(id, task.abort_handle());

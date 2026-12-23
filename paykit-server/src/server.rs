@@ -3773,6 +3773,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_work_on_the_sellers_apps_begins_once_their_loop_has_ended() {
+        let server = test_server().await;
+        let runtime = server.runtime.clone();
+        let orders = server.workers.seller_orders;
+        runtime.begin_shutdown();
+        seller_apps_loop(orders.clone(), runtime).await;
+        // For a request or a setup that the server still finishes.
+        let creator = crate::domain::locks::parse_creator(CONFIG_KEY).unwrap();
+        let read = orders.feeds().read(&creator).await;
+        assert!(matches!(
+            read,
+            Err(crate::seller_feeds::SellerFeedError::Stopped)
+        ));
+    }
+
+    #[tokio::test]
     async fn a_settling_root_that_returns_or_panics_is_noticed_while_serving() {
         let mut off = JoinSet::new();
         assert!(
