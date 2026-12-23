@@ -2638,6 +2638,7 @@ async fn usdt_proofs_loop(
         tokio::select! {
             biased;
             _ = runtime.cancelled() => break,
+            () = runtime.admission_revoked() => {}
             checked = orders.check_usdt_proofs(&verifier, workers.outbox_batch_size) => {
                 if checked.is_err() {
                     tracing::warn!(

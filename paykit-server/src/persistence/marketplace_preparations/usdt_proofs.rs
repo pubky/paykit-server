@@ -16,6 +16,9 @@ const LAST_CHECK: Duration = Duration::days(7);
 struct DueProof {
     outbox_id: Uuid,
     proof_envelope: Vec<u8>,
+    /// Set when this check began. Another time or none shows that a later check has ended, whose
+    /// answer is newer.
+    next_check_at: OffsetDateTime,
     preparation_id: Uuid,
     activated_at: OffsetDateTime,
     payment_deadline: OffsetDateTime,
@@ -58,9 +61,9 @@ impl MarketplacePreparationStore {
                      SELECT outbox_id FROM usdt_proofs WHERE next_check_at <= NOW()
                      ORDER BY next_check_at LIMIT $1 FOR UPDATE SKIP LOCKED
                  )
-                 RETURNING outbox_id, proof_envelope
+                 RETURNING outbox_id, proof_envelope, next_check_at
              )
-             SELECT due.outbox_id, due.proof_envelope,
+             SELECT due.outbox_id, due.proof_envelope, due.next_check_at,
                     preparation.id AS preparation_id, preparation.activated_at,
                     preparation.payment_deadline, creators.creator_lookup_hash,
                     settlement.payment_record_envelope
@@ -167,13 +170,14 @@ impl MarketplacePreparationStore {
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
                                       ELSE next_check_at END,
                  failure_count = CASE WHEN $5 THEN 0 ELSE failure_count END
-             WHERE outbox_id = $1",
+             WHERE outbox_id = $1 AND next_check_at = $6",
         )
         .bind(due.outbox_id)
         .bind(envelope.as_bytes())
         .bind(pays)
         .bind(last)
         .bind(found)
+        .bind(due.next_check_at)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;

@@ -601,6 +601,36 @@ fn an_order_that_is_being_canceled_takes_no_transfer() {
     });
 }
 
+/// A server that has lost its place to another one can still wait for an answer of the chain.
+#[test]
+fn an_answer_that_comes_after_a_newer_one_does_not_count() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        world.setups.feeds.read(&seller.creator).await.unwrap();
+        let order = canceling(&world, id).await;
+        let newer = async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            // It was the last one, and the transfer didn't pay the order.
+            sqlx::query("UPDATE usdt_proofs SET next_check_at = NULL")
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+            order.rollback().await.unwrap();
+        };
+        tokio::join!(look(&world, &arbitrum), newer);
+        let checked_again: bool =
+            sqlx::query_scalar("SELECT next_check_at IS NOT NULL FROM usdt_proofs")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+        assert!(!checked_again);
+        assert_eq!(proof_of(&world, id).await, (false, false));
+        world.database.cleanup().await;
+    });
+}
+
 /// While the seller's app can't read one of its records, it can't rule out that the transfer has
 /// paid for something already. That can pass, or last until the seller decides.
 #[test]
