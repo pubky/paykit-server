@@ -275,7 +275,8 @@ transfer up on the chain, and the order is paid once Paykit has credited it: the
 apps, such as their Bitkit, take payments to the same address, and Paykit credits each transfer
 only once. `usdt_arbitrum` is `null` until the server has found the transfer, and again after a
 reorg removes it. Otherwise it carries `tx_hash`, `observed_amount` (base-unit string),
-`confirmations`, `amount_matched`, `paid_on_time` and `finalized`:
+`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, and `not_credited` in the last
+case:
 
 | The transfer | `confirmations` | `amount_matched` and `paid_on_time` | `paid_asset` |
 | --- | --- | --- | --- |
@@ -283,13 +284,19 @@ reorg removes it. Otherwise it carries `tx_hash`, `observed_amount` (base-unit s
 | is credited to the order | from the chain | `true` | `"USDT"` |
 | doesn't pay the order | from the chain | `false` | `null` |
 
-In the last case the money has arrived and the seller has to decide what becomes of it: the
-transfer is too small or came after the deadline, Paykit credited it to something else, or the
-order was canceled or the seller's app removed before the credit. A transfer from before the
-activation isn't shown, because it paid something else. The time of the block counts, not the
-time of the credit, so a payment in time stays `detected` after the deadline until Paykit has
-credited it. The server looks at a transfer until its block is final, for at most seven days
-after the payment deadline. Partial transfers are never added up.
+In the last case the money has arrived and the seller has to decide what becomes of it.
+`not_credited` says why the transfer doesn't pay the order. It is left out if the transfer is too
+small, and otherwise one of:
+
+- `late`: its block came after the payment deadline.
+- `request_ended`: the order was canceled or declined before the credit.
+- `seller_disconnected`: the seller removed the app that could credit it.
+- `used_elsewhere`: Paykit has credited it to something else instead.
+
+A transfer from before the activation isn't shown, because it paid something else. The time of the block counts, not the time of the credit, so a payment in time stays
+`detected` after the deadline until Paykit has credited it. The server looks at a transfer until
+its block is final, for at most seven days after the payment deadline. Partial transfers are never
+added up.
 
 `paid_asset` is `"BTC"` or `"USDT"` for the rail that has paid the order, the earlier one if both
 have (Bitcoin by first observation, USDT by the block time), else `null`. The two times come from different

@@ -3,7 +3,7 @@
 use super::usdt::transaction_hash;
 use super::*;
 use crate::{
-    application::marketplace_status::MarketplaceUsdtStatus,
+    application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
     persistence::usdt_orders::{StoredProof, TransferFacts},
     usdt::{ArbitrumVerifier, Fit, OrderTerms, VerificationError},
 };
@@ -28,8 +28,12 @@ struct ProofStatusRow {
     outbox_id: Uuid,
     proof_envelope: Vec<u8>,
     credited: bool,
-    /// Whether Paykit can still credit the transfer.
-    waits: bool,
+    /// Whether the transfer pays the order as soon as Paykit has credited it.
+    uncredited: bool,
+    /// Whether the order was canceled or declined.
+    ended: bool,
+    /// Whether the seller has an app that can credit it.
+    connected: bool,
 }
 
 impl MarketplacePreparationStore {
@@ -171,21 +175,30 @@ impl MarketplacePreparationStore {
     ///
     /// Paykit's credit makes the order paid. The Shop settles an order by a transfer that has a
     /// confirmation: one that still waits for its credit shows none, and one that Paykit can't
-    /// credit to this order never matches, because it may have paid for something else.
+    /// credit to this order never matches, because it may have paid for something else. If it is
+    /// large enough, the status says why.
     pub(super) async fn status_usdt_proof(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         creator_hash: LookupHash,
         preparation_id: Uuid,
+        payment: &InvoicePaymentRecordV1,
+        payment_deadline: OffsetDateTime,
     ) -> Result<Option<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>>, PersistenceError>
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
                     proof.pays AND NOT proof.credited
-                    AND outbox.owed IS NOT DISTINCT FROM 'receipt' AND EXISTS (
+                        AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
+                    outbox.canceled_at IS NOT NULL OR EXISTS (
+                        SELECT 1 FROM payment_request_lifecycles lifecycle
+                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                          AND lifecycle.request_state IN ('rejected', 'canceled')
+                    ) AS ended,
+                    EXISTS (
                         SELECT 1 FROM seller_apps
                         WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
-                    ) AS waits
+                    ) AS connected
              FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
              WHERE outbox.marketplace_preparation_id = $1",
         )
@@ -205,18 +218,33 @@ impl MarketplacePreparationStore {
         let Some(transfer) = proof.transfer else {
             return Ok(Some(None));
         };
-        let pays = row.credited || row.waits;
+        let waits = row.uncredited && row.connected;
+        let pays = row.credited || waits;
         let status = MarketplaceUsdtStatus::new(
             transaction_hash(&proof.signed.identity)?,
             transfer.amount,
             transfer.timestamp,
-            if row.waits { 0 } else { transfer.confirmations },
+            if waits { 0 } else { transfer.confirmations },
             pays,
             pays,
-            transfer.finalized && !row.waits,
+            transfer.finalized && !waits,
         );
+        let not_credited = if pays || transfer.amount < payment.usdt_required_amount()? {
+            None
+        } else if transfer.timestamp > payment_deadline {
+            Some(NotCredited::Late)
+        } else if row.ended {
+            Some(NotCredited::RequestEnded)
+        } else if row.uncredited {
+            Some(NotCredited::SellerDisconnected)
+        } else {
+            Some(NotCredited::UsedElsewhere)
+        };
         let paid_at = row.credited.then_some(transfer.timestamp);
-        Ok(Some(Some((status, paid_at))))
+        Ok(Some(Some((
+            status.with_not_credited(not_credited),
+            paid_at,
+        ))))
     }
 }
 

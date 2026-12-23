@@ -123,6 +123,7 @@ fn detected() -> Seen {
         amount_matched: true,
         paid_on_time: true,
         finalized: false,
+        not_credited: None,
     };
     view("detected", false, Some(transfer))
 }
@@ -134,20 +135,26 @@ fn paid(units: u64, finalized: bool) -> Seen {
         amount_matched: true,
         paid_on_time: true,
         finalized,
+        not_credited: None,
     };
     view("confirmed", true, Some(transfer))
 }
 
 /// The money has come, and it doesn't pay the order. The seller decides what becomes of it.
-fn for_the_seller(state: &str, units: u64) -> Seen {
+fn for_the_seller(state: &str, units: u64, not_credited: Option<&str>) -> Seen {
     let transfer = SeenTransfer {
         units: units.to_string(),
         confirmed: true,
         amount_matched: false,
         paid_on_time: false,
         finalized: false,
+        not_credited: not_credited.map(str::to_owned),
     };
     view(state, false, Some(transfer))
+}
+
+fn used_elsewhere() -> Seen {
+    for_the_seller("confirmed", PRICE, Some("used_elsewhere"))
 }
 
 #[test]
@@ -271,8 +278,8 @@ fn a_transfer_that_does_not_fit_the_order_is_for_the_seller_to_decide() {
         }
         settle(&world, &orders, &arbitrum, creator).await;
         let expected = [
-            (late, for_the_seller("expired", PRICE)),
-            (ids[0], for_the_seller("confirmed", PRICE - 1)),
+            (late, for_the_seller("expired", PRICE, Some("late"))),
+            (ids[0], for_the_seller("confirmed", PRICE - 1, None)),
             (ids[1], nothing()),
             (ids[2], paid(PRICE + 1, false)),
         ];
@@ -306,8 +313,7 @@ fn one_transfer_pays_one_order() {
                 assert_eq!(owed(&world, *id).await, None);
             }
             states.sort_by_key(|state| state.paid);
-            let other = for_the_seller("confirmed", PRICE);
-            assert_eq!(states, [other, paid(PRICE, false)]);
+            assert_eq!(states, [used_elsewhere(), paid(PRICE, false)]);
         }
         assert_eq!(receipted(&mut buyer).await.len(), 1);
         world.database.cleanup().await;
@@ -408,8 +414,7 @@ fn a_transfer_that_another_app_of_the_seller_has_credited_pays_no_other_order() 
 
         settle(&world, &orders, &arbitrum, creator).await;
         assert_eq!(seen(&world, creator, ids[0]).await, paid(PRICE, false));
-        let other = for_the_seller("confirmed", PRICE);
-        assert_eq!(seen(&world, creator, ids[1]).await, other);
+        assert_eq!(seen(&world, creator, ids[1]).await, used_elsewhere());
         assert_eq!(owed(&world, ids[1]).await, None);
         let expected = [("credited there".to_owned(), receipt)];
         assert_eq!(receipts(&mut buyer).await, expected);
@@ -487,8 +492,7 @@ fn a_transfer_pays_only_one_of_two_sellers_with_the_same_address() {
             states.push(seen(&world, &seller.creator, id).await);
         }
         states.sort_by_key(|state| state.paid);
-        let other = for_the_seller("confirmed", PRICE);
-        assert_eq!(states, [other, paid(PRICE, false)]);
+        assert_eq!(states, [used_elsewhere(), paid(PRICE, false)]);
         assert_eq!(receipted(&mut buyer).await.len(), 1);
         world.database.cleanup().await;
     });
@@ -506,7 +510,7 @@ fn a_payment_that_nobody_can_credit_any_more_is_for_the_seller_to_decide() {
         let (status, answer) = ask(&world, creator, canceled, "cancel").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         settle(&world, &orders, &arbitrum, creator).await;
-        let other = for_the_seller("confirmed", PRICE);
+        let other = for_the_seller("confirmed", PRICE, Some("request_ended"));
         assert_eq!(seen(&world, creator, canceled).await, other);
 
         // The seller removes the server's app before the credit.
@@ -518,6 +522,7 @@ fn a_payment_that_nobody_can_credit_any_more_is_for_the_seller_to_decide() {
         let app = seller.app();
         seller.remove(app).await;
         world.setups.feeds.follow(creator).await;
+        let other = for_the_seller("confirmed", PRICE, Some("seller_disconnected"));
         assert_eq!(seen(&world, creator, order).await, other);
         assert!(receipted(&mut buyer).await.is_empty());
         world.database.cleanup().await;

@@ -311,6 +311,8 @@ pub struct SeenTransfer {
     pub amount_matched: bool,
     pub paid_on_time: bool,
     pub finalized: bool,
+    /// Why it doesn't pay the order, although it is large enough.
+    pub not_credited: Option<String>,
 }
 
 pub async fn seen(world: &World, creator: &CreatorPubky, id: Uuid) -> Seen {
@@ -327,6 +329,7 @@ pub async fn seen(world: &World, creator: &CreatorPubky, id: Uuid) -> Seen {
             amount_matched: flag("amount_matched"),
             paid_on_time: flag("paid_on_time"),
             finalized: flag("finalized"),
+            not_credited: usdt["not_credited"].as_str().map(str::to_owned),
         }),
     }
 }

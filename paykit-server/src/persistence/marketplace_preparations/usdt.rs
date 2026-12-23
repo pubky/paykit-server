@@ -487,7 +487,7 @@ impl MarketplacePreparationStore {
         payment_deadline: OffsetDateTime,
     ) -> Result<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>, PersistenceError> {
         if let Some(status) = self
-            .status_usdt_proof(tx, creator_hash, preparation_id)
+            .status_usdt_proof(tx, creator_hash, preparation_id, payment, payment_deadline)
             .await?
         {
             return Ok(status);
