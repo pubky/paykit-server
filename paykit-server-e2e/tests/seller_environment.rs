@@ -2,9 +2,8 @@
 
 use std::sync::Arc;
 
-use paykit_server::{
-    config::PaykitNetwork, seller_app::SellerAppEnv, seller_payments::SellerPayments,
-};
+use paykit_sdk_v02::rail::FakeRail;
+use paykit_server::{config::PaykitNetwork, seller_app::SellerAppEnv};
 use pubky::{ClientId, Keypair};
 use pubky_dispatch_client::transport::TransportError;
 use pubky_testnet::{EphemeralTestnet, pubky_homeserver::ConnectionString};
@@ -32,7 +31,7 @@ async fn public_files_are_read_up_to_a_limit() {
         files.put(path, vec![b'a'; size]).await.unwrap();
     }
 
-    let env = SellerAppEnv::new(PaykitNetwork::Testnet, &pubky, Arc::new(SellerPayments)).unwrap();
+    let env = SellerAppEnv::new(PaykitNetwork::Testnet, &pubky, Arc::new(FakeRail::new())).unwrap();
     let read = async |name: &str| {
         let owner = seller.public_key().to_bytes();
         env.homeserver.get(owner, format!("/pub/shop/{name}")).await

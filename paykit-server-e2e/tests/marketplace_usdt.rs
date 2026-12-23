@@ -750,6 +750,48 @@ async fn underpaid_early_and_late_receipts_are_visible_but_never_the_paid_asset(
 }
 
 #[tokio::test]
+async fn only_a_request_that_usdt_has_not_paid_can_be_canceled() {
+    for (label, amount, offset, finalized, reorg, paid) in [
+        ("paid", REQUIRED_USDT, 10, false, false, true),
+        ("finalized", REQUIRED_USDT, 10, true, false, true),
+        ("underpaid", REQUIRED_USDT - 1, 10, false, false, false),
+        (
+            "after the deadline",
+            REQUIRED_USDT,
+            1_801,
+            false,
+            false,
+            false,
+        ),
+        ("reorged", REQUIRED_USDT, 10, false, true, false),
+    ] {
+        let rig = rig(BOTH_RAILS, true).await;
+        let rpc = Rpc::start().await;
+        let request = offered(&rig, 0, &[]).await;
+        chain(&rpc, |chain| {
+            transfer(chain, amount);
+            chain.timestamp = request.at(offset);
+            chain.finalized = finalized;
+        });
+        submit(&rig, &rpc, 0).await;
+        if reorg {
+            chain(&rpc, |chain| chain.reorg = true);
+            age_receipts(&rig).await;
+            submit(&rig, &rpc, 0).await;
+        }
+        let order = json!({"creator": CREATOR, "invoice_id": request.invoice});
+        let (status, body) = rig.post(CANCEL, order).await;
+        if paid {
+            assert_eq!(status, StatusCode::CONFLICT, "{label}");
+            assert_eq!(json(&body)["error"]["code"], "payment_detected", "{label}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{label}");
+        }
+        rig.cleanup().await;
+    }
+}
+
+#[tokio::test]
 async fn usdt_older_than_the_recorded_proposal_less_tolerance_is_not_paid_on_time() {
     for (label, recorded, before_bound, on_time) in [
         ("before the bound", true, 1, false),

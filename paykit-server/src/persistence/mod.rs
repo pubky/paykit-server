@@ -1,5 +1,6 @@
 //! PostgreSQL persistence primitives.
 
+mod bitcoin_orders;
 mod creators;
 mod deployment;
 mod invoices;
@@ -14,6 +15,7 @@ mod seller_apps;
 mod seller_requests;
 mod usdt_attempts;
 
+pub use bitcoin_orders::{BitcoinOrder, BitcoinOrders};
 pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
 pub use deployment::{DeploymentStore, PersistenceError};
 pub use invoices::{
@@ -23,11 +25,12 @@ pub use invoices::{
 };
 pub(crate) use invoices::{BitcoinObservationInput, InvoicePaymentRecordV1};
 pub use marketplace_preparations::{
-    MarketplaceActivationInput, MarketplaceActivationResult, MarketplaceLifecyclePersistenceError,
-    MarketplacePreparationInput, MarketplacePreparationPayloadFactory,
-    MarketplacePreparationPayloads, MarketplacePreparationPreflight, MarketplacePreparationResult,
-    MarketplacePreparationStore, MarketplaceResolutionOutcome, MarketplaceResolutionResult,
-    MarketplaceVoidResult, OpenSellerReceiptRequest, SellerReceiptStored,
+    MarketplaceActivationInput, MarketplaceActivationResult, MarketplaceCancelResult,
+    MarketplaceLifecyclePersistenceError, MarketplacePreparationInput,
+    MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
+    MarketplacePreparationPreflight, MarketplacePreparationResult, MarketplacePreparationStore,
+    MarketplaceResolutionOutcome, MarketplaceResolutionResult, MarketplaceVoidResult,
+    OpenSellerReceiptRequest, SellerReceiptStored,
 };
 pub use migrations::{MIGRATION_ADVISORY_LOCK_KEY, MigrationLock, run_migrations};
 pub use outbox::{ClaimedHandoff, ClaimedOutbox, HandoffResult, OutboxRetryClass, OutboxStore};
@@ -42,4 +45,4 @@ pub use process_lock::{
 };
 pub use seller_app_state::SellerAppStore;
 pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerAppStage, SellerApps, identity_key};
-pub use seller_requests::{RequestDelivery, SellerRequests, UndeliveredRequest};
+pub use seller_requests::{Owed, OwedRequest, RequestDelivery, SellerRequests, UndeliveredRequest};

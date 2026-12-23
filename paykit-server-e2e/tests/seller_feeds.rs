@@ -22,7 +22,7 @@ use pubky_dispatch_client::{
     store::{StoreError, StoreHandle, WriteBatch, client_namespace},
     transport::BoxFuture,
 };
-use sellers::{SellerWallet, World, run};
+use sellers::{SellerWallet, WAIT, World, run};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -362,6 +362,58 @@ fn a_server_that_is_out_of_date_doesnt_end_the_app() {
         );
         second.read(&seller.creator).await.unwrap();
         assert_eq!(opening(&world).await, opened);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_setup_can_go_on_after_another_server_used_the_app() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        let second = Arc::new(SellerFeeds::new(world.host()));
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        // The renewal has already reached the app when the setup goes on.
+        second.read(&seller.creator).await.unwrap();
+        second.close_idle(Duration::ZERO);
+
+        // The app in the first server didn't make this key, so it raises the alarm.
+        world.dispatch.hold_back_next("GET", "/feed");
+        let (connected, ()) = tokio::join!(world.setups.complete(&mut setup, WAIT), async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let new_key = second.with(&seller.creator, |paykit| {
+                Box::pin(async move { Ok(paykit.app_mut().rotate().await?) })
+            });
+            assert!(new_key.await.unwrap());
+            world.dispatch.let_go();
+        });
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_server_that_is_out_of_date_doesnt_bring_an_app_back() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        let (first, second) = (world.host(), world.host());
+        let app = first.apps().load(id).await.unwrap();
+        let (_, connecting) = Box::pin(first.open(&app)).await.unwrap();
+        let (_, ending) = Box::pin(second.open(&app)).await.unwrap();
+        assert!(ending.end().await.unwrap());
+
+        assert!(!first.apps().connected(&app, &connecting).await.unwrap());
+        assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
         world.database.cleanup().await;
     });
 }

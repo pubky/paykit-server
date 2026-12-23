@@ -2,213 +2,29 @@
 
 use std::{sync::Arc, time::Duration};
 
-use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestView};
+use orders::{
+    HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
+    pass_proposal_expiry, references, shop_order, wait_for,
+};
 use paykit_server::{
     Server,
     config::{Config, ConfigEnvironment},
-    domain::{
-        invoice::CriterionAsset,
-        locks::{CreatorPubky, PubkyLockResource, ReaderPubky, parse_addressed_lock_resource},
-    },
-    persistence::{
-        AtomicInvoiceInput, ClaimedOutbox, InvoicePayloadFactory, InvoicePayloads, InvoiceStore,
-        MarketplaceActivationInput, MarketplacePreparationInput,
-        MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, OutboxRetryClass, OutboxStore, PersistenceError,
-    },
+    domain::locks::CreatorPubky,
+    persistence::{ClaimedOutbox, OutboxRetryClass, OutboxStore},
     seller_app::SellerAppError,
     seller_feeds::SellerFeedError,
-    seller_orders::SellerOrders,
 };
 use sellers::{Buyer, SellerWallet, World, run};
 use tokio::{sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
 mod common;
+#[path = "fixtures/orders.rs"]
+mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
 
-const BITCOIN: &str = "btc-bitcoin-p2wpkh";
 const PAYKIT: &str = "paykit";
-const HOUR: Duration = Duration::from_secs(60 * 60);
-
-/// An order over 100 sats. Its reference names the test's order, not a real one.
-struct Order<'a>(&'a ReaderPubky, &'a str);
-
-impl MarketplacePreparationPayloadFactory for Order<'_> {
-    fn for_child_index(
-        &self,
-        index: i64,
-    ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
-        InvoicePayloadFactory::for_child_index(self, index).map(|order| {
-            MarketplacePreparationPayloads {
-                payment_request_intent: order.payment_request_intent,
-            }
-        })
-    }
-}
-
-impl InvoicePayloadFactory for Order<'_> {
-    fn for_child_index(&self, index: i64) -> Result<InvoicePayloads, PersistenceError> {
-        Ok(InvoicePayloads {
-            payment_request_intent: common::payment_intent_with_reference(
-                self.0,
-                format!("address-of-{}-{index}", self.1),
-                self.1.to_owned(),
-            ),
-        })
-    }
-}
-
-/// Activates a Shop order that can be accepted for `window`.
-async fn shop_order(
-    world: &World,
-    creator: &CreatorPubky,
-    buyer: &Buyer,
-    reference: &str,
-    window: Duration,
-) -> Uuid {
-    let store = MarketplacePreparationStore::new(world.database.pool(), Arc::clone(&world.crypto));
-    let prepared = store
-        .prepare(MarketplacePreparationInput {
-            creator,
-            reader: &buyer.reader,
-            reference,
-            operation_id: reference,
-            request_binding: reference.as_bytes(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-            payment_window_seconds: 60 * 60,
-            prepare_ttl_seconds: 60,
-            prepare_deadline: common::deadline_after(60),
-            payloads: &Order(&buyer.reader, reference),
-        })
-        .await
-        .unwrap();
-    let activated = store
-        .activate(MarketplaceActivationInput {
-            creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-            proposal_acceptance_window: window,
-        })
-        .await
-        .unwrap();
-    activated.unwrap().invoice_id()
-}
-
-fn lock(creator: &CreatorPubky, last: char) -> PubkyLockResource {
-    parse_addressed_lock_resource(&format!(
-        "{creator}/pub/app.locks/000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RF{last}.json"
-    ))
-    .unwrap()
-}
-
-async fn locks_order(
-    world: &World,
-    creator: &CreatorPubky,
-    buyer: &Buyer,
-    lock: &PubkyLockResource,
-    reference: &str,
-) -> Uuid {
-    InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto))
-        .create_atomic(AtomicInvoiceInput {
-            creator,
-            reader: &buyer.reader,
-            bundle_binding: reference.as_bytes(),
-            lock_resource_binding: lock.to_string().as_bytes(),
-            payment_request_binding: reference.as_bytes(),
-            invoice_payloads: &Order(&buyer.reader, reference),
-            proposal_acceptance_seconds: 30 * 60,
-            payment_window_seconds: 60 * 60,
-        })
-        .await
-        .unwrap()
-        .invoice_id()
-}
-
-/// The state of an order's request, and what the buyer has answered.
-async fn order(world: &World, id: Uuid) -> (String, Option<String>) {
-    sqlx::query_as(
-        "SELECT outbox.status, lifecycle.request_state
-         FROM outbox LEFT JOIN payment_request_lifecycles lifecycle
-           ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
-         WHERE COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id) = $1",
-    )
-    .bind(id)
-    .fetch_one(world.database.pool())
-    .await
-    .unwrap()
-}
-
-async fn assert_order(world: &World, id: Uuid, status: &str, answer: Option<&str>) {
-    let expected = (status.to_owned(), answer.map(str::to_owned));
-    assert_eq!(order(world, id).await, expected);
-}
-
-/// Waits until a served order gets there.
-async fn wait_for(world: &World, id: Uuid, status: &str, answer: Option<&str>) {
-    let expected = (status.to_owned(), answer.map(str::to_owned));
-    let wait = async {
-        while order(world, id).await != expected {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
-    if waited.is_err() {
-        panic!("{:?}, not {expected:?}", order(world, id).await);
-    }
-}
-
-fn references(requests: &[RequestView]) -> Vec<&str> {
-    let mut references: Vec<_> = requests
-        .iter()
-        .map(|request| request.payment_reference.as_str())
-        .collect();
-    references.sort_unstable();
-    references
-}
-
-/// A connected seller, a buyer who has allowed them, and the server's sender.
-async fn market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>) {
-    let bitcoin = PaymentEndpointIdentifier::new(BITCOIN).unwrap();
-    world.rail.set_endpoint_identifiers(vec![bitcoin]);
-    let mut seller = world.seller("seller", 0).await;
-    world.connect(&mut seller).await;
-    let mut buyer = world.buyer("buyer").await;
-    buyer.allow(&seller).await;
-    (seller, buyer, orders(world))
-}
-
-fn orders(world: &World) -> Arc<SellerOrders> {
-    Arc::new(SellerOrders::new(Arc::clone(&world.setups.feeds)))
-}
-
-/// Lets two hours pass for every Shop order, more than any of them has to be paid.
-async fn pass_payment_deadlines(world: &World) {
-    sqlx::query(
-        "UPDATE marketplace_payment_preparations
-         SET prepared_at = prepared_at - INTERVAL '2 hours',
-             prepare_expires_at = prepare_expires_at - INTERVAL '2 hours',
-             activated_at = activated_at - INTERVAL '2 hours',
-             payment_deadline = payment_deadline - INTERVAL '2 hours'",
-    )
-    .execute(world.database.pool())
-    .await
-    .unwrap();
-}
-
-/// Lets the time pass in which a buyer can accept a request.
-async fn pass_proposal_expiry(world: &World) {
-    sqlx::query(
-        "UPDATE payment_request_lifecycles
-         SET proposal_expires_at = NOW() - INTERVAL '1 second'",
-    )
-    .execute(world.database.pool())
-    .await
-    .unwrap();
-}
 
 #[test]
 fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
@@ -248,10 +64,8 @@ fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
         let [endpoint] = endpoints.as_slice() else {
             panic!("one address");
         };
-        assert_eq!(
-            endpoint.payload.as_str(),
-            r#"{"value":"address-of-shop-0"}"#
-        );
+        let payload = serde_json::json!({"value": address("shop")});
+        assert_eq!(endpoint.payload.as_str(), payload.to_string());
 
         world.setups.feeds.read(creator).await.unwrap();
         assert_order(&world, shop, "delivered", Some("proof_submitted")).await;

@@ -57,6 +57,7 @@ pub const FIXTURES: &str = "marketplace-payment-request-prepare-activate";
 pub const STATUS_FIXTURES: &str = "marketplace-payment-request-status";
 pub const PREPARE: &str = "/marketplace/payment-requests/prepare";
 pub const ACTIVATE: &str = "/marketplace/payment-requests/activate";
+pub const CANCEL: &str = "/marketplace/payment-requests/cancel";
 pub const STATUS: &str = "/marketplace/payment-requests/status";
 pub const RECEIPT: &str = "/marketplace/payment-requests/receipt";
 pub const VOLATILE: [(&str, &str); 4] = [
@@ -305,34 +306,33 @@ pub async fn rig_for(
     }
 }
 
+/// Sends a signed request, as the Shop's server does.
+pub async fn post(
+    router: &Router,
+    key: &SigningKey,
+    path: &str,
+    value: serde_json::Value,
+) -> (StatusCode, Vec<u8>) {
+    let body = serde_json_canonicalizer::to_vec(&value).unwrap();
+    let signature = key.sign(&signature_preimage("POST", path, &body));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(
+            "X-Paykit-Signature",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await;
+    (status, body.unwrap().to_vec())
+}
+
 impl Rig {
     pub async fn post(&self, path: &str, value: serde_json::Value) -> (StatusCode, Vec<u8>) {
-        let body = serde_json_canonicalizer::to_vec(&value).unwrap();
-        let preimage = signature_preimage("POST", path, &body);
-        let response = self
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(path)
-                    .header(
-                        "X-Paykit-Signature",
-                        URL_SAFE_NO_PAD.encode(self.key.sign(&preimage).to_bytes()),
-                    )
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        (
-            status,
-            axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
+        post(&self.router, &self.key, path, value).await
     }
 
     /// An empty `accepted` omits the optional filter: offer everything the seller enabled.

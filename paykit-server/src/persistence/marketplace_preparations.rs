@@ -75,6 +75,12 @@ pub enum MarketplaceLifecyclePersistenceError {
     /// Void lost to activation; payment remains live and must still be observed.
     #[error("marketplace invoice is already active")]
     InvoiceActive,
+    /// Only an activated invoice can be canceled; a prepared one is voided.
+    #[error("marketplace invoice is not activated")]
+    InvoiceNotActivated,
+    /// Cancellation lost to a payment that counts.
+    #[error("marketplace payment was already detected")]
+    PaymentDetected,
     /// Caller amount or asset differs from the authoritative prepared terms.
     #[error("marketplace payment total does not match")]
     TotalMismatch,
@@ -245,6 +251,30 @@ impl MarketplaceVoidResult {
     }
     pub fn replayed(&self) -> bool {
         self.replayed
+    }
+}
+
+/// Secret-free stored cancellation response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketplaceCancelResult {
+    invoice_id: Uuid,
+    canceled_at: OffsetDateTime,
+}
+
+impl MarketplaceCancelResult {
+    /// Builds a result returned by an injected persistence adapter.
+    pub fn new(invoice_id: Uuid, canceled_at: OffsetDateTime) -> Self {
+        Self {
+            invoice_id,
+            canceled_at,
+        }
+    }
+
+    pub fn invoice_id(&self) -> Uuid {
+        self.invoice_id
+    }
+    pub fn canceled_at(&self) -> OffsetDateTime {
+        self.canceled_at
     }
 }
 
@@ -1424,6 +1454,122 @@ impl MarketplacePreparationStore {
         }))
     }
 
+    /// Cancels an activated invoice that isn't paid: its request never goes out, or is
+    /// withdrawn. The address stays watched, and a later payment is still recorded.
+    pub async fn cancel(
+        &self,
+        creator: &CreatorPubky,
+        invoice_id: Uuid,
+    ) -> Result<Option<MarketplaceCancelResult>, MarketplaceLifecyclePersistenceError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        let Some(row) = self
+            .load_lifecycle_locked(&mut tx, creator, invoice_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+        match row.state.as_str() {
+            "active" => {}
+            "prepared" => return Err(MarketplaceLifecyclePersistenceError::InvoiceNotActivated),
+            "voided" => return Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal),
+            _ => return Err(PersistenceError::CorruptOrMissing.into()),
+        }
+        let (Some(activated_at), Some(payment_deadline)) = (row.activated_at, row.payment_deadline)
+        else {
+            return Err(PersistenceError::CorruptOrMissing.into());
+        };
+        // Payments of both kinds are recorded under the same lock.
+        let payment: Vec<u8> = sqlx::query_scalar(
+            "SELECT payment_record_envelope FROM marketplace_settlements
+             WHERE preparation_id = $1 FOR UPDATE",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
+        let (status, requested, older, canceled_at, detected, receipted): (
+            String,
+            bool,
+            bool,
+            Option<OffsetDateTime>,
+            bool,
+            bool,
+        ) = sqlx::query_as(
+            "SELECT outbox.status, outbox.request_hash IS NOT NULL,
+                    outbox.maybe_sent OR outbox.sdk_payment_request_id IS NOT NULL,
+                    outbox.canceled_at,
+                    EXISTS (
+                        SELECT 1 FROM bitcoin_observations observation
+                        JOIN marketplace_timely_amount_matched_outpoints timely
+                          ON timely.preparation_id = observation.marketplace_preparation_id
+                         AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
+                        WHERE observation.marketplace_preparation_id = $1
+                          AND observation.active AND observation.present
+                    ),
+                    outbox.owed IS NULL AND EXISTS (
+                        SELECT 1 FROM payment_request_lifecycles lifecycle
+                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                          AND lifecycle.request_state = 'proof_submitted'
+                    )
+             FROM outbox
+             WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
+             FOR UPDATE",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
+        if let Some(canceled_at) = canceled_at {
+            return Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)));
+        }
+        let creator_hash = stored_hash(&row.creator_lookup_hash)?;
+        let payment = self.decrypt_settlement_payment_record(creator_hash, row.id, payment)?;
+        let paid_in_usdt = self
+            .status_usdt(
+                &mut tx,
+                creator_hash,
+                row.id,
+                &payment,
+                activated_at,
+                payment_deadline,
+            )
+            .await?
+            .is_some_and(|(_, paid_at)| paid_at.is_some());
+        // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
+        // an order with a proof was owed.
+        if detected || paid_in_usdt || receipted {
+            return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
+        }
+        let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
+        if !requested && (older || !unsent) {
+            // A request that may have gone out through Paykit v0.1 can't be withdrawn.
+            return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
+        }
+        let canceled_at = sqlx::query_scalar(
+            "UPDATE outbox
+             SET canceled_at = CLOCK_TIMESTAMP(),
+                 status = CASE status WHEN 'queued' THEN 'permanently_failed' ELSE status END,
+                 owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
+                 next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
+             WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
+             RETURNING canceled_at",
+        )
+        .bind(row.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)))
+    }
+
     /// Records one immutable business outcome without changing protocol or payment facts.
     pub async fn resolve(
         &self,
@@ -1942,6 +2088,7 @@ impl MarketplacePreparationStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
+        super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
         let projected_confirmations = if !input.present {
             0
         } else if amount_matched {
@@ -2085,13 +2232,17 @@ impl MarketplacePreparationStore {
                         AND intent_kind = 'payment_request_proposal' LIMIT 1) AS outbox_status,
                     (SELECT count(*) FROM payment_request_lifecycles
                      WHERE marketplace_preparation_id = preparation.id) AS lifecycle_count,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM outbox WHERE marketplace_preparation_id = preparation.id
+                          AND canceled_at IS NOT NULL
+                    ) THEN 'canceled' ELSE
                     (SELECT request_state FROM payment_request_lifecycles
                      WHERE marketplace_preparation_id = preparation.id
                      ORDER BY CASE request_state
                          WHEN 'invalid_conflict' THEN 9 WHEN 'recovery_required' THEN 8
                          WHEN 'proof_submitted' THEN 7 WHEN 'active_recurring' THEN 6
                          WHEN 'accepted' THEN 5 WHEN 'proposed' THEN 4 ELSE 0 END DESC,
-                         last_event_at DESC, request_state DESC LIMIT 1) AS request_state,
+                         last_event_at DESC, request_state DESC LIMIT 1) END AS request_state,
                     observation.id AS observation_id,
                     observation.observation_envelope,
                     observation.outpoint_lookup_hash,

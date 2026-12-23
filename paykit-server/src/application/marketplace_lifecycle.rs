@@ -1,4 +1,4 @@
-//! Signed Marketplace activation and void lifecycle commands.
+//! Signed Marketplace activation, void and cancellation lifecycle commands.
 
 use std::{sync::Arc, time::Duration};
 
@@ -8,7 +8,7 @@ use uuid::Uuid;
 use crate::{
     domain::{invoice::CriterionAsset, locks::CreatorPubky},
     persistence::{
-        MarketplaceActivationInput, MarketplaceActivationResult,
+        MarketplaceActivationInput, MarketplaceActivationResult, MarketplaceCancelResult,
         MarketplaceLifecyclePersistenceError, MarketplacePreparationStore,
         MarketplaceResolutionOutcome, MarketplaceResolutionResult, MarketplaceVoidResult,
         PersistenceError,
@@ -29,6 +29,11 @@ pub struct VoidMarketplaceRequest {
     pub invoice_id: Uuid,
 }
 
+pub struct CancelMarketplaceRequest {
+    pub creator: CreatorPubky,
+    pub invoice_id: Uuid,
+}
+
 pub struct ResolveMarketplaceRequest {
     pub creator: CreatorPubky,
     pub invoice_id: Uuid,
@@ -41,6 +46,8 @@ pub enum MarketplaceLifecycleError {
     PrepareExpired,
     LifecycleTerminal,
     InvoiceActive,
+    InvoiceNotActivated,
+    PaymentDetected,
     TotalMismatch,
     ResolutionConflict,
     NotFound,
@@ -60,6 +67,12 @@ pub trait MarketplaceLifecyclePersistence: Send + Sync {
         creator: &CreatorPubky,
         invoice_id: Uuid,
     ) -> Result<Option<MarketplaceVoidResult>, MarketplaceLifecyclePersistenceError>;
+
+    async fn cancel(
+        &self,
+        creator: &CreatorPubky,
+        invoice_id: Uuid,
+    ) -> Result<Option<MarketplaceCancelResult>, MarketplaceLifecyclePersistenceError>;
 
     async fn resolve(
         &self,
@@ -84,6 +97,14 @@ impl MarketplaceLifecyclePersistence for MarketplacePreparationStore {
         invoice_id: Uuid,
     ) -> Result<Option<MarketplaceVoidResult>, MarketplaceLifecyclePersistenceError> {
         MarketplacePreparationStore::void(self, creator, invoice_id).await
+    }
+
+    async fn cancel(
+        &self,
+        creator: &CreatorPubky,
+        invoice_id: Uuid,
+    ) -> Result<Option<MarketplaceCancelResult>, MarketplaceLifecyclePersistenceError> {
+        MarketplacePreparationStore::cancel(self, creator, invoice_id).await
     }
 
     async fn resolve(
@@ -143,6 +164,17 @@ impl MarketplaceLifecycleService {
             .ok_or(MarketplaceLifecycleError::NotFound)
     }
 
+    pub async fn cancel(
+        &self,
+        request: CancelMarketplaceRequest,
+    ) -> Result<MarketplaceCancelResult, MarketplaceLifecycleError> {
+        self.store
+            .cancel(&request.creator, request.invoice_id)
+            .await
+            .map_err(map_store)?
+            .ok_or(MarketplaceLifecycleError::NotFound)
+    }
+
     pub async fn resolve(
         &self,
         request: ResolveMarketplaceRequest,
@@ -165,6 +197,12 @@ fn map_store(error: MarketplaceLifecyclePersistenceError) -> MarketplaceLifecycl
         }
         MarketplaceLifecyclePersistenceError::InvoiceActive => {
             MarketplaceLifecycleError::InvoiceActive
+        }
+        MarketplaceLifecyclePersistenceError::InvoiceNotActivated => {
+            MarketplaceLifecycleError::InvoiceNotActivated
+        }
+        MarketplaceLifecyclePersistenceError::PaymentDetected => {
+            MarketplaceLifecycleError::PaymentDetected
         }
         MarketplaceLifecyclePersistenceError::TotalMismatch => {
             MarketplaceLifecycleError::TotalMismatch

@@ -1430,6 +1430,7 @@ impl InvoiceStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
+        super::seller_requests::note_payment(tx, invoice.id).await?;
         if amount_matched && !invoice.provider_v2 {
             sqlx::query("UPDATE invoices SET first_amount_matched_observed_at = COALESCE(first_amount_matched_observed_at, $2),
                 first_amount_matched_outpoint_lookup_hash = COALESCE(first_amount_matched_outpoint_lookup_hash, $3) WHERE id = $1")

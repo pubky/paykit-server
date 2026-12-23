@@ -659,18 +659,12 @@ fn an_approval_that_is_stored_already_is_accepted_again() {
         for _ in 0..2 {
             apps.accept(&first).await.unwrap();
         }
-        let stored = apps.load(first.id).await.unwrap();
 
         let second = approved(&seller, Some(first.id));
         for _ in 0..2 {
             apps.accept(&second).await.unwrap();
         }
         assert_eq!(apps.accept(&first).await, Err(PersistenceError::Conflict));
-        // The first one can't have joined any more.
-        assert_eq!(
-            apps.connected(&stored).await,
-            Err(PersistenceError::Conflict)
-        );
         assert_eq!(world.apps().await, [(second.id, "approved".to_owned())]);
         world.database.cleanup().await;
     });

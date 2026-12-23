@@ -159,6 +159,11 @@ impl SellerAppStore {
         rows.as_ref().map(read).map_err(StoreError::clone)
     }
 
+    /// The mark of this opening.
+    pub(super) const fn writer(&self) -> Uuid {
+        self.writer
+    }
+
     /// Whether no later opening has taken over the app.
     pub async fn is_writer(&self) -> Result<bool, PersistenceError> {
         let writer: Option<bool> =

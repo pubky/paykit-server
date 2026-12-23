@@ -2,11 +2,11 @@
 
 use std::{sync::Arc, time::Duration};
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::PersistenceError;
+use super::{PersistenceError, bitcoin_orders::PAID_ORDERS};
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
@@ -25,6 +25,13 @@ const MAYBE_SENT: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND ((outbox.status = 'retryable' AND outbox.maybe_sent)
          OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
 
+/// Which rows of `outbox` belong to an order whose payment has been seen, next to
+/// [`PAID_ORDERS`]. It needn't be in a block yet: a buyer who is asked now would pay twice.
+const PAYMENT_SEEN: &str = "EXISTS (
+    SELECT 1 FROM timely_payments
+    WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+)";
+
 /// The error of an order that ended before its request went out. It tells Locks that the order has
 /// expired.
 const EXPIRED: &str = "proposal_expired";
@@ -32,7 +39,7 @@ const EXPIRED: &str = "proposal_expired";
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
 /// deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
-    SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
+    SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.canceled_at,
            preparation.reader_lookup_hash AS buyer
     FROM marketplace_payment_preparations preparation
     JOIN outbox ON outbox.marketplace_preparation_id = preparation.id
@@ -40,7 +47,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
       AND outbox.intent_kind = 'payment_request_proposal'
       AND outbox.status <> 'permanently_failed'
     UNION ALL
-    SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
+    SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.canceled_at,
            invoice.reader_lookup_hash
     FROM invoices invoice JOIN outbox ON outbox.invoice_id = invoice.id
     WHERE invoice.payment_deadline > NOW()
@@ -52,6 +59,21 @@ const OPEN_REQUESTS: &str = "open_orders AS (
     LEFT JOIN payment_request_lifecycles lifecycle
            ON lifecycle.sdk_payment_request_id = ENCODE(open_orders.request_hash, 'hex')
     WHERE COALESCE(lifecycle.request_state, '') NOT IN ('rejected', 'canceled')
+      AND open_orders.canceled_at IS NULL
+)";
+
+/// The requests whose buyer is owed something that the server can send now, next to
+/// [`PAID_ORDERS`].
+const OWED_REQUESTS: &str = "owed_requests AS (
+    SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
+           outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
+           outbox.status = 'delivered' OR outbox.owed = 'receipt' AS arrived
+    FROM outbox
+    WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
+      AND (outbox.owed = 'cancellation' OR EXISTS (
+          SELECT 1 FROM paid_orders
+          WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+      ))
 )";
 
 /// How far a request has got on its way to the buyer.
@@ -86,6 +108,51 @@ pub struct UndeliveredRequest {
     pub sent_ago: Duration,
 }
 
+/// What the server still has to send the buyer of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owed {
+    /// The receipt for their proof, once the order is paid.
+    Receipt,
+    /// Word that their request is canceled.
+    Cancellation,
+    /// The end of a request that was paid without a proof, so that nobody pays it again. Once
+    /// that has begun it is a [`Self::Cancellation`].
+    Closing,
+}
+
+impl Owed {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Receipt => "receipt",
+            Self::Cancellation => "cancellation",
+            Self::Closing => "closing",
+        }
+    }
+
+    fn parse(text: &str) -> Result<Self, PersistenceError> {
+        match text {
+            "receipt" => Ok(Self::Receipt),
+            "cancellation" => Ok(Self::Cancellation),
+            "closing" => Ok(Self::Closing),
+            _ => Err(PersistenceError::CorruptOrMissing),
+        }
+    }
+}
+
+/// A request whose buyer is owed something.
+#[derive(Clone, Copy, Debug)]
+pub struct OwedRequest {
+    pub id: Uuid,
+    pub request_hash: [u8; 32],
+    pub owed: Owed,
+    /// Whether the seller has canceled the order.
+    pub canceled: bool,
+    /// Whether the request itself has reached the buyer.
+    pub arrived: bool,
+    /// Whether an earlier try failed.
+    pub tried: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct SellerRequests {
     pool: PgPool,
@@ -100,12 +167,14 @@ impl SellerRequests {
         }
     }
 
-    /// The seller's orders whose request still has to go out, oldest first.
+    /// The seller's orders whose request still has to go out, oldest first. An order that is
+    /// paid already waits, as long as its payment stands.
     pub async fn unsent(&self, creator: &CreatorPubky) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "SELECT outbox.id FROM outbox
+            "WITH {PAID_ORDERS}
+             SELECT outbox.id FROM outbox
              JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND {UNSENT}
+             WHERE creators.creator_lookup_hash = $1 AND {UNSENT} AND NOT {PAYMENT_SEEN}
              ORDER BY outbox.created_at, outbox.id"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -117,8 +186,8 @@ impl SellerRequests {
     /// Records that an order's request goes out now, and returns it. From here on it may have
     /// gone out, until [`Self::sent`] or [`Self::not_sent`] says how it ended.
     ///
-    /// `None`: it can't go out any more. The buyer could no longer accept or pay it, or a drain
-    /// has closed its lock.
+    /// `None`: it can't go out, or not any more. The order is paid, the buyer could no longer
+    /// accept or pay it, or a drain has closed its lock.
     pub async fn start(
         &self,
         creator: &CreatorPubky,
@@ -126,7 +195,8 @@ impl SellerRequests {
     ) -> Result<Option<DeliveryIntentV1>, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let row: Option<(Vec<u8>, bool, OffsetDateTime)> = sqlx::query_as(&format!(
-            "SELECT outbox.intent_envelope,
+            "WITH {PAID_ORDERS}
+             SELECT outbox.intent_envelope,
                     EXISTS (
                         SELECT 1 FROM marketplace_payment_preparations preparation
                         WHERE preparation.id = outbox.marketplace_preparation_id
@@ -145,6 +215,7 @@ impl SellerRequests {
                     CLOCK_TIMESTAMP()
              FROM outbox JOIN creators ON creators.id = outbox.creator_id
              WHERE outbox.id = $1 AND creators.creator_lookup_hash = $2 AND {UNSENT}
+               AND NOT {PAYMENT_SEEN}
              FOR UPDATE OF outbox"
         ))
         .bind(id)
@@ -184,7 +255,9 @@ impl SellerRequests {
         Ok(intent)
     }
 
-    /// Records the request that went out for an order.
+    /// Records the request that went out for an order. If the seller canceled the order in the
+    /// meantime, its buyer has to learn that. A payment that came in the meantime counts like
+    /// one that comes later.
     pub async fn sent(
         &self,
         id: Uuid,
@@ -194,8 +267,29 @@ impl SellerRequests {
         delivery: RequestDelivery,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let order: Uuid = sqlx::query_scalar(
+            "SELECT COALESCE(marketplace_preparation_id, invoice_id) FROM outbox WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        // The observer records a payment under the same lock, so one of the two notes it.
+        for order_row in [
+            "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
+            "SELECT 1 FROM invoices WHERE id = $1 FOR UPDATE",
+        ] {
+            sqlx::query(order_row)
+                .bind(order)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
         let sent = sqlx::query(
-            "UPDATE outbox SET status = $2, message_id = $3, request_hash = $4, updated_at = NOW()
+            "UPDATE outbox
+             SET status = $2, message_id = $3, request_hash = $4,
+                 owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
+                 updated_at = NOW()
              WHERE id = $1 AND status = 'sending'",
         )
         .bind(id)
@@ -221,35 +315,44 @@ impl SellerRequests {
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        note_payment(&mut tx, order).await?;
         tx.commit().await.map_err(unavailable)
     }
 
-    /// Records that nothing went out for an order. It is tried `again`, or never.
+    /// Records that nothing went out for an order. It is tried `again`, or never, as when it
+    /// has been canceled.
     pub async fn not_sent(&self, id: Uuid, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(
-            "UPDATE outbox SET status = $2, updated_at = NOW() WHERE id = $1 AND status = 'sending'",
+            "UPDATE outbox
+             SET status = CASE WHEN $2 AND canceled_at IS NULL THEN 'queued'
+                               ELSE 'permanently_failed' END,
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'sending'",
         )
         .bind(id)
-        .bind(if again { "queued" } else { "permanently_failed" })
+        .bind(again)
         .execute(&self.pool)
         .await
         .map(|_| ())
         .map_err(unavailable)
     }
 
-    /// The seller's requests that still have to arrive and can be paid.
+    /// The seller's requests that still have to arrive and be paid. One whose payment has been
+    /// seen waits, as in [`Self::unsent`].
     pub async fn undelivered(
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UndeliveredRequest>, PersistenceError> {
         let rows: Vec<(Uuid, String, bool, Vec<u8>, OffsetDateTime, OffsetDateTime)> =
             sqlx::query_as(&format!(
-                "WITH {OPEN_REQUESTS}
-                 SELECT open_requests.id, message_id, open_requests.status = 'waiting_for_buyer',
+                "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
+                 SELECT outbox.id, outbox.message_id, outbox.status = 'waiting_for_buyer',
                         buyer, sent_at, CLOCK_TIMESTAMP()
-                 FROM open_requests JOIN creators ON creators.id = creator_id
+                 FROM open_requests JOIN outbox ON outbox.id = open_requests.id
+                 JOIN creators ON creators.id = outbox.creator_id
                  WHERE creators.creator_lookup_hash = $1
-                   AND open_requests.status IN ('sent', 'waiting_for_buyer')
+                   AND outbox.status IN ('sent', 'waiting_for_buyer')
+                   AND outbox.paid_unproven_at IS NULL AND NOT {PAYMENT_SEEN}
                  ORDER BY sent_at"
             ))
             .bind(self.hash(creator).as_bytes().as_slice())
@@ -292,7 +395,12 @@ impl SellerRequests {
     }
 
     /// Records what the buyers have answered, by the hash of each request. A request with an
-    /// answer has arrived, whatever is known of its message.
+    /// answer has arrived, whatever is known of its message, but the seller's own cancellation
+    /// is none, nor is that of a request that couldn't arrive any more. From a proof on, its
+    /// buyer is owed a receipt. An order that has been declined or canceled stays so, and a
+    /// payment for it gets no receipt. One that was paid without a proof can't be declined or
+    /// canceled any more, also not by the server's own [`Owed::Closing`]: an answer and a payment
+    /// that come at once are recorded one after the other, by the lock on the order's row.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -303,20 +411,36 @@ impl SellerRequests {
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
             .unzip();
         sqlx::query(
-            "WITH answered AS (
-                 UPDATE payment_request_lifecycles lifecycle
-                 SET request_state = answer.state, last_event_at = NOW(), updated_at = NOW()
+            "WITH answers AS (
+                 SELECT outbox.id, answer.request, answer.state
                  FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
                  JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
                  JOIN creators ON creators.id = outbox.creator_id
+                 JOIN payment_request_lifecycles lifecycle
+                   ON lifecycle.sdk_payment_request_id = answer.request
                  WHERE creators.creator_lookup_hash = $1
-                   AND lifecycle.sdk_payment_request_id = answer.request
                    AND lifecycle.request_state <> answer.state
-                 RETURNING outbox.id
+                   AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
+                 ORDER BY outbox.id
+                 FOR UPDATE OF outbox
+             ), answered AS (
+                 UPDATE payment_request_lifecycles lifecycle
+                 SET request_state = answers.state, last_event_at = NOW(), updated_at = NOW()
+                 FROM answers
+                 WHERE lifecycle.sdk_payment_request_id = answers.request
+                   AND lifecycle.request_state NOT IN ('rejected', 'canceled')
+                 RETURNING answers.id, answers.state = 'proof_submitted' AS proven,
+                           answers.state = 'canceled' AS canceled
              )
-             UPDATE outbox SET status = 'delivered', updated_at = NOW()
-             FROM answered
-             WHERE outbox.id = answered.id AND outbox.status <> 'delivered'",
+             UPDATE outbox
+             SET status = CASE WHEN canceled AND (canceled_at IS NOT NULL
+                                                  OR status = 'permanently_failed')
+                               THEN status ELSE 'delivered' END,
+                 owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
+                 next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
+                 failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
+                 updated_at = NOW()
+             FROM answered WHERE outbox.id = answered.id",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
@@ -359,12 +483,90 @@ impl SellerRequests {
         Ok(())
     }
 
-    /// Whether the buyer of one of the seller's orders can still answer or pay.
-    pub async fn has_open(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
+    /// The seller's requests whose buyer is owed something that can be sent now.
+    pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
+        let rows: Vec<(Uuid, Vec<u8>, String, bool, bool, i32)> = sqlx::query_as(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             SELECT owed_requests.id, request_hash, owed, canceled, arrived, failure_count
+             FROM owed_requests JOIN creators ON creators.id = creator_id
+             WHERE creators.creator_lookup_hash = $1
+             ORDER BY owed_requests.next_attempt_at, owed_requests.id"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        rows.into_iter()
+            .map(|(id, request_hash, owed, canceled, arrived, failures)| {
+                Ok(OwedRequest {
+                    id,
+                    request_hash: request_hash.try_into().map_err(corrupt)?,
+                    owed: Owed::parse(&owed)?,
+                    canceled,
+                    arrived,
+                    tried: failures > 0,
+                })
+            })
+            .collect()
+    }
+
+    /// Records that a request that was paid without a proof is being closed. From here on its
+    /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is gone
+    /// already, or there is a proof.
+    pub async fn close(&self, request: &mut OwedRequest) -> Result<bool, PersistenceError> {
+        let closing = sqlx::query(
+            "UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
+             WHERE id = $1 AND owed = 'closing'",
+        )
+        .bind(request.id)
+        .execute(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        request.owed = Owed::Cancellation;
+        Ok(closing.rows_affected() == 1)
+    }
+
+    /// Records that a buyer has got what they were owed.
+    pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
+            .bind(request.id)
+            .bind(request.owed.as_str())
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+
+    /// Tries again to give a buyer what they are owed: after ten seconds, then each time after
+    /// twice as long, up to an hour.
+    pub async fn give_later(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE outbox
+             SET next_attempt_at = NOW() + LEAST(
+                     INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
+                     INTERVAL '1 hour'
+                 ),
+                 failure_count = failure_count + 1, updated_at = NOW()
+             WHERE id = $1 AND owed = $2",
+        )
+        .bind(request.id)
+        .bind(request.owed.as_str())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// Whether the buyer of one of the seller's orders can still answer or pay, or is owed
+    /// something.
+    pub async fn has_work(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT EXISTS (
                  SELECT 1 FROM open_requests JOIN creators ON creators.id = creator_id
+                 WHERE creators.creator_lookup_hash = $1
+             ) OR EXISTS (
+                 SELECT 1 FROM owed_requests JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
              )"
         ))
@@ -374,12 +576,14 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// The apps of the sellers for whom [`Self::has_open`] holds.
-    pub async fn apps_with_open(&self) -> Result<Vec<Uuid>, PersistenceError> {
+    /// The apps of the sellers for whom [`Self::has_work`] holds.
+    pub async fn apps_with_work(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT id FROM seller_apps
-             WHERE stage = 'ready' AND creator_id IN (SELECT creator_id FROM open_requests)"
+             WHERE stage = 'ready'
+               AND (creator_id IN (SELECT creator_id FROM open_requests)
+                    OR creator_id IN (SELECT creator_id FROM owed_requests))"
         ))
         .fetch_all(&self.pool)
         .await
@@ -403,6 +607,52 @@ impl SellerRequests {
     fn hash(&self, creator: &CreatorPubky) -> LookupHash {
         self.crypto.lookup_hash(creator.to_string().as_bytes())
     }
+}
+
+/// Notes a change of an order's payments. If the order is paid now, and its buyer has neither
+/// declined it nor sent a proof, the payment stands for their acceptance. They have an hour for
+/// the proof before the request is closed.
+///
+/// If no payment is left that pays the order, and its request isn't closed yet, the buyer can pay
+/// or decline it again. It stays accepted.
+pub(super) async fn note_payment(
+    tx: &mut Transaction<'_, Postgres>,
+    order: Uuid,
+) -> Result<(), PersistenceError> {
+    let accept = format!(
+        "WITH {PAID_ORDERS}, paid AS (
+             SELECT id, request_hash FROM outbox
+             WHERE (marketplace_preparation_id = $1 OR invoice_id = $1)
+               AND canceled_at IS NULL AND paid_unproven_at IS NULL
+               AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = $1)
+             FOR UPDATE
+         ), accepted AS (
+             UPDATE payment_request_lifecycles lifecycle
+             SET request_state = 'accepted', last_event_at = NOW(), updated_at = NOW()
+             FROM paid
+             WHERE lifecycle.sdk_payment_request_id = ENCODE(paid.request_hash, 'hex')
+               AND lifecycle.request_state IN ('proposed', 'proposal_expired', 'accepted')
+             RETURNING paid.id
+         )
+         UPDATE outbox
+         SET paid_unproven_at = NOW(), owed = 'closing',
+             next_attempt_at = NOW() + INTERVAL '1 hour', failure_count = 0, updated_at = NOW()
+         FROM accepted WHERE outbox.id = accepted.id"
+    );
+    let undo = format!(
+        "WITH {PAID_ORDERS}
+         UPDATE outbox SET paid_unproven_at = NULL, owed = NULL, updated_at = NOW()
+         WHERE (marketplace_preparation_id = $1 OR invoice_id = $1) AND owed = 'closing'
+           AND NOT EXISTS (SELECT 1 FROM timely_payments WHERE order_id = $1)"
+    );
+    for change in [accept, undo] {
+        sqlx::query(&change)
+            .bind(order)
+            .execute(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(())
 }
 
 fn unavailable<E>(_: E) -> PersistenceError {
