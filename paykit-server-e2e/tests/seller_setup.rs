@@ -319,32 +319,23 @@ fn a_seller_who_removed_the_app_gets_a_new_one_with_the_same_label() {
 }
 
 #[test]
-fn a_seller_who_removed_the_app_can_add_the_usdt_address_but_not_change_it() {
+fn a_seller_who_removed_the_app_can_add_and_change_the_usdt_address() {
     run(async |mut world| {
         world.setups.usdt = true;
         let mut seller = world.seller("seller", 0).await;
         let creator = seller.creator.clone();
         let bitkit = world.sellers_bitkit(&mut seller).await;
-        let shared = Some(usdt_address(&[0x22; 20]));
-        for (answer, connects, stored) in [
-            (None, true, None),
-            (Some(&[0x22; 20]), true, shared.clone()),
-            (Some(&[0x33; 20]), false, shared),
-        ] {
+        for answer in [None, Some(&[0x22; 20]), Some(&[0x33; 20])] {
             let held = world.stored(&creator).await.is_some();
             let mut setup = world.begin(held.then_some(&creator)).await;
             let url = setup.url();
             world.answer_in(&bitkit, &mut seller, url, answer).await;
-            let expected = match connects {
-                true => Ok(Some(creator.clone())),
-                false => Err(SellerSetupError::OtherBinding),
-            };
-            assert_eq!(world.setups.complete(&mut setup, WAIT).await, expected);
-            assert_eq!(world.stored(&creator).await.unwrap().usdt_address, stored);
-            if connects {
-                let app = world.assert_one_working_app().await;
-                seller.remove(world.app_id(app).await).await;
-            }
+            let connected = world.setups.complete(&mut setup, WAIT).await;
+            assert_eq!(connected, Ok(Some(creator.clone())));
+            let stored = world.stored(&creator).await.unwrap().usdt_address;
+            assert_eq!(stored, answer.map(usdt_address));
+            let app = world.assert_one_working_app().await;
+            seller.remove(world.app_id(app).await).await;
         }
         world.database.cleanup().await;
     });
