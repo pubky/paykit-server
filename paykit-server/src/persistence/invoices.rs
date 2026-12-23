@@ -10,6 +10,8 @@ mod readers;
 mod settlement;
 mod usdt;
 
+use usdt::TRANSFER_PENDING;
+
 pub use buyer_contacts::PendingBuyerContact;
 pub use provider_v2::{ProviderV2AtomicInvoiceInput, ProviderV2CreateResult, ProviderV2Status};
 
@@ -44,7 +46,7 @@ use crate::{
     },
     persistence::{
         PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget,
-        bitcoin_orders::PAID_ORDERS,
+        bitcoin_orders::PAID_ORDERS, marketplace_preparations::LATE_USDT_PROOF,
     },
 };
 
@@ -211,6 +213,22 @@ impl InvoicePaymentRecordV1 {
         Ok(record)
     }
 
+    /// Reads the stored record of an invoice.
+    pub(super) fn of_invoice(
+        crypto: &Crypto,
+        creator_hash: LookupHash,
+        invoice: Uuid,
+        envelope: Vec<u8>,
+    ) -> Result<Self, PersistenceError> {
+        let record = crypto
+            .decrypt(
+                &EnvelopeContext::invoice_payment_record(creator_hash, invoice),
+                &EncryptedEnvelope::from_bytes(envelope),
+            )
+            .map_err(|_| PersistenceError::CorruptOrMissing)?;
+        postcard::from_bytes(&record).map_err(|_| PersistenceError::CorruptOrMissing)
+    }
+
     pub(crate) fn derivation_index(&self) -> i64 {
         self.derivation_index
     }
@@ -232,6 +250,11 @@ impl InvoicePaymentRecordV1 {
 
     pub(crate) fn has_usdt(&self) -> bool {
         self.usdt.is_some()
+    }
+
+    /// Until when the server waits for the proof of a USDT payment, if one can pay the invoice.
+    fn usdt_proof_until(&self, payment_deadline: OffsetDateTime) -> Option<OffsetDateTime> {
+        self.has_usdt().then(|| payment_deadline + LATE_USDT_PROOF)
     }
 
     pub(crate) fn usdt_required_amount(&self) -> Result<u64, PersistenceError> {
@@ -564,7 +587,7 @@ impl InvoiceStore {
     }
 
     /// Loads non-final observation targets after durably expiring invoices whose
-    /// inclusive payment deadline has passed without an amount-matched observation.
+    /// inclusive payment deadline has passed without an amount-matched observation in time.
     /// Expiry is a business decision and does not stop factual reconciliation.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn observation_targets_at(
@@ -586,7 +609,8 @@ impl InvoiceStore {
         sqlx::query(
             "SELECT id FROM invoices
              WHERE payment_expired_at IS NULL
-               AND first_amount_matched_observed_at IS NULL
+               AND (first_amount_matched_observed_at IS NULL
+                    OR first_amount_matched_observed_at > payment_deadline)
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
              ORDER BY id FOR UPDATE",
         )
@@ -600,13 +624,15 @@ impl InvoiceStore {
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?,
         };
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
-               AND first_amount_matched_observed_at IS NULL
+               AND (first_amount_matched_observed_at IS NULL
+                    OR first_amount_matched_observed_at > payment_deadline)
                AND payment_deadline < $1
+               AND NOT {TRANSFER_PENDING}
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",
-        )
+        ))
         .bind(observed_at)
         .execute(&mut *tx)
         .await
@@ -616,6 +642,7 @@ impl InvoiceStore {
              UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
                AND payment_deadline < $1
+               AND NOT {TRANSFER_PENDING}
                AND EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
                AND first_amount_matched_observed_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id AND evidence.confirmations > 0)
@@ -1514,14 +1541,15 @@ impl InvoiceStore {
         observed_at: OffsetDateTime,
     ) -> Result<(), PersistenceError> {
         let address_lookup_hash = self.crypto.bitcoin_address_lookup_hash(address.as_bytes());
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE bitcoin_address_lookup_hash = $2
                AND payment_deadline = $1
                AND first_amount_matched_observed_at IS NULL
                AND payment_expired_at IS NULL
+               AND NOT {TRANSFER_PENDING}
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",
-        )
+        ))
         .bind(observed_at)
         .bind(address_lookup_hash.as_bytes().as_slice())
         .execute(&mut **tx)
@@ -1833,6 +1861,7 @@ impl InvoiceStore {
                 intent_envelope: payment_request_envelope.as_bytes(),
                 intent_kind: "payment_request_proposal",
                 proposal_lookup_hash: Some(proposal_lookup_hash.as_bytes()),
+                usdt_proof_until: payment_record.usdt_proof_until(payment_deadline),
             },
         )
         .await?;
@@ -1953,6 +1982,7 @@ struct OutboxInsert<'a> {
     intent_envelope: &'a [u8],
     intent_kind: &'static str,
     proposal_lookup_hash: Option<&'a [u8; 32]>,
+    usdt_proof_until: Option<OffsetDateTime>,
 }
 
 async fn insert_outbox(
@@ -1961,8 +1991,9 @@ async fn insert_outbox(
 ) -> Result<(), PersistenceError> {
     sqlx::query(
         "INSERT INTO outbox \
-         (id, creator_id, invoice_id, intent_envelope, intent_kind, status, proposal_lookup_hash) \
-         VALUES ($1, $2, $3, $4, $5, 'queued', $6)",
+         (id, creator_id, invoice_id, intent_envelope, intent_kind, status, proposal_lookup_hash, \
+          usdt_proof_until) \
+         VALUES ($1, $2, $3, $4, $5, 'queued', $6, $7)",
     )
     .bind(row.id)
     .bind(row.creator_id)
@@ -1970,6 +2001,7 @@ async fn insert_outbox(
     .bind(row.intent_envelope)
     .bind(row.intent_kind)
     .bind(row.proposal_lookup_hash.map(<[u8; 32]>::as_slice))
+    .bind(row.usdt_proof_until)
     .execute(&mut **tx)
     .await
     .map_err(|_| PersistenceError::Unavailable)?;

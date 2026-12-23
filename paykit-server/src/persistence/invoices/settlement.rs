@@ -1,6 +1,9 @@
 //! One invoice may settle through either of its quoted payment options.
 
-use super::*;
+use super::{
+    usdt::{TRANSFER_CREDITED, TRANSFER_PENDING},
+    *,
+};
 
 pub(super) struct ObservedPayment {
     pub present: bool,
@@ -78,11 +81,13 @@ impl InvoiceStore {
         } else {
             None
         };
-        let eligible = bitcoin.eligible() || usdt.as_ref().is_some_and(ObservedPayment::eligible);
+        // A transfer that a proof names has no such time: only Paykit's credit makes it a payment,
+        // and that marks the invoice itself.
         let received_at = usdt
             .as_ref()
             .filter(|payment| payment.eligible())
             .and_then(|payment| payment.received_at);
+        let eligible = bitcoin.eligible() || received_at.is_some();
         // Keep the Bitcoin projection chain-specific. USDT facts stay in its receipt observations.
         let status = if !bitcoin.present {
             "undetected"
@@ -91,10 +96,12 @@ impl InvoiceStore {
         } else {
             "confirmed"
         };
-        sqlx::query("UPDATE invoices SET payment_status = $2, confirmation_count = $3, amount_matched = $4,
+        sqlx::query(&format!("UPDATE invoices SET payment_status = $2, confirmation_count = $3, amount_matched = $4,
             first_amount_matched_observed_at = LEAST(first_amount_matched_observed_at, $5),
-            payment_expired_at = CASE WHEN $6 THEN NULL WHEN payment_deadline < $7 THEN COALESCE(payment_expired_at, $7) ELSE payment_expired_at END,
-            updated_at = NOW() WHERE id = $1")
+            payment_expired_at = CASE WHEN $6 THEN NULL
+                WHEN payment_deadline < $7 AND NOT {TRANSFER_PENDING} AND NOT {TRANSFER_CREDITED} THEN COALESCE(payment_expired_at, $7)
+                ELSE payment_expired_at END,
+            updated_at = NOW() WHERE id = $1"))
             .bind(invoice).bind(status).bind(bitcoin.confirmations).bind(bitcoin.matched)
             .bind(received_at).bind(eligible).bind(now)
             .execute(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;

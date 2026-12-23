@@ -1518,6 +1518,11 @@ async fn a_v22_usdt_payment_marker_is_recomputed_before_a_drain_reads_it() {
         let bundle = parse_bundle_id(BUNDLES[0]).unwrap();
         let database = TestDatabase::create().await;
         migrate_without_0023(database.pool()).await;
+        // The store of this release writes a column that only the upgrade adds.
+        sqlx::query("ALTER TABLE outbox ADD COLUMN usdt_proof_until TIMESTAMPTZ")
+            .execute(database.pool())
+            .await
+            .unwrap();
         let crypto = Arc::new(Crypto::from_master_key(&[7; 32]).unwrap());
         let creator = parse_creator(CREATOR).unwrap();
         let creator_id = CreatorStore::new(database.pool(), crypto.clone())
@@ -1573,6 +1578,10 @@ async fn a_v22_usdt_payment_marker_is_recomputed_before_a_drain_reads_it() {
             .unwrap();
         }
 
+        sqlx::query("ALTER TABLE outbox DROP COLUMN usdt_proof_until")
+            .execute(database.pool())
+            .await
+            .unwrap();
         run_migrations(database.pool()).await.unwrap();
         // The receipt is observed while the proposal time is unknown: nothing
         // is reconciled yet.

@@ -13,7 +13,7 @@ use http_relay::HttpRelay;
 use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus,
     RequestView, RequestedScopes, Timer,
     rail::{FakeRail, Rail},
 };
@@ -206,22 +206,6 @@ signed_burst = 5000
         }
     }
 
-    /// Somebody whose only app may not pay, as its public record says.
-    pub async fn requester(&self, name: &str) -> ReaderPubky {
-        let (identity, _, mut signer) = self.signer(name).await;
-        let rights = AppScopes::new().request().build().unwrap();
-        let rail = Arc::clone(&self.rail) as _;
-        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
-        let cert = app.app().cert();
-        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
-        let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
-        let record = AppRecord::sign(&keys, record).unwrap();
-        let file = serde_json::to_vec(record.signed()).unwrap();
-        let path = app_record_path(&cert.app_id());
-        self.dispatch.files().put(cert.identity(), &path, file);
-        parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
-    }
-
     /// Paykit in the seller's own Bitkit, which reads payments as the server does.
     pub async fn sellers_bitkit(&self, seller: &mut SellerWallet) -> Paykit {
         let rail = SellerPayments::new(self.database.pool(), Arc::clone(&self.crypto));
@@ -238,6 +222,22 @@ signed_burst = 5000
         let (identity, signer) = (&seller.identity, &mut seller.signer);
         self.wallet_app(identity, signer, rights, Arc::new(rail))
             .await
+    }
+
+    /// Somebody whose only app may not pay, as its public record says.
+    pub async fn requester(&self, name: &str) -> ReaderPubky {
+        let (identity, _, mut signer) = self.signer(name).await;
+        let rights = AppScopes::new().request().build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
+        let cert = app.app().cert();
+        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
+        let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
+        let record = AppRecord::sign(&keys, record).unwrap();
+        let file = serde_json::to_vec(record.signed()).unwrap();
+        let path = app_record_path(&cert.app_id());
+        self.dispatch.files().put(cert.identity(), &path, file);
+        parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
     }
 
     async fn wallet_app(
@@ -591,7 +591,28 @@ impl Buyer {
     }
 
     pub async fn try_pay(&mut self, request: &RequestView) -> Result<PayOutcome, PaykitError> {
-        let options = PayOptions::default();
+        self.pay_with(request, PayOptions::default()).await
+    }
+
+    /// Pays a request in another currency. The buyer agrees to the amount that they see.
+    pub async fn try_pay_converted(
+        &mut self,
+        request: &RequestView,
+    ) -> Result<PayOutcome, PaykitError> {
+        let quote = self.try_pay(request).await;
+        let Err(Some(Refusal::PricedByRate { payment })) = quote.as_ref().map_err(|e| e.refusal())
+        else {
+            return quote;
+        };
+        let options = PayOptions::default().with_rate_authorized((**payment).clone());
+        self.pay_with(request, options).await
+    }
+
+    async fn pay_with(
+        &mut self,
+        request: &RequestView,
+        options: PayOptions,
+    ) -> Result<PayOutcome, PaykitError> {
         Box::pin(self.app.pay_request(&request.request, options))
             .await
             .outcome

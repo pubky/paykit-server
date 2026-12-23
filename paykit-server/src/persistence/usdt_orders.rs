@@ -128,10 +128,12 @@ impl UsdtOrders {
              FROM usdt_proofs proof
              JOIN outbox ON outbox.id = proof.outbox_id
              JOIN creators ON creators.id = outbox.creator_id
-             JOIN marketplace_payment_preparations preparation
-               ON preparation.id = outbox.marketplace_preparation_id
+             LEFT JOIN invoices invoice ON invoice.id = outbox.invoice_id
+             LEFT JOIN marketplace_payment_preparations preparation
+                    ON preparation.id = outbox.marketplace_preparation_id
              WHERE proof.transfer_lookup_hash = $1 AND proof.crediting AND proof.pays
-               AND preparation.reader_lookup_hash = $2 AND creators.creator_lookup_hash = $3",
+               AND COALESCE(invoice.reader_lookup_hash, preparation.reader_lookup_hash) = $2
+               AND creators.creator_lookup_hash = $3",
         )
         .bind(transfer.as_bytes().as_slice())
         .bind(buyer.as_bytes().as_slice())

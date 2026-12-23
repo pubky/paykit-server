@@ -331,6 +331,7 @@ impl Server {
                 &config.paykit,
                 network.clone(),
             )
+            .with_usdt(usdt.is_some())
             .with_exchange_rates(exchange_rates.clone()),
         );
         let provider_v2_service = Arc::new(
@@ -340,6 +341,7 @@ impl Server {
                 &config.paykit,
                 network.clone(),
             )
+            .with_usdt(usdt.is_some())
             .with_exchange_rates(exchange_rates.clone()),
         );
         let marketplace_preparation_service = Arc::new(

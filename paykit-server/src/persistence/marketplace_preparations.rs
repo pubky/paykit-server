@@ -39,7 +39,7 @@ const OPERATION_BINDING_UNIQUE_CONSTRAINT: &str = "marketplace_preparation_opera
 
 /// How long after an order's deadline the seller's feed is still read often for the proof of a
 /// USDT payment. A later one is found by the daily read.
-const LATE_USDT_PROOF: Duration = Duration::days(1);
+pub(super) const LATE_USDT_PROOF: Duration = Duration::days(1);
 
 /// Opaque inputs for one atomic Marketplace preparation.
 pub struct MarketplacePreparationInput<'a> {
