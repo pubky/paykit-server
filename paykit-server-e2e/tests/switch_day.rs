@@ -4,6 +4,7 @@
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
+use bitcoin::{Txid, hashes::Hash};
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
 use orders::{
     BITCOIN, HOUR, market, now, pay_request, pay_with, prepared_order, references, shop_order,
@@ -827,6 +828,49 @@ fn an_order_goes_on_if_the_old_server_had_lost_touch_with_its_buyer() {
             let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
             server.says(&world, order, paid).await;
         }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer paid twice, and the block of the Bitcoin payment comes after the deadline of Locks.
+#[test]
+fn a_late_bitcoin_payment_takes_nothing_from_an_invoice_that_was_paid_in_usdt() {
+    before(async |world, mut left| {
+        let set_by_locks = "INSERT INTO invoice_provider_v2
+                 (invoice_id, request_hash, deadline, minimum_confirmations, asset,
+                  proposal_expires_at)
+             SELECT id, payment_request_lookup_hash, payment_deadline, 1, 'USDT',
+                    proposal_expires_at
+             FROM invoices WHERE id = $1";
+        change(&world, &left, "locks-usdt-paid", set_by_locks).await;
+        let (server, _arbitrum) = switch(&world, &left).await;
+        let mut order = left.orders.remove("locks-usdt-paid").unwrap();
+        order.kind = "locks_v2".to_owned();
+        let paid = |confirmations: u32| {
+            json!({
+                "payment_state": "confirmed",
+                "bitcoin": {
+                    "confirmations": confirmations, "amount_matched": true, "paid_on_time": true,
+                },
+            })
+        };
+        let transaction = Txid::from_byte_array([99; 32]);
+        server
+            .chain
+            .show(address(&order), transaction, order.sats());
+        server.says(&world, &order, paid(0)).await;
+        let mut over = world.database.pool().begin().await.unwrap();
+        for deadline in [
+            "UPDATE invoices SET payment_deadline = NOW() WHERE id = $1",
+            "UPDATE invoice_provider_v2 SET deadline = NOW() WHERE invoice_id = $1",
+        ] {
+            let ended = sqlx::query(deadline).bind(order.id);
+            ended.execute(&mut *over).await.unwrap();
+        }
+        over.commit().await.unwrap();
+        server.chain.mine(address(&order));
+        server.says(&world, &order, paid(1)).await;
         server.stop().await;
         world.database.cleanup().await;
     });
