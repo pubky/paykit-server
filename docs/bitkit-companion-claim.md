@@ -1,10 +1,61 @@
 # Bitkit companion claim contract
 
 The setup page connects sellers with Paykit v0.2 and asks for one claim only, next to the
-Dispatch approval: `x-bitkit-claim=watch-only-account-v1`, the 84-byte payload below, at the
-first setup and at every reconnect. Signature, encryption and relay channel are as described
-here. Everything about `paykit-access-v1` and `usdt-address-v1` belongs to the setup of
-Paykit v0.1, which only the local demo's helper still uses.
+Dispatch approval: `x-bitkit-claim=watch-only-account-v1`, at the first setup and at every
+reconnect. The next section describes its answer. Everything after that section, about
+`paykit-access-v1` and `usdt-address-v1` too, belongs to the setup of Paykit v0.1, which only
+the local demo's helper still uses.
+
+## The account for Paykit v0.2
+
+Bitkit signs the account with the key of its own app. So it can also share one when another
+app, such as Pubky Ring, holds the seller's identity key and approves the server. The message
+is these bytes, one after the other:
+
+| Size | Value |
+| ---: | --- |
+| 1 | Version `0x02` |
+| 84 | The account, bytes `0..84` of the [payload below](#fixed-payload-order) |
+| 64 | Ed25519 signature of the account |
+| varies | Bitkit's Dispatch certificate in its signed document bytes |
+| 20 | The seller's USDT address on Arbitrum One, only if shared |
+| 64 | Ed25519 signature of the USDT address, only if shared |
+
+The certificate is the body and the 64-byte signature, each after its length, so it says itself
+where it ends. After it comes nothing, or the 84 bytes of the USDT address. The setup page
+doesn't ask for that address yet: the server checks one and doesn't store it.
+
+A signature covers a label and then each field, all of them after their length as 4 bytes,
+big-endian (Dispatch wire 1.4 and 2.1). Paykit's `signStatement` returns it together with the
+certificate.
+
+| Label | Fields |
+| --- | --- |
+| `paykit-server/v1/watch-only-account` | Hash of the link's app request (32), the seller's public key (32), the account (84) |
+| `paykit-server/v1/usdt-address` | Hash of the link's app request (32), the seller's public key (32), the address (20) |
+
+The message is encrypted with XSalsa20-Poly1305 under the link's secret, the 24-byte nonce
+first, and posted to the relay channel described below for the claim type of the link. It can
+arrive before or after the approval, and more than once.
+
+The server takes the account if all of this holds:
+
+- The seller who approved the link signed the certificate, and it hasn't expired.
+- The certificate holds the plain `paykit_request` right. Any app of the seller can sign such a
+  message, and another shop's server is one of them, but it only holds `paykit_request:<label>`.
+- The key in the certificate signed the account for this link and this seller.
+- The `identity.json` in the approval lists this certificate, or a renewed one while Bitkit
+  may still use this one (Dispatch wire 3.8). The seller therefore approves Bitkit itself
+  before they approve a shop.
+
+[`bitkit-account-statement.json`](../paykit-server/tests/fixtures/bitkit-account-statement.json)
+holds such a message with and without the USDT address, and what it is checked against.
+
+Until Bitkit has moved to this message, the server also takes the earlier one: the 84-byte
+payload below, version `0x01`, with the signature of the seller's identity key as described
+there.
+
+## The setup of Paykit v0.1
 
 Initial setup requests Paykit access and a new watch-only BIP84 account. Enabling USDT additionally requests optional `usdt-address-v1`. Reconnect retains the Bitcoin account and can add optional USDT receiving details.
 The SDK companion API signs and encrypts the application payload. The request

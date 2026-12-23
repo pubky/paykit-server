@@ -1,5 +1,7 @@
 #![recursion_limit = "256"]
 
+/// The account that a seller's Bitkit signs with its own key, for Paykit v0.2.
+mod account_statement;
 /// Application services and explicit side-effect ports.
 pub mod application;
 /// Bitcoin output observation values and injected transport boundary.

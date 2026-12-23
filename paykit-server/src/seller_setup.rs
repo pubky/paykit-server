@@ -5,7 +5,9 @@
 //! claim says where the seller's money goes. A reconnect asks for both again and renews the
 //! same app, so its open requests can still be paid.
 //!
-//! Bitkit signs both answers with the seller's key over the secret of exactly this link.
+//! Both answers count for exactly this link. The seller's key signs the approval, whichever app
+//! holds it, and Bitkit signs the account with the key of its own app, which the approval's
+//! `identity.json` has to list.
 
 use std::{sync::Arc, time::Duration};
 
@@ -24,8 +26,8 @@ use pubky_dispatch_core::{
     enc::{pubky_id, random_bytes, zbase32_encode},
     keys::AppKeys,
     records::{
-        AppCertBody, AppRequest, AppRequestBody, Approval, ApprovalClaim, AuthRequest,
-        app_record_path,
+        self, AppCertBody, AppRequest, AppRequestBody, Approval, ApprovalClaim, AuthRequest,
+        IdentityDoc, app_record_path,
     },
     sig::SignedDoc,
 };
@@ -36,6 +38,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
+    account_statement,
     bitkit_claim::{self, QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM, decrypt_and_verify_account},
     config::BitcoinNetwork,
     domain::{
@@ -325,12 +328,13 @@ impl SellerSetup {
             Err(_) => return Err(SellerSetupError::Unavailable),
         };
         let now_ms = setups.feeds.host().now_ms();
-        let (creator, join, issued_at) = self.check_approval(&delivery.claim, now_ms)?;
+        let (creator, join, approved) = self.check_approval(&delivery.claim, now_ms)?;
         let received = setups.companion.receive(&self.account, wait).await;
         let Some(body) = received.map_err(unavailable)? else {
             return Ok(None);
         };
-        let bitcoin_account = check_account(&body, &self.account, &join.identity, &setups.network)?;
+        let bitcoin_account =
+            self.check_account(&body, &approved.identity, &setups.network, now_ms)?;
         Ok(Some(ReceivedApproval {
             approved: ApprovedApp {
                 id: self.app,
@@ -340,7 +344,7 @@ impl SellerSetup {
                 bitcoin_account,
                 join,
             },
-            issued_at,
+            issued_at: approved.cert.issued_at(),
             receipt: delivery.receipt,
         }))
     }
@@ -361,12 +365,12 @@ impl SellerSetup {
         let _ = companion.acknowledge(&self.account).await;
     }
 
-    /// Who approved, what the app joins with, and when its certificate was issued.
+    /// Who approved, what the app joins with, and the approval as Dispatch reads it.
     fn check_approval(
         &self,
         claim: &[u8],
         now_ms: u64,
-    ) -> Result<(CreatorPubky, JoinRequest, u64), SellerSetupError> {
+    ) -> Result<(CreatorPubky, JoinRequest, records::ApprovedApp), SellerSetupError> {
         let claim = ApprovalClaim::from_plaintext(claim).map_err(invalid)?;
         let identity = self.approver(&claim)?;
         let creator = parse_creator(&format!("pubky{}", pubky_id(&identity))).map_err(invalid)?;
@@ -403,7 +407,35 @@ impl SellerSetup {
             request: self.link.request().clone(),
             approval: claim.json().to_vec(),
         };
-        Ok((creator, join, approved.cert.issued_at()))
+        Ok((creator, join, approved))
+    }
+
+    /// The only place that decides whose account it is: Bitkit signed it for this link's app
+    /// request, and `identity`, which the approval brought, lists this Bitkit.
+    fn check_account(
+        &self,
+        body: &[u8],
+        identity: &IdentityDoc,
+        network: &BitcoinNetwork,
+        now_ms: u64,
+    ) -> Result<BitcoinAccount, SellerSetupError> {
+        let message = bitkit_claim::decrypt(body, &self.account).map_err(invalid_account)?;
+        let account = if message.first() == Some(&1) {
+            // The form that the seller's own key signs. It goes away with
+            // `decrypt_and_verify_account`.
+            let seller = VerifyingKey::from_bytes(&identity.identity()).map_err(invalid_account)?;
+            decrypt_and_verify_account(body, &self.account, &seller)
+        } else {
+            let request = self.link.request().hash();
+            account_statement::read(&message, &request, identity, now_ms)
+        }
+        .map_err(invalid_account)?;
+        let xpub = validate_xpub(&account.serialized_xpub, account.account_index, network)
+            .map_err(invalid_account)?;
+        Ok(BitcoinAccount {
+            xpub: Zeroizing::new(xpub),
+            account_index: account.account_index,
+        })
     }
 
     /// Who approved the link: the seller that the certificate names, whose signature covers
@@ -430,32 +462,16 @@ fn new_label() -> Result<Label, SellerSetupError> {
     Label::parse(&zbase32_encode(&random)).map_err(unavailable)
 }
 
-/// The only place that decides whose account it is: the claim carries the seller's signature
-/// over this link's secret.
-fn check_account(
-    body: &[u8],
-    request: &bitkit_claim::AuthRequest,
-    identity: &[u8; 32],
-    network: &BitcoinNetwork,
-) -> Result<BitcoinAccount, SellerSetupError> {
-    let invalid = |_| SellerSetupError::InvalidAccount;
-    let seller =
-        VerifyingKey::from_bytes(identity).map_err(|_| SellerSetupError::InvalidApproval)?;
-    let account = decrypt_and_verify_account(body, request, &seller).map_err(invalid)?;
-    let xpub =
-        validate_xpub(&account.serialized_xpub, account.account_index, network).map_err(invalid)?;
-    Ok(BitcoinAccount {
-        xpub: Zeroizing::new(xpub),
-        account_index: account.account_index,
-    })
-}
-
 fn unavailable<E>(_: E) -> SellerSetupError {
     SellerSetupError::Unavailable
 }
 
 fn invalid<E>(_: E) -> SellerSetupError {
     SellerSetupError::InvalidApproval
+}
+
+fn invalid_account<E>(_: E) -> SellerSetupError {
+    SellerSetupError::InvalidAccount
 }
 
 #[cfg(test)]

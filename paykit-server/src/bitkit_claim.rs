@@ -20,7 +20,7 @@ pub const QUERY_PARAMETER: &str = "x-bitkit-claim";
 pub const PAYKIT_ACCESS_CLAIM: &str = "paykit-access-v1";
 pub const WATCH_ONLY_ACCOUNT_CLAIM: &str = "watch-only-account-v1";
 pub const LOCAL_DEMO_CAPABILITIES: &str = PAYKIT_SESSION_CAPABILITIES;
-const ACCOUNT_PAYLOAD_LEN: usize = 84;
+pub(crate) const ACCOUNT_PAYLOAD_LEN: usize = 84;
 pub const UNSIGNED_PAYLOAD_LEN: usize = 124;
 pub const RECONNECT_PAYLOAD_LEN: usize = 41;
 pub const USDT_ADDRESS_CLAIM: &str = "usdt-address-v1";
@@ -253,7 +253,7 @@ pub fn encode_unsigned_payload(
 }
 
 /// Reads a payload that holds the watch-only account and nothing else.
-fn parse_account_payload(value: &[u8]) -> Result<ClaimBitcoinAccount, ClaimError> {
+pub(crate) fn parse_account_payload(value: &[u8]) -> Result<ClaimBitcoinAccount, ClaimError> {
     if value.len() != ACCOUNT_PAYLOAD_LEN || value[0] != 1 || value[5] != 0 {
         return Err(ClaimError::InvalidPayload);
     }
@@ -283,7 +283,8 @@ pub fn parse_unsigned_payload(value: &[u8]) -> Result<SetupCompanionClaim, Claim
     })
 }
 
-/// Decrypts and verifies the answer to an [`AuthRequest::watch_only_account`].
+/// Decrypts and verifies the answer to an [`AuthRequest::watch_only_account`] in the form that
+/// the seller's identity key signs. Bitkit signs with its own key now, see `account_statement`.
 pub fn decrypt_and_verify_account(
     relay_body: &[u8],
     request: &AuthRequest,
@@ -432,20 +433,28 @@ fn parse_receiving_payload(
     })
 }
 
-fn verify_envelope(
+/// Decrypts what was posted for `request`. Anyone who has the link can post, so the signature in
+/// it still has to be checked.
+pub(crate) fn decrypt(
     relay_body: &[u8],
     request: &AuthRequest,
-    creator: &VerifyingKey,
 ) -> Result<Zeroizing<Vec<u8>>, ClaimError> {
     if !(NONCE_LEN + 16 + 64..=NONCE_LEN + 16 + MAX_PAYLOAD_LEN + 64).contains(&relay_body.len()) {
         return Err(ClaimError::InvalidEnvelope);
     }
     let cipher = XSalsa20Poly1305::new(request.secret().into());
-    let plaintext = Zeroizing::new(
-        cipher
-            .decrypt((&relay_body[..NONCE_LEN]).into(), &relay_body[NONCE_LEN..])
-            .map_err(|_| ClaimError::AuthenticationFailed)?,
-    );
+    cipher
+        .decrypt((&relay_body[..NONCE_LEN]).into(), &relay_body[NONCE_LEN..])
+        .map(Zeroizing::new)
+        .map_err(|_| ClaimError::AuthenticationFailed)
+}
+
+fn verify_envelope(
+    relay_body: &[u8],
+    request: &AuthRequest,
+    creator: &VerifyingKey,
+) -> Result<Zeroizing<Vec<u8>>, ClaimError> {
+    let plaintext = decrypt(relay_body, request)?;
     let unsigned_len = plaintext
         .len()
         .checked_sub(64)
