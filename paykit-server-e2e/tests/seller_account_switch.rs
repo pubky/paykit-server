@@ -375,6 +375,35 @@ fn an_older_approval_does_not_take_the_place_of_a_newer_one() {
     });
 }
 
+/// The seller approves another one while the server can't go on with the first.
+#[test]
+fn a_link_ends_once_a_newer_approval_takes_its_place() {
+    run(async |world| {
+        let (mut seller, _, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [mut older, mut newer] = [
+            world.begin(Some(&creator)).await,
+            world.begin(Some(&creator)).await,
+        ];
+        seller.account = account(1);
+        world.answer(&mut seller, &older).await;
+        world.dispatch.unreachable("GET", "/feed");
+        let connected = world.setups.complete(&mut older, WAIT).await;
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+
+        world.dispatch.advance_ms(1_000);
+        seller.account = account(2);
+        world.answer(&mut seller, &newer).await;
+        let connected = world.setups.complete(&mut newer, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        let late = world.setups.complete(&mut older, WAIT).await;
+        assert_eq!(late, Err(SellerSetupError::AlreadyUsed));
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(2))));
+        world.database.cleanup().await;
+    });
+}
+
 /// The new app is approved, and its seller hasn't shared the account yet.
 #[test]
 fn an_order_that_did_not_go_out_waits_for_the_account_of_a_new_app() {
