@@ -166,6 +166,26 @@ async fn ask_elsewhere(world: &World, creator: &CreatorPubky, buyer: &Buyer, ref
     sent.await.unwrap();
 }
 
+/// The app can't open its record of the seller's only request any more, and doesn't list it.
+async fn damage_record(world: &World, creator: &CreatorPubky) {
+    world.setups.feeds.close_idle(Duration::ZERO);
+    let damaged = world.setups.feeds.with(creator, |paykit| {
+        Box::pin(async move {
+            Box::pin(paykit.receive(None)).await?;
+            let sale = paykit.payee_activity().await?.remove(0);
+            let app = paykit.app_mut();
+            let unknown = Some(br#"{"v":99}"#.as_slice());
+            let write = app.held_record_op(&sale.record, unknown, Vec::new());
+            let write = write.await?;
+            app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
+                .await?;
+            assert_eq!(paykit.payee_activity().await?.len(), 0);
+            Ok(())
+        })
+    });
+    damaged.await.unwrap();
+}
+
 async fn reject(buyer: &mut Buyer, reference: &str) {
     let shown = buyer.requests().await;
     let request = shown
@@ -478,22 +498,7 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
         let creator = &seller.creator;
         let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
         crash_before_saving(&world, creator, id).await;
-        world.setups.feeds.close_idle(Duration::ZERO);
-        let damaged = world.setups.feeds.with(creator, |paykit| {
-            Box::pin(async move {
-                Box::pin(paykit.receive(None)).await?;
-                let sale = paykit.payee_activity().await?.remove(0);
-                let app = paykit.app_mut();
-                let unknown = Some(br#"{"v":99}"#.as_slice());
-                let write = app.held_record_op(&sale.record, unknown, Vec::new());
-                let write = write.await?;
-                app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
-                    .await?;
-                assert_eq!(paykit.payee_activity().await?.len(), 0);
-                Ok(())
-            })
-        });
-        damaged.await.unwrap();
+        damage_record(&world, creator).await;
 
         for orders in [restarted(&world), restarted(&world)] {
             orders.feeds().read(creator).await.unwrap();
@@ -507,6 +512,38 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
         ask_elsewhere(&world, creator, &buyer, "order").await;
         restarted(&world).feeds().read(creator).await.unwrap();
         assert_order(&world, id, "sending", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Nothing is canceled without the record, so the order can still be paid if its payment is undone.
+#[test]
+fn a_paid_request_whose_record_the_app_cannot_open_is_not_closed() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        damage_record(&world, creator).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, paid).await.as_deref(), Some("closing"));
+
+        // Nor when the request of another order is sent again.
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        assert!(orders.send_again(creator, undelivered).await.is_err());
+        assert_eq!(owed(&world, paid).await.as_deref(), Some("closing"));
+
+        payment.seen(&world, None, now()).await;
+        assert_eq!(owed(&world, paid).await, None);
         world.database.cleanup().await;
     });
 }

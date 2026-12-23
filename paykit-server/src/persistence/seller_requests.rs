@@ -68,17 +68,20 @@ const OPEN_REQUESTS: &str = "open_orders AS (
       AND open_orders.canceled_at IS NULL
 )";
 
-/// The requests whose buyer is owed something that the server can send now, next to
-/// [`PAID_ORDERS`].
-const OWED_REQUESTS: &str = "owed_requests AS (
+/// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a payment brings about
+/// is due only while that is in a block. The `owed_requests` are those for which the server can
+/// send something now, because no earlier try failed a moment ago.
+const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled
     FROM outbox
-    WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
+    WHERE outbox.owed IS NOT NULL
       AND (outbox.owed = 'cancellation' OR EXISTS (
           SELECT 1 FROM paid_orders
           WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
       ))
+), owed_requests AS (
+    SELECT * FROM due_requests WHERE next_attempt_at <= NOW()
 )";
 
 /// How far a request has got on its way to the buyer.
@@ -656,13 +659,14 @@ impl SellerRequests {
     }
 
     /// Records that a request that was paid without a proof is being closed. From here on its
-    /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is gone
-    /// already, or there is a proof.
+    /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is in no
+    /// block any more, or there is a proof.
     pub async fn close(&self, request: &mut OwedRequest) -> Result<bool, PersistenceError> {
-        let closing = sqlx::query(
-            "UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
-             WHERE id = $1 AND owed = 'closing'",
-        )
+        let closing = sqlx::query(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
+             WHERE id = $1 AND owed = 'closing' AND id IN (SELECT id FROM due_requests)"
+        ))
         .bind(request.id)
         .execute(&self.pool)
         .await

@@ -708,6 +708,47 @@ fn a_request_taken_back_for_another_order_does_not_open_again() {
     });
 }
 
+/// A block can be undone and the payment come into another one, or never.
+#[test]
+fn a_request_whose_payment_left_its_block_is_not_taken_back() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        for confirmations in [1, 0] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            assert_owed(&world, paid, Some("closing")).await;
+        }
+
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        let sent = orders.send_again(creator, undelivered).await;
+        assert_owed(&world, paid, Some("closing")).await;
+        assert!(stranger.requests().await.is_empty());
+        assert!(sent.is_err());
+
+        // Without the payment the order has to be paid again, so both requests go out.
+        payment.seen(&world, None, now()).await;
+        assert_owed(&world, paid, None).await;
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        assert_eq!(undelivered.len(), 2);
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert_eq!(shown(&mut stranger, "paid").await, RequestStatus::Open);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_buyer_can_decline_an_order_again_once_its_payment_was_undone() {
     run(async |world| {
