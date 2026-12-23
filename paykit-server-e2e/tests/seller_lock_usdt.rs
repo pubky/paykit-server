@@ -439,6 +439,25 @@ fn a_credited_invoice_never_expires() {
     });
 }
 
+/// The reader paid twice, and the block of the Bitcoin payment comes after the deadline of Locks.
+#[test]
+fn another_payment_that_is_late_takes_no_credit_back() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        shop.ask_v2(&world, FIRST).await;
+        let bitcoin = [(FIRST, AMOUNT)];
+        shop.pay(&world, FIRST).await;
+        Payment(1, &bitcoin).seen(&world, Some(0), now()).await;
+        shop.look(&world).await;
+        shop.credit().await;
+        end_payment(&world).await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        Payment(1, &bitcoin).seen(&world, Some(1), now()).await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_transfer_that_nobody_can_credit_any_more_opens_no_lock() {
     run(async |world| {
