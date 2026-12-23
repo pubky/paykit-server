@@ -68,8 +68,8 @@ async fn run() -> anyhow::Result<()> {
         println!("configuration valid");
         return Ok(());
     }
-    if config.paykit.marketplace_seller_receipts {
-        tracing::info!("paykit.marketplace_seller_receipts has no effect any more");
+    for key in &config.unused_keys {
+        tracing::warn!("{key} has no effect any more");
     }
     let shutdown = paykit_server::runtime::ShutdownSignal::install();
     let mut process_lock = {

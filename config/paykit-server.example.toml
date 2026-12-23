@@ -43,10 +43,6 @@ payment_window = "24h"
 conversion_payment_window = "1h"
 # Unpublished Marketplace preparations may activate only within this DB-clock TTL.
 marketplace_prepare_ttl = "15m"
-# Accept the Allowance proposals invoiced readers send. Off by default; turn it
-# on where readers send Allowances. Each read is one SDK call bounded by the
-# per-link record cap, run under the Creator mutation lock.
-allowance_intake = false
 # "testnet" targets the pinned Pubky client's fixed localhost testnet ports.
 # Run the Pubky static testnet; this is not a hosted public network.
 network = "testnet"
@@ -63,19 +59,11 @@ poll_interval = "10s"
 request_timeout = "10s"
 connect_retries = 1
 
+# How often the transfers that buyers name in their USDT proofs are looked up, and how
+# many at a time.
 [outbox]
 poll_interval = "5s"
 batch_size = 16
-lease_duration = "30s"
-retry_initial = "1s"
-retry_max = "5m"
-# Keep Encrypted Link establishment retries fast for this many outbox attempts
-# before switching to retry_initial/retry_max backoff, capped at 5s for link
-# establishment failures. Integer range: 1..=2147483647; default: 120.
-rapid_link_retry_attempts = 120
-# Integer milliseconds between rapid link-establishment retries. Range:
-# 1..=4294967295; default: 1000. For example, 500 means 0.5 seconds.
-rapid_link_retry_interval_ms = 1000
 
 [limits]
 request_body_bytes = 16384

@@ -195,13 +195,37 @@ fn invoice_windows_are_whole_seconds_with_time_to_pay() {
 }
 
 #[test]
-fn a_config_that_still_sets_the_acceptance_window_loads() {
+fn a_config_from_paykit_v01_loads_and_names_the_keys_without_effect() {
     let input = valid_toml().replacen(
         "network = \"testnet\"",
-        "network = \"testnet\"\nproposal_acceptance_window = \"1h\"",
+        "network = \"testnet\"
+proposal_acceptance_window = \"1h\"
+allowance_intake = false
+marketplace_seller_receipts = false",
         1,
+    ) + r#"
+lease_duration = "30s"
+retry_initial = "1s"
+retry_max = "5m"
+rapid_link_retry_attempts = 120
+rapid_link_retry_interval_ms = 1000
+"#;
+    let config = Config::from_toml_and_environment(&input, environment()).unwrap();
+    assert_eq!(
+        config.unused_keys,
+        [
+            "paykit.proposal_acceptance_window",
+            "paykit.allowance_intake",
+            "paykit.marketplace_seller_receipts",
+            "outbox.lease_duration",
+            "outbox.retry_initial",
+            "outbox.retry_max",
+            "outbox.rapid_link_retry_attempts",
+            "outbox.rapid_link_retry_interval_ms",
+        ]
     );
-    assert!(Config::from_toml_and_environment(&input, environment()).is_ok());
+    let config = Config::from_toml_and_environment(&valid_toml(), environment()).unwrap();
+    assert!(config.unused_keys.is_empty());
 }
 
 #[test]
@@ -396,34 +420,6 @@ fn requires_a_nonempty_paykit_client_id() {
 }
 
 #[test]
-fn allowance_intake_is_off_by_default_and_can_be_enabled() {
-    let config = Config::from_toml_and_environment(&valid_toml(), environment()).unwrap();
-    assert!(!config.paykit.allowance_intake);
-
-    let enabled = valid_toml().replace(
-        "network = \"testnet\"\n\n[bitcoin]",
-        "network = \"testnet\"\nallowance_intake = true\n\n[bitcoin]",
-    );
-    assert!(enabled.contains("allowance_intake = true"));
-    let config = Config::from_toml_and_environment(&enabled, environment()).unwrap();
-    assert!(config.paykit.allowance_intake);
-}
-
-#[test]
-fn marketplace_seller_receipts_are_off_by_default_and_can_be_enabled() {
-    let config = Config::from_toml_and_environment(&valid_toml(), environment()).unwrap();
-    assert!(!config.paykit.marketplace_seller_receipts);
-
-    let enabled = valid_toml().replace(
-        "network = \"testnet\"\n\n[bitcoin]",
-        "network = \"testnet\"\nmarketplace_seller_receipts = true\n\n[bitcoin]",
-    );
-    assert!(enabled.contains("marketplace_seller_receipts = true"));
-    let config = Config::from_toml_and_environment(&enabled, environment()).unwrap();
-    assert!(config.paykit.marketplace_seller_receipts);
-}
-
-#[test]
 fn rejects_removed_retention_section() {
     let config = format!("{}\n[retention]\ncleanup_batch_size = 100\n", valid_toml());
 
@@ -502,7 +498,7 @@ fn rejects_malformed_master_key_and_accepts_32_byte_base64url_without_padding() 
 }
 
 #[test]
-fn rejects_invalid_network_origin_key_zero_values_and_inconsistent_retries() {
+fn rejects_invalid_network_origin_key_and_zero_values() {
     for (name, replacement) in [
         ("network", "network = \"unsupported\""),
         (
@@ -545,12 +541,6 @@ fn rejects_invalid_network_origin_key_zero_values_and_inconsistent_retries() {
             "{name} should be rejected"
         );
     }
-
-    let inconsistent_retries = format!(
-        "{}\n[outbox]\nretry_initial = \"5m\"\nretry_max = \"1s\"\n",
-        valid_toml()
-    );
-    assert!(Config::from_toml_and_environment(&inconsistent_retries, environment()).is_err());
 
     for invalid_app_id in ["", "../paykit-server", "bitkit"] {
         let input = valid_toml().replace(
@@ -604,14 +594,6 @@ fn parses_accepted_durations_and_uses_ledger_defaults() {
     assert_eq!(config.electrum.connect_retries, 1);
     assert_eq!(config.outbox.poll_interval, Duration::from_secs(5));
     assert_eq!(config.outbox.batch_size, 16);
-    assert_eq!(config.outbox.lease_duration, Duration::from_secs(30));
-    assert_eq!(config.outbox.retry_initial, Duration::from_secs(1));
-    assert_eq!(config.outbox.retry_max, Duration::from_secs(5 * 60));
-    assert_eq!(config.outbox.rapid_link_retry_attempts, 120);
-    assert_eq!(
-        config.outbox.rapid_link_retry_interval,
-        Duration::from_millis(1_000)
-    );
 
     assert_eq!(config.limits.request_body_bytes, 16 * 1024);
     assert_eq!(config.limits.lock_resource_bytes, 256 * 1024);
@@ -676,69 +658,6 @@ fn request_body_read_timeout_is_configurable_and_must_be_positive() {
         Config::from_toml_and_environment(&zero, environment()).unwrap_err(),
         ConfigError::ZeroDuration("limits.request_body_read_timeout")
     );
-}
-
-#[test]
-fn rapid_link_retry_policy_accepts_custom_attempts_and_millisecond_interval() {
-    let input = valid_toml().replace(
-        "poll_interval = \"5s\"",
-        "poll_interval = \"5s\"\nrapid_link_retry_attempts = 240\nrapid_link_retry_interval_ms = 500",
-    );
-    let config = Config::from_toml_and_environment(&input, environment()).unwrap();
-
-    assert_eq!(config.outbox.rapid_link_retry_attempts, 240);
-    assert_eq!(
-        config.outbox.rapid_link_retry_interval,
-        Duration::from_millis(500)
-    );
-}
-
-#[test]
-fn rapid_link_retry_policy_rejects_zero_and_out_of_range_values() {
-    for field in [
-        "rapid_link_retry_attempts = 0",
-        "rapid_link_retry_attempts = 2147483648",
-        "rapid_link_retry_interval_ms = 0",
-        "rapid_link_retry_interval_ms = 4294967296",
-    ] {
-        let input = valid_toml().replace(
-            "poll_interval = \"5s\"",
-            &format!("poll_interval = \"5s\"\n{field}"),
-        );
-
-        assert!(
-            Config::from_toml_and_environment(&input, environment()).is_err(),
-            "{field} should be rejected"
-        );
-    }
-}
-
-#[test]
-fn rejects_subsecond_persistence_lease_and_retry_durations() {
-    for (section, field) in [
-        ("outbox", "lease_duration"),
-        ("outbox", "retry_initial"),
-        ("outbox", "retry_max"),
-    ] {
-        let input = valid_toml().replace(
-            "poll_interval = \"5s\"",
-            &format!("poll_interval = \"5s\"\n{field} = \"999ms\""),
-        );
-        let error = Config::from_toml_and_environment(&input, environment()).unwrap_err();
-        assert!(
-            error.to_string().contains("at least one second"),
-            "{section}.{field}: {error}"
-        );
-    }
-}
-
-#[test]
-fn accepts_one_second_persistence_lease_and_retry_durations() {
-    let input = valid_toml().replace(
-        "poll_interval = \"5s\"",
-        "poll_interval = \"5s\"\nlease_duration = \"1s\"\nretry_initial = \"1s\"\nretry_max = \"1s\"",
-    );
-    assert!(Config::from_toml_and_environment(&input, environment()).is_ok());
 }
 
 #[test]
