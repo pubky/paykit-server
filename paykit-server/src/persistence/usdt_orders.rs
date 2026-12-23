@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use paykit_sdk_v02::{Decimal, PaymentAmount, PaymentEndpointPayload};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -10,6 +11,7 @@ use uuid::Uuid;
 use super::{PersistenceError, identity_lookup_hash};
 use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
+    domain::{invoice::CriterionAsset, receiving::UsdtAddress},
     usdt::{SignedTransfer, VerifiedTransfer},
 };
 
@@ -22,22 +24,33 @@ pub(super) struct StoredProof {
     pub(super) transfer: Option<TransferFacts>,
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub(super) struct TransferFacts {
+    pub(super) recipient: UsdtAddress,
     pub(super) amount: u64,
     pub(super) timestamp: OffsetDateTime,
     pub(super) confirmations: u32,
     pub(super) finalized: bool,
 }
 
-impl From<&VerifiedTransfer> for TransferFacts {
-    fn from(transfer: &VerifiedTransfer) -> Self {
+impl TransferFacts {
+    /// `transfer` was checked to have gone to `recipient`.
+    pub(super) fn new(recipient: UsdtAddress, transfer: &VerifiedTransfer) -> Self {
         Self {
+            recipient,
             amount: transfer.amount,
             timestamp: transfer.timestamp,
             confirmations: transfer.confirmations,
             finalized: transfer.finalized,
         }
+    }
+
+    /// Whether it brought at least `amount` to the address in `payload`.
+    fn covers(&self, payload: &PaymentEndpointPayload, amount: &PaymentAmount) -> bool {
+        let paid = Decimal::new(&CriterionAsset::Usdt.decimal_amount(self.amount));
+        self.recipient.payload() == payload.as_str()
+            && amount.asset.as_str() == "usdt"
+            && paid.is_ok_and(|paid| paid >= amount.value)
     }
 }
 
@@ -90,16 +103,18 @@ impl UsdtOrders {
         }
     }
 
-    /// The time of the block with `transfer`, if it can pay an order that `buyer` made with
-    /// `seller`, both by their identity keys, and named it for. An order that the seller has
-    /// canceled takes no payment.
+    /// The time of the block with the transfer, if it brought at least `amount` to `payload` and can
+    /// pay an order that `buyer` made with `seller`, both by their identity keys, and named it for.
+    /// An order that the seller has canceled takes no payment.
     pub async fn paid_at(
         &self,
-        transfer: &SignedTransfer,
+        signed: &SignedTransfer,
+        payload: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
         buyer: &[u8; 32],
         seller: &[u8; 32],
     ) -> Result<Option<OffsetDateTime>, PersistenceError> {
-        let transfer = transfer.identity.as_bytes();
+        let transfer = signed.identity.as_bytes();
         let transfer = self.crypto.usdt_transfer_lookup_hash(transfer);
         let [buyer, seller] = [buyer, seller].map(|key| identity_lookup_hash(&self.crypto, key));
         let order: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
@@ -124,6 +139,7 @@ impl UsdtOrders {
         };
         let proof = StoredProof::open(&self.crypto, seller, order, envelope)?;
         let transfer = proof.transfer.ok_or(PersistenceError::CorruptOrMissing)?;
-        Ok(Some(transfer.timestamp))
+        let holds = proof.signed == *signed && transfer.covers(payload, amount);
+        Ok(holds.then_some(transfer.timestamp))
     }
 }

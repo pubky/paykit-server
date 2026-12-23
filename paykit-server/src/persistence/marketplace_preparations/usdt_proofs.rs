@@ -127,7 +127,9 @@ impl MarketplacePreparationStore {
         let found = transfer.is_some();
         // A much older transfer paid something else, so the seller doesn't see it with this order.
         let transfer = transfer.filter(|transfer| transfer.fit(&terms) != Fit::Older);
-        proof.transfer = transfer.as_ref().map(TransferFacts::from);
+        proof.transfer = transfer
+            .as_ref()
+            .map(|transfer| TransferFacts::new(recipient, transfer));
         let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);
         let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;

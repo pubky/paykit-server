@@ -8,7 +8,9 @@
 
 use std::sync::Arc;
 
-use paykit_sdk_v02::{PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError};
+use paykit_sdk_v02::{
+    PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload, rail::RailError,
+};
 use pubky_dispatch_core::enc::pubky_id;
 use serde_json::{Map, Value};
 use sqlx::PgPool;
@@ -38,8 +40,9 @@ impl UsdtProofs {
 
     /// The time of the block with the transfer, in Unix milliseconds. `None` refuses the proof.
     /// `payload` is what the request offered under the identifier that the proof names: a payment
-    /// without a request has none, and the server takes no such payment. `payer` is the identity
-    /// that sent the proof, and `payee` the seller's.
+    /// without a request has none, and the server takes no such payment. `amount` is what the
+    /// request asks for there. `payer` is the identity that sent the proof, and `payee` the
+    /// seller's.
     ///
     /// # Errors
     ///
@@ -49,17 +52,21 @@ impl UsdtProofs {
         &self,
         endpoint: &PaymentEndpointIdentifier,
         payload: Option<&PaymentEndpointPayload>,
+        amount: &PaymentAmount,
         proof: &Map<String, Value>,
         payer: &[u8; 32],
         payee: &[u8; 32],
     ) -> Result<Option<u64>, RailError> {
-        let Some(transfer) = payload.and_then(|_| signed_by(endpoint, proof, payer, payee)) else {
+        let transfer = signed_by(endpoint, proof, payer, payee);
+        let (Some(payload), Some(transfer)) = (payload, transfer) else {
             return Ok(None);
         };
         let unavailable = |reason: &str| RailError::Unavailable(reason.to_owned());
         let unreadable = "the order can't be read";
-        let paid_at = self.orders.paid_at(&transfer, payer, payee).await;
+        let orders = &self.orders;
+        let paid_at = orders.paid_at(&transfer, payload, amount, payer, payee);
         let paid_at = paid_at
+            .await
             .map_err(|_| unavailable(unreadable))?
             .ok_or_else(|| unavailable("no order can take the transfer now"))?;
         let at_ms = paid_at.unix_timestamp_nanos() / 1_000_000;

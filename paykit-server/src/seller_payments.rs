@@ -146,7 +146,14 @@ impl Rail for SellerPayments {
                     .await
             } else {
                 self.usdt
-                    .verify(&check.endpoint_id, payload, &check.proof, payer, payee)
+                    .verify(
+                        &check.endpoint_id,
+                        payload,
+                        &check.amount,
+                        &check.proof,
+                        payer,
+                        payee,
+                    )
                     .await
             }
         })

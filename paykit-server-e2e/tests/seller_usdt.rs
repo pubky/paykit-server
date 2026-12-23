@@ -9,7 +9,10 @@ use orders::{
     HOUR, ask, market, now, owed, pay_with, receipted, receipts, restarted, shop, usdt_order,
     wait_for,
 };
-use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestDestination};
+use paykit_sdk_v02::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    RequestDestination, rail::RailError,
+};
 use paykit_server::{
     domain::{
         locks::CreatorPubky,
@@ -17,7 +20,7 @@ use paykit_server::{
     },
     seller_orders::SellerOrders,
     usdt::{Fit, OrderTerms, VerificationError},
-    usdt_proof::{settlement_id, signed_by},
+    usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
 use sellers::{Buyer, SellerWallet, World, read_all, run};
 use serde_json::Value;
@@ -387,6 +390,43 @@ fn a_proof_from_before_the_server_knew_its_request_is_kept() {
         settle(&world, &orders, &arbitrum, creator).await;
         assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
         assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit asks about a request, and the server finds the transfer by its name alone.
+#[test]
+fn a_transfer_proves_no_larger_payment_and_none_to_another_address() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let account = Account::new(1);
+        offer(&world, &orders, &seller, &buyer, "order").await;
+        let sent = transfer(&arbitrum, &mut buyer, "order", &account, PRICE, now()).await;
+        report_transfer(&world, &mut buyer, &seller, "order", &account, sent).await;
+        settle(&world, &orders, &arbitrum, &seller.creator).await;
+
+        let (payer, payee) = (buyer.app.identity(), seller.identity.public());
+        let proof = account.proof(&payer, &payee, sent);
+        let proofs = UsdtProofs::new(world.database.pool(), Arc::clone(&world.crypto));
+        let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+        let address = common::marketplace_rig::USDT_ADDRESS;
+        let another = "0x9999999999999999999999999999999999999999";
+        for (address, value, holds) in [
+            (address, "5", true),
+            (address, "4.999999", true),
+            (address, "5.000001", false),
+            (another, "5", false),
+        ] {
+            let payload = PaymentEndpointPayload::new(address).unwrap();
+            let amount = PaymentAmount {
+                asset: Asset::new("usdt").unwrap(),
+                value: Decimal::new(value).unwrap(),
+            };
+            let paid = proofs.verify(&endpoint, Some(&payload), &amount, &proof, &payer, &payee);
+            let paid = paid.await;
+            assert_eq!(matches!(paid, Ok(Some(_))), holds, "{address} {value}");
+            assert_eq!(matches!(paid, Err(RailError::Unavailable(_))), !holds);
+        }
         world.database.cleanup().await;
     });
 }
