@@ -1492,14 +1492,17 @@ impl MarketplacePreparationStore {
         .await
         .map_err(|_| PersistenceError::Unavailable)?
         .ok_or(PersistenceError::CorruptOrMissing)?;
-        let (status, requested, canceled_at, detected, receipted): (
+        let (status, requested, older, canceled_at, detected, receipted): (
             String,
+            bool,
             bool,
             Option<OffsetDateTime>,
             bool,
             bool,
         ) = sqlx::query_as(
-            "SELECT outbox.status, outbox.request_hash IS NOT NULL, outbox.canceled_at,
+            "SELECT outbox.status, outbox.request_hash IS NOT NULL,
+                    outbox.maybe_sent OR outbox.sdk_payment_request_id IS NOT NULL,
+                    outbox.canceled_at,
                     EXISTS (
                         SELECT 1 FROM bitcoin_observations observation
                         JOIN marketplace_timely_amount_matched_outpoints timely
@@ -1544,8 +1547,8 @@ impl MarketplacePreparationStore {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
-        if !requested && !unsent {
-            // A request that went out through Paykit v0.1 can't be withdrawn.
+        if !requested && (older || !unsent) {
+            // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
         let canceled_at = sqlx::query_scalar(
