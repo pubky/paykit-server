@@ -731,9 +731,16 @@ fn transfer_event(log: &Value) -> Result<(Address, Address, u64), VerificationEr
             .map_err(|_| invalid)?
             .0,
     );
+    let account = |topic| {
+        let word = parse_hash(topic)?;
+        let account = Address::from_word(word);
+        (account.into_word() == word)
+            .then_some(account)
+            .ok_or(invalid)
+    };
     Ok((
-        Address::from_word(parse_hash(&topics[1])?),
-        Address::from_word(parse_hash(&topics[2])?),
+        account(&topics[1])?,
+        account(&topics[2])?,
         u64::try_from(amount).map_err(|_| invalid)?,
     ))
 }
@@ -824,6 +831,25 @@ mod tests {
             len > paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN,
             "{len} bytes"
         );
+    }
+
+    /// An address in a topic of an event is padded with zeros.
+    #[test]
+    fn a_transfer_between_anything_but_two_addresses_is_none() {
+        let address = |first: &str| format!("0x{first}{}{}", "0".repeat(22), "11".repeat(20));
+        let transfer = |from: &str, to: &str| {
+            let kind = alloy_primitives::keccak256("Transfer(address,address,uint256)");
+            transfer_event(&json!({
+                "address": USDT_TOKEN,
+                "topics": [format!("{kind:#x}"), address(from), address(to)],
+                "data": format!("0x{:064x}", 5),
+            }))
+        };
+        let account = Address::repeat_byte(0x11);
+        assert_eq!(transfer("00", "00"), Ok((account, account, 5)));
+        for (from, to) in [("01", "00"), ("00", "80")] {
+            assert_eq!(transfer(from, to), Err(VerificationError::InvalidProof));
+        }
     }
 
     /// The chain gives the time in whole seconds, so the parts of a second don't count.
