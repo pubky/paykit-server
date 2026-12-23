@@ -312,18 +312,50 @@ fn what_ends_the_use_of_an_app_does_so_also_from_a_batch_it_has_kept() {
         for unreadable in [StoreError::Corrupt.into(), kept(StoreError::Corrupt.into())] {
             let failed = fail(feeds, &seller, unreadable).await;
             assert!(matches!(failed, SellerFeedError::ReconnectRequired));
-            assert_eq!(feeds.unreadable(), 1);
+            assert_eq!(feeds.unusable(), 1);
             let told = status(&world, &seller).await;
             assert_eq!(told, SetupStatus::ReconnectRequired);
             assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
             feeds.read(&seller.creator).await.unwrap();
-            assert_eq!(feeds.unreadable(), 0);
+            assert_eq!(feeds.unusable(), 0);
         }
 
         let alarm = kept(AppError::Alarm(Alarm::Equivocation { version: 1 }));
         let failed = fail(feeds, &seller, alarm).await;
         assert!(matches!(failed, SellerFeedError::ReconnectRequired));
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller has renewed the app themselves, with rights that are of no use to it.
+#[test]
+fn a_seller_whose_app_has_a_certificate_that_paykit_refuses_has_to_connect_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let rights = vec![format!("paykit_request:{label}")];
+        seller.set_rights(world.app_id(id).await, rights).await;
+
+        for _ in 0..2 {
+            let (finished, _) = feeds.read(&seller.creator).await.unwrap();
+            assert!(!finished);
+            let told = status(&world, &seller).await;
+            assert_eq!(told, SetupStatus::ReconnectRequired);
+            // A use that goes well with this certificate changes nothing.
+            feeds.close_idle(Duration::ZERO);
+            let used = feeds.with(&seller.creator, |_| Box::pin(async { Ok(()) }));
+            used.await.unwrap();
+            let told = status(&world, &seller).await;
+            assert_eq!(told, SetupStatus::ReconnectRequired);
+        }
+
+        world.connect_again(&mut seller).await;
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        assert_eq!(world.assert_one_working_app().await, id);
         world.database.cleanup().await;
     });
 }
@@ -550,7 +582,7 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
 
         let refused = feeds.read(&seller.creator).await;
         assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));
-        assert_eq!(feeds.unreadable(), 1);
+        assert_eq!(feeds.unusable(), 1);
         assert_eq!(feeds.resume().await.unwrap(), 0);
         assert_eq!(
             status(&world, &seller).await,
@@ -568,7 +600,7 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
         seller.remove(world.app_id(id).await).await;
         world.connect_again(&mut seller).await;
         feeds.read(&seller.creator).await.unwrap();
-        assert_eq!(feeds.unreadable(), 0);
+        assert_eq!(feeds.unusable(), 0);
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
         world.database.cleanup().await;
     });
