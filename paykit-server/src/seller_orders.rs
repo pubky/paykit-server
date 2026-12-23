@@ -81,7 +81,7 @@ impl SellerOrders {
         &self.feeds
     }
 
-    /// Sends the seller's new order now instead of at the next look.
+    /// Sends the seller's new order, or withdraws a canceled one, now instead of at the next look.
     pub fn new_order(&self, creator: &CreatorPubky) {
         self.served()
             .get(creator)
@@ -210,12 +210,12 @@ impl SellerOrders {
         mut waiting: Vec<UndeliveredRequest>,
     ) -> Result<(), SellerFeedError> {
         for _ in 0..waiting.len().div_ceil(MESSAGES_PER_FLUSH) {
-            let requests = self.requests.clone();
+            let (requests, seller) = (self.requests.clone(), creator.clone());
             // Each call is a use of its own, so that the seller's feed and new orders come in
             // between. The next one goes on after the last message that this one tried.
             let sent = self.feeds.with(creator, move |paykit| {
                 Box::pin(async move {
-                    Box::pin(paykit.flush()).await?;
+                    send_waiting(paykit, &requests, &seller).await?;
                     let mut left = Vec::new();
                     for mut request in waiting {
                         // The app forgets a message after 30 days, and a canceled request that
@@ -279,10 +279,12 @@ impl SellerOrders {
                 owed.retain(|request| closes || request.owed != Owed::Closing);
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
-                for request in owed {
-                    let hash = Some(request.request_hash);
-                    let given = match sales.iter().find(|sale| sale.request_hash == hash) {
-                        Some(sale) => give(paykit, &requests, sale, &request).await,
+                for mut request in owed {
+                    if request.owed == Owed::Closing && !requests.close(&mut request).await? {
+                        continue;
+                    }
+                    let given = match sale(&sales, &request.request_hash) {
+                        Some(sale) => give(paykit, &requests, &seller, sale, &request).await,
                         None => Ok(request.last_try),
                     };
                     match given {
@@ -396,13 +398,10 @@ fn can_go_later(error: &PaykitError) -> bool {
 async fn give(
     paykit: &mut Paykit,
     requests: &SellerRequests,
+    creator: &CreatorPubky,
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<bool, SellerAppError> {
-    if request.tried {
-        // What didn't get through the last time still waits in the app.
-        Box::pin(paykit.flush()).await?;
-    }
     let message = match request.owed {
         Owed::Receipt => {
             // One that Paykit has already stands, also if the chain takes the payment back.
@@ -434,22 +433,67 @@ async fn give(
                 Err(error) => return Err(error.into()),
             }
         }
-        Owed::Cancellation | Owed::Closing => {
-            let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
-            match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
-                Ok(message) => message,
-                Err(PaykitError::Refused(Refusal::Cancelled)) => {
-                    let canceled = activity(paykit, &sale.record).await?.cancellation;
-                    let canceled = canceled.ok_or(PersistenceError::CorruptOrMissing)?;
-                    canceled.message().msg_id.clone()
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
+        Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
+    if request.tried && waits(paykit, &message).await? {
+        send_waiting(paykit, requests, creator).await?;
+    }
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
+    Ok(!waits(paykit, &message).await?)
+}
+
+/// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns
+/// the message that says so.
+async fn cancel(
+    paykit: &mut Paykit,
+    sale: &PayeeActivity,
+    canceled: bool,
+) -> Result<String, SellerAppError> {
+    let reason = (!canceled).then(|| PAID_OUTSIDE.to_owned());
+    match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
+        Ok(message) => Ok(message),
+        Err(PaykitError::Refused(Refusal::Cancelled)) => {
+            let canceled = activity(paykit, &sale.record).await?.cancellation;
+            let canceled = canceled.ok_or(PersistenceError::CorruptOrMissing)?;
+            Ok(canceled.message().msg_id.clone())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Sends everything that waits in the app. The request of an order that has been canceled or paid
+/// may be among it, and must not arrive any more. So all of those are canceled first, and as long
+/// as one of them can't be, nothing is sent.
+async fn send_waiting(
+    paykit: &mut Paykit,
+    requests: &SellerRequests,
+    creator: &CreatorPubky,
+) -> Result<(), SellerAppError> {
+    let ended = requests.ended_undelivered(creator).await?;
+    if !ended.is_empty() {
+        let sales = paykit.payee_activity().await?;
+        for request in ended {
+            let mut request = request.ok_or(SellerAppError::Unfinished)?;
+            if request.owed == Owed::Closing && !requests.close(&mut request).await? {
+                continue;
+            }
+            let sale = sale(&sales, &request.request_hash).ok_or(SellerAppError::Unfinished)?;
+            cancel(paykit, sale, request.canceled).await?;
+        }
+    }
+    Ok(Box::pin(paykit.flush()).await?)
+}
+
+fn sale<'a>(sales: &'a [PayeeActivity], request: &[u8; 32]) -> Option<&'a PayeeActivity> {
+    sales
+        .iter()
+        .find(|sale| sale.request_hash.as_ref() == Some(request))
+}
+
+/// Whether this message still waits in the app.
+async fn waits(paykit: &Paykit, message: &str) -> Result<bool, SellerAppError> {
     let queued = paykit.app().queued_messages(PAYKIT).await?;
-    Ok(!queued.iter().any(|queued| queued.msg_id == message))
+    Ok(queued.iter().any(|queued| queued.msg_id == message))
 }
 
 /// Whether Paykit credits a payment after this refusal only if the seller says so.

@@ -183,7 +183,7 @@ pub fn seller_preparation(
 }
 
 /// Whether a new order can go to a seller. Their feed is read first, because it shows whether
-/// they have removed the app.
+/// they have removed the app, or whether it can't send anything for now.
 struct SellingSellers(Arc<SellerFeeds>);
 
 #[async_trait]
@@ -191,11 +191,11 @@ impl SessionValidator for SellingSellers {
     async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
         KnownSellers(Arc::clone(&self.0)).validate(creator).await?;
         match self.0.read(creator).await {
-            Ok(_) => Ok(()),
+            Ok((true, _)) => Ok(()),
             Err(SellerFeedError::ReconnectRequired) => {
                 Err(SessionValidationError::ReconnectRequired)
             }
-            Err(_) => Err(SessionValidationError::Unavailable),
+            Ok((false, _)) | Err(_) => Err(SessionValidationError::Unavailable),
         }
     }
 }

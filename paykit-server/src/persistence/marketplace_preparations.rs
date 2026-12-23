@@ -28,7 +28,10 @@ use crate::{
         locks::{CreatorPubky, ReaderPubky, parse_reader},
         payment::time_to_start,
     },
-    persistence::{BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError},
+    persistence::{
+        BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
+        bitcoin_orders::PAID_ORDERS,
+    },
 };
 
 const OPERATION_BINDING_UNIQUE_CONSTRAINT: &str = "marketplace_preparation_operation_binding_key";
@@ -1514,14 +1517,17 @@ impl MarketplacePreparationStore {
         .await
         .map_err(|_| PersistenceError::Unavailable)?
         .ok_or(PersistenceError::CorruptOrMissing)?;
-        let (status, requested, canceled_at, detected, receipted): (
+        let (status, requested, older, canceled_at, detected, receipted): (
             String,
+            bool,
             bool,
             Option<OffsetDateTime>,
             bool,
             bool,
         ) = sqlx::query_as(
-            "SELECT outbox.status, outbox.request_hash IS NOT NULL, outbox.canceled_at,
+            "SELECT outbox.status, outbox.request_hash IS NOT NULL,
+                    outbox.maybe_sent OR outbox.sdk_payment_request_id IS NOT NULL,
+                    outbox.canceled_at,
                     EXISTS (
                         SELECT 1 FROM bitcoin_observations observation
                         JOIN marketplace_timely_amount_matched_outpoints timely
@@ -1571,8 +1577,8 @@ impl MarketplacePreparationStore {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
-        if !requested && !unsent {
-            // A request that went out through Paykit v0.1 can't be withdrawn.
+        if !requested && (older || !unsent) {
+            // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
         let canceled_at = sqlx::query_scalar(
@@ -2115,11 +2121,7 @@ impl MarketplacePreparationStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
-        if input.present && confirmations > 0 {
-            super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
-        } else if !input.present {
-            super::seller_requests::forget_payment(tx, settlement.preparation_id).await?;
-        }
+        super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
         let projected_confirmations = if !input.present {
             0
         } else if amount_matched {
@@ -2243,8 +2245,14 @@ impl MarketplacePreparationStore {
             .execute(&mut *tx)
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
-        let row = sqlx::query_as::<_, MarketplaceStatusRow>(
-            "SELECT preparation.id, creators.creator_lookup_hash,
+        // A payment stands for the buyer's acceptance if their app has sent none. That is so while
+        // the request still has to go out, and when it went out through Paykit v0.1, where nobody
+        // reads the buyer's answers any more once the seller has a Paykit v0.2 app. A buyer whose
+        // request may have gone out can have declined it, so that has to be found out first, as
+        // long as the app that was sending it goes on. Once that has ended, the payment counts.
+        let row = sqlx::query_as::<_, MarketplaceStatusRow>(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT preparation.id, creators.creator_lookup_hash,
                     preparation.preparation_envelope, preparation.state,
                     preparation.prepared_at, preparation.prepare_expires_at,
                     preparation.activated_at, preparation.payment_deadline,
@@ -2266,14 +2274,20 @@ impl MarketplacePreparationStore {
                     CASE WHEN EXISTS (
                         SELECT 1 FROM outbox WHERE marketplace_preparation_id = preparation.id
                           AND canceled_at IS NOT NULL
-                    ) THEN 'canceled' ELSE
-                    (SELECT request_state FROM payment_request_lifecycles
-                     WHERE marketplace_preparation_id = preparation.id
-                     ORDER BY CASE request_state
-                         WHEN 'invalid_conflict' THEN 9 WHEN 'recovery_required' THEN 8
-                         WHEN 'proof_submitted' THEN 7 WHEN 'active_recurring' THEN 6
-                         WHEN 'accepted' THEN 5 WHEN 'proposed' THEN 4 ELSE 0 END DESC,
-                         last_event_at DESC, request_state DESC LIMIT 1) END AS request_state,
+                    ) THEN 'canceled'
+                    WHEN EXISTS (
+                        SELECT 1 FROM outbox
+                        JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
+                        WHERE marketplace_preparation_id = preparation.id
+                          AND outbox.status = 'sending' AND seller_apps.stage <> 'ended'
+                          AND seller_apps.created_at <= outbox.updated_at
+                    ) THEN NULL
+                    WHEN COALESCE(lifecycle.request_state, 'proposed')
+                             IN ('proposed', 'proposal_expired')
+                        AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = preparation.id)
+                        AND EXISTS (SELECT 1 FROM seller_apps
+                                    WHERE seller_apps.creator_id = preparation.creator_id)
+                    THEN 'accepted' ELSE lifecycle.request_state END AS request_state,
                     observation.id AS observation_id,
                     observation.observation_envelope,
                     observation.outpoint_lookup_hash,
@@ -2292,8 +2306,17 @@ impl MarketplacePreparationStore {
               AND settlement.creator_id = preparation.creator_id
              LEFT JOIN bitcoin_observations observation
                ON observation.marketplace_preparation_id = preparation.id AND observation.active
-             WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2",
-        )
+             LEFT JOIN LATERAL (
+                 SELECT request_state FROM payment_request_lifecycles
+                 WHERE marketplace_preparation_id = preparation.id
+                 ORDER BY CASE request_state
+                     WHEN 'invalid_conflict' THEN 9 WHEN 'recovery_required' THEN 8
+                     WHEN 'proof_submitted' THEN 7 WHEN 'active_recurring' THEN 6
+                     WHEN 'accepted' THEN 5 WHEN 'proposed' THEN 4 ELSE 0 END DESC,
+                     last_event_at DESC, request_state DESC LIMIT 1
+             ) lifecycle ON TRUE
+             WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2"
+        ))
         .bind(invoice_id)
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)

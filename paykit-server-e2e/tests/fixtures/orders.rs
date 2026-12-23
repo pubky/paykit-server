@@ -615,9 +615,10 @@ pub fn restarted(world: &World) -> Arc<SellerOrders> {
     Arc::new(SellerOrders::new(Arc::new(SellerFeeds::new(world.host()))))
 }
 
-/// Lets the time pass after which the server tries again to give the buyers what they are owed.
+/// Lets the time pass after which the server tries again to give the buyers what they are owed, in
+/// the order in which it tried before.
 pub async fn pass_pause(world: &World) {
-    sqlx::query("UPDATE outbox SET next_attempt_at = NOW()")
+    sqlx::query("UPDATE outbox SET next_attempt_at = next_attempt_at - INTERVAL '1 hour'")
         .execute(world.database.pool())
         .await
         .unwrap();

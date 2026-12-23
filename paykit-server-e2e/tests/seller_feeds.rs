@@ -1,10 +1,17 @@
 //! Keeping sellers' Paykit v0.2 apps open, and reading their feeds.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use paykit_sdk_v02::PaykitError;
 use paykit_server::{
     application::setup_status::SetupStatus,
+    runtime::{PostgresDependency, Runtime},
     seller_app::SellerAppError,
     seller_connections::seller_status,
     seller_feeds::{SellerFeedError, SellerFeeds},
@@ -63,32 +70,84 @@ fn an_app_stays_open_until_it_is_idle() {
     });
 }
 
+/// Begins work on the app that nobody waits for, and that ends when it is told to go on.
+async fn occupy(feeds: &Arc<SellerFeeds>, seller: &SellerWallet) -> Arc<Notify> {
+    let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let work = feeds.with(&seller.creator, {
+        let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
+        move |_| {
+            Box::pin(async move {
+                started.notify_one();
+                go_on.notified().await;
+                Ok(())
+            })
+        }
+    });
+    tokio::select! {
+        _ = work => panic!("the work can't end yet"),
+        () = started.notified() => {}
+    }
+    go_on
+}
+
 #[test]
 fn work_ends_before_the_next_begins_even_if_nobody_waits_for_it() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
         world.connect(&mut seller).await;
         let feeds = &world.setups.feeds;
-        let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-        let first = feeds.with(&seller.creator, {
-            let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
-            move |_| {
-                Box::pin(async move {
-                    started.notify_one();
-                    go_on.notified().await;
-                    Ok(())
-                })
-            }
-        });
-        tokio::select! {
-            _ = first => panic!("the work can't end yet"),
-            () = started.notified() => {}
-        }
+        let go_on = occupy(feeds, &seller).await;
         let mut next = Box::pin(feeds.read(&seller.creator));
         let early = tokio::time::timeout(Duration::from_millis(200), &mut next).await;
         assert!(early.is_err(), "the first work still uses the app");
         go_on.notify_one();
         next.await.unwrap();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn work_that_nobody_waits_for_any_more_does_not_begin() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let go_on = occupy(feeds, &seller).await;
+        let begun = Arc::new(AtomicBool::new(false));
+        let left = feeds.with(&seller.creator, {
+            let begun = Arc::clone(&begun);
+            move |_| {
+                begun.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+        });
+        let left = tokio::time::timeout(Duration::from_millis(200), left).await;
+        assert!(left.is_err(), "the first work still uses the app");
+        go_on.notify_one();
+        feeds.read(&seller.creator).await.unwrap();
+        assert!(!begun.load(Ordering::SeqCst));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn work_does_not_begin_once_the_server_stops_or_has_lost_its_database() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        for end in [Runtime::begin_shutdown, Runtime::suspend_admission] {
+            let postgres = PostgresDependency::new(world.database.pool().clone());
+            let runtime = Arc::new(Runtime::new(Arc::new(postgres), 1));
+            let feeds = SellerFeeds::new(world.host()).with_runtime_for_test(Arc::clone(&runtime));
+            let feeds = &Arc::new(feeds);
+            let go_on = occupy(feeds, &seller).await;
+            let mut next = Box::pin(feeds.read(&seller.creator));
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut next).await;
+            assert!(early.is_err(), "the first work still uses the app");
+            end(&runtime);
+            go_on.notify_one();
+            assert!(matches!(next.await, Err(SellerFeedError::Stopped)));
+        }
         world.database.cleanup().await;
     });
 }

@@ -65,6 +65,8 @@ const PROVIDER_V2_DRAIN_FENCE_MIGRATION: &str =
     include_str!("../../paykit-server/migrations/0025_provider_v2_drain_fence.sql");
 const PROVIDER_V2_USDT_MIGRATION: &str =
     include_str!("../../paykit-server/migrations/0028_provider_v2_usdt.sql");
+const MAYBE_SENT_MIGRATION: &str =
+    include_str!("../../paykit-server/migrations/0039_requests_maybe_sent.sql");
 
 /// These migration tests deliberately use the production migration lock key
 /// and run one at a time. PostgreSQL scopes advisory locks to one database
@@ -362,7 +364,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=32).chain([33, 34, 35, 36, 37, 38, 40]).collect();
+    let expected: Vec<i64> = (1..=40).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
@@ -1269,6 +1271,60 @@ async fn outbox_sdk_identifier_constraints_reject_unattributable_terminal_rows()
         .await,
     );
 
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn maybe_sent_migration_marks_requests_whose_earlier_tries_are_unknown() {
+    let _migration_test_guard = migration_test_lock().lock().await;
+    let database = TestDatabase::create().await;
+    let pool = database.pool();
+    run_migrations(pool).await.unwrap();
+    sqlx::query("ALTER TABLE outbox DROP COLUMN maybe_sent")
+        .execute(pool)
+        .await
+        .unwrap();
+    let creator_id = insert_creator(pool).await;
+    let mut requests = Vec::new();
+    for (status, tries, error, maybe_sent) in [
+        ("queued", 0, None, false),
+        ("retryable", 1, Some("registry_fetch"), false),
+        ("retryable", 2, Some("registry_fetch"), true),
+        ("retryable", 1, Some("payment_request_proposal"), true),
+        ("retryable", 1, None, true),
+        ("leased", 1, None, true),
+        ("permanently_failed", 2, Some("permanent"), false),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO outbox
+             (creator_id, intent_envelope, intent_kind, proposal_lookup_hash, status,
+              attempt_count, error_class)
+             VALUES ($1, $2, 'payment_request_proposal', $3, $4, $5, $6) RETURNING id",
+        )
+        .bind(creator_id)
+        .bind(b"encrypted-intent".as_slice())
+        .bind(b"proposal".as_slice())
+        .bind(status)
+        .bind(tries)
+        .bind(error)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        requests.push((id, maybe_sent));
+    }
+
+    sqlx::raw_sql(MAYBE_SENT_MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (index, (id, maybe_sent)) in requests.into_iter().enumerate() {
+        let marked: bool = sqlx::query_scalar("SELECT maybe_sent FROM outbox WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(marked, maybe_sent, "request {index}");
+    }
     database.cleanup().await;
 }
 

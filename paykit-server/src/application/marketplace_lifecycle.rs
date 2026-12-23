@@ -132,7 +132,8 @@ impl MarketplaceLifecycleService {
         }
     }
 
-    /// Sends the request of an order right after its activation, not at the sender's next look.
+    /// Sends the request of an order right after its activation, and withdraws it right after a
+    /// cancellation, not at the sender's next look.
     pub fn with_orders(mut self, orders: Arc<SellerOrders>) -> Self {
         self.orders = Some(orders);
         self
@@ -177,11 +178,16 @@ impl MarketplaceLifecycleService {
         &self,
         request: CancelMarketplaceRequest,
     ) -> Result<MarketplaceCancelResult, MarketplaceLifecycleError> {
-        self.store
+        let canceled = self
+            .store
             .cancel(&request.creator, request.invoice_id)
             .await
             .map_err(map_store)?
-            .ok_or(MarketplaceLifecycleError::NotFound)
+            .ok_or(MarketplaceLifecycleError::NotFound)?;
+        if let Some(orders) = &self.orders {
+            orders.new_order(&request.creator);
+        }
+        Ok(canceled)
     }
 
     pub async fn resolve(

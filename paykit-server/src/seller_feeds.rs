@@ -47,7 +47,7 @@ pub enum SellerFeedError {
     ReconnectRequired,
     #[error(transparent)]
     App(SellerAppError),
-    /// The work on the app panicked, or the server is shutting down.
+    /// The work on the app panicked, or the server is shutting down or has lost its database.
     #[error("the work on the seller's app was stopped")]
     Stopped,
 }
@@ -94,6 +94,8 @@ pub struct SellerFeeds {
     unreadable: StdMutex<HashSet<CreatorPubky>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
+    /// Says whether new work may begin. Without it, it always may.
+    runtime: Option<Arc<Runtime>>,
 }
 
 impl SellerFeeds {
@@ -103,13 +105,22 @@ impl SellerFeeds {
             seats: StdMutex::default(),
             unreadable: StdMutex::default(),
             work: Arc::default(),
+            runtime: None,
         }
     }
 
-    /// Lets the server end the work on the apps when it has lost its database to another one.
-    pub(crate) fn with_runtime(mut self, runtime: &Runtime) -> Self {
+    /// Begins no work once the server stops or has lost its database to another one, and lets
+    /// it end the work under way.
+    pub(crate) fn with_runtime(mut self, runtime: Arc<Runtime>) -> Self {
         self.work = Arc::clone(runtime.settling_children());
+        self.runtime = Some(runtime);
         self
+    }
+
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_runtime_for_test(self, runtime: Arc<Runtime>) -> Self {
+        self.with_runtime(runtime)
     }
 
     pub fn host(&self) -> &SellerAppHost {
@@ -119,8 +130,8 @@ impl SellerFeeds {
     /// Runs `work` on the seller's app, which is loaded first if it isn't open. One caller at
     /// a time uses an app; the others wait.
     ///
-    /// The work goes on to its end when the caller stops waiting for it, so the next user
-    /// never meets a write that is still under way. Its result counts only if no other server
+    /// Work that has begun goes on to its end when the caller stops waiting for it, so the next
+    /// user never meets a write that is still under way. Its result counts only if no other server
     /// has opened the app meanwhile, because it may rest on what the app has read alone.
     pub async fn with<T, W>(
         self: &Arc<Self>,
@@ -160,6 +171,9 @@ impl SellerFeeds {
             // To an app that is out of date, what a later opening did can look like an
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
+                // Nobody opens an app that has ended, so the answers it knows come first.
+                let requests = self.host.requests();
+                record_news(&mut app, requests, creator, Vec::new(), false).await?;
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
@@ -229,12 +243,13 @@ impl SellerFeeds {
         }))
     }
 
-    /// Reads the seller's feed to its end, finds out which of the unclear requests went out,
-    /// records the buyers' answers on their orders, and returns a wait for more.
+    /// Reads the seller's feed, finds out which of the unclear requests went out, and records
+    /// the buyers' answers on their orders. Returns whether that was all of the feed, and a wait
+    /// for more. An app that can't read to the end yet can't send yet either.
     pub async fn read(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-    ) -> Result<FeedWait, SellerFeedError> {
+    ) -> Result<(bool, FeedWait), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
@@ -243,7 +258,7 @@ impl SellerFeeds {
                 if finished {
                     feeds.host.apps().mark_read(creator).await?;
                 }
-                Ok(wait)
+                Ok((finished, wait))
             })
         })
         .await
@@ -254,7 +269,7 @@ impl SellerFeeds {
         let mut pace = WaitPace::new();
         loop {
             let pause = match self.read(creator).await {
-                Ok(wait) => {
+                Ok((_, wait)) => {
                     let (asked, started) = (wait.seconds(), Instant::now());
                     let woken = wait.wait().await;
                     pace.after_wait(woken, asked, started.elapsed())
@@ -282,6 +297,12 @@ impl SellerFeeds {
                 );
             }
         }
+    }
+
+    /// Whether the server still has its database, and no other one works with it.
+    pub(crate) fn owns_database(&self) -> bool {
+        let runtime = self.runtime.as_ref();
+        runtime.is_none_or(|runtime| runtime.owns_process_lock())
     }
 
     /// Waits for the work under way on the apps to end. New work must have stopped before.
@@ -347,7 +368,9 @@ impl SellerFeeds {
         });
     }
 
-    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits.
+    /// Runs `work` as the only user of the seller's app, to its end even if nobody waits. It
+    /// begins once the app is free, unless the server is shutting down or has lost its database
+    /// by then.
     async fn on_seat<T, W>(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -365,11 +388,15 @@ impl SellerFeeds {
     {
         let feeds = Arc::clone(self);
         let creator = creator.clone();
-        let seat = self.seat(&creator);
+        let mut seat = self.seat(&creator).lock_owned().await;
+        // Reserved before the look, so that a server that stops now waits for this work.
         let (id, under_way) = self.work.reserve();
+        let runtime = self.runtime.as_ref();
+        if runtime.is_some_and(|runtime| !runtime.admitting()) {
+            return Err(SellerFeedError::Stopped);
+        }
         let task = tokio::spawn(async move {
             let _under_way = under_way;
-            let mut seat = seat.lock_owned().await;
             work(&feeds, &creator, &mut seat).await
         });
         self.work.attach(id, task.abort_handle());
@@ -418,14 +445,14 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
-        let unclear = match &read {
+        let (unclear, all_sent) = match &read {
             // Nothing is being sent now, because that takes the app as well.
-            Ok(_) | Err(SellerAppError::Unfinished) => requests.unclear(&creator).await?,
-            // What a removed app couldn't send is gone with it, although it has a record of it.
-            Err(_) => Vec::new(),
+            Ok(all_sent) => (requests.unclear(&creator).await?, *all_sent),
+            // The buyer's answer can be in what the app hasn't read. And what a removed app
+            // couldn't send is gone with it, although it has a record of it.
+            Err(_) => (Vec::new(), false),
         };
-        // An app that the seller has removed still knows what came before that.
-        let all_sent = matches!(read, Ok(true));
+        // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
         let finished = match read {
             Ok(_) => true,
@@ -453,10 +480,15 @@ async fn record_news(
         Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    // The request of an order can be in a record that the app can't open and doesn't list.
+    // The request of an order can still wait, or be in a record that the app can't open and
+    // doesn't list. Another one could look like it until then.
     let complete =
         all_sent && !unclear.is_empty() && app.paykit.payee_activity_left_out().await? == 0;
-    let decided = look_up(&mut app.paykit, unclear, &mut activity, complete).await;
+    let decided = if complete {
+        look_up(&mut app.paykit, unclear, &mut activity).await
+    } else {
+        Ok(Vec::new())
+    };
     // An app that another server has opened meanwhile may know too little.
     if !app.store.is_writer().await? {
         return Ok(());
