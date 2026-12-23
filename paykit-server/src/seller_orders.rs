@@ -43,9 +43,10 @@ const YOUNG: Duration = Duration::from_secs(120);
 /// One call sends at most this many waiting messages. A use of an app also gives at most this
 /// many buyers what they are owed, so that others get to use it in between.
 const MESSAGES_PER_FLUSH: usize = 4;
-/// How long after an order's deadline the block with its payment can come. An order is paid in time
-/// if the server first sees the payment before that deadline, but Paykit goes by the block's time:
-/// the payment can be mined much later, and a block can be dated two hours ahead.
+/// How long after an order's deadline the block with its Bitcoin payment can come. An order is paid
+/// in time if the server first sees that payment before the deadline, but Paykit goes by the
+/// block's time: the payment can be mined much later, and a block can be dated two hours ahead. For
+/// USDT the server goes by the block's time too.
 const MINED_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
 /// What the buyer's app gets to show for a request that was paid without a proof.
 const PAID_OUTSIDE: &str = "Paid outside Paykit";
@@ -481,7 +482,7 @@ async fn credited_elsewhere(paykit: &Paykit, record: &[u8; 32]) -> Result<bool, 
 /// each other currency: a buyer's app offers no currency without one.
 ///
 /// A buyer can start to pay it until the proposal expires, which is always before the deadline of
-/// its order. Its own payment deadline is later, see [`MINED_WITHIN`].
+/// its order. In Bitcoin its own payment deadline is later, see [`MINED_WITHIN`].
 fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), PersistenceError> {
     let terms = intent.terms().map_err(corrupt)?;
     let buyer = parse_reader(intent.reader_pubky()).map_err(corrupt)?;
@@ -526,8 +527,13 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
     );
     draft.conversion = rates.map(Conversion::Fixed);
     draft.proposal_expires_at_ms = milliseconds(terms.proposal_expires_at.as_deref())?;
+    let mined_within = if record.has_bitcoin() {
+        MINED_WITHIN
+    } else {
+        Duration::ZERO
+    };
     let deadline = milliseconds(terms.payment_deadline.as_deref())?;
-    draft.payment_deadline_ms = deadline.map(|at| at + MINED_WITHIN.as_millis() as u64);
+    draft.payment_deadline_ms = deadline.map(|at| at + mined_within.as_millis() as u64);
     if !terms.metadata.is_empty() {
         draft.metadata = Some(terms.metadata.clone());
     }
@@ -645,13 +651,14 @@ mod tests {
     }
 
     /// The deadline of an order is the end of its rate, so it has to be there also when the
-    /// request carries no rate. A block can come up to 24 hours later.
+    /// request carries no rate. The block with a Bitcoin payment can come up to 24 hours later.
     #[test]
     fn a_request_can_be_paid_until_the_deadline_of_its_order() {
-        let bitcoin = ("btc", "0.000012345679012346");
-        for (endpoints, rates) in [
-            (&[BITCOIN][..], &[bitcoin][..]),
-            (&[BITCOIN, USDT], &[bitcoin, ("usdt", "1")]),
+        let (bitcoin, usdt) = (("btc", "0.000012345679012346"), ("usdt", "1"));
+        for (endpoints, rates, deadline) in [
+            (&[BITCOIN][..], &[bitcoin][..], 1_797_944_400_000),
+            (&[BITCOIN, USDT], &[bitcoin, usdt], 1_797_944_400_000),
+            (&[USDT], &[usdt], 1_797_858_000_000),
         ] {
             let mut order = intent("5.00", "usd", endpoints, rates);
             order
@@ -660,7 +667,7 @@ mod tests {
             let draft = request(&order).unwrap().1;
             assert_eq!(draft.conversion.is_some(), endpoints.len() > 1);
             assert_eq!(draft.proposal_expires_at_ms, Some(1_797_856_200_000));
-            assert_eq!(draft.payment_deadline_ms, Some(1_797_944_400_000));
+            assert_eq!(draft.payment_deadline_ms, Some(deadline));
         }
     }
 
