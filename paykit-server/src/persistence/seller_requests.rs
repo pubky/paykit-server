@@ -763,13 +763,27 @@ impl SellerRequests {
 
     /// Records that Paykit has credited the payment of an order, which makes an order paid in USDT
     /// a paid one. In Bitcoin the payment itself did that already.
+    ///
+    /// The payment came in time, however late its credit is. An invoice of Locks says that itself,
+    /// for the drains.
     pub async fn credited(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        sqlx::query("UPDATE usdt_proofs SET credited = TRUE WHERE outbox_id = $1")
-            .bind(request.id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        for paid in [
+            "UPDATE invoices
+             SET first_amount_matched_observed_at =
+                     LEAST(first_amount_matched_observed_at, payment_deadline, NOW()),
+                 payment_expired_at = NULL, updated_at = NOW()
+             FROM outbox JOIN usdt_proofs ON usdt_proofs.outbox_id = outbox.id
+             WHERE outbox.id = $1 AND invoices.id = outbox.invoice_id",
+            "UPDATE usdt_proofs SET credited = TRUE WHERE outbox_id = $1",
+        ] {
+            sqlx::query(paid)
+                .bind(request.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
+        tx.commit().await.map_err(unavailable)
     }
 
     /// Records that a buyer has got what they were owed.

@@ -10,6 +10,8 @@ mod readers;
 mod settlement;
 mod usdt;
 
+use usdt::TRANSFER_PENDING;
+
 pub use buyer_contacts::PendingBuyerContact;
 pub use provider_v2::{ProviderV2AtomicInvoiceInput, ProviderV2CreateResult, ProviderV2Status};
 
@@ -617,13 +619,14 @@ impl InvoiceStore {
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?,
         };
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
                AND first_amount_matched_observed_at IS NULL
                AND payment_deadline < $1
+               AND NOT {TRANSFER_PENDING}
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",
-        )
+        ))
         .bind(observed_at)
         .execute(&mut *tx)
         .await
@@ -633,6 +636,7 @@ impl InvoiceStore {
              UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
                AND payment_deadline < $1
+               AND NOT {TRANSFER_PENDING}
                AND EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
                AND first_amount_matched_observed_at IS NULL
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id)
@@ -1528,14 +1532,15 @@ impl InvoiceStore {
         observed_at: OffsetDateTime,
     ) -> Result<(), PersistenceError> {
         let address_lookup_hash = self.crypto.bitcoin_address_lookup_hash(address.as_bytes());
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE bitcoin_address_lookup_hash = $2
                AND payment_deadline = $1
                AND first_amount_matched_observed_at IS NULL
                AND payment_expired_at IS NULL
+               AND NOT {TRANSFER_PENDING}
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",
-        )
+        ))
         .bind(observed_at)
         .bind(address_lookup_hash.as_bytes().as_slice())
         .execute(&mut **tx)
