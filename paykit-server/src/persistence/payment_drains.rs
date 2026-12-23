@@ -614,6 +614,14 @@ impl PaymentDrainStore {
                         WHERE proposal.invoice_id = invoices.id
                           AND proposal.intent_kind = 'payment_request_proposal'
                           AND proposal.status = 'permanently_failed'
+                          AND proposal.canceled_at IS NOT NULL
+                    ) THEN 'canceled'
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM outbox proposal
+                        WHERE proposal.invoice_id = invoices.id
+                          AND proposal.intent_kind = 'payment_request_proposal'
+                          AND proposal.status = 'permanently_failed'
                           AND proposal.error_class = 'proposal_expired'
                     ) THEN 'proposal_expired' END AS terminal_fallback,
                     lifecycle.sdk_payment_request_id, lifecycle.last_event_at

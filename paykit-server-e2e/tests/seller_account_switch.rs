@@ -10,10 +10,12 @@ use orders::{
 };
 use paykit_sdk_v02::{Paykit, RequestStatus};
 use paykit_server::{
+    application::payment_request_status::PaymentRequestStatusOperations,
     domain::{
-        locks::CreatorPubky,
+        locks::{CreatorPubky, parse_bundle_id},
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
+    persistence::{InvoiceStore, PaymentDrainStore},
     seller_orders::SellerOrders,
     seller_setup::SellerSetupError,
 };
@@ -34,6 +36,8 @@ mod usdt;
 const SHORT: Duration = Duration::from_millis(300);
 
 /// The buyer pays the order with this reference in Bitcoin, and their app proves it.
+const UNSENT: &str = "000G40R40M30E209185GR38E1W";
+
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
     let request = request_of(buyer, reference).await;
     orders::prove_payment_of(world, &request);
@@ -612,7 +616,8 @@ fn an_order_of_locks_follows_the_same_rule() {
             ids.push(locks_order(&world, &creator, &buyer, &lock, reference).await);
         }
         orders.send(&creator).await.unwrap();
-        ids.push(locks_order(&world, &creator, &buyer, &lock, "unsent").await);
+        let drained = self::lock(&creator, '0');
+        ids.push(locks_order(&world, &creator, &buyer, &drained, UNSENT).await);
         let [open, seen, accepted, unsent] = ids[..] else {
             unreachable!();
         };
@@ -636,6 +641,13 @@ fn an_order_of_locks_follows_the_same_rule() {
         give(&world, &orders, &creator).await;
         assert_eq!(shown(&mut buyer, "open").await, RequestStatus::Cancelled);
         assert_eq!(shown(&mut buyer, "seen").await, RequestStatus::Open);
+
+        let invoices = InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let bundle = parse_bundle_id(UNSENT).unwrap();
+        let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
+        assert_eq!(status.request_state().as_str(), "canceled");
+        let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        assert!(drains.create(&drained).await.unwrap().completed());
         world.database.cleanup().await;
     });
 }
