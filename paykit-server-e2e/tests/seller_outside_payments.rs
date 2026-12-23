@@ -3,10 +3,11 @@
 
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use orders::{
-    AMOUNT, HOUR, Payment, address, assert_order, lock, locks_order, market, now, owed, pass_pause,
-    pass_payment_deadlines, pass_proposal_expiry, pay, proof, prove_payment_of, receipted,
-    references, restarted, shop_order, shop_status, waiting,
+    AMOUNT, HOUR, Payment, address, ask, assert_order, lock, locks_order, market, now, owed,
+    pass_pause, pass_payment_deadlines, pass_proposal_expiry, pay, proof, prove_payment_of,
+    receipted, references, restarted, shop_order, shop_status, waiting,
 };
 use paykit_sdk_v02::{PayOutcome, RequestStatus, rail::Behaviour};
 use sellers::{Buyer, World, run};
@@ -755,6 +756,55 @@ fn a_buyer_can_decline_an_order_again_once_its_payment_was_undone() {
         orders.send_again(creator, undelivered).await.unwrap();
         assert_order(&world, waiting, "delivered", Some("accepted")).await;
         assert_eq!(shown(&mut stranger, "waiting").await, RequestStatus::Open);
+        world.database.cleanup().await;
+    });
+}
+
+/// The answer to a request about "order" that comes in while a payment to it is being recorded.
+async fn asked_meanwhile<T>(world: &World, asked: impl Future<Output = T>) -> T {
+    let mut lock = world.database.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE bitcoin_observations IN SHARE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let payment = Payment(1, &[("order", AMOUNT)]);
+    let ((), answer, ()) = tokio::join!(
+        payment.seen(world, Some(1), now()),
+        async {
+            waiting(world, 1).await;
+            asked.await
+        },
+        async {
+            waiting(world, 2).await;
+            lock.commit().await.unwrap();
+        }
+    );
+    answer
+}
+
+#[test]
+fn an_order_is_not_canceled_while_its_payment_is_recorded() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        let asked = ask(&world, creator, id, "cancel");
+        let (status, answer) = asked_meanwhile(&world, asked).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], "payment_detected");
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_invoice_can_be_asked_for_again_while_its_payment_is_recorded() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        let id = locks_order(&world, creator, &buyer, &lock, "order").await;
+        let asked = locks_order(&world, creator, &buyer, &lock, "order");
+        assert_eq!(asked_meanwhile(&world, asked).await, id);
         world.database.cleanup().await;
     });
 }

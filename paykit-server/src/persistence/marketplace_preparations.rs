@@ -1754,7 +1754,7 @@ impl MarketplacePreparationStore {
              FROM marketplace_payment_preparations AS preparation
              JOIN creators ON creators.id = preparation.creator_id
              WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2
-             FOR UPDATE OF preparation",
+             FOR NO KEY UPDATE OF preparation",
         )
         .bind(invoice_id)
         .bind(creator_hash.as_bytes().as_slice())

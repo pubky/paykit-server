@@ -752,7 +752,7 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash, next_child_index, bitcoin_account_generation FROM creators \
-             WHERE creator_lookup_hash = $1 FOR UPDATE",
+             WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
@@ -865,12 +865,13 @@ impl InvoiceStore {
             .begin()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
-        let creator_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR UPDATE")
-                .bind(creator_hash.as_bytes().as_slice())
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
+        let creator_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
+        )
+        .bind(creator_hash.as_bytes().as_slice())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         let Some(creator_id) = creator_id else {
             transaction
                 .commit()
@@ -1512,7 +1513,7 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash, next_child_index, bitcoin_account_generation \
-             FROM creators WHERE creator_lookup_hash = $1 FOR UPDATE",
+             FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
