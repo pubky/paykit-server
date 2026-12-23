@@ -31,9 +31,10 @@ order waiting.
 
 The status routes answer from PostgreSQL, which the server keeps up to date from the seller's
 Dispatch feed and the chain. Draining a lock withdraws the requests that are still open and waits
-for those that the reader has accepted or begun to pay. A request that is just going out, or that
-went out through v0.1, can't be withdrawn, so the drain waits for its payment or its deadline. An
-invoice whose payment came in time is watched until that is in a block, also after the deadline.
+for those that the reader has accepted or begun to pay. A request that is just going out, that went
+out through v0.1, or whose seller has removed the app since, can't be withdrawn, so the drain waits
+for its payment or its deadline. An invoice whose payment came in time is watched until that is in a
+block, also after the deadline.
 
 One seller's trouble, such as an unreachable Dispatch, delays only that seller's orders. It
 shows in `POST /setup/status` and on the orders, not in `GET /health/ready`.
@@ -142,9 +143,8 @@ A database transaction allocates one fresh BIP84 address per invoice and persist
 the complete Payment Request with that address in `payment_endpoints` and
 `required_app_id = "paykit-server"`. Exact replay returns the same invoice,
 assignment, terms, and outbox row. Invoices accepting Bitcoin cannot reuse its address. Invoices accepting USDT share the approved address and attribute individual transfers through verified request proofs. Both options may belong to one invoice; fixed conversion rates and per-option amounts are persisted with its immutable terms.
-Reader discovery requires a Noise key and at least one registered app supporting
-both Payment Requests and outgoing payments; Private Payment List sharing is not
-required. Discovery does not select a receiver path.
+The Reader needs an app that may pay, other than the one with which this server sells
+for them. Which of their apps pays is up to them.
 
 SDK proposal handoff uses the durable outbox UUID as its Payment Request ID, so
 retries recover one proposal and the same Event and outbound IDs. Transport

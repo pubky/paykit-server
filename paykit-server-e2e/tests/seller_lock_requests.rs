@@ -33,16 +33,21 @@ async fn told(world: &World, creator: &CreatorPubky, bundle: &str) -> &'static s
     summary.unwrap().request_state().as_str()
 }
 
-/// As [`told`], for an invoice whose deadline Locks sets, and with the state of its payment.
+/// As [`told`], for an invoice whose deadline Locks sets, with the state of its payment, and
+/// whether that had the confirmations in time.
 async fn told_v2(
     world: &World,
     creator: &CreatorPubky,
     bundle: &str,
-) -> (&'static str, &'static str) {
+) -> (&'static str, &'static str, bool) {
     let bundle = parse_bundle_id(bundle).unwrap();
     let status = invoices(world).provider_v2_status(creator, &bundle).await;
     let status = status.unwrap().unwrap();
-    (status.request_state.as_str(), status.payment_state)
+    (
+        status.request_state.as_str(),
+        status.payment_state,
+        status.first_threshold_satisfied.is_some(),
+    )
 }
 
 /// How many invoices the server asks the chain about.
@@ -361,49 +366,98 @@ fn a_drain_waits_for_a_request_that_is_on_its_way() {
     });
 }
 
-/// The deadline ends the watch only for those without a payment.
+/// Without the creator's app nobody can tell a reader that their request is over, and they may pay
+/// it until its deadline.
 #[test]
-fn a_payment_that_came_in_time_is_watched_until_it_is_in_a_block() {
+fn a_drain_waits_for_the_requests_that_a_removed_app_has_sent() {
     run(async |world| {
-        let (seller, reader, orders) = market(&world).await;
-        let creator = &seller.creator;
-        let lock = lock(creator, 'G');
-        for bundle in [FIRST, SECOND, THIRD] {
-            locks_order_v2(&world, creator, &reader, &lock, bundle).await;
-        }
-        orders.send(creator).await.unwrap();
-        let paid = Payment(2, &[(FIRST, AMOUNT)]);
-        let dropped = Payment(3, &[(SECOND, AMOUNT)]);
-        for payment in [&paid, &dropped] {
-            payment.seen(&world, Some(0), now()).await;
-        }
-        assert_eq!(progress(&drain(&world, &lock).await), (2, 1, false));
-        pass_deadlines(&world).await;
-        assert_eq!(watched(&world).await, 2);
-        // Neither too small nor too late a payment takes the place of the one in time.
-        for (transaction, sats) in [(4, AMOUNT - 1), (5, AMOUNT)] {
-            let another = Payment(transaction, &[(FIRST, sats)]);
-            another.seen(&world, Some(1), now()).await;
-        }
-        assert_eq!(watched(&world).await, 2);
+        let (mut seller, reader, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let lock = lock(&creator, 'G');
         for bundle in [FIRST, SECOND] {
-            let told = told_v2(&world, creator, bundle).await;
-            assert_eq!(told, ("proposed", "undetected"));
+            locks_order(&world, &creator, &reader, &lock, bundle).await;
         }
-        assert_eq!(progress(&drain(&world, &lock).await), (2, 1, false));
+        orders.send(&creator).await.unwrap();
+        let unsent = locks_order(&world, &creator, &reader, &lock, THIRD).await;
+        seller.remove(seller.app()).await;
+        assert!(world.setups.feeds.read(&creator).await.is_err());
 
-        paid.seen(&world, Some(1), now()).await;
-        dropped.seen(&world, None, now()).await;
-        assert_eq!(watched(&world).await, 0);
-        for (bundle, expected) in [
-            (FIRST, ("accepted", "confirmed")),
-            (SECOND, ("proposal_expired", "expired")),
-        ] {
-            assert_eq!(told_v2(&world, creator, bundle).await, expected);
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 1, false));
+        assert_order(&world, unsent, "permanently_failed", None).await;
+        let states = [
+            (FIRST, "proposed"),
+            (SECOND, "proposed"),
+            (THIRD, "canceled"),
+        ];
+        for (bundle, state) in states {
+            assert_eq!(told(&world, &creator, bundle).await, state);
         }
+        Payment(1, &[(FIRST, AMOUNT)])
+            .seen(&world, Some(1), now())
+            .await;
+        assert_eq!(told(&world, &creator, FIRST).await, "accepted");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 2, false));
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(told(&world, &creator, SECOND).await, "proposal_expired");
         assert_eq!(progress(&drain(&world, &lock).await), (0, 3, true));
         world.database.cleanup().await;
     });
+}
+
+/// The deadline ends the watch only for those without a payment.
+#[test]
+fn a_payment_that_came_in_time_is_watched_until_it_is_in_a_block() {
+    for minimum in [0, 1] {
+        run(async move |world| {
+            let (seller, reader, orders) = market(&world).await;
+            let creator = &seller.creator;
+            let lock = lock(creator, 'G');
+            for bundle in [FIRST, SECOND, THIRD, FOURTH] {
+                locks_order_v2(&world, creator, &reader, &lock, bundle, minimum).await;
+            }
+            orders.send(creator).await.unwrap();
+            let paid = Payment(2, &[(FIRST, AMOUNT)]);
+            let dropped = Payment(3, &[(SECOND, AMOUNT)]);
+            for payment in [&paid, &dropped] {
+                payment.seen(&world, Some(0), now()).await;
+            }
+            let in_block = Payment(6, &[(FOURTH, AMOUNT)]);
+            in_block.seen(&world, Some(1), now()).await;
+            assert_eq!(progress(&drain(&world, &lock).await), (3, 1, false));
+            // Without a confirmation to wait for, a drain ends as soon as the payments are there.
+            let waiting = [(0, 4, true), (2, 2, false)][usize::from(minimum)];
+            pass_deadlines(&world).await;
+            assert_eq!(watched(&world).await, 2);
+            // Neither too small nor too late a payment takes the place of the one in time.
+            for (transaction, sats) in [(4, AMOUNT - 1), (5, AMOUNT)] {
+                let another = Payment(transaction, &[(FIRST, sats)]);
+                another.seen(&world, Some(1), now()).await;
+            }
+            assert_eq!(watched(&world).await, 2);
+            for (bundle, expected) in [
+                (FIRST, ("proposed", "undetected", false)),
+                (SECOND, ("proposed", "undetected", false)),
+                (FOURTH, ("accepted", "confirmed", true)),
+            ] {
+                assert_eq!(told_v2(&world, creator, bundle).await, expected);
+            }
+            assert_eq!(progress(&drain(&world, &lock).await), waiting);
+
+            paid.seen(&world, Some(1), now()).await;
+            dropped.seen(&world, None, now()).await;
+            assert_eq!(watched(&world).await, 0);
+            for (bundle, expected) in [
+                (FIRST, ("accepted", "confirmed", minimum == 0)),
+                (SECOND, ("proposal_expired", "expired", minimum == 0)),
+                (FOURTH, ("accepted", "confirmed", true)),
+            ] {
+                assert_eq!(told_v2(&world, creator, bundle).await, expected);
+            }
+            assert_eq!(progress(&drain(&world, &lock).await), (0, 4, true));
+            world.database.cleanup().await;
+        });
+    }
 }
 
 #[test]

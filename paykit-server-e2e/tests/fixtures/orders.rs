@@ -383,16 +383,18 @@ async fn locks_invoice(
         .invoice_id()
 }
 
-/// As [`locks_order`], with a deadline that Locks sets.
+/// As [`locks_order`], with a deadline and a number of confirmations that Locks sets.
 pub async fn locks_order_v2(
     world: &World,
     creator: &CreatorPubky,
     buyer: &Buyer,
     lock: &PubkyLockResource,
     reference: &str,
+    minimum_confirmations: u8,
 ) -> Uuid {
     let order = Order(&buyer.reader, reference);
-    locks_invoice_v2(world, creator, buyer, lock, reference, &order).await
+    let minimum = minimum_confirmations;
+    locks_invoice_v2(world, creator, buyer, lock, reference, minimum, &order).await
 }
 
 /// As [`locks_usdt_order`], with a deadline that Locks sets.
@@ -404,7 +406,7 @@ pub async fn locks_usdt_order_v2(
     reference: &str,
 ) -> Uuid {
     let order = UsdtOrder(&buyer.reader, reference);
-    locks_invoice_v2(world, creator, buyer, lock, reference, &order).await
+    locks_invoice_v2(world, creator, buyer, lock, reference, 1, &order).await
 }
 
 async fn locks_invoice_v2(
@@ -413,6 +415,7 @@ async fn locks_invoice_v2(
     buyer: &Buyer,
     lock: &PubkyLockResource,
     reference: &str,
+    minimum_confirmations: u8,
     payloads: &dyn InvoicePayloadFactory,
 ) -> Uuid {
     let request = world.crypto.lookup_hash(reference.as_bytes());
@@ -424,7 +427,7 @@ async fn locks_invoice_v2(
             lock_resource_binding: lock.to_string().as_bytes(),
             request_hash: *request.as_bytes(),
             deadline: (now() + HOUR).replace_nanosecond(0).unwrap(),
-            minimum_confirmations: 1,
+            minimum_confirmations,
             invoice_payloads: payloads,
         })
         .await
