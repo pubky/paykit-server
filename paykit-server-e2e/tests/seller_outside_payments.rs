@@ -217,6 +217,84 @@ fn a_payment_that_does_not_pay_the_order_accepts_nothing() {
     });
 }
 
+/// Their requests went out through Paykit v0.1, where nobody reads the buyers' answers any more.
+#[test]
+fn orders_from_before_a_seller_moved_are_still_credited() {
+    run(async |world| {
+        let mut buyer = world.buyer("buyer").await;
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller(&seller).await;
+        let creator = seller.creator.clone();
+        let mut ids = Vec::new();
+        for reference in ["proposed", "unread", "declined", "unpaid"] {
+            ids.push(shop_order(&world, &creator, &buyer, reference, HOUR).await);
+        }
+        let [proposed, unread, declined, unpaid] = ids.try_into().unwrap();
+        let locks = locks_order(&world, &creator, &buyer, &lock(&creator, 'G'), "locks-1").await;
+        let pool = world.database.pool();
+        sqlx::query(
+            "UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = '1',
+                 sdk_event_id = id::text, sdk_payment_request_id = id::text",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for (id, state) in [
+            (proposed, "proposed"),
+            (declined, "rejected"),
+            (unpaid, "proposed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO payment_request_lifecycles
+                     (marketplace_preparation_id, sdk_payment_request_id, request_state,
+                      last_event_at, last_stream_item_id)
+                 SELECT marketplace_preparation_id, sdk_payment_request_id, $2, NOW(), 1
+                 FROM outbox WHERE marketplace_preparation_id = $1",
+            )
+            .bind(id)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        world.connect(&mut seller).await;
+        buyer.allow(&seller).await;
+        let orders = orders::orders(&world);
+
+        let status = async |id| shop_status(&world, &creator, id).await;
+        let paid = [
+            ("proposed", AMOUNT),
+            ("unread", AMOUNT),
+            ("declined", AMOUNT),
+        ];
+        let paid = [paid.as_slice(), &[("locks-1", AMOUNT)]].concat();
+        let payment = Payment(1, &paid);
+        payment.seen(&world, Some(0), now()).await;
+        assert_eq!(status(proposed).await, ["proposed", "detected"]);
+        // The first block comes after the payment window.
+        for (confirmations, later) in [(1, 2 * HOUR), (6, 3 * HOUR)] {
+            let seen_at = now() + later;
+            payment.seen(&world, Some(confirmations), seen_at).await;
+            orders.send(&creator).await.unwrap();
+            orders.give(&creator).await.unwrap();
+            for id in [proposed, unread] {
+                assert_eq!(status(id).await, ["accepted", "confirmed"]);
+            }
+            assert_eq!(status(declined).await, ["rejected", "confirmed"]);
+            assert_eq!(status(unpaid).await, ["proposed", "undetected"]);
+        }
+        let locks: (String, bool) =
+            sqlx::query_as("SELECT payment_status, amount_matched FROM invoices WHERE id = $1")
+                .bind(locks)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(locks, ("confirmed".to_owned(), true));
+        assert!(buyer.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_buyer_who_declined_first_has_not_accepted_by_paying() {
     run(async |world| {

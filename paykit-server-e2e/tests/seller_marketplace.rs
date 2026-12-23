@@ -680,7 +680,7 @@ fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
         let invoice = shop.order(&seller, &buyer, "order-1").await;
         orders::wait_for(&world, invoice.parse().unwrap(), "sending", None).await;
         shop.chain.pay(&address(&seller, 1), PRICE);
-        let paid = json!({"proposal_delivery_state": "pending", "request_state": null,
+        let paid = json!({"proposal_delivery_state": "pending", "request_state": "accepted",
             "paid_asset": "BTC"});
         shop.wait_for(&seller, &invoice, paid, SOON).await;
         let status = shop.status(&seller, &invoice).await;
