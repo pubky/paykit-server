@@ -1530,10 +1530,14 @@ impl MarketplacePreparationStore {
                         WHERE observation.marketplace_preparation_id = $1
                           AND observation.active AND observation.present
                     ),
-                    outbox.owed IS NULL AND EXISTS (
-                        SELECT 1 FROM payment_request_lifecycles lifecycle
-                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
-                          AND lifecycle.request_state = 'proof_submitted'
+                    COALESCE(
+                        (SELECT credited FROM usdt_proofs WHERE outbox_id = outbox.id),
+                        outbox.owed IS NULL AND EXISTS (
+                            SELECT 1 FROM payment_request_lifecycles lifecycle
+                            WHERE lifecycle.sdk_payment_request_id
+                                  = ENCODE(outbox.request_hash, 'hex')
+                              AND lifecycle.request_state = 'proof_submitted'
+                        )
                     )
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
@@ -1561,7 +1565,8 @@ impl MarketplacePreparationStore {
             .await?
             .is_some_and(|(usdt, _)| usdt.paid_on_time);
         // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
-        // an order with a proof was owed.
+        // an order with a proof was owed. A USDT proof can also end without one, if Paykit has
+        // credited its transfer to something else.
         if detected || paid_in_usdt || receipted {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }

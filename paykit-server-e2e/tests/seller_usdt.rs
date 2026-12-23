@@ -497,6 +497,12 @@ fn one_transfer_pays_one_order() {
             assert_eq!(states, [used_elsewhere(), paid(PRICE, false)]);
         }
         assert_eq!(receipted(&mut buyer).await.len(), 1);
+        for id in ids {
+            // The order that the transfer didn't pay can be canceled.
+            let is_paid = seen(&world, creator, id).await.paid;
+            let expected = [StatusCode::OK, StatusCode::CONFLICT][usize::from(is_paid)];
+            assert_eq!(cancel(&world, creator, id).await, expected);
+        }
         world.database.cleanup().await;
     });
 }
