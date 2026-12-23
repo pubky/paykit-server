@@ -8,19 +8,26 @@ use std::sync::{
 
 use async_trait::async_trait;
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, lock, locks_order_v2, market, now, prepared_order,
-    prove_payment_of, receipted, references, shop_order,
+    AMOUNT, BITCOIN, HOUR, Payment, ask, assert_order, lock, locks_order_v2, market, now,
+    prepared_order, prove_payment_of, receipted, references, shop_order,
+};
+use paykit_sdk_v02::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, RequestDestination, RequestDraft,
 };
 use paykit_server::{
+    application::create_invoice::derive_bip84_p2wpkh_address,
     bitcoin::{ObservationTarget, ObservedOutput},
     config::BitcoinNetwork,
+    domain::locks::CreatorPubky,
+    persistence::identity_key,
     seller_app::SellerAppError,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     startup::initialize_database,
     workers::observer::{ElectrumPort, ObserverError},
 };
-use sellers::{Buyer, World, run};
+use sellers::{Buyer, World, account, run, stored_account};
 use time::format_description::well_known::Rfc3339;
 use uuid::Uuid;
 
@@ -82,6 +89,26 @@ async fn hold_back(world: &World, id: Uuid) {
     .execute(world.database.pool())
     .await
     .unwrap();
+}
+
+/// An order that no copy has: its request names this address.
+async fn lost_order(orders: &SellerOrders, creator: &CreatorPubky, buyer: &Buyer, address: &str) {
+    let amount = PaymentAmount {
+        asset: Asset::new("btc").unwrap(),
+        value: Decimal::new("0.00000100").unwrap(),
+    };
+    let endpoint = PaymentEndpointIdentifier::new(BITCOIN).unwrap();
+    let endpoints = [(endpoint, PaymentEndpointPayload::new(address).unwrap())];
+    let draft = RequestDraft::new(
+        amount,
+        PaymentReference::new("lost").unwrap(),
+        RequestDestination::Endpoints(endpoints.into()),
+    );
+    let buyer = identity_key(&buyer.reader).unwrap();
+    let sent = orders.feeds().with(creator, move |paykit| {
+        Box::pin(async move { Ok(Box::pin(paykit.send_request(buyer, draft)).await?) })
+    });
+    sent.await.unwrap();
 }
 
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
@@ -241,6 +268,35 @@ fn a_new_app_of_the_seller_uses_no_address_again_either() {
         assert_eq!(world.next_address().await, 1 + 20);
         assert_eq!(restores_due(&world).await, 0);
         world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_account_that_the_copy_lacks_uses_no_address_again_either() {
+    run(async |mut world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        world.back_up().await;
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        let now_theirs = stored_account(&seller.account);
+        let address = derive_bip84_p2wpkh_address(
+            &now_theirs.xpub,
+            now_theirs.account_index,
+            &BitcoinNetwork::Regtest,
+            2,
+        );
+        let orders = orders::orders(&world);
+        lost_order(&orders, &creator, &buyer, &address.unwrap()).await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert!(orders.feeds().read(&creator).await.unwrap().0);
+        assert_eq!(world.next_address().await, 20);
+        world.connect_again(&mut seller).await;
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(now_theirs));
+        assert_eq!(world.next_address().await, 2 + 1);
         world.database.cleanup().await;
     });
 }

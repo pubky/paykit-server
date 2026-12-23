@@ -273,11 +273,19 @@ impl SellerFeeds {
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
         let apps = self.host.apps();
-        if apps.connected(&app, &open.store, &unpaid, complete).await? {
-            Ok(())
-        } else {
-            Err(seller_app::in_use())
+        if !apps.connected(&app, &open.store, &unpaid, complete).await? {
+            return Err(seller_app::in_use());
         }
+        // If the database was put back, the seller can have sold to this account before, and the
+        // server doesn't know. No new order comes in between: each needs a read of the app first.
+        if let (Some((account, index)), Some((_, network))) =
+            (apps.next_address(creator).await?, &self.chain)
+        {
+            let mut next = NextAddress::new(account, network, index);
+            next.skip_asked(&activity)?;
+            apps.skip_addresses(creator, next.index()).await?;
+        }
+        Ok(())
     }
 
     /// Goes on with every app that still has to join, after a restart or a failure, and
