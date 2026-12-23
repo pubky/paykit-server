@@ -7,6 +7,7 @@ mod invoices;
 mod marketplace_preparations;
 mod migrations;
 mod outbox;
+mod paykit_v01;
 mod payment_drains;
 mod payment_request_lifecycles;
 mod process_lock;
@@ -32,7 +33,9 @@ pub use marketplace_preparations::{
     MarketplacePreparationPreflight, MarketplacePreparationResult, MarketplacePreparationStore,
     MarketplaceResolutionOutcome, MarketplaceResolutionResult, MarketplaceVoidResult,
 };
-pub use migrations::{MIGRATION_ADVISORY_LOCK_KEY, MigrationLock, run_migrations};
+#[cfg(feature = "test-utils")]
+pub use migrations::run_migrations;
+pub use migrations::{MIGRATION_ADVISORY_LOCK_KEY, MigrationError, migrate};
 pub use outbox::{ClaimedHandoff, ClaimedOutbox, HandoffResult, OutboxRetryClass, OutboxStore};
 pub use payment_drains::{PaymentDrainSnapshot, PaymentDrainStore};
 pub use payment_request_lifecycles::{

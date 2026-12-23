@@ -1,0 +1,679 @@
+//! The day on which a live server moves from Paykit v0.1 to v0.2: this server starts on the
+//! database that the last one on v0.1 left.
+
+use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
+
+use axum::http::StatusCode;
+use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
+use orders::{BITCOIN, pay_request, pay_with, references};
+use paykit_server::{
+    config::{Config, OPEN_USDT_ORDERS, UsdtConfig},
+    crypto::{EncryptedEnvelope, EnvelopeContext},
+    domain::locks::parse_creator,
+    persistence::Seller,
+    startup::{StartupError, initialize_database},
+};
+use running::{Chain, Running};
+use sellers::{Buyer, SellerWallet, World, account, run_in, stored_account};
+use serde_json::{Value, json};
+use usdt::Arbitrum;
+use uuid::Uuid;
+use v01::{LAST_MIGRATION, Left, Order, everything, old_migrator};
+
+mod common;
+#[path = "fixtures/locks.rs"]
+mod locks;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/running.rs"]
+mod running;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+#[path = "fixtures/usdt.rs"]
+mod usdt;
+#[path = "fixtures/v01.rs"]
+mod v01;
+
+const SETUP_STATUS: &str = "/setup/status";
+const LOCKS_STATUS: &str = "/transactions/status";
+const LOCKS_STATUS_V2: &str = "/v2/invoices/status";
+const LOCKS_REQUEST: &str = "/payment-requests/status";
+const DRAINED: &str = "/payment-request-drain-lookups";
+/// The orders that a buyer can still have paid in USDT without the server's knowledge. Locks
+/// invoices offer USDT whenever the seller takes it.
+const OPEN_IN_USDT: [&str; 9] = [
+    "drained-accepted",
+    "drained-proposed",
+    "locks-proposed",
+    "locks-sent",
+    "locks-tried",
+    "locks-usdt-open",
+    "usdt-open",
+    "usdt-sent",
+    "usdt-unproven",
+];
+
+/// Runs `test` on the old database.
+fn before<F: Future<Output = ()>>(test: impl FnOnce(World, Left) -> F + Send + 'static) {
+    run_in(v01::left, async |(world, left)| test(world, left).await);
+}
+
+/// The new server's configuration. The operator has confirmed this many open USDT orders.
+fn config(world: &World, arbitrum: &Arbitrum, confirmed: Option<&str>) -> Config {
+    let mut config = world.config();
+    config.open_usdt_orders = confirmed.map(str::to_owned);
+    config.usdt = Some(UsdtConfig {
+        rpc_url: arbitrum.url.clone(),
+        new_invoices: true,
+    });
+    config
+}
+
+/// What a server does before it listens.
+async fn initialize(config: &Config) -> Result<(), StartupError> {
+    initialize_database(config).await?.close().await;
+    Ok(())
+}
+
+/// The first start of the new server, which shows it what the old one has seen of both chains.
+async fn switch(world: &World, left: &Left) -> (Running, Arbitrum) {
+    let arbitrum = Arbitrum::start().await;
+    arbitrum.show(left.usdt_transfers());
+    let chain = Chain::default();
+    for (name, order) in &left.orders {
+        if let Some(paid) = &order.paid {
+            chain.show(address(order), paid.transaction, paid.sats);
+            if name != "seen" {
+                chain.mine(address(order));
+            }
+        }
+    }
+    let config = config(world, &arbitrum, Some(&OPEN_IN_USDT.len().to_string()));
+    initialize(&config).await.unwrap();
+    let server = Running::start_with(world, Arc::new(chain), config).await;
+    (server, arbitrum)
+}
+
+/// The server after a restart.
+async fn restarted(world: &World, server: Running, arbitrum: &Arbitrum) -> Running {
+    let config = config(world, arbitrum, None);
+    let chain = server.stop().await;
+    initialize(&config).await.unwrap();
+    Running::start_with(world, chain, config).await
+}
+
+async fn schema(world: &World) -> i64 {
+    sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
+fn address(order: &Order) -> &str {
+    order.address.as_deref().unwrap()
+}
+
+/// The pubky of the person with this name.
+fn pubky(world: &World, name: &str) -> String {
+    format!("pubky{}", world.dispatch.identity(name).unwrap().key().id())
+}
+
+impl Running {
+    /// Waits until the server says this about an order.
+    async fn says(&self, world: &World, order: &Order, expected: Value) -> Value {
+        let creator = pubky(world, &order.seller);
+        let (path, body) = match order.kind.as_str() {
+            "shop" => (STATUS, json!({"creator": creator, "invoice_id": order.id})),
+            kind => {
+                let path = match (kind, expected.get("request_state")) {
+                    (_, Some(_)) => LOCKS_REQUEST,
+                    ("locks", None) => LOCKS_STATUS,
+                    _ => LOCKS_STATUS_V2,
+                };
+                (path, json!({"creator": creator, "bundle_id": order.bundle}))
+            }
+        };
+        self.wait_for_answer(path, body, expected).await
+    }
+
+    /// Prepares and activates an order over 50,000 sats, and waits until its request has gone out.
+    async fn sell(&self, seller: &SellerWallet, buyer: &Buyer, name: &str) -> Uuid {
+        let mut reference = [0; 16];
+        reference[..name.len()].copy_from_slice(name.as_bytes());
+        let reference = uuid::Builder::from_random_bytes(reference).into_uuid();
+        let creator = seller.creator.to_string();
+        let prepare = json!({
+            "creator": creator, "reader": buyer.reader.to_string(), "reference": reference,
+            "operation_id": name, "amount": "50000", "asset": "BTC", "accepted_assets": ["BTC"],
+            "payment_window_seconds": 1_800,
+        });
+        let (status, prepared) = self.ask(PREPARE, prepare).await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        let id = &prepared["invoice_id"];
+        let activate =
+            json!({"creator": creator, "invoice_id": id, "amount": "50000", "asset": "BTC"});
+        let (status, activated) = self.ask(ACTIVATE, activate).await;
+        assert_eq!(status, StatusCode::OK, "{activated}");
+        let order = json!({"creator": creator, "invoice_id": id});
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        self.wait_for_answer(STATUS, order, sent).await;
+        id.as_str().unwrap().parse().unwrap()
+    }
+}
+
+#[test]
+fn the_orders_of_the_old_server_keep_their_state() {
+    before(async |world, left| {
+        // The payment came in time, and waits for its block longer than the buyer had.
+        sqlx::query(
+            "UPDATE marketplace_payment_preparations SET payment_deadline = NOW() WHERE id = $1",
+        )
+        .bind(left.orders["seen"].id)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let (server, arbitrum) = switch(&world, &left).await;
+        let states = [
+            ("proposed", json!("proposed"), "undetected", "delivered"),
+            ("accepted", json!("accepted"), "undetected", "delivered"),
+            ("seen", json!("proposed"), "detected", "delivered"),
+            ("paid", json!("accepted"), "confirmed", "delivered"),
+            ("finished", json!("accepted"), "confirmed", "delivered"),
+            ("rejected", json!("rejected"), "undetected", "delivered"),
+            ("expired", json!("proposal_expired"), "expired", "delivered"),
+            ("overdue", json!("proposal_expired"), "expired", "delivered"),
+            (
+                "moved-proposed",
+                json!("proposed"),
+                "undetected",
+                "delivered",
+            ),
+            (
+                "moved-accepted",
+                json!("accepted"),
+                "undetected",
+                "delivered",
+            ),
+            ("moved-again", json!("accepted"), "undetected", "delivered"),
+            ("usdt-open", json!("accepted"), "undetected", "delivered"),
+            (
+                "usdt-unproven",
+                json!("proof_submitted"),
+                "undetected",
+                "delivered",
+            ),
+            (
+                "usdt-paid",
+                json!("proof_submitted"),
+                "confirmed",
+                "delivered",
+            ),
+            (
+                "usdt-final",
+                json!("proof_submitted"),
+                "confirmed",
+                "delivered",
+            ),
+            (
+                "usdt-paid-in-bitcoin",
+                json!("accepted"),
+                "confirmed",
+                "delivered",
+            ),
+            ("usdt-expired", json!("accepted"), "expired", "delivered"),
+            // The server doesn't know what the buyer has answered.
+            ("sent", Value::Null, "undetected", "pending"),
+            ("usdt-sent", Value::Null, "undetected", "pending"),
+            ("tried", Value::Null, "undetected", "pending"),
+            ("interrupted", Value::Null, "undetected", "pending"),
+            // These never went out.
+            ("failed", Value::Null, "expired", "failed"),
+            ("linking", json!("canceled"), "undetected", "failed"),
+            ("unsent", json!("canceled"), "undetected", "failed"),
+            ("usdt-unsent", json!("canceled"), "undetected", "failed"),
+            ("queued-first", json!("canceled"), "undetected", "failed"),
+            ("queued-second", json!("canceled"), "undetected", "failed"),
+        ];
+        for (name, request, payment, delivery) in states {
+            let expected = json!({
+                "state": "active", "request_state": request, "payment_state": payment,
+                "proposal_delivery_state": delivery,
+            });
+            server.says(&world, &left.orders[name], expected).await;
+        }
+        let voided = json!({"state": "voided"});
+        server.says(&world, &left.orders["prepared"], voided).await;
+        let finished = json!({"outcome": "refunded"});
+        server
+            .says(&world, &left.orders["finished"], finished)
+            .await;
+
+        for (name, state) in [
+            ("locks-proposed", "proposed"),
+            ("locks-paid", "accepted"),
+            ("locks-v2", "accepted"),
+            ("locks-sent", "proposed"),
+            ("locks-tried", "proposed"),
+            ("locks-unsent", "canceled"),
+            ("locks-usdt-open", "accepted"),
+            ("locks-usdt-paid", "accepted"),
+        ] {
+            let expected = json!({"request_state": state});
+            server.says(&world, &left.orders[name], expected).await;
+        }
+
+        // The seller can end an order that never went out, and no other.
+        for (name, code) in [("unsent", None), ("sent", Some("invoice_active"))] {
+            let order = &left.orders[name];
+            let creator = pubky(&world, &order.seller);
+            let order = json!({"creator": creator, "invoice_id": order.id});
+            let (status, answer) = server.ask(CANCEL, order).await;
+            assert_eq!(status.is_success(), code.is_none(), "{answer}");
+            assert_eq!(answer["error"]["code"].as_str(), code);
+        }
+        drop(arbitrum);
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn every_address_handed_out_still_settles_its_order_once() {
+    before(async |world, left| {
+        let (server, arbitrum) = switch(&world, &left).await;
+        let handed_out = left
+            .orders
+            .iter()
+            .filter(|(_, order)| order.address.is_some());
+        for (_, order) in handed_out.clone().filter(|(_, order)| order.paid.is_none()) {
+            server.chain.pay(address(order), order.sats());
+        }
+        server.chain.mine(address(&left.orders["seen"]));
+        let mut server = server;
+        for _ in ["before a restart", "after it"] {
+            for (name, order) in handed_out.clone() {
+                let expected = match name.as_str() {
+                    // Their buyers never got a request, or have declined it.
+                    "linking" | "unsent" | "usdt-unsent" | "queued-first" | "queued-second" => {
+                        json!({"request_state": "canceled", "payment_state": "confirmed"})
+                    }
+                    "rejected" => {
+                        json!({"request_state": "rejected", "payment_state": "confirmed"})
+                    }
+                    // The payment came too late.
+                    "expired" | "overdue" => json!({
+                        "request_state": "proposal_expired", "payment_state": "expired",
+                        "paid_asset": null,
+                    }),
+                    "failed" => json!({"request_state": null, "payment_state": "expired"}),
+                    "usdt-expired" => json!({
+                        "request_state": "accepted", "payment_state": "expired",
+                        "paid_asset": null,
+                    }),
+                    // Paid in USDT already.
+                    "usdt-paid" | "usdt-final" => json!({"paid_asset": "USDT"}),
+                    "usdt-unproven" => json!({
+                        "request_state": "proof_submitted", "payment_state": "confirmed",
+                        "paid_asset": "BTC",
+                    }),
+                    _ if order.kind == "shop" => json!({
+                        "request_state": "accepted", "payment_state": "confirmed",
+                        "paid_asset": "BTC",
+                    }),
+                    "locks-unsent" => json!({"request_state": "canceled"}),
+                    _ if order.kind == "locks_v2" => json!({"payment_state": "confirmed"}),
+                    _ => json!({"status": "confirmed", "amount_matched": true}),
+                };
+                let status = server.says(&world, order, expected).await;
+                if order.kind == "shop" {
+                    assert_eq!(
+                        status["bitcoin"]["amount_matched"], true,
+                        "{name}: {status}"
+                    );
+                }
+            }
+            let payments: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM bitcoin_observations")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+            assert_eq!(payments as usize, handed_out.clone().count());
+            server = restarted(&world, server, &arbitrum).await;
+        }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The next address of each seller, by their name.
+async fn next_address(world: &World, name: &str) -> i64 {
+    let creator = world.crypto.lookup_hash(pubky(world, name).as_bytes());
+    sqlx::query_scalar("SELECT next_child_index FROM creators WHERE creator_lookup_hash = $1")
+        .bind(creator.as_bytes().as_slice())
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
+#[test]
+fn the_sellers_keep_their_accounts_and_have_to_connect_again() {
+    before(async |world, left| {
+        let sellers = ["seller", "idle", "unfinished", "moved", "queued"];
+        let mut next = Vec::new();
+        for name in sellers {
+            next.push(next_address(&world, name).await);
+        }
+        let (server, _arbitrum) = switch(&world, &left).await;
+        for ((name, index), next) in sellers.into_iter().zip([0, 1, 2, 5, 6]).zip(next) {
+            assert_eq!(next_address(&world, name).await, next, "{name}");
+            let creator = pubky(&world, name);
+            let (_, answer) = server.ask(SETUP_STATUS, json!({"creator": creator})).await;
+            assert_eq!(answer["status"], "reconnect_required", "{name}: {answer}");
+
+            let usdt = (name == "seller").then_some("0x2222222222222222222222222222222222222222");
+            let kept = Seller {
+                label: None,
+                bitcoin_account: Some(stored_account(&account(index))),
+                usdt_address: usdt.map(|address| address.to_owned().try_into().unwrap()),
+            };
+            assert_eq!(
+                world.stored(&parse_creator(&creator).unwrap()).await,
+                Some(kept)
+            );
+            let hash = world.crypto.lookup_hash(creator.as_bytes());
+            let (id, envelope): (Uuid, Vec<u8>) = sqlx::query_as(
+                "SELECT id, credential_envelope FROM creators WHERE creator_lookup_hash = $1",
+            )
+            .bind(hash.as_bytes().as_slice())
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            let context = EnvelopeContext::creator_credentials(hash, id);
+            let envelope = EncryptedEnvelope::from_bytes(envelope);
+            let stored = world.crypto.decrypt(&context, &envelope).unwrap();
+            for secret in [format!("session of {name}").as_bytes(), &[7; 32]] {
+                assert!(!stored.windows(secret.len()).any(|bytes| bytes == secret));
+            }
+        }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A seller who left account 4 on the old server comes back to it. Its addresses go on where that
+/// server's one counter stood.
+#[test]
+fn no_address_is_handed_out_twice() {
+    before(async |world, left| {
+        pay_with(&world, BITCOIN);
+        let mut used: BTreeSet<String> = left
+            .orders
+            .values()
+            .filter_map(|order| order.address.clone())
+            .collect();
+        let count = used.len();
+        let (mut server, arbitrum) = switch(&world, &left).await;
+        let mut buyer = world.buyer("buyer").await;
+        let mut sold = 0;
+        for (name, accounts) in [("seller", &[0][..]), ("moved", &[5, 4]), ("idle", &[1])] {
+            let mut seller = world.seller(name, accounts[0]).await;
+            buyer.allow(&seller).await;
+            for &index in accounts {
+                seller.account = account(index);
+                let chain = server.stop().await;
+                world.connect_again(&mut seller).await;
+                let config = config(&world, &arbitrum, None);
+                server = Running::start_with(&world, chain, config).await;
+                for _ in 0..2 {
+                    sold += 1;
+                    server.sell(&seller, &buyer, &format!("new-{sold}")).await;
+                    let address = pay_request(&world, &mut buyer).await;
+                    server.chain.pay(&address, 50_000);
+                    assert!(used.insert(address), "{name}, order {sold}");
+                }
+            }
+        }
+        assert_eq!(used.len(), count + sold);
+        // The orders from before are paid to the accounts that they name.
+        for name in ["accepted", "moved-accepted", "moved-again"] {
+            let order = &left.orders[name];
+            server.chain.pay(address(order), order.sats());
+            let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
+            server.says(&world, order, paid).await;
+        }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn nothing_that_never_went_out_goes_out_after_the_seller_connects_again() {
+    before(async |world, left| {
+        pay_with(&world, BITCOIN);
+        let (server, arbitrum) = switch(&world, &left).await;
+        let mut buyer = world.buyer("buyer").await;
+        let chain = server.stop().await;
+        let mut sellers = Vec::new();
+        for (name, index) in [("queued", 6), ("seller", 0)] {
+            let mut seller = world.seller(name, index).await;
+            buyer.allow(&seller).await;
+            world.connect(&mut seller).await;
+            sellers.push(seller);
+        }
+        let config = config(&world, &arbitrum, None);
+        let server = Running::start_with(&world, chain, config).await;
+        for seller in &sellers {
+            server.sell(seller, &buyer, "new").await;
+        }
+        // The old orders would have gone first.
+        let requests = buyer.requests().await;
+        assert_eq!(requests.len(), sellers.len(), "{:?}", references(&requests));
+        for name in [
+            "queued-first",
+            "queued-second",
+            "linking",
+            "unsent",
+            "usdt-unsent",
+        ] {
+            let ended = json!({"request_state": "canceled", "proposal_delivery_state": "failed"});
+            server.says(&world, &left.orders[name], ended).await;
+        }
+        for name in ["tried", "interrupted", "sent"] {
+            let unclear = json!({"request_state": null, "proposal_delivery_state": "pending"});
+            server.says(&world, &left.orders[name], unclear).await;
+        }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn open_usdt_orders_stop_the_move_until_their_number_is_confirmed() {
+    before(async |world, _| {
+        let arbitrum = Arbitrum::start().await;
+        let database = world.database.pool();
+        let old = everything(database).await;
+        for (confirmed, number) in [(None, None), (Some("3"), Some(3)), (Some("all"), None)] {
+            let config = config(&world, &arbitrum, confirmed);
+            let error = initialize(&config).await.unwrap_err();
+            let expected = StartupError::OpenUsdtOrders {
+                open: OPEN_IN_USDT.len() as u64,
+                confirmed: number,
+            };
+            assert_eq!(error, expected);
+            let message = error.to_string();
+            assert!(message.contains(&format!("{OPEN_USDT_ORDERS}={}", OPEN_IN_USDT.len())));
+            assert_eq!(message.contains(", not 3"), number.is_some(), "{message}");
+            assert_eq!(everything(database).await, old);
+        }
+        let confirmed = config(&world, &arbitrum, Some(&OPEN_IN_USDT.len().to_string()));
+        initialize(&confirmed).await.unwrap();
+        // From now on nobody asks for it any more.
+        for left_over in [None, Some("3"), Some("all")] {
+            let config = config(&world, &arbitrum, left_over);
+            initialize(&config).await.unwrap();
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The server knows of a payment in USDT only from the buyer's proof. One that it had, for a
+/// transfer that the node didn't show, may be of an order whose time is over.
+#[test]
+fn a_proof_without_its_transfer_counts_after_the_deadline() {
+    before(async |world, left| {
+        for name in OPEN_IN_USDT {
+            let order = &left.orders[name];
+            let over = sqlx::query(match order.kind.as_str() {
+                "shop" => {
+                    "UPDATE marketplace_payment_preparations
+                     SET payment_deadline = activated_at + INTERVAL '1 second' WHERE id = $1"
+                }
+                _ => {
+                    "UPDATE invoices
+                     SET payment_window_seconds = proposal_acceptance_seconds + 1,
+                         payment_deadline = proposal_expires_at + INTERVAL '1 second'
+                     WHERE id = $1"
+                }
+            })
+            .bind(order.id)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+            assert_eq!(over.rows_affected(), 1, "{name}");
+        }
+        let arbitrum = Arbitrum::start().await;
+        let error = initialize(&config(&world, &arbitrum, None)).await;
+        let expected = StartupError::OpenUsdtOrders {
+            open: 1,
+            confirmed: None,
+        };
+        assert_eq!(error, Err(expected));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_crash_in_the_middle_leaves_the_old_database() {
+    before(async |world, _| {
+        let arbitrum = Arbitrum::start().await;
+        let pool = world.database.pool();
+        let old = everything(pool).await;
+        // The migration waits for the sellers, at its end.
+        let mut blocked = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM creators FOR UPDATE")
+            .execute(&mut *blocked)
+            .await
+            .unwrap();
+        let confirmed = config(&world, &arbitrum, Some(&OPEN_IN_USDT.len().to_string()));
+        let mut killed = Vec::new();
+        let kill = async {
+            loop {
+                let waiting: Vec<(String, bool)> = sqlx::query_as(
+                    "SELECT query, PG_TERMINATE_BACKEND(pid) FROM pg_stat_activity
+                     WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock'",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                killed.extend(waiting.into_iter().map(|(query, _)| query));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let stopped = tokio::select! {
+            stopped = initialize(&confirmed) => stopped,
+            () = kill => unreachable!(),
+        };
+        assert_eq!(stopped, Err(StartupError::Migration));
+        let last = "-- The server leaves Paykit v0.1.";
+        assert!(killed[0].starts_with(last), "{killed:?}");
+        blocked.rollback().await.unwrap();
+        assert_eq!(everything(pool).await, old);
+        assert_eq!(schema(&world).await, LAST_MIGRATION);
+        initialize(&confirmed).await.unwrap();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_second_start_changes_nothing_and_the_old_server_refuses() {
+    before(async |world, _| {
+        let arbitrum = Arbitrum::start().await;
+        let pool = world.database.pool();
+        let confirmed = config(&world, &arbitrum, Some(&OPEN_IN_USDT.len().to_string()));
+        initialize(&confirmed).await.unwrap();
+        let moved = everything(pool).await;
+        initialize(&confirmed).await.unwrap();
+        assert_eq!(everything(pool).await, moved);
+
+        // The old server runs its migrations before anything else.
+        let refused = old_migrator().await.run(pool).await.unwrap_err();
+        let newer = LAST_MIGRATION + 1;
+        assert!(
+            matches!(refused, sqlx::migrate::MigrateError::VersionMissing(version) if version == newer),
+            "{refused}"
+        );
+        assert_eq!(everything(pool).await, moved);
+        world.database.cleanup().await;
+    });
+}
+
+/// The Shop ships only once a transfer is final.
+#[test]
+fn a_transfer_that_the_old_server_saw_becomes_final() {
+    before(async |world, left| {
+        let (server, arbitrum) = switch(&world, &left).await;
+        let order = &left.orders["usdt-paid"];
+        let status = server
+            .says(&world, order, json!({"paid_asset": "USDT"}))
+            .await;
+        assert_eq!(status["usdt_arbitrum"]["finalized"], false);
+        arbitrum.finalize();
+        // The server asks right at its start, and then once a minute.
+        let server = restarted(&world, server, &arbitrum).await;
+        let all_final = async {
+            loop {
+                let transfers: (i64, i64) = sqlx::query_as(
+                    "SELECT COUNT(*), COUNT(*) FILTER (WHERE finalized) FROM usdt_observations",
+                )
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+                assert_eq!(transfers.0, 3);
+                if transfers.1 == 3 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(45), all_final)
+            .await
+            .expect("not final");
+        let status = server
+            .says(&world, order, json!({"paid_asset": "USDT"}))
+            .await;
+        assert_eq!(status["usdt_arbitrum"]["finalized"], true);
+        let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
+        let status = server
+            .says(&world, &left.orders["locks-usdt-paid"], paid)
+            .await;
+        assert_eq!(status["usdt_arbitrum"]["finalized"], true, "{status}");
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_lock_that_was_being_drained_still_comes_to_its_end() {
+    before(async |world, left| {
+        let (server, _arbitrum) = switch(&world, &left).await;
+        let accepted = &left.orders["drained-accepted"];
+        let asked = json!({"lock_resource": accepted.lock});
+        let active = json!({"status": "active", "accepted_count": 1});
+        server.wait_for_answer(DRAINED, asked.clone(), active).await;
+        server.chain.pay(address(accepted), accepted.sats());
+        let completed = json!({"status": "completed", "accepted_count": 0});
+        server.wait_for_answer(DRAINED, asked, completed).await;
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}

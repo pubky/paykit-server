@@ -240,7 +240,7 @@ impl MarketplacePreparationStore {
                 self.usdt_facts(creator_hash, target.preparation_id, &observation)?;
             if let Some(sender) = sender {
                 candidates.push(
-                    PaymentCandidate::from_observation(&facts.identity, sender)
+                    PaymentCandidate::from_observation(&facts.identity, Some(sender))
                         .map_err(|_| PersistenceError::CorruptOrMissing)?,
                 );
             } else {

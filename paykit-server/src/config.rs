@@ -20,6 +20,10 @@ pub const PAYKIT_APP_ID: &str = "paykit-server";
 /// value is a misconfiguration that would key per-IP policy by client-supplied entries.
 pub const MAX_TRUSTED_PROXY_HOPS: u8 = 8;
 
+/// The environment variable with which the operator confirms how many open orders can no longer be
+/// paid in USDT after the move from Paykit v0.1.
+pub const OPEN_USDT_ORDERS: &str = "PAYKIT_OPEN_USDT_ORDERS";
+
 #[derive(Debug)]
 pub struct Config {
     pub http: HttpConfig,
@@ -33,6 +37,8 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub rate_limits: RateLimitsConfig,
     pub shutdown: ShutdownConfig,
+    /// The value of [`OPEN_USDT_ORDERS`], if the operator has set it.
+    pub open_usdt_orders: Option<String>,
     database_url: DatabaseUrl,
     master_key: MasterKey,
     deployment_invariants: DeploymentInvariants,
@@ -120,6 +126,7 @@ impl Config {
             limits: LimitsConfig::from(raw.limits),
             rate_limits: RateLimitsConfig::from(raw.rate_limits),
             shutdown: ShutdownConfig::from(raw.shutdown),
+            open_usdt_orders: None,
             database_url,
             master_key,
             deployment_invariants: DeploymentInvariants {

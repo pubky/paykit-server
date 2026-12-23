@@ -9,6 +9,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 mod usdt;
+mod usdt_observations;
 mod usdt_proofs;
 
 use crate::{
@@ -2195,17 +2196,13 @@ impl MarketplacePreparationStore {
         preparation_id: Uuid,
         envelope: Vec<u8>,
     ) -> Result<InvoicePaymentRecordV1, PersistenceError> {
-        let plaintext = self
-            .crypto
-            .decrypt(
-                &EnvelopeContext::marketplace_settlement_payment_record(
-                    creator_hash,
-                    preparation_id,
-                ),
-                &EncryptedEnvelope::from_bytes(envelope),
-            )
-            .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        postcard::from_bytes(&plaintext).map_err(|_| PersistenceError::CorruptOrMissing)
+        InvoicePaymentRecordV1::of_order(
+            &self.crypto,
+            creator_hash,
+            preparation_id,
+            false,
+            envelope,
+        )
     }
 
     fn decrypt_marketplace_observation(
@@ -2257,9 +2254,10 @@ impl MarketplacePreparationStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         // A payment stands for the buyer's acceptance if their app has sent none. That is so while
         // the request still has to go out, and when it went out through Paykit v0.1, where nobody
-        // reads the buyer's answers any more once the seller has a Paykit v0.2 app. A buyer whose
-        // request may have gone out can have declined it, so that has to be found out first, as
-        // long as the app that was sending it goes on. Once that has ended, the payment counts.
+        // reads the buyer's answers any more. A buyer whose request may have gone out can have
+        // declined it, so that has to be found out first, as long as the app that was sending it
+        // goes on. Once that has ended, the payment counts. A request with a payment that came in
+        // time and waits for its first block hasn't expired.
         let row = sqlx::query_as::<_, MarketplaceStatusRow>(&format!(
             "WITH {PAID_ORDERS}
              SELECT preparation.id, creators.creator_lookup_hash,
@@ -2295,9 +2293,10 @@ impl MarketplacePreparationStore {
                     WHEN COALESCE(lifecycle.request_state, 'proposed')
                              IN ('proposed', 'proposal_expired')
                         AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = preparation.id)
-                        AND EXISTS (SELECT 1 FROM seller_apps
-                                    WHERE seller_apps.creator_id = preparation.creator_id)
-                    THEN 'accepted' ELSE lifecycle.request_state END AS request_state,
+                    THEN 'accepted'
+                    WHEN lifecycle.request_state = 'proposal_expired'
+                        AND EXISTS (SELECT 1 FROM timely_payments WHERE order_id = preparation.id)
+                    THEN 'proposed' ELSE lifecycle.request_state END AS request_state,
                     observation.id AS observation_id,
                     observation.observation_envelope,
                     observation.outpoint_lookup_hash,

@@ -30,7 +30,7 @@ use crate::{
 };
 
 /// The version before this one is [`CreatorCredentials`], written for Paykit v0.1.
-const SELLER_VERSION: u8 = 2;
+pub(super) const SELLER_VERSION: u8 = 2;
 const APP_VERSION: u8 = 1;
 
 /// What the server keeps about a seller: where their money goes, and under which label
@@ -605,7 +605,7 @@ impl SellerApps {
         let (creator, seller) = if bytes.first() == Some(&SELLER_VERSION) {
             let stored: StoredSeller = postcard::from_bytes(&bytes).map_err(corrupt)?;
             let seller = Seller {
-                label: Some(stored.label),
+                label: Some(stored.label).filter(|label| !label.is_empty()),
                 bitcoin_account: stored.bitcoin_account,
                 usdt_address: stored.usdt_address,
             };
@@ -663,12 +663,13 @@ pub(super) fn identity_lookup_hash(crypto: &Crypto, identity: &[u8; 32]) -> Look
 }
 
 #[derive(Serialize, Deserialize)]
-struct StoredSeller {
-    version: u8,
-    creator: String,
-    label: String,
-    bitcoin_account: Option<BitcoinAccount>,
-    usdt_address: Option<UsdtAddress>,
+pub(super) struct StoredSeller {
+    pub(super) version: u8,
+    pub(super) creator: String,
+    /// Empty for a seller who has never approved a Paykit v0.2 app.
+    pub(super) label: String,
+    pub(super) bitcoin_account: Option<BitcoinAccount>,
+    pub(super) usdt_address: Option<UsdtAddress>,
 }
 
 #[derive(Serialize, Deserialize)]

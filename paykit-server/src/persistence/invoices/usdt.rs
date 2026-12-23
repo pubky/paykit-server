@@ -386,7 +386,7 @@ impl InvoiceStore {
             )?;
             let candidate = if let Some(sender) = sender {
                 Some(
-                    PaymentCandidate::from_observation(&facts.identity, sender)
+                    PaymentCandidate::from_observation(&facts.identity, Some(sender))
                         .map_err(|_| PersistenceError::CorruptOrMissing)?,
                 )
             } else {

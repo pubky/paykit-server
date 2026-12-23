@@ -82,6 +82,10 @@ impl World {
     pub async fn new() -> Self {
         let database = TestDatabase::create().await;
         run_migrations(database.pool()).await.unwrap();
+        Self::on(database).await
+    }
+
+    pub async fn on(database: TestDatabase) -> Self {
         let crypto = Arc::new(Crypto::from_master_key(&[1; 32]).unwrap());
         let dispatch = DispatchWorld::start(Backend::Scripted).unwrap().unwrap();
         let clock = Arc::clone(dispatch.clock()) as Arc<dyn Clock>;
@@ -727,6 +731,14 @@ pub fn stored_account(account: &Account) -> BitcoinAccount {
 /// Runs `test` on a runtime with several threads, as the server's, whose stacks hold the SDK's
 /// futures in a debug build.
 pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'static) {
+    run_in(World::new, test);
+}
+
+/// The same with the world that `create` returns.
+pub fn run_in<W, C: Future<Output = W>, F: Future<Output = ()>>(
+    create: impl FnOnce() -> C + Send + 'static,
+    test: impl FnOnce(W) -> F + Send + 'static,
+) {
     std::thread::Builder::new()
         .stack_size(16 << 20)
         .spawn(move || {
@@ -736,7 +748,7 @@ pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'stati
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async { test(World::new().await).await });
+                .block_on(async { test(create().await).await });
         })
         .unwrap()
         .join()

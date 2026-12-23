@@ -7,11 +7,11 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    config::Config,
+    config::{Config, OPEN_USDT_ORDERS},
     crypto::Crypto,
     persistence::{
-        CreatorStore, DeploymentStore, InvoiceStore, MarketplacePreparationStore, ProcessLock,
-        ProcessLockLoss, ProcessLockTiming, run_migrations,
+        CreatorStore, DeploymentStore, InvoiceStore, MarketplacePreparationStore, MigrationError,
+        ProcessLock, ProcessLockLoss, ProcessLockTiming, migrate,
     },
     server::LOST_PROCESS_LOCK_DRAIN_LIMIT,
 };
@@ -28,6 +28,14 @@ pub enum StartupError {
     /// Embedded migrations could not be applied.
     #[error("postgres migration failed")]
     Migration,
+    /// The move from Paykit v0.1 ends open orders for buyers who pay in USDT, and the operator
+    /// hasn't confirmed their exact number. Nothing has changed.
+    #[error(
+        "{open} open orders can no longer be paid in USDT after this upgrade{}. Nothing was changed. \
+         Wait until they have ended, or set {OPEN_USDT_ORDERS}={open}",
+        .confirmed.map(|confirmed| format!(", not {confirmed}")).unwrap_or_default()
+    )]
+    OpenUsdtOrders { open: u64, confirmed: Option<u64> },
     /// Deployment invariants could not be recorded or validated.
     #[error("deployment initialization failed")]
     Deployment,
@@ -254,10 +262,19 @@ async fn connect_and_migrate(config: &Config) -> Result<PgPool, StartupError> {
         .connect_with(config.database_options().clone())
         .await
         .map_err(|_| StartupError::Connection)?;
-    run_migrations(&pool)
-        .await
-        .map_err(|_| StartupError::Migration)?;
-    Ok(pool)
+    let crypto = crypto(config)?;
+    match migrate(&pool, &crypto, config.open_usdt_orders.as_deref()).await {
+        Ok(()) => Ok(pool),
+        Err(MigrationError::Failed) => Err(StartupError::Migration),
+        Err(MigrationError::Unreadable) => Err(StartupError::CreatorIntegrity),
+        Err(MigrationError::OpenUsdtOrders { open, confirmed }) => {
+            Err(StartupError::OpenUsdtOrders { open, confirmed })
+        }
+    }
+}
+
+fn crypto(config: &Config) -> Result<Crypto, StartupError> {
+    Crypto::from_master_key(config.master_key().as_bytes()).map_err(|_| StartupError::Crypto)
 }
 
 async fn finalize_database_initialization(
@@ -269,10 +286,7 @@ async fn finalize_database_initialization(
         .await
         .map_err(|_| StartupError::Deployment)?;
 
-    let crypto = Arc::new(
-        Crypto::from_master_key(config.master_key().as_bytes())
-            .map_err(|_| StartupError::Crypto)?,
-    );
+    let crypto = Arc::new(crypto(config)?);
     CreatorStore::new(pool, crypto.clone())
         .scan_integrity()
         .await

@@ -249,10 +249,11 @@ impl PaymentCandidate {
         Some(candidates)
     }
 
-    /// Uses the sender authenticated when the owned observation was recorded.
+    /// `sender` is the account that signed the proof. Without it, any account may have sent the
+    /// transfer.
     pub(crate) fn from_observation(
         identity: &str,
-        sender: [u8; 20],
+        sender: Option<[u8; 20]>,
     ) -> Result<Self, VerificationError> {
         let mut parts = identity.split(':');
         let (Some(chain), Some(hash), Some(index), None) =
@@ -275,7 +276,7 @@ impl PaymentCandidate {
             identity: identity.to_owned(),
             hash,
             index,
-            senders: BTreeSet::from([Address::from(sender)]),
+            senders: sender.map(Address::from).into_iter().collect(),
         })
     }
 }
@@ -493,7 +494,7 @@ impl ArbitrumVerifier {
         recipient: &UsdtAddress,
         signed: &SignedTransfer,
     ) -> Result<Option<VerifiedTransfer>, VerificationError> {
-        let candidate = PaymentCandidate::from_observation(&signed.identity, signed.sender)?;
+        let candidate = PaymentCandidate::from_observation(&signed.identity, Some(signed.sender))?;
         self.verify_candidate(recipient, &candidate).await
     }
 
@@ -548,7 +549,10 @@ impl ArbitrumVerifier {
             return Ok(None);
         }
         let (sender, paid_to, amount) = transfer_event(log)?;
-        if !candidate.senders.contains(&sender) || paid_to != recipient.address() || amount == 0 {
+        if !(candidate.senders.is_empty() || candidate.senders.contains(&sender))
+            || paid_to != recipient.address()
+            || amount == 0
+        {
             return Err(VerificationError::InvalidProof);
         }
         let confirmations = tip
@@ -625,7 +629,7 @@ fn parse_proof(
             conversionQuoteId: String::new(),
         },
     )?;
-    PaymentCandidate::from_observation(&signed.identity, signed.sender)
+    PaymentCandidate::from_observation(&signed.identity, Some(signed.sender))
 }
 
 /// The transfer a proof names, before its signature is checked.

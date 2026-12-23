@@ -19,7 +19,7 @@ impl ObservedPayment {
 
 impl InvoiceStore {
     /// Call with the invoice row locked. Rebuild from both chains so one observer cannot erase the other.
-    pub(super) async fn project_payments(
+    pub(in crate::persistence) async fn project_payments(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         invoice: Uuid,

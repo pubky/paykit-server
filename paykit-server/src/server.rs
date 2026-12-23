@@ -104,6 +104,9 @@ pub const LOST_PROCESS_LOCK_DRAIN_LIMIT: Duration = Duration::from_secs(5);
 /// How often the sellers' apps look whether the server owns the database again.
 const SELLER_APPS_RETRY: Duration = Duration::from_secs(1);
 
+/// How often the chain is asked about the USDT transfers from Paykit v0.1.
+const USDT_OBSERVATIONS_INTERVAL: Duration = Duration::from_secs(60);
+
 /// Why a server holding the database's process lock stopped with an error.
 #[derive(Debug, Error)]
 pub enum RunError {
@@ -1272,6 +1275,11 @@ fn spawn_owned_workers(
     }
     tasks.spawn(buyer_contacts_loop(workers.clone(), runtime.clone()));
     if let Some(verifier) = workers.usdt.clone() {
+        tasks.spawn(usdt_observations_loop(
+            verifier.clone(),
+            workers.clone(),
+            runtime.clone(),
+        ));
         tasks.spawn(usdt_proofs_loop(verifier, workers.clone(), runtime.clone()));
     }
     tasks.spawn(observer_loop(workers, runtime));
@@ -2518,6 +2526,43 @@ impl ElectrumReadiness {
                             || now.saturating_duration_since(last_success) < ELECTRUM_DEGRADED_AFTER
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Follows the USDT transfers that the server saw on Paykit v0.1, until all of them are final.
+async fn usdt_observations_loop(
+    verifier: crate::usdt::ArbitrumVerifier,
+    workers: Arc<WorkerComponents>,
+    runtime: Arc<Runtime>,
+) {
+    let mut interval = tokio::time::interval(USDT_OBSERVATIONS_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = runtime.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+        if !runtime.may_start_worker_claim() {
+            if runtime.stopping() {
+                break;
+            }
+            continue;
+        }
+        let orders = &workers.marketplace_preparations;
+        tokio::select! {
+            biased;
+            _ = runtime.cancelled() => break,
+            () = runtime.admission_revoked() => {}
+            left = orders.check_usdt_observations(&verifier) => match left {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => tracing::warn!(
+                    event = "usdt_transfers_unavailable",
+                    "The USDT transfers from Paykit v0.1 can't be looked up"
+                ),
             }
         }
     }

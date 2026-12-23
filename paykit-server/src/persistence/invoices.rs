@@ -213,18 +213,21 @@ impl InvoicePaymentRecordV1 {
         Ok(record)
     }
 
-    /// Reads the stored record of an invoice.
-    pub(super) fn of_invoice(
+    /// Reads the stored record of an invoice of Locks or of the Shop's order.
+    pub(super) fn of_order(
         crypto: &Crypto,
         creator_hash: LookupHash,
-        invoice: Uuid,
+        order: Uuid,
+        is_invoice: bool,
         envelope: Vec<u8>,
     ) -> Result<Self, PersistenceError> {
+        let context = if is_invoice {
+            EnvelopeContext::invoice_payment_record(creator_hash, order)
+        } else {
+            EnvelopeContext::marketplace_settlement_payment_record(creator_hash, order)
+        };
         let record = crypto
-            .decrypt(
-                &EnvelopeContext::invoice_payment_record(creator_hash, invoice),
-                &EncryptedEnvelope::from_bytes(envelope),
-            )
+            .decrypt(&context, &EncryptedEnvelope::from_bytes(envelope))
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
         postcard::from_bytes(&record).map_err(|_| PersistenceError::CorruptOrMissing)
     }
