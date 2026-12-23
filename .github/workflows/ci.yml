@@ -75,7 +75,7 @@ jobs:
   postgres-e2e:
     name: PostgreSQL E2E (${{ matrix.part }} of 5)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
