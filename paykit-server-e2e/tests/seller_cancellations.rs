@@ -104,9 +104,9 @@ fn an_order_canceled_while_its_request_goes_out_is_withdrawn() {
         let failed = shop_order(&world, creator, &buyer, "failed", HOUR).await;
         let requests = world.setups.feeds.host().requests();
         let unsent = requests.unsent(creator).await.unwrap()[0];
-        assert!(requests.start(creator, unsent).await.unwrap().is_some());
+        let (attempt, _) = requests.start(creator, unsent).await.unwrap().unwrap();
         cancel(&world, creator, failed).await;
-        requests.not_sent(unsent, true).await.unwrap();
+        requests.not_sent(attempt, true).await.unwrap();
         assert_order(&world, failed, "permanently_failed", None).await;
         world.database.cleanup().await;
     });

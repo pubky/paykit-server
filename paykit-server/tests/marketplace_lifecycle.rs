@@ -43,6 +43,7 @@ enum Outcome {
     InvoiceNotActivated,
     PaymentDetected,
     TotalMismatch,
+    ReferenceInUse,
     Conflict,
     NotFound,
     Corrupt,
@@ -88,6 +89,7 @@ impl MarketplaceLifecyclePersistence for FakeStore {
             }
             Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
             Outcome::Conflict => Err(PersistenceError::Conflict.into()),
             Outcome::NotFound => Ok(None),
             Outcome::Corrupt => Err(PersistenceError::CorruptOrMissing.into()),
@@ -115,6 +117,7 @@ impl MarketplaceLifecyclePersistence for FakeStore {
             }
             Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
             Outcome::Conflict => Err(PersistenceError::Conflict.into()),
             Outcome::NotFound => Ok(None),
             Outcome::Corrupt => Err(PersistenceError::CorruptOrMissing.into()),
@@ -141,6 +144,7 @@ impl MarketplaceLifecyclePersistence for FakeStore {
             }
             Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
             Outcome::Conflict => Err(PersistenceError::Conflict.into()),
             Outcome::NotFound => Ok(None),
             Outcome::Corrupt => Err(PersistenceError::CorruptOrMissing.into()),
@@ -173,6 +177,7 @@ impl MarketplaceLifecyclePersistence for FakeStore {
             }
             Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
         }
     }
 }
@@ -447,6 +452,11 @@ async fn lifecycle_failures_use_stable_error_fixtures() {
             Outcome::TotalMismatch,
             "total_mismatch",
             "total does not match prepared payment",
+        ),
+        (
+            Outcome::ReferenceInUse,
+            "reference_in_use",
+            "payment reference belongs to another order",
         ),
     ] {
         let conflict = marketplace_lifecycle_router(service(outcome))

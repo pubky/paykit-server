@@ -6,6 +6,7 @@ use orders::{
     HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
     pass_proposal_expiry, references, shop_order, wait_for,
 };
+use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
     config::{Config, ConfigEnvironment},
@@ -15,6 +16,7 @@ use paykit_server::{
     seller_feeds::SellerFeedError,
 };
 use sellers::{Buyer, SellerWallet, World, run};
+use time::OffsetDateTime;
 use tokio::{sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
@@ -25,6 +27,20 @@ mod orders;
 mod sellers;
 
 const PAYKIT: &str = "paykit";
+
+async fn deadline_ms(world: &World, id: Uuid) -> u64 {
+    let deadline: OffsetDateTime = sqlx::query_scalar(
+        "SELECT payment_deadline FROM marketplace_payment_preparations WHERE id = $1
+         UNION ALL SELECT payment_deadline FROM invoices WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap();
+    (deadline.unix_timestamp_nanos() / 1_000_000)
+        .try_into()
+        .unwrap()
+}
 
 #[test]
 fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
@@ -48,7 +64,12 @@ fn an_order_reaches_its_buyer_once_and_is_paid_at_its_own_address() {
             assert_eq!(request.amount.asset.as_str(), "btc");
             assert_eq!(request.amount.value.to_string(), "0.00000100");
             assert_eq!(request.label, label);
-            assert!(request.proposal_expires_at_ms.is_some());
+            // Nobody can start to pay after the order's deadline, but a block can come later.
+            let is_shop = request.payment_reference == "shop";
+            let deadline = deadline_ms(&world, if is_shop { shop } else { locks }).await;
+            assert!(request.proposal_expires_at_ms.unwrap() < deadline);
+            let mined_by = PaymentDeadline::At(deadline + 24 * 60 * 60 * 1_000);
+            assert_eq!(request.payment_deadline, Some(mined_by));
         }
 
         let first = requests
@@ -296,7 +317,7 @@ fn an_app_that_can_not_list_its_requests_yet_reads_on_later() {
 }
 
 #[test]
-fn a_send_with_an_unclear_end_is_never_repeated() {
+fn a_send_with_an_unclear_end_holds_up_no_other_order() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
         let creator = &seller.creator;
@@ -312,12 +333,18 @@ fn a_send_with_an_unclear_end_is_never_repeated() {
         assert!(matches!(sent, Err(SellerFeedError::App(_))));
         assert_order(&world, unclear, "sending", None).await;
 
-        // It holds up no other order.
         let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
         orders.send(creator).await.unwrap();
         assert_order(&world, unclear, "sending", None).await;
         assert_order(&world, next, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["next"]);
+
+        // The store took nothing of the first one, so it goes out now.
+        feeds.read(creator).await.unwrap();
+        assert_order(&world, unclear, "queued", None).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, unclear, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["next", "unclear"]);
         world.database.cleanup().await;
     });
 }

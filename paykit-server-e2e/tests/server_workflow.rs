@@ -136,6 +136,7 @@ impl ElectrumPort for DeterministicElectrum {
                         outpoint: *outpoint,
                         sats: *sats,
                         confirmations: 6,
+                        block_time: None,
                         present: true,
                     })
             })

@@ -156,7 +156,9 @@ impl SellerAppHost {
             Err(SellerAppError::Paykit(error)) if app.join.is_none() && has_expired(&error) => {
                 return Err(SellerAppError::Unfinished);
             }
-            read => read?,
+            read => {
+                read?;
+            }
         }
         if !same_rights(paykit.app().cert().scopes(), &rights(&app.label)?) {
             return Err(SellerAppError::Unfinished);
@@ -295,7 +297,10 @@ fn has_expired(error: &PaykitError) -> bool {
 
 /// Reads an app's feed to its end, and until the app has taken its newest certificate and lists
 /// the seller's requests under it.
-pub(crate) async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+///
+/// A read first sends again what the app couldn't send earlier. Returns whether all of that got
+/// through.
+pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
     loop {
@@ -333,14 +338,14 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<(), SellerAppError> {
         if listed == Some(app.cert().hash()) {
             // With a certificate that Paykit refuses, the app does nothing until the seller
             // renews it.
-            return if summary.records_unlisted.is_some()
+            if summary.records_unlisted.is_some()
                 || summary.scope_keys_awaited
                 || paykit.certificate_refused().is_some()
             {
-                Err(SellerAppError::Unfinished)
-            } else {
-                Ok(())
-            };
+                return Err(SellerAppError::Unfinished);
+            }
+            let waits = |event: &AppEvent| matches!(event, AppEvent::KeptBatchesWaiting { .. });
+            return Ok(!report.events.iter().any(waits));
         }
         if read_again {
             return Err(SellerAppError::Unfinished);

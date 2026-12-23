@@ -14,7 +14,6 @@ use bdk_electrum::{
     electrum_client::{Client, ConfigBuilder, Error as ElectrumError},
 };
 use bitcoin::{Address, Network, constants::genesis_block};
-#[cfg(any(test, feature = "test-utils"))]
 use time::OffsetDateTime;
 
 use crate::{
@@ -166,14 +165,18 @@ fn observe_blocking(
         .tx_update
         .seen_ats
         .iter()
-        .map(|(txid, _)| (*txid, 0))
+        .map(|(txid, _)| (*txid, (0, None)))
         .collect::<HashMap<_, _>>();
     for (anchor, txid) in &response.tx_update.anchors {
         let confirmations = tip_height
             .checked_sub(anchor.block_id.height)
             .and_then(|distance| distance.checked_add(1))
             .ok_or(ObserverError::Unavailable)?;
-        confirmations_by_txid.insert(*txid, confirmations);
+        let block_time = i64::try_from(anchor.confirmation_time)
+            .ok()
+            .and_then(|seconds| OffsetDateTime::from_unix_timestamp(seconds).ok())
+            .ok_or(ObserverError::InvalidObservation)?;
+        confirmations_by_txid.insert(*txid, (confirmations, Some(block_time)));
     }
     let targets_by_script = parsed_targets
         .iter()
@@ -187,7 +190,7 @@ fn observe_blocking(
         if !processed_txids.insert(txid) {
             continue;
         }
-        let confirmations = confirmations_by_txid
+        let (confirmations, block_time) = confirmations_by_txid
             .get(&txid)
             .copied()
             .ok_or(ObserverError::InvalidObservation)?;
@@ -204,6 +207,7 @@ fn observe_blocking(
                     outpoint,
                     sats: output.value.to_sat(),
                     confirmations,
+                    block_time,
                     present: true,
                 });
             }
@@ -219,6 +223,7 @@ fn observe_blocking(
                 outpoint: current.outpoint(),
                 sats: current.sats(),
                 confirmations: 0,
+                block_time: None,
                 present: false,
             });
         }
@@ -352,6 +357,7 @@ fn validate_batch(
             }
             if i32::try_from(output.confirmations).is_err()
                 || (!output.present && output.confirmations != 0)
+                || (output.confirmations == 0 && output.block_time.is_some())
             {
                 return Err(ObserverError::InvalidObservation);
             }
@@ -378,6 +384,7 @@ fn validate_batch(
                 outpoint,
                 observed_sats: output.sats,
                 confirmations: output.confirmations,
+                block_time: output.block_time,
                 present: output.present,
             })
         })

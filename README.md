@@ -201,7 +201,8 @@ else over `payment_window`; never clamped) and, when the feed is unavailable or 
 `503 dependency_unavailable`. Changing the amount, asset, window, description or the
 filter (omitted counts as different from any list) under the same `operation_id` is
 `409 operation_conflict`. `POST /marketplace/payment-requests/activate` takes a closed
-`{creator, invoice_id, amount, asset}`; a different amount or asset is `409 total_mismatch`;
+`{creator, invoice_id, amount, asset}`; a different amount or asset is `409 total_mismatch`,
+and a `reference` of another activated invoice of the Creator is `409 reference_in_use`;
 the response echoes `amount`, `asset`, `accepted_assets` and `payment_amounts`. The
 proposal accept-by stays `min(proposal_acceptance_window, payment_window / 2)`, so a
 1,800 second window gives a 15 minute accept-by and a 30 minute payment deadline. A request
@@ -292,7 +293,9 @@ cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invo
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg if the
 buyer has their Receipt; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
-terms and requires operator attention. Exact activation and void replay still return their
+terms and requires operator attention; `reference_in_use` means another activated invoice
+of the Creator already has this `reference`, so the caller voids this one and prepares one
+with a `reference` of its own. Exact activation and void replay still return their
 stored `200` response. Persisted-state and database-integrity faults fail with
 non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 

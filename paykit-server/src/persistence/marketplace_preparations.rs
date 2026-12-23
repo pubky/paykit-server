@@ -84,6 +84,9 @@ pub enum MarketplaceLifecyclePersistenceError {
     /// Caller amount or asset differs from the authoritative prepared terms.
     #[error("marketplace payment total does not match")]
     TotalMismatch,
+    /// Another order of the seller was activated with this payment reference.
+    #[error("payment reference belongs to another order")]
+    ReferenceInUse,
     /// A different immutable business outcome was already recorded.
     #[error("marketplace business resolution conflicts with persisted outcome")]
     ResolutionConflict,
@@ -1184,12 +1187,12 @@ impl MarketplacePreparationStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
-        if creator_id.is_none() {
+        let Some(creator_id) = creator_id else {
             tx.commit()
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
             return Ok(None);
-        }
+        };
         let Some(row) = self
             .load_lifecycle_locked(&mut tx, input.creator, input.invoice_id)
             .await?
@@ -1312,6 +1315,21 @@ impl MarketplacePreparationStore {
                 .map_err(|_| PersistenceError::CorruptOrMissing)?
                 .as_bytes(),
         );
+        // After a crash, the reference alone tells which request in the seller's app is the
+        // order's. The lock on the seller keeps two activations from both finding it free.
+        let in_use: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM outbox WHERE creator_id = $1 AND proposal_lookup_hash = $2
+             )",
+        )
+        .bind(creator_id)
+        .bind(proposal_lookup_hash.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if in_use {
+            return Err(MarketplaceLifecyclePersistenceError::ReferenceInUse);
+        }
         sqlx::query(
             "UPDATE marketplace_payment_preparations
              SET state = 'active', activated_at = $2, payment_deadline = $3,
@@ -2034,11 +2052,12 @@ impl MarketplacePreparationStore {
         let written = sqlx::query(
             "INSERT INTO bitcoin_observations
              (id, marketplace_preparation_id, observation_envelope, outpoint_lookup_hash,
-              confirmations, present, active, first_observed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7)
+              confirmations, present, active, first_observed_at, block_time)
+             VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8)
              ON CONFLICT (outpoint_lookup_hash) DO UPDATE SET
                  confirmations = EXCLUDED.confirmations,
                  present = EXCLUDED.present,
+                 block_time = EXCLUDED.block_time,
                  active = TRUE,
                  updated_at = clock_timestamp()
              WHERE bitcoin_observations.marketplace_preparation_id =
@@ -2051,6 +2070,7 @@ impl MarketplacePreparationStore {
         .bind(confirmations)
         .bind(input.present)
         .bind(first_observed_at)
+        .bind(input.block_time)
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;

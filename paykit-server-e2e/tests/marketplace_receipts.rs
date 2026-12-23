@@ -248,8 +248,9 @@ async fn a_resolution_and_a_receipt_store_are_serialized() {
     let creator_id = creator_id(&rig).await;
     let mut invoices = Vec::new();
     for operation in ["resolve-first-order", "store-first-order"] {
+        let reference = Uuid::new_v4().to_string();
         let (_, prepared) = rig
-            .prepare(operation, "50000", "BTC", &["BTC"], 3_600)
+            .prepare_with_reference(&reference, operation, "50000", "BTC", &["BTC"], 3_600)
             .await;
         let invoice = invoice_id(&prepared);
         assert_eq!(

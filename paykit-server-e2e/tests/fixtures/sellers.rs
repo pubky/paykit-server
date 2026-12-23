@@ -49,6 +49,7 @@ use pubky_dispatch_core::{
 };
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
 use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
+use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
@@ -80,7 +81,7 @@ impl World {
             .build()
             .unwrap();
         let setups = SellerSetups {
-            feeds: Arc::new(SellerFeeds::new(host(&database, &crypto, &dispatch))),
+            feeds: Arc::new(SellerFeeds::new(host(database.pool(), &crypto, &dispatch))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -102,7 +103,12 @@ impl World {
 
     /// The server's side as after a restart.
     pub fn host(&self) -> SellerAppHost {
-        host(&self.database, &self.crypto, &self.dispatch)
+        self.host_on(self.database.pool())
+    }
+
+    /// The server's side with database connections of its own.
+    pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
+        host(pool, &self.crypto, &self.dispatch)
     }
 
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
@@ -468,15 +474,15 @@ impl Protocol for Chat {
     }
 }
 
-fn host(database: &TestDatabase, crypto: &Arc<Crypto>, dispatch: &DispatchWorld) -> SellerAppHost {
+fn host(pool: &PgPool, crypto: &Arc<Crypto>, dispatch: &DispatchWorld) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
-        database.pool(),
+        pool,
         Arc::clone(crypto),
         SellerAppEnv {
             transport: dispatch.transport(),
             homeserver: Arc::clone(dispatch.files()) as _,
-            rail: Arc::new(SellerPayments::new(database.pool(), Arc::clone(crypto))),
+            rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,
         },

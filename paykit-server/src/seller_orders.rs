@@ -13,7 +13,8 @@ use paykit_sdk_v02::{
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
     RequestDestination, RequestDraft,
 };
-use pubky_dispatch_client::app::AppError;
+use pubky_dispatch_client::{app::AppError, error::ClientError, transport::TransportError};
+use pubky_dispatch_core::http::ErrorCode;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::Notify, task::JoinSet};
 use uuid::Uuid;
@@ -26,7 +27,7 @@ use crate::{
     },
     persistence::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
-        SellerRequests, UndeliveredRequest, identity_key,
+        SellerRequests, SentRequest, UndeliveredRequest, identity_key,
     },
     seller_app::{SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
@@ -41,6 +42,10 @@ const YOUNG: Duration = Duration::from_secs(120);
 /// One call sends at most this many waiting messages. A use of an app also gives at most this
 /// many buyers what they are owed, so that others get to use it in between.
 const MESSAGES_PER_FLUSH: usize = 4;
+/// How long after an order's deadline the block with its payment can come. An order is paid in time
+/// if the server first sees the payment before that deadline, but Paykit goes by the block's time:
+/// the payment can be mined much later, and a block can be dated two hours ahead.
+const MINED_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
 /// What the buyer's app gets to show for a request that was paid without a proof.
 const PAID_OUTSIDE: &str = "Paid outside Paykit";
 /// The name of Paykit's messages among an app's.
@@ -216,7 +221,7 @@ impl SellerOrders {
                         let Some(at) = paykit.message_delivery(&request.message_id).await? else {
                             continue;
                         };
-                        let at = delivery(&at);
+                        let at = RequestDelivery::from(&at);
                         if at != request.delivery {
                             requests.set_delivery(request.id, at).await?;
                             request.delivery = at;
@@ -309,47 +314,73 @@ impl Drop for Served {
 }
 
 /// Sends the request of one order. An order gets one request in its life, so one whose sending
-/// had an unclear end stays `sending` and isn't sent again: neither a failed store nor a server
-/// that stopped in between tells whether the request went out.
+/// had an unclear end stays `sending` until the next read of the feed finds out whether the
+/// request went out.
 async fn send_order(
     paykit: &mut Paykit,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     id: Uuid,
 ) -> Result<(), SellerAppError> {
-    let Some(intent) = requests.start(creator, id).await? else {
+    let Some((attempt, intent)) = requests.start(creator, id).await? else {
         return Ok(());
     };
     let (Ok((buyer, draft)), Ok(expires_at)) = (request(&intent), intent.proposal_expires_at())
     else {
-        return Ok(requests.not_sent(id, false).await?);
+        return Ok(requests.not_sent(attempt, false).await?);
     };
     match Box::pin(paykit.send_request(buyer, draft)).await {
         Ok(sent) => {
             let request = sent.request.ok_or(PersistenceError::CorruptOrMissing)?;
-            let (hash, delivery) = (request.request_hash, delivery(&sent.delivery));
-            requests
-                .sent(id, &sent.msg_id, &hash, expires_at, delivery)
-                .await?;
-            Ok(())
+            let request = SentRequest {
+                message_id: sent.msg_id,
+                request_hash: request.request_hash,
+                sent_at: None,
+                proposal_expires_at: expires_at,
+                delivery: (&sent.delivery).into(),
+                answer: None,
+            };
+            Ok(requests.sent(creator, attempt, &request).await?)
         }
-        // The request may have gone out, or still go out with the app's next write.
-        Err(error @ PaykitError::Client(AppError::Store(_))) => Err(error.into()),
-        // After any other error nothing went out.
         Err(error) => {
-            let again = !matches!(
-                error,
-                PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
-            );
-            requests.not_sent(id, again).await?;
+            if nothing_went_out(&error) {
+                let again = !matches!(error, PaykitError::Lib(_));
+                requests.not_sent(attempt, again).await?;
+            }
             let error = SellerAppError::from(error);
             // Trouble with one order doesn't hold up the others.
-            if error.needs_reconnect() {
-                Err(error)
-            } else {
-                Ok(())
-            }
+            if error.ends_use() { Err(error) } else { Ok(()) }
         }
+    }
+}
+
+/// Whether it is certain after this error that nothing of a request is on its way. It isn't if
+/// the store failed, the app has to recover first, or an answer didn't come or doesn't verify.
+fn nothing_went_out(error: &PaykitError) -> bool {
+    match error {
+        PaykitError::Refused(refusal) => !matches!(
+            refusal,
+            Refusal::NotCurrent(_) | Refusal::RecoveryNeeded(_) | Refusal::CertificateRefused(_)
+        ),
+        PaykitError::Lib(paykit_lib_v02::Error::Validation(_))
+        | PaykitError::Conflict(_)
+        | PaykitError::Homeserver(_) => true,
+        PaykitError::Client(error) => {
+            let recovers = matches!(
+                error.code(),
+                Some(ErrorCode::NotCurrent | ErrorCode::CertExpired | ErrorCode::RecoveryRequired)
+            );
+            !recovers
+                && matches!(
+                    error,
+                    AppError::ExpiredUnsent
+                        | AppError::Ahead { .. }
+                        | AppError::NotAnsweringAsAccount { .. }
+                        | AppError::Transport(TransportError::Connect(_))
+                        | AppError::Dispatch(ClientError::Dispatch { .. })
+                )
+        }
+        _ => false,
     }
 }
 
@@ -365,10 +396,13 @@ async fn give(
         Box::pin(paykit.flush()).await?;
     }
     let message = match request.owed {
-        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await? {
-            Some(receipt) => receipt,
+        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
+            Ok(Some(receipt)) => receipt,
             // A request takes only one proof, so one that doesn't fit the order ends it.
-            None => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
+            Ok(None) => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
+            // The block came too late for a receipt, although the order is paid.
+            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
+            Err(error) => return Err(error.into()),
         },
         Owed::Cancellation | Owed::Closing => {
             let reason = (!request.canceled).then(|| PAID_OUTSIDE.to_owned());
@@ -397,6 +431,9 @@ async fn give(
 /// It always names where to pay. An order that can be paid in one way asks for the exact amount
 /// in that currency. One that can be paid in several asks for its price, with a fixed rate for
 /// each other currency: a buyer's app offers no currency without one.
+///
+/// A buyer can start to pay it until the proposal expires, which is always before the deadline of
+/// its order. Its own payment deadline is later, see [`MINED_WITHIN`].
 fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), PersistenceError> {
     let terms = intent.terms().map_err(corrupt)?;
     let buyer = parse_reader(intent.reader_pubky()).map_err(corrupt)?;
@@ -435,7 +472,8 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
     );
     draft.conversion = rates.map(Conversion::Fixed);
     draft.proposal_expires_at_ms = milliseconds(terms.proposal_expires_at.as_deref())?;
-    draft.payment_deadline_ms = milliseconds(terms.payment_deadline.as_deref())?;
+    let deadline = milliseconds(terms.payment_deadline.as_deref())?;
+    draft.payment_deadline_ms = deadline.map(|at| at + MINED_WITHIN.as_millis() as u64);
     if !terms.metadata.is_empty() {
         draft.metadata = Some(terms.metadata.clone());
     }
@@ -465,12 +503,14 @@ fn milliseconds(time: Option<&str>) -> Result<Option<u64>, PersistenceError> {
     milliseconds.try_into().map(Some).map_err(corrupt)
 }
 
-fn delivery(message: &MessageDelivery) -> RequestDelivery {
-    match message {
-        MessageDelivery::WaitingForAdmission { .. } => RequestDelivery::WaitingForBuyer,
-        MessageDelivery::Accepted { .. } => RequestDelivery::Delivered,
-        MessageDelivery::Failed { .. } => RequestDelivery::Failed,
-        _ => RequestDelivery::OnItsWay,
+impl From<&MessageDelivery> for RequestDelivery {
+    fn from(message: &MessageDelivery) -> Self {
+        match message {
+            MessageDelivery::WaitingForAdmission { .. } => Self::WaitingForBuyer,
+            MessageDelivery::Accepted { .. } => Self::Delivered,
+            MessageDelivery::Failed { .. } => Self::Failed,
+            _ => Self::OnItsWay,
+        }
     }
 }
 
@@ -493,6 +533,8 @@ fn corrupt<E>(_: E) -> PersistenceError {
 
 #[cfg(test)]
 mod tests {
+    use pubky_dispatch_client::{app::Refusal as ClientRefusal, store::StoreError};
+
     use super::*;
     use crate::application::marketplace_terms::tests::intent;
 
@@ -547,7 +589,7 @@ mod tests {
     }
 
     /// The deadline of an order is the end of its rate, so it has to be there also when the
-    /// request carries no rate.
+    /// request carries no rate. A block can come up to 24 hours later.
     #[test]
     fn a_request_can_be_paid_until_the_deadline_of_its_order() {
         let bitcoin = ("btc", "0.000012345679012346");
@@ -562,7 +604,7 @@ mod tests {
             let draft = request(&order).unwrap().1;
             assert_eq!(draft.conversion.is_some(), endpoints.len() > 1);
             assert_eq!(draft.proposal_expires_at_ms, Some(1_797_856_200_000));
-            assert_eq!(draft.payment_deadline_ms, Some(1_797_858_000_000));
+            assert_eq!(draft.payment_deadline_ms, Some(1_797_944_400_000));
         }
     }
 
@@ -600,6 +642,44 @@ mod tests {
                     .map(|(id, payload)| (id.as_str(), payload.as_str())))
             );
             assert_eq!(offered.len(), endpoints.len());
+        }
+    }
+
+    #[test]
+    fn a_send_counts_as_failed_only_if_nothing_can_be_on_its_way() {
+        let answer = |status, code| {
+            PaykitError::from(AppError::Dispatch(ClientError::Dispatch {
+                status,
+                code,
+                message: String::new(),
+                current: serde_json::Value::Null,
+                known_version: None,
+                retry_after: None,
+            }))
+        };
+        for failed in [
+            answer(429, ErrorCode::RateLimited),
+            answer(503, ErrorCode::Unavailable),
+            AppError::Transport(TransportError::Connect(String::new())).into(),
+            AppError::ExpiredUnsent.into(),
+            PaykitError::Homeserver(TransportError::Timeout),
+            PaykitError::Refused(Refusal::DispatchUnavailable(String::new())),
+        ] {
+            assert!(nothing_went_out(&failed), "{failed:?}");
+        }
+        for unclear in [
+            answer(403, ErrorCode::NotCurrent),
+            answer(503, ErrorCode::RecoveryRequired),
+            PaykitError::Refused(Refusal::NotCurrent(String::new())),
+            AppError::Transport(TransportError::Timeout).into(),
+            AppError::Transport(TransportError::Other(String::new())).into(),
+            AppError::Dispatch(ClientError::BadServiceSignature { status: 503 }).into(),
+            AppError::InvalidData(String::new()).into(),
+            AppError::Store(StoreError::Unknown).into(),
+            AppError::Refused(ClientRefusal::RestoreQuestionOpen).into(),
+            AppError::Refused(ClientRefusal::Stopped).into(),
+        ] {
+            assert!(!nothing_went_out(&unclear), "{unclear:?}");
         }
     }
 

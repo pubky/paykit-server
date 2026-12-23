@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal};
+use paykit_sdk_v02::{Paykit, PaykitError, Refusal};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     transport::BoxFuture,
@@ -20,9 +20,12 @@ use uuid::Uuid;
 
 use crate::{
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
-    persistence::{PersistenceError, SellerAppStage, SellerAppStore, SellerRequests},
+    persistence::{
+        PersistenceError, SellerAppStage, SellerAppStore, SellerRequests, UnclearRequest,
+    },
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
+    seller_lookup::{answer, look_up},
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -70,8 +73,8 @@ struct OpenApp {
     paykit: Paykit,
     store: Arc<SellerAppStore>,
     used_at: Instant,
-    /// The buyers' answers that are on their orders. After loading the app none is known to be,
-    /// because the server can have stopped in between.
+    /// The buyers' answers that are on their orders, or get there along with their requests. After
+    /// loading the app none is known to be, because the server can have stopped in between.
     recorded: Vec<Answer>,
 }
 
@@ -164,7 +167,8 @@ impl SellerFeeds {
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
                 // Nobody opens an app that has ended, so the answers it knows come first.
-                record_answers(&mut app, self.host.requests(), creator).await?;
+                let requests = self.host.requests();
+                record_news(&mut app, requests, creator, Vec::new(), false).await?;
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
@@ -234,8 +238,8 @@ impl SellerFeeds {
         }))
     }
 
-    /// Reads the seller's feed to its end, records the buyers' answers on their orders, and
-    /// returns a wait for more.
+    /// Reads the seller's feed to its end, finds out which of the unclear requests went out,
+    /// records the buyers' answers on their orders, and returns a wait for more.
     pub async fn read(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -419,7 +423,7 @@ impl SellerFeeds {
     }
 }
 
-/// Reads an app's feed, and records the answers in it. Returns whether that was all of it, and a
+/// Reads an app's feed, and records what is in it. Returns whether that was all of it, and a
 /// wait for more.
 fn read_news(
     app: &mut OpenApp,
@@ -428,10 +432,17 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
+        let (unclear, all_sent) = match &read {
+            // Nothing is being sent now, because that takes the app as well.
+            Ok(all_sent) => (requests.unclear(&creator).await?, *all_sent),
+            // The buyer's answer can be in what the app hasn't read. And what a removed app
+            // couldn't send is gone with it, although it has a record of it.
+            Err(_) => (Vec::new(), false),
+        };
         // Also after a failed read, which can have taken some answers before it failed.
-        let recorded = record_answers(app, &requests, &creator).await;
+        let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
         let finished = match read {
-            Ok(()) => true,
+            Ok(_) => true,
             // The wait says when it's worth reading on.
             Err(SellerAppError::Unfinished) => false,
             Err(error) => return Err(error),
@@ -441,39 +452,48 @@ fn read_news(
     })
 }
 
-/// Records what the buyers have answered since the last time. The app can take an answer at any
-/// use, and doesn't tell of each.
-async fn record_answers(
+/// Records what became of the `unclear` requests, and what the buyers have answered since the last
+/// time. The app can take an answer at any use, and doesn't tell of each.
+async fn record_news(
     app: &mut OpenApp,
     requests: &SellerRequests,
     creator: &CreatorPubky,
+    unclear: Vec<UnclearRequest>,
+    all_sent: bool,
 ) -> Result<(), SellerAppError> {
-    let activity = match app.paykit.payee_activity().await {
+    let mut activity = match app.paykit.payee_activity().await {
         Ok(activity) => activity,
         // The app doesn't list all of the seller's requests yet.
         Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    let answers: Vec<_> = activity.iter().filter_map(answer).collect();
+    let decided = look_up(&mut app.paykit, unclear, &mut activity, all_sent).await;
     // An app that another server has opened meanwhile may know too little.
-    if answers != app.recorded && app.store.is_writer().await? {
+    if !app.store.is_writer().await? {
+        return Ok(());
+    }
+    for (order, request) in decided.iter().flatten() {
+        let recorded = match request {
+            Some(request) => requests.sent(creator, order.attempt, request).await,
+            None => requests.not_sent(order.attempt, true).await,
+        };
+        // Trouble with one order holds up neither the others nor the answers.
+        if recorded.is_err() {
+            tracing::warn!(
+                event = "paykit_unclear_request_not_recorded",
+                "What became of an order's request can't be recorded"
+            );
+        }
+    }
+    let answers: Vec<_> = activity
+        .iter()
+        .filter_map(|sale| Some((sale.request_hash?, answer(sale)?)))
+        .collect();
+    if answers != app.recorded {
         requests.answered(creator, &answers).await?;
         app.recorded = answers;
     }
-    Ok(())
-}
-
-fn answer(sale: &PayeeActivity) -> Option<Answer> {
-    let state = match sale.status {
-        PayeeStatus::Accepted => PaymentRequestLifecycleState::Accepted,
-        PayeeStatus::Rejected => PaymentRequestLifecycleState::Rejected,
-        PayeeStatus::Cancelled => PaymentRequestLifecycleState::Canceled,
-        PayeeStatus::ProofReceived | PayeeStatus::Receipted => {
-            PaymentRequestLifecycleState::ProofSubmitted
-        }
-        _ => return None,
-    };
-    Some((sale.request_hash?, state))
+    decided.map(|_| ())
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.
