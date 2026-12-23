@@ -82,15 +82,17 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
       AND lifecycle.request_state NOT IN ('rejected', 'canceled', 'proof_submitted')
 )";
 
-/// The requests whose buyer is owed something that the server can send now, next to
-/// [`PAID_ORDERS`]. For a USDT transfer the receipt comes first: it is Paykit's credit, which
-/// makes the order paid. From then on it is owed, whatever becomes of the transfer.
-const OWED_REQUESTS: &str = "owed_requests AS (
+/// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a Bitcoin payment
+/// brings about is due only while that is in a block. For a USDT transfer the receipt comes first:
+/// it is Paykit's credit, which makes the order paid. From then on it is due, whatever becomes of
+/// the transfer. The `owed_requests` are those for which the server can send something now, because
+/// no earlier try failed a moment ago.
+const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
            proof.pays AND NOT proof.credited AS uncredited
     FROM outbox LEFT JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
-    WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
+    WHERE outbox.owed IS NOT NULL
       AND CASE
           WHEN outbox.owed = 'cancellation' THEN TRUE
           WHEN outbox.owed = 'receipt' AND proof.outbox_id IS NOT NULL
@@ -100,6 +102,8 @@ const OWED_REQUESTS: &str = "owed_requests AS (
               WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
           )
       END
+), owed_requests AS (
+    SELECT * FROM due_requests WHERE next_attempt_at <= NOW()
 )";
 
 /// How far a request has got on its way to the buyer.
@@ -219,9 +223,9 @@ pub struct OwedRequest {
 /// How often Paykit is asked to credit a USDT transfer, within about 45 minutes.
 const CREDIT_TRIES: i32 = 9;
 
-/// The stored form of an [`OwedRequest`]. The hash and what is owed are missing until it's known
-/// whether the request went out. The last field says whether Paykit still has to credit a USDT
-/// transfer to it.
+/// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
+/// went out, and what is owed also until the order is canceled or paid. The last field says whether
+/// Paykit still has to credit a USDT transfer to it.
 type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, i32, bool);
 
 impl OwedRequest {
@@ -707,8 +711,9 @@ impl SellerRequests {
     }
 
     /// The requests of the seller's canceled and paid orders that may still wait in the app. `None`
-    /// stands for one that may have gone out, which has to be found out first. One that nobody can
-    /// pay any more doesn't count.
+    /// stands for one that can't be canceled yet: it may have gone out, which has to be found out
+    /// first, or its payment has been seen but is in no block, and may still be undone. One that
+    /// nobody can pay any more doesn't count.
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
@@ -722,12 +727,10 @@ impl SellerRequests {
              JOIN creators ON creators.id = outbox.creator_id
              WHERE creators.creator_lookup_hash = $1
                AND (outbox.status IN ('sent', 'waiting_for_buyer')
-                        AND outbox.owed IN ('cancellation', 'closing')
-                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR EXISTS (
-                        SELECT 1 FROM paid_orders
-                        WHERE order_id = COALESCE(outbox.marketplace_preparation_id,
-                                                  outbox.invoice_id)
-                    )))"
+                        AND (outbox.owed IN ('cancellation', 'closing')
+                             OR outbox.id IN (SELECT id FROM open_requests)
+                                 AND outbox.paid_unproven_at IS NULL AND {PAYMENT_SEEN})
+                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN}))"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)
@@ -737,13 +740,14 @@ impl SellerRequests {
     }
 
     /// Records that a request that was paid without a proof is being closed. From here on its
-    /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is gone
-    /// already, or there is a proof.
+    /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is in no
+    /// block any more, or there is a proof.
     pub async fn close(&self, request: &mut OwedRequest) -> Result<bool, PersistenceError> {
-        let closing = sqlx::query(
-            "UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
-             WHERE id = $1 AND owed = 'closing'",
-        )
+        let closing = sqlx::query(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
+             WHERE id = $1 AND owed = 'closing' AND id IN (SELECT id FROM due_requests)"
+        ))
         .bind(request.id)
         .execute(&self.pool)
         .await
