@@ -24,6 +24,11 @@ const SOON: Duration = Duration::from_secs(45);
 
 /// The creator publishes a lock that opens for [`PRICE`] sats. Returns its address.
 pub fn publish_lock(world: &World, creator: &SellerWallet) -> String {
+    publish_lock_for(world, creator, "BTC", PRICE)
+}
+
+/// As [`publish_lock`], for a price in the smallest unit of `asset`.
+pub fn publish_lock_for(world: &World, creator: &SellerWallet, asset: &str, amount: u64) -> String {
     let pubky = creator.creator.to_string();
     let lock = ContentLock {
         version: CONTENT_LOCK_VERSION,
@@ -35,8 +40,8 @@ pub fn publish_lock(world: &World, creator: &SellerWallet) -> String {
             verifier_type: VerifierType::PaykitPayment,
             params: json!({
                 "recipient_pubky": pubky,
-                "amount": PRICE.to_string(),
-                "asset": "BTC",
+                "amount": amount.to_string(),
+                "asset": asset,
                 "payment_in": 24,
             }),
         }],

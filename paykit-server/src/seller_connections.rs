@@ -195,7 +195,7 @@ pub fn seller_preparation(
     .with_conversion_payment_window(paykit.conversion_payment_window)
 }
 
-/// `POST /invoices` for sellers on Paykit v0.2, in Bitcoin.
+/// `POST /invoices` for sellers on Paykit v0.2.
 pub fn seller_invoices(
     orders: Arc<SellerOrders>,
     locks: Arc<dyn LockFetcher>,
@@ -219,7 +219,7 @@ pub fn seller_invoices(
     .with_orders(orders)
 }
 
-/// `POST /v2/invoices` for sellers on Paykit v0.2, in Bitcoin.
+/// `POST /v2/invoices` for sellers on Paykit v0.2.
 pub fn seller_invoices_v2(
     orders: Arc<SellerOrders>,
     invoices: InvoiceStore,

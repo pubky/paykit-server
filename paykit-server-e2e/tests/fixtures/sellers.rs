@@ -13,7 +13,7 @@ use http_relay::HttpRelay;
 use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus,
     RequestView, RequestedScopes, Timer,
     rail::{FakeRail, Rail},
 };
@@ -565,7 +565,28 @@ impl Buyer {
     }
 
     pub async fn try_pay(&mut self, request: &RequestView) -> Result<PayOutcome, PaykitError> {
-        let options = PayOptions::default();
+        self.pay_with(request, PayOptions::default()).await
+    }
+
+    /// Pays a request in another currency. The buyer agrees to the amount that they see.
+    pub async fn try_pay_converted(
+        &mut self,
+        request: &RequestView,
+    ) -> Result<PayOutcome, PaykitError> {
+        let quote = self.try_pay(request).await;
+        let Err(Some(Refusal::PricedByRate { payment })) = quote.as_ref().map_err(|e| e.refusal())
+        else {
+            return quote;
+        };
+        let options = PayOptions::default().with_rate_authorized((**payment).clone());
+        self.pay_with(request, options).await
+    }
+
+    async fn pay_with(
+        &mut self,
+        request: &RequestView,
+        options: PayOptions,
+    ) -> Result<PayOutcome, PaykitError> {
         Box::pin(self.app.pay_request(&request.request, options))
             .await
             .outcome

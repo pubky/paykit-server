@@ -3,13 +3,18 @@
 
 use std::{sync::Arc, time::Duration};
 
+use alloy_primitives::Address;
 use axum::http::StatusCode;
-use locks::{BUNDLE, PRICE, invoice, publish_lock, requested};
-use orders::{market, now, pay_request, references};
+use locks::{BUNDLE, PRICE, invoice, publish_lock, publish_lock_for, requested};
+use orders::{market, now, pay_request, pay_with, references};
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::create_invoice::{ReaderWalletError, ReaderWallets},
-    domain::locks::{ReaderPubky, parse_reader},
+    config::UsdtConfig,
+    domain::{
+        locks::{ReaderPubky, parse_reader},
+        receiving::USDT_ENDPOINT,
+    },
     persistence::identity_key,
     seller_setup::SellerSetupError,
 };
@@ -22,6 +27,7 @@ use running::Running as Locks;
 use sellers::{SellerWallet, WAIT, World, run};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use usdt::{Account, Arbitrum, account_of, report_transfer, request_of};
 
 mod common;
 #[path = "fixtures/locks.rs"]
@@ -32,6 +38,8 @@ mod orders;
 mod running;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+#[path = "fixtures/usdt.rs"]
+mod usdt;
 
 const INVOICES: &str = "/invoices";
 const INVOICES_V2: &str = "/v2/invoices";
@@ -42,7 +50,9 @@ const REQUEST: &str = "/payment-requests/status";
 const DRAIN: &str = "/payment-request-drains";
 const DRAINED: &str = "/payment-request-drain-lookups";
 const CLEANUP: &str = "/payment-request-drain-cleanups";
+const SETUP_STATUS: &str = "/setup/status";
 const OTHER_BUNDLE: &str = "000G40R40M30E209185GR38E2W";
+const THIRD_BUNDLE: &str = "000G40R40M30E209185GR38E3W";
 
 /// An invoice whose deadline Locks sets.
 fn invoice_v2(creator: &SellerWallet, lock: &str, reader: &ReaderPubky) -> Value {
@@ -114,6 +124,94 @@ fn a_reader_pays_an_invoice_whose_deadline_locks_sets() {
         locks.chain.pay(&address, PRICE);
         let paid = json!({"payment_state": "confirmed"});
         locks.wait_for(PAYMENT_STATUS_V2, &creator, paid).await;
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_reader_pays_for_locks_in_usdt() {
+    run(async |mut world| {
+        pay_with(&world, USDT_ENDPOINT);
+        world.setups.usdt = true;
+        let mut creator = world.seller("creator", 0).await;
+        let bitkit = world.sellers_bitkit(&mut creator).await;
+        let mut setup = world.begin(None).await;
+        world
+            .answer_in(&bitkit, &mut creator, setup.url(), Some(&[0x22; 20]))
+            .await;
+        world.setups.complete(&mut setup, WAIT).await.unwrap();
+        let mut reader = world.buyer("reader").await;
+        reader.allow(&creator).await;
+        let arbitrum = Arbitrum::start().await;
+        let mut config = world.config();
+        config.usdt = Some(UsdtConfig {
+            rpc_url: arbitrum.url.clone(),
+        });
+        let locks: Locks = Locks::start_with(&world, Arc::default(), config).await;
+        let pubky = creator.creator.to_string();
+        for asks in ["asset", "accepted_asset"] {
+            let ready = locks.ask(SETUP_STATUS, json!({"creator": pubky, asks: "USDT"}));
+            let ready = ready.await;
+            assert_eq!(ready, (StatusCode::OK, json!({"status": "ready"})));
+        }
+
+        let price = 5_000_000;
+        let in_usdt = publish_lock_for(&world, &creator, "USDT", price);
+        let mut set_by_locks = invoice(&in_usdt, &reader.reader);
+        set_by_locks["bundle_id"] = OTHER_BUNDLE.into();
+        let deadline = (now() + Duration::from_secs(60 * 60)).replace_nanosecond(0);
+        set_by_locks["deadline"] = deadline.unwrap().format(&Rfc3339).unwrap().into();
+        set_by_locks["payment"] = json!({
+            "recipient_pubky": pubky,
+            "amount": price.to_string(),
+            "asset": "USDT",
+            "minimum_confirmations": 1,
+        });
+        let mut in_bitcoin = invoice(&publish_lock(&world, &creator), &reader.reader);
+        in_bitcoin["bundle_id"] = THIRD_BUNDLE.into();
+        for (path, asked, units) in [
+            (INVOICES, invoice(&in_usdt, &reader.reader), price),
+            (INVOICES_V2, set_by_locks, price),
+            // 50,000 sats at 81,000 dollars for a bitcoin.
+            (INVOICES, in_bitcoin, 40_500_000),
+        ] {
+            let bundle = asked["bundle_id"].as_str().unwrap().to_owned();
+            let (status, created) = locks.ask(path, asked.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{created}");
+            assert_eq!(locks.ask(path, asked).await, (status, created));
+            let about = json!({"creator": pubky, "bundle_id": bundle});
+            let sent = json!({"state": "connected"});
+            locks.wait_for_answer(CONNECTION, about.clone(), sent).await;
+            let reference = world
+                .crypto
+                .locks_payment_reference(&creator.creator, &bundle);
+            let request = request_of(&mut reader, &reference).await;
+            let (account, address) = (Account::new(1), account_of(&request));
+            assert_eq!(address, Address::repeat_byte(0x22));
+            let transfer = arbitrum.transfer(&account, address, units, now());
+            report_transfer(
+                &world,
+                &mut reader,
+                &creator,
+                &reference,
+                &account,
+                transfer,
+            )
+            .await;
+            let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
+            let status = if path == INVOICES {
+                REQUEST
+            } else {
+                PAYMENT_STATUS_V2
+            };
+            let answer = locks.wait_for_answer(status, about, paid).await;
+            assert_eq!(answer["bitcoin"], Value::Null);
+            let usdt = json!({
+                "confirmations": 1, "amount_matched": true, "paid_on_time": true, "finalized": false,
+            });
+            assert_eq!(answer["usdt_arbitrum"], usdt);
+        }
         locks.stop().await;
         world.database.cleanup().await;
     });

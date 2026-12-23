@@ -909,7 +909,6 @@ other authorized apps through the SDK's recovery flow.
   immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
-- Marketplace orders take Bitcoin and USDT, Locks invoices only Bitcoin.
 - Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
   has read the proof, the order shows no payment.
 - If two sellers of a deployment have the same USDT address, a transfer that fits an open order of

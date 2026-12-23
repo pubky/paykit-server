@@ -269,7 +269,7 @@ pub async fn request_of(buyer: &mut Buyer, reference: &str) -> RequestView {
 pub async fn report(world: &World, buyer: &mut Buyer, reference: &str, proof: Map<String, Value>) {
     let request = request_of(buyer, reference).await;
     world.rail.set_next_proof(proof);
-    buyer.try_pay(&request).await.unwrap();
+    buyer.try_pay_converted(&request).await.unwrap();
 }
 
 /// The buyer's app reports that `account` paid the order with this reference by `transfer`.
