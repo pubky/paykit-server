@@ -1,12 +1,32 @@
 //! Invoice attribution for authenticated Paykit USDT evidence.
 
 use super::*;
-use crate::persistence::usdt_attempts::{self, ProposalTimes, ReceiptOwner};
+use crate::persistence::{
+    usdt_attempts::{self, ProposalTimes, ReceiptOwner},
+    usdt_orders::StoredProof,
+};
 use crate::usdt::{
     ArbitrumVerifier, MAX_SCAN_CANDIDATES, PaymentCandidate, PaymentContext, VerificationError,
     VerifiedTransfer,
 };
 use paykit_sdk::{PaymentProofRecord, PaymentRequestLocalRole, PaymentRequestRecord};
+
+/// Which rows of `invoices` a USDT transfer may still turn out to have paid in time, also after
+/// their deadline. The reader's proof names one that the chain hasn't shown yet, for as long as the
+/// server waits for proofs, or one that Paykit still has to credit.
+pub(super) const TRANSFER_PENDING: &str = "EXISTS (
+    SELECT 1 FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
+    WHERE outbox.invoice_id = invoices.id AND outbox.owed = 'receipt' AND NOT proof.credited
+      AND CASE
+          WHEN proof.pays OR proof.crediting THEN EXISTS (
+              SELECT 1 FROM seller_apps
+              WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
+          )
+          ELSE outbox.usdt_proof_until > NOW()
+              AND (proof.next_check_at <= NOW()
+                   OR proof.next_check_at IS NOT NULL AND proof.failure_count > 0)
+      END
+)";
 
 #[derive(Serialize, Deserialize)]
 struct TransferFacts {
@@ -539,6 +559,12 @@ impl InvoiceStore {
         creator_hash: LookupHash,
         required: u64,
     ) -> Result<Option<(String, super::settlement::ObservedPayment)>, PersistenceError> {
+        if let Some(payment) = self
+            .usdt_proof_payment(tx, row.id, creator_hash, required)
+            .await?
+        {
+            return Ok(payment);
+        }
         let observations: Vec<UsdtObservationRow> = sqlx::query_as(
             "SELECT id, observation_envelope, transfer_lookup_hash, confirmations, finalized
              FROM usdt_observations WHERE invoice_id = $1 AND present",
@@ -593,6 +619,54 @@ impl InvoiceStore {
             }
         }
         Ok(selected)
+    }
+
+    /// As [`Self::usdt_payment`], for an invoice whose reader sent a proof on Paykit v0.2. `None`
+    /// for any other invoice.
+    ///
+    /// Paykit's credit makes the invoice paid. Locks gives access for a transfer that has a
+    /// confirmation and came in time: one that still waits for its credit shows no confirmation,
+    /// and one that Paykit can't credit to this invoice never counts as in time, because it may
+    /// have paid for something else.
+    async fn usdt_proof_payment(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        invoice: Uuid,
+        creator_hash: LookupHash,
+        required: u64,
+    ) -> Result<Option<Option<(String, super::settlement::ObservedPayment)>>, PersistenceError>
+    {
+        let row: Option<(Uuid, Vec<u8>, bool, bool)> = sqlx::query_as(&format!(
+            "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
+                    (proof.pays OR proof.crediting) AND {TRANSFER_PENDING}
+             FROM usdt_proofs proof
+             JOIN outbox ON outbox.id = proof.outbox_id
+             JOIN invoices ON invoices.id = outbox.invoice_id
+             WHERE invoices.id = $1"
+        ))
+        .bind(invoice)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        let Some((order, envelope, credited, waits)) = row else {
+            return Ok(None);
+        };
+        let proof = StoredProof::open(&self.crypto, creator_hash, order, envelope)?;
+        let Some(transfer) = proof.transfer else {
+            return Ok(Some(None));
+        };
+        let confirmations = if waits { 0 } else { transfer.confirmations };
+        let payment = super::settlement::ObservedPayment {
+            present: true,
+            matched: transfer.amount >= required,
+            timely: credited || waits,
+            confirmations: i32::try_from(confirmations)
+                .map_err(|_| PersistenceError::CorruptOrMissing)?,
+            finalized: transfer.finalized && !waits,
+            // The credit has marked the invoice.
+            received_at: None,
+        };
+        Ok(Some(Some((proof.signed.identity, payment))))
     }
 
     /// Reconciles every flagged pre-upgrade USDT credit of `creator` whose
@@ -734,8 +808,15 @@ impl InvoiceStore {
             "SELECT i.id, c.creator_lookup_hash, i.payment_record_envelope, i.invoice_envelope,
                     i.invoice_created_at, i.payment_deadline
              FROM invoices i JOIN creators c ON c.id = i.creator_id
-             WHERE i.id = $1 AND EXISTS (SELECT 1 FROM usdt_observations WHERE invoice_id = i.id AND present)")
-            .bind(invoice).fetch_optional(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;
+             WHERE i.id = $1
+               AND (EXISTS (SELECT 1 FROM usdt_observations WHERE invoice_id = i.id AND present)
+                    OR EXISTS (SELECT 1 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+                               WHERE outbox.invoice_id = i.id))",
+        )
+        .bind(invoice)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         let Some(row) = row else {
             return Ok(None);
         };

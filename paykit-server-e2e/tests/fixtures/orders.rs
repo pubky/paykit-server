@@ -157,6 +157,16 @@ impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
     }
 }
 
+impl InvoicePayloadFactory for UsdtOrder<'_> {
+    fn for_child_index(&self, index: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
+        MarketplacePreparationPayloadFactory::for_child_index(self, index, "").map(|order| {
+            InvoicePayloads {
+                payment_request_intent: order.payment_request_intent,
+            }
+        })
+    }
+}
+
 /// The server's records of the Shop's orders.
 pub fn shop(world: &World) -> MarketplacePreparationStore {
     MarketplacePreparationStore::new(world.database.pool(), Arc::clone(&world.crypto))
@@ -366,6 +376,34 @@ pub async fn locks_order(
     lock: &PubkyLockResource,
     reference: &str,
 ) -> Uuid {
+    let order = Order(&buyer.reader, reference);
+    locks_invoice(world, creator, buyer, lock, reference, &order).await
+}
+
+/// As [`locks_order`], over 5 USDT, which [`AMOUNT`] sats pay as well.
+pub async fn locks_usdt_order(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+) -> Uuid {
+    let order = UsdtOrder {
+        buyer: &buyer.reader,
+        reference,
+        bitcoin: true,
+    };
+    locks_invoice(world, creator, buyer, lock, reference, &order).await
+}
+
+async fn locks_invoice(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+    payloads: &dyn InvoicePayloadFactory,
+) -> Uuid {
     invoices(world)
         .create_atomic(AtomicInvoiceInput {
             creator,
@@ -373,7 +411,7 @@ pub async fn locks_order(
             bundle_binding: reference.as_bytes(),
             lock_resource_binding: lock.to_string().as_bytes(),
             payment_request_binding: reference.as_bytes(),
-            invoice_payloads: &Order(&buyer.reader, reference),
+            invoice_payloads: payloads,
             proposal_acceptance_seconds: 30 * 60,
             payment_window_seconds: 60 * 60,
         })
@@ -391,6 +429,36 @@ pub async fn locks_order_v2(
     reference: &str,
     minimum_confirmations: u8,
 ) -> Uuid {
+    let order = Order(&buyer.reader, reference);
+    let minimum = minimum_confirmations;
+    locks_invoice_v2(world, creator, buyer, lock, reference, minimum, &order).await
+}
+
+/// As [`locks_usdt_order`], with a deadline that Locks sets.
+pub async fn locks_usdt_order_v2(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+) -> Uuid {
+    let order = UsdtOrder {
+        buyer: &buyer.reader,
+        reference,
+        bitcoin: true,
+    };
+    locks_invoice_v2(world, creator, buyer, lock, reference, 1, &order).await
+}
+
+async fn locks_invoice_v2(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+    minimum_confirmations: u8,
+    payloads: &dyn InvoicePayloadFactory,
+) -> Uuid {
     let request = world.crypto.lookup_hash(reference.as_bytes());
     invoices(world)
         .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
@@ -401,7 +469,7 @@ pub async fn locks_order_v2(
             request_hash: *request.as_bytes(),
             deadline: (now() + HOUR).replace_nanosecond(0).unwrap(),
             minimum_confirmations,
-            invoice_payloads: &Order(&buyer.reader, reference),
+            invoice_payloads: payloads,
         })
         .await
         .unwrap()

@@ -696,8 +696,7 @@ impl SellerRequests {
         Ok(all_recorded)
     }
 
-    /// A request takes only one proof. One that isn't the server's is passed over, and so is one of
-    /// Locks, whose orders can't be paid in USDT on Paykit v0.2 yet.
+    /// A request takes only one proof. One that isn't the server's is passed over.
     async fn keep_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -708,8 +707,7 @@ impl SellerRequests {
         let creator = self.hash(creator);
         let id: Option<Uuid> = sqlx::query_scalar(
             "SELECT outbox.id FROM outbox JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = $2
-               AND outbox.marketplace_preparation_id IS NOT NULL",
+             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = $2",
         )
         .bind(creator.as_bytes().as_slice())
         .bind(request.as_slice())
@@ -990,16 +988,20 @@ impl SellerRequests {
         starts: bool,
     ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        // A cancellation holds this lock too, so one of the two sees the other.
-        sqlx::query(
+        // A cancellation or a drain holds this lock too, so one of the two sees the other.
+        for order in [
             "SELECT 1 FROM marketplace_settlements WHERE preparation_id = (
                  SELECT marketplace_preparation_id FROM outbox WHERE id = $1
              ) FOR UPDATE",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
+            "SELECT 1 FROM invoices WHERE id = (SELECT invoice_id FROM outbox WHERE id = $1)
+             FOR UPDATE",
+        ] {
+            sqlx::query(order)
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
+        }
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
@@ -1015,8 +1017,24 @@ impl SellerRequests {
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        let changed = changed.rows_affected() == 1;
+        if changed && credited {
+            // The payment came in time, however late its credit is. An invoice of Locks says that
+            // itself, for the drains.
+            sqlx::query(
+                "UPDATE invoices
+                 SET first_amount_matched_observed_at =
+                         LEAST(first_amount_matched_observed_at, payment_deadline, NOW()),
+                     payment_expired_at = NULL, updated_at = NOW()
+                 FROM outbox WHERE outbox.id = $1 AND invoices.id = outbox.invoice_id",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
         tx.commit().await.map_err(unavailable)?;
-        Ok(changed.rows_affected() == 1)
+        Ok(changed)
     }
 
     /// Records that a buyer has got what they were owed, or never gets it.

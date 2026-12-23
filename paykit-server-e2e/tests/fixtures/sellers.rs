@@ -13,7 +13,7 @@ use http_relay::HttpRelay;
 use paykit_lib_v02::{Label, signer::PaykitProtocol};
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus,
     RequestView, RequestedScopes, Timer,
     rail::{FakeRail, Rail},
 };
@@ -224,15 +224,6 @@ signed_burst = 5000
             .await
     }
 
-    /// Another shop's server that sells for the seller, under a label of its own.
-    pub async fn other_shop(&self, seller: &mut SellerWallet) -> Paykit {
-        let label = Label::parse("other-shop").unwrap();
-        let rights = AppScopes::new().request_label(&label).build().unwrap();
-        let rail = Arc::clone(&self.rail) as _;
-        self.wallet_app(&seller.identity, &mut seller.signer, rights, rail)
-            .await
-    }
-
     /// Somebody whose only app may not pay, as its public record says.
     pub async fn requester(&self, name: &str) -> ReaderPubky {
         let (identity, _, mut signer) = self.signer(name).await;
@@ -247,6 +238,15 @@ signed_burst = 5000
         let path = app_record_path(&cert.app_id());
         self.dispatch.files().put(cert.identity(), &path, file);
         parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
+    }
+
+    /// Another shop's server that sells for the seller, under a label of its own.
+    pub async fn other_shop(&self, seller: &mut SellerWallet) -> Paykit {
+        let label = Label::parse("other-shop").unwrap();
+        let rights = AppScopes::new().request_label(&label).build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        self.wallet_app(&seller.identity, &mut seller.signer, rights, rail)
+            .await
     }
 
     async fn wallet_app(
@@ -600,7 +600,28 @@ impl Buyer {
     }
 
     pub async fn try_pay(&mut self, request: &RequestView) -> Result<PayOutcome, PaykitError> {
-        let options = PayOptions::default();
+        self.pay_with(request, PayOptions::default()).await
+    }
+
+    /// Pays a request in another currency. The buyer agrees to the amount that they see.
+    pub async fn try_pay_converted(
+        &mut self,
+        request: &RequestView,
+    ) -> Result<PayOutcome, PaykitError> {
+        let quote = self.try_pay(request).await;
+        let Err(Some(Refusal::PricedByRate { payment })) = quote.as_ref().map_err(|e| e.refusal())
+        else {
+            return quote;
+        };
+        let options = PayOptions::default().with_rate_authorized((**payment).clone());
+        self.pay_with(request, options).await
+    }
+
+    async fn pay_with(
+        &mut self,
+        request: &RequestView,
+        options: PayOptions,
+    ) -> Result<PayOutcome, PaykitError> {
         Box::pin(self.app.pay_request(&request.request, options))
             .await
             .outcome

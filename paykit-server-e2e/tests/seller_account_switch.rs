@@ -4,9 +4,9 @@
 use std::{sync::Arc, time::Duration};
 
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, market, now, order,
-    owed, pay_with, prepared_order, receipted, references, restarted, shop_order, shop_status,
-    usdt_only_order, usdt_order, waiting,
+    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, locks_usdt_order,
+    market, now, order, owed, pay_with, prepared_order, receipted, references, restarted,
+    shop_order, shop_status, usdt_only_order, usdt_order, waiting,
 };
 use paykit_sdk_v02::{Paykit, RequestStatus};
 use paykit_server::{
@@ -901,12 +901,14 @@ fn another_usdt_address_ends_the_open_orders_that_name_the_old_one() {
         let bitcoin = shop_order(&world, &creator, &buyer, "bitcoin", HOUR).await;
         let both = usdt_order(&world, &creator, &buyer, "both").await;
         let dollars = usdt_only_order(&world, &creator, &buyer, "dollars").await;
+        let lock = lock(&creator, 'G');
+        let locks = locks_usdt_order(&world, &creator, &buyer, &lock, "locks").await;
         let accepted = usdt_only_order(&world, &creator, &buyer, "accepted").await;
         orders.send(&creator).await.unwrap();
         // An approval without an address leaves it as it is.
         connect_in(&world, &bitkit, &mut seller, None).await;
         stored(0, [0x22; 20]).await;
-        for id in [bitcoin, both, dollars, accepted] {
+        for id in [bitcoin, both, dollars, locks, accepted] {
             assert!(!is_canceled(&world, id).await);
         }
         accept_in_usdt(&world, &arbitrum, &mut buyer, &seller, "accepted").await;
@@ -914,7 +916,8 @@ fn another_usdt_address_ends_the_open_orders_that_name_the_old_one() {
 
         connect_in(&world, &bitkit, &mut seller, Some([0x33; 20])).await;
         stored(0, [0x33; 20]).await;
-        assert_eq!(world.next_address().await, 5);
+        assert_eq!(world.next_address().await, 6);
+        assert!(is_canceled(&world, locks).await);
         let states = [
             (bitcoin, "proposed"),
             (both, "canceled"),
