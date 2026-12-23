@@ -11,7 +11,7 @@ use paykit_lib_v02::{Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
-    RequestDestination, RequestDraft,
+    RequestDestination, RequestDraft, SettlementSubject,
 };
 use pubky_dispatch_client::{app::AppError, error::ClientError, transport::TransportError};
 use pubky_dispatch_core::http::ErrorCode;
@@ -280,7 +280,7 @@ impl SellerOrders {
                 for request in owed {
                     let hash = Some(request.request_hash);
                     let given = match sales.iter().find(|sale| sale.request_hash == hash) {
-                        Some(sale) => give(paykit, sale, &request).await,
+                        Some(sale) => give(paykit, &requests, sale, &request).await,
                         None => Ok(false),
                     };
                     match given {
@@ -393,6 +393,7 @@ fn can_go_later(error: &PaykitError) -> bool {
 /// app's own records before it goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
+    requests: &SellerRequests,
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<bool, SellerAppError> {
@@ -402,10 +403,17 @@ async fn give(
     }
     let message = match request.owed {
         Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
-            Ok(Some(receipt)) => receipt,
+            Ok(Some(receipt)) => {
+                // After a failure here, the next try gets the same receipt.
+                requests.credited(request).await?;
+                receipt
+            }
             // A request takes only one proof, so one that doesn't fit the order ends it.
-            Ok(None) => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
-            // The block came too late for a receipt, although the order is paid.
+            Ok(None) => {
+                return Ok(is_refused(&activity(paykit, &sale.record).await?)
+                    || credited_elsewhere(paykit, &sale.record).await?);
+            }
+            // The block came too late for a receipt, although an order in Bitcoin is paid.
             Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
             Err(error) => return Err(error.into()),
         },
@@ -425,6 +433,18 @@ async fn give(
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
     let queued = paykit.app().queued_messages(PAYKIT).await?;
     Ok(!queued.iter().any(|queued| queued.msg_id == message))
+}
+
+/// Whether the seller already has the payment in this record for something else, maybe in another
+/// of their apps.
+async fn credited_elsewhere(paykit: &Paykit, record: &[u8; 32]) -> Result<bool, SellerAppError> {
+    let notices = paykit.notices().await?;
+    Ok(notices.iter().any(|notice| {
+        matches!(
+            notice.settlement,
+            Some(SettlementSubject::CreditedElsewhere { record: of, .. }) if of == *record
+        )
+    }))
 }
 
 /// The buyer and the request of an order.

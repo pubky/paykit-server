@@ -375,6 +375,7 @@ impl Server {
                 &config.paykit,
                 config.deployment_invariants().bitcoin_network.clone(),
             )
+            .with_usdt(usdt.is_some())
             .with_exchange_rates(exchange_rates),
         );
         let marketplace_lifecycle_service = Arc::new(
@@ -409,7 +410,7 @@ impl Server {
                 usdt: usdt.clone(),
                 paykit: config.paykit.clone(),
             });
-        let setup_status_service = Arc::new(seller_status(seller_feeds));
+        let setup_status_service = Arc::new(seller_status(seller_feeds, usdt.is_some()));
         let signed_auth = Arc::new(SignedServiceAuth::from_config(&config));
         let business_routes = http::setup::setup_router_with_trusted_proxy_hops(
             setup,
@@ -1297,6 +1298,9 @@ fn spawn_owned_workers(
         settling.spawn(worker(runtime.clone()));
     }
     tasks.spawn(buyer_contacts_loop(workers.clone(), runtime.clone()));
+    if let Some(verifier) = workers.usdt.clone() {
+        tasks.spawn(usdt_proofs_loop(verifier, workers.clone(), runtime.clone()));
+    }
     tasks.spawn(observer_loop(workers, runtime));
     (tasks, settling)
 }
@@ -2604,6 +2608,42 @@ impl ElectrumReadiness {
                         self.consecutive_failures < ELECTRUM_DEGRADED_AFTER_FAILURES
                             || now.saturating_duration_since(last_success) < ELECTRUM_DEGRADED_AFTER
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Asks the chain about the USDT transfers that the buyers' proofs name.
+async fn usdt_proofs_loop(
+    verifier: crate::usdt::ArbitrumVerifier,
+    workers: Arc<WorkerComponents>,
+    runtime: Arc<Runtime>,
+) {
+    let mut interval = tokio::time::interval(workers.outbox_poll_interval);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            biased;
+            _ = runtime.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+        if !runtime.may_start_worker_claim() {
+            if runtime.stopping() {
+                break;
+            }
+            continue;
+        }
+        let orders = &workers.marketplace_preparations;
+        tokio::select! {
+            biased;
+            _ = runtime.cancelled() => break,
+            checked = orders.check_usdt_proofs(&verifier, workers.outbox_batch_size) => {
+                if checked.is_err() {
+                    tracing::warn!(
+                        event = "usdt_proofs_unavailable",
+                        "The buyers' USDT proofs can't be looked up"
+                    );
                 }
             }
         }

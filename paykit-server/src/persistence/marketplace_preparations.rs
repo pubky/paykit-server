@@ -9,6 +9,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 mod usdt;
+mod usdt_proofs;
 
 use crate::{
     application::{
@@ -1550,7 +1551,7 @@ impl MarketplacePreparationStore {
                 payment_deadline,
             )
             .await?
-            .is_some_and(|(_, paid_at)| paid_at.is_some());
+            .is_some_and(|(usdt, _)| usdt.paid_on_time);
         // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
         // an order with a proof was owed.
         if detected || paid_in_usdt || receipted {
@@ -2498,7 +2499,11 @@ impl MarketplacePreparationStore {
                     || usdt
                         .as_ref()
                         .is_some_and(|usdt| usdt.observed_at > payment_deadline);
-                let payment_state = if deadline_passed && !paid_on_time {
+                // A USDT payment came in time, but Paykit hasn't credited it yet.
+                let waits_for_credit = usdt
+                    .as_ref()
+                    .is_some_and(|usdt| usdt.paid_on_time && usdt.confirmations == 0);
+                let payment_state = if deadline_passed && !paid_on_time && !waits_for_credit {
                     "expired"
                 } else if projected_payment_status == "confirmed"
                     || usdt.as_ref().is_some_and(|usdt| usdt.confirmations > 0)

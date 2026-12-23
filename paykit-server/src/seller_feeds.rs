@@ -9,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{Paykit, PaykitError, Refusal};
+use paykit_sdk_v02::{PayeeActivity, Paykit, PaykitError, Refusal, RequestDestination};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     transport::BoxFuture,
@@ -26,6 +26,9 @@ use crate::{
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{answer, look_up},
+    seller_payments::usdt_transfer,
+    usdt::SignedTransfer,
+    usdt_proof::is_usdt,
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -76,6 +79,8 @@ struct OpenApp {
     /// The buyers' answers that are on their orders, or get there along with their requests. After
     /// loading the app none is known to be, because the server can have stopped in between.
     recorded: Vec<Answer>,
+    /// The requests with a proof in USDT that has been read.
+    proven: HashSet<[u8; 32]>,
 }
 
 /// What the buyer of a request has answered.
@@ -395,6 +400,7 @@ impl SellerFeeds {
             store,
             used_at: Instant::now(),
             recorded: Vec::new(),
+            proven: HashSet::new(),
         })
     }
 
@@ -472,11 +478,44 @@ async fn record_news(
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, answer(sale)?)))
         .collect();
-    if answers != app.recorded {
-        requests.answered(creator, &answers).await?;
+    let (proven, transfers) = usdt_proofs(app, &activity).await;
+    if answers != app.recorded || !transfers.is_empty() {
+        requests.answered(creator, &answers, &transfers).await?;
         app.recorded = answers;
     }
+    app.proven = proven;
     decided.map(|_| ())
+}
+
+/// The requests that offer USDT and have a proof, also those that have ended, and the transfers
+/// that the new proofs name. A proof has to be read while the seller has the app: only it says
+/// which order a transfer is for.
+async fn usdt_proofs(
+    app: &OpenApp,
+    activity: &[PayeeActivity],
+) -> (HashSet<[u8; 32]>, Vec<([u8; 32], SignedTransfer)>) {
+    let (mut proven, mut transfers) = (HashSet::new(), Vec::new());
+    for sale in activity {
+        let Some(request) = sale.request_hash else {
+            continue;
+        };
+        let offers_usdt = matches!(
+            &sale.destination,
+            Some(RequestDestination::Endpoints(offered)) if offered.keys().any(is_usdt)
+        );
+        if !offers_usdt || sale.attempt_id.is_none() {
+            continue;
+        }
+        if !app.proven.contains(&request) {
+            // Trouble with one order doesn't hold up the others. It is read again the next time.
+            let Ok(record) = seller_app::activity(&app.paykit, &sale.record).await else {
+                continue;
+            };
+            transfers.extend(usdt_transfer(&record).map(|transfer| (request, transfer)));
+        }
+        proven.insert(request);
+    }
+    (proven, transfers)
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.

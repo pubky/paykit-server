@@ -58,3 +58,5 @@ pub mod workers;
 pub use server::Server;
 
 pub mod usdt;
+/// The check of a payer's USDT payment proof for Paykit v0.2.
+pub mod usdt_proof;

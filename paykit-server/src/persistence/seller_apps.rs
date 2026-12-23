@@ -3,7 +3,12 @@
 use std::{fmt::Display, sync::Arc};
 
 use paykit_sdk_v02::JoinRequest;
-use pubky_dispatch_core::{enc::pubky_key, keys::AppKeys, records::AppRequest, sig::SignedDoc};
+use pubky_dispatch_core::{
+    enc::{pubky_id, pubky_key},
+    keys::AppKeys,
+    records::AppRequest,
+    sig::SignedDoc,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -16,7 +21,7 @@ use super::{
 };
 use crate::{
     application::create_invoice::ReceivingDetails,
-    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
+    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
         locks::{CreatorPubky, parse_creator},
         receiving::{BitcoinAccount, UsdtAddress},
@@ -446,6 +451,11 @@ impl SellerApps {
 pub fn identity_key(pubky: &impl Display) -> Result<[u8; 32], PersistenceError> {
     let text = pubky.to_string();
     pubky_key(text.strip_prefix("pubky").unwrap_or(&text)).map_err(corrupt)
+}
+
+/// The value that finds a seller or a buyer by the key that [`identity_key`] returns.
+pub(super) fn identity_lookup_hash(crypto: &Crypto, identity: &[u8; 32]) -> LookupHash {
+    crypto.lookup_hash(format!("pubky{}", pubky_id(identity)).as_bytes())
 }
 
 #[derive(Serialize, Deserialize)]

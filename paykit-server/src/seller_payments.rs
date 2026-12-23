@@ -21,22 +21,28 @@ use serde_json::{Map, Value};
 use sqlx::PgPool;
 
 use crate::{
-    bitcoin_proof::{BitcoinProofs, fits, is_bitcoin, settlement_id},
+    bitcoin_proof::{self, BitcoinProofs, fits, is_bitcoin},
     crypto::Crypto,
+    usdt::SignedTransfer,
+    usdt_proof::{self, UsdtProofs, is_usdt, signed_by},
 };
 
 const HOUR_MS: u64 = 3_600_000;
 /// A satoshi has this many digits after the point.
 const BITCOIN_DIGITS: u32 = 8;
+/// The smallest amount of USDT has this many.
+const USDT_DIGITS: u32 = 6;
 
 pub struct SellerPayments {
     bitcoin: BitcoinProofs,
+    usdt: UsdtProofs,
 }
 
 impl SellerPayments {
     pub fn new(pool: &PgPool, crypto: Arc<Crypto>) -> Self {
         Self {
-            bitcoin: BitcoinProofs::new(pool, crypto),
+            bitcoin: BitcoinProofs::new(pool, Arc::clone(&crypto)),
+            usdt: UsdtProofs::new(pool, crypto),
         }
     }
 }
@@ -56,8 +62,36 @@ pub(crate) fn is_refused(record: &ActivityRecord) -> bool {
     };
     let endpoint = &proof.payment_endpoint_identifier;
     match offered.get(endpoint) {
-        Some(payload) => is_bitcoin(endpoint) && !fits(endpoint, payload, &proof.proof),
+        Some(payload) if is_bitcoin(endpoint) => !fits(endpoint, payload, &proof.proof),
+        Some(_) => is_usdt(endpoint) && usdt_transfer(record).is_none(),
         None => true,
+    }
+}
+
+/// The USDT transfer that the proof in the record of a request names. `None` if the buyer didn't
+/// sign the proof for this seller, or the request doesn't offer USDT.
+pub(crate) fn usdt_transfer(record: &ActivityRecord) -> Option<SignedTransfer> {
+    let (request, message) = (record.request.as_ref()?, record.proof.as_ref()?);
+    let (Body::PaymentRequest(asked), Body::PaymentProof(proof)) = (request.body(), message.body())
+    else {
+        return None;
+    };
+    let endpoint = &proof.payment_endpoint_identifier;
+    if !matches!(&asked.destination, RequestDestination::Endpoints(offered) if offered.contains_key(endpoint))
+    {
+        return None;
+    }
+    signed_by(endpoint, &proof.proof, &message.sender(), &request.sender())
+}
+
+fn settlement_id(
+    endpoint: &PaymentEndpointIdentifier,
+    proof: &Map<String, Value>,
+) -> Option<Vec<u8>> {
+    if is_usdt(endpoint) {
+        usdt_proof::settlement_id(endpoint, proof)
+    } else {
+        bitcoin_proof::settlement_id(endpoint, proof)
     }
 }
 
@@ -89,7 +123,11 @@ impl Rail for SellerPayments {
     }
 
     fn fraction_digits(&self, endpoint: &PaymentEndpointIdentifier) -> Option<u32> {
-        is_bitcoin(endpoint).then_some(BITCOIN_DIGITS)
+        if is_usdt(endpoint) {
+            Some(USDT_DIGITS)
+        } else {
+            is_bitcoin(endpoint).then_some(BITCOIN_DIGITS)
+        }
     }
 
     fn pay(&self, _: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
@@ -100,20 +138,18 @@ impl Rail for SellerPayments {
         Box::pin(async { Ok(None) })
     }
 
-    // The server checks no USDT proofs yet. Paykit keeps each one and asks again later.
-
     fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
         Box::pin(async move {
+            let payload = check.payload.as_ref();
+            let (payer, payee) = (&check.payer, &check.payee);
             if is_bitcoin(&check.endpoint_id) {
-                let payload = check.payload.as_ref();
-                let (payer, payee) = (&check.payer, &check.payee);
                 self.bitcoin
                     .verify(&check.endpoint_id, payload, &check.proof, payer, payee)
                     .await
             } else {
-                Err(RailError::Unavailable(
-                    "only Bitcoin proofs are checked yet".into(),
-                ))
+                self.usdt
+                    .verify(&check.endpoint_id, payload, &check.proof, payer, payee)
+                    .await
             }
         })
     }
@@ -131,11 +167,7 @@ impl Rail for SellerPayments {
         endpoint: &PaymentEndpointIdentifier,
         proof: &Map<String, Value>,
     ) -> SettlementAnswer {
-        if is_bitcoin(endpoint) {
-            settlement_id(endpoint, proof)
-                .map_or(SettlementAnswer::NoSettlement, SettlementAnswer::Named)
-        } else {
-            SettlementAnswer::NotNow
-        }
+        settlement_id(endpoint, proof)
+            .map_or(SettlementAnswer::NoSettlement, SettlementAnswer::Named)
     }
 }

@@ -235,6 +235,8 @@ pub enum EnvelopeType {
     MarketplaceUsdtObservation,
     /// The Payment Request attempt a USDT receipt was verified for.
     UsdtObservationAttempt,
+    /// The USDT transfer that the proof for an outbox request names.
+    UsdtProof,
     /// Versioned server-owned semantic inputs for an outbound SDK handoff.
     OutboxSemanticIntent,
     /// Canonical addressed lock resource bound to one operational drain.
@@ -263,6 +265,7 @@ impl EnvelopeType {
             Self::UsdtObservation => b"usdt-observation",
             Self::MarketplaceUsdtObservation => b"marketplace-usdt-observation",
             Self::UsdtObservationAttempt => b"usdt-observation-attempt",
+            Self::UsdtProof => b"usdt-proof",
             Self::OutboxSemanticIntent => b"outbox-semantic-intent",
             Self::PaymentDrain => b"payment-drain",
             Self::MarketplacePreparation => b"marketplace-preparation",
@@ -389,6 +392,11 @@ impl EnvelopeContext {
         context.parent_row_id = Some(owner_id);
         context
     }
+    /// Binds the USDT transfer that a buyer's proof names to their request, a row of `outbox`.
+    pub fn usdt_proof(creator_lookup_hash: LookupHash, row_id: Uuid) -> Self {
+        Self::new(EnvelopeType::UsdtProof, creator_lookup_hash, row_id)
+    }
+
     /// Creates the binding context for an outbox semantic intent.
     pub fn outbox_semantic_intent(creator_lookup_hash: LookupHash, row_id: Uuid) -> Self {
         Self::new(

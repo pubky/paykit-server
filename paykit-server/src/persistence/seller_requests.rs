@@ -6,11 +6,14 @@ use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key};
+use super::{
+    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, usdt_orders::StoredProof,
+};
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
+    usdt::SignedTransfer,
 };
 
 /// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
@@ -59,16 +62,21 @@ const OPEN_REQUESTS: &str = "open_orders AS (
 )";
 
 /// The requests whose buyer is owed something that the server can send now, next to
-/// [`PAID_ORDERS`].
+/// [`PAID_ORDERS`]. For a USDT transfer the receipt comes first: it is Paykit's credit, which
+/// makes the order paid.
 const OWED_REQUESTS: &str = "owed_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at
-    FROM outbox
+    FROM outbox LEFT JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
     WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
-      AND (outbox.owed = 'cancellation' OR EXISTS (
-          SELECT 1 FROM paid_orders
-          WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
-      ))
+      AND CASE
+          WHEN outbox.owed = 'cancellation' THEN TRUE
+          WHEN outbox.owed = 'receipt' AND proof.outbox_id IS NOT NULL THEN proof.pays
+          ELSE EXISTS (
+              SELECT 1 FROM paid_orders
+              WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+          )
+      END
 )";
 
 /// How far a request has got on its way to the buyer.
@@ -478,12 +486,62 @@ impl SellerRequests {
     /// is none. From a proof on, its buyer is owed a receipt. An order that has been declined or
     /// canceled stays so, and a payment for it gets no receipt. One that was paid without a proof
     /// can't be declined or canceled any more, also not by the server's own [`Owed::Closing`].
+    ///
+    /// `transfers` are the USDT transfers that new proofs name. The chain is asked about them next,
+    /// also for an order that has ended, so that the seller learns of the money.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
+        transfers: &[([u8; 32], SignedTransfer)],
     ) -> Result<(), PersistenceError> {
-        self.record_answers(&self.pool, creator, answers).await
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        self.record_answers(&mut *tx, creator, answers).await?;
+        for (request, transfer) in transfers {
+            self.keep_transfer(&mut tx, creator, request, transfer)
+                .await?;
+        }
+        tx.commit().await.map_err(unavailable)
+    }
+
+    /// A request takes only one proof. One that isn't the server's is passed over, and so is one of
+    /// Locks, whose orders can't be paid in USDT on Paykit v0.2 yet.
+    async fn keep_transfer(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        creator: &CreatorPubky,
+        request: &[u8; 32],
+        transfer: &SignedTransfer,
+    ) -> Result<(), PersistenceError> {
+        let creator = self.hash(creator);
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT outbox.id FROM outbox JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = $2
+               AND outbox.marketplace_preparation_id IS NOT NULL",
+        )
+        .bind(creator.as_bytes().as_slice())
+        .bind(request.as_slice())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some(id) = id else {
+            return Ok(());
+        };
+        let named = self
+            .crypto
+            .usdt_transfer_lookup_hash(transfer.identity.as_bytes());
+        let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
+        sqlx::query(
+            "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(named.as_bytes().as_slice())
+        .bind(envelope.as_bytes())
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
     }
 
     async fn record_answers(
@@ -584,6 +642,17 @@ impl SellerRequests {
                 })
             })
             .collect()
+    }
+
+    /// Records that Paykit has credited the payment of an order, which makes an order paid in USDT
+    /// a paid one. In Bitcoin the payment itself did that already.
+    pub async fn credited(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query("UPDATE usdt_proofs SET credited = TRUE WHERE outbox_id = $1")
+            .bind(request.id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
     }
 
     /// Records that a buyer has got what they were owed.

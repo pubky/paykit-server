@@ -62,7 +62,8 @@ impl Chain {
         let recipient = format!("0x{}{}", "0".repeat(24), &RECIPIENT[2..]);
         Self {
             receipt: json!({"transactionHash":hash,"status":"0x1","blockNumber":"0x64","blockHash":BLOCK,
-            "logs":[{}, {"address":USDT_TOKEN,"transactionHash":hash,"blockHash":BLOCK,"removed":false,
+            "logs":[{"address":RECIPIENT,"transactionHash":hash,"blockHash":BLOCK,"removed":false,
+                "logIndex":"0xe","topics":[topic],"data":"0x"}, {"address":USDT_TOKEN,"transactionHash":hash,"blockHash":BLOCK,"removed":false,
                 "logIndex":"0xf", "topics":[topic,sender,recipient],"data":format!("0x{:064x}",50_000)}]}),
             chain_id: 42161,
             head: 101,
