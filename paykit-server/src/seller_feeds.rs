@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{Paykit, PaykitError, Refusal};
+use paykit_sdk_v02::{
+    PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination,
+};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     transport::BoxFuture,
@@ -26,6 +28,9 @@ use crate::{
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{answer, look_up},
+    seller_payments::usdt_transfer,
+    usdt::ProvenTransfer,
+    usdt_proof::is_usdt,
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -76,6 +81,8 @@ struct OpenApp {
     /// The buyers' answers that are on their orders, or get there along with their requests. After
     /// loading the app none is known to be, because the server can have stopped in between.
     recorded: Vec<Answer>,
+    /// The requests with a proof in USDT that has been read.
+    proven: HashSet<[u8; 32]>,
 }
 
 /// What the buyer of a request has answered.
@@ -422,6 +429,7 @@ impl SellerFeeds {
             store,
             used_at: Instant::now(),
             recorded: Vec::new(),
+            proven: HashSet::new(),
         })
     }
 
@@ -500,15 +508,69 @@ async fn record_news(
             );
         }
     }
+    let UsdtProofs {
+        proven,
+        unread,
+        transfers,
+    } = usdt_proofs(app, &activity).await;
+    // The transfer that a proof names is recorded together with the answer.
     let answers: Vec<_> = activity
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, answer(sale)?)))
+        .filter(|(request, _)| !unread.contains(request))
         .collect();
-    if answers != app.recorded {
-        requests.answered(creator, &answers).await?;
+    if answers != app.recorded || !transfers.is_empty() {
+        requests.answered(creator, &answers, &transfers).await?;
         app.recorded = answers;
     }
+    app.proven = proven;
+    // Another app of the seller can have credited a transfer. And what this one couldn't send can
+    // still become a credit, so until then a missing receipt says nothing.
+    let credits: Vec<_> = activity
+        .iter()
+        .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
+        .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
+        .collect();
+    requests.settle_credits(creator, &credits).await?;
     decided.map(|_| ())
+}
+
+/// The requests that offer USDT and have a proof, also those that have ended.
+#[derive(Default)]
+struct UsdtProofs {
+    proven: HashSet<[u8; 32]>,
+    /// Those whose proof can't be read now.
+    unread: HashSet<[u8; 32]>,
+    /// The transfers that the new proofs name.
+    transfers: Vec<([u8; 32], ProvenTransfer)>,
+}
+
+/// A proof has to be read while the seller has the app: only it says which order a transfer is for.
+async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
+    let mut found = UsdtProofs::default();
+    for sale in activity {
+        let Some(request) = sale.request_hash else {
+            continue;
+        };
+        let offers_usdt = matches!(
+            &sale.destination,
+            Some(RequestDestination::Endpoints(offered)) if offered.keys().any(is_usdt)
+        );
+        if !offers_usdt || sale.attempt_id.is_none() {
+            continue;
+        }
+        if !app.proven.contains(&request) {
+            // Trouble with one order doesn't hold up the others. It is read again the next time.
+            let Ok(record) = seller_app::activity(&app.paykit, &sale.record).await else {
+                found.unread.insert(request);
+                continue;
+            };
+            let transfer = usdt_transfer(&record).map(|transfer| (request, transfer));
+            found.transfers.extend(transfer);
+        }
+        found.proven.insert(request);
+    }
+    found
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.

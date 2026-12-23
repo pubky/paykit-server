@@ -16,6 +16,7 @@ pub mod config;
 /// Versioned authenticated encryption for persisted private state.
 pub mod crypto;
 mod diagnostics;
+mod dispatch_answers;
 /// Side-effect-free protocol and business value objects.
 pub mod domain;
 pub mod http;
@@ -58,3 +59,5 @@ pub mod workers;
 pub use server::Server;
 
 pub mod usdt;
+/// The check of a payer's USDT payment proof for Paykit v0.2.
+pub mod usdt_proof;

@@ -14,8 +14,8 @@ use secp256k1::{
     Message, Secp256k1,
     ecdsa::{RecoverableSignature, RecoveryId},
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
@@ -49,8 +49,8 @@ pub struct PaymentContext<'a> {
     pub recipient: &'a UsdtAddress,
 }
 
+/// Unknown members are ignored.
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Proof {
     #[serde(rename = "type")]
     kind: String,
@@ -63,11 +63,64 @@ struct Proof {
 /// Only this module can construct verified receipt facts.
 pub struct VerifiedTransfer {
     pub(crate) identity: String,
-    pub(crate) amount: u64,
-    pub(crate) timestamp: OffsetDateTime,
+    pub amount: u64,
+    pub timestamp: OffsetDateTime,
     pub(crate) confirmations: u32,
     pub(crate) finalized: bool,
     pub(crate) sender: [u8; 20],
+}
+
+/// How long before its request the block with a payment can be dated: its clock isn't the server's.
+/// Paykit is told the same, for all of the seller's apps.
+pub const EARLY_BLOCK: time::Duration = time::Duration::hours(2);
+
+/// What an order asks of the transfer that pays it.
+pub struct OrderTerms {
+    pub amount: u64,
+    pub requested_at: OffsetDateTime,
+    pub deadline: OffsetDateTime,
+}
+
+/// What a transfer to the address of an order means for the order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fit {
+    /// It is more than [`EARLY_BLOCK`] older than the request, so it paid something else. All orders
+    /// of a seller share one address, which also takes ordinary transfers.
+    Older,
+    /// Too small or too late to pay the order.
+    Fails,
+    /// It can pay the order alone.
+    Pays,
+}
+
+impl VerifiedTransfer {
+    /// The one place that decides whether a transfer can pay an order.
+    pub fn fit(&self, order: &OrderTerms) -> Fit {
+        if self.timestamp < order.requested_at - EARLY_BLOCK {
+            Fit::Older
+        } else if self.amount == 0 || self.amount < order.amount || self.timestamp > order.deadline
+        {
+            Fit::Fails
+        } else {
+            Fit::Pays
+        }
+    }
+}
+
+/// The transfer that a proof names, and the account that signed the proof. Whether there is such
+/// a transfer, and whether that account made it, only the chain can tell.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedTransfer {
+    pub(crate) identity: String,
+    pub(crate) sender: [u8; 20],
+}
+
+/// What a buyer's proof says about a request.
+#[derive(Clone, Debug)]
+pub struct ProvenTransfer {
+    pub(crate) signed: SignedTransfer,
+    /// When the seller's app made the request. Paykit goes by this time too.
+    pub(crate) requested_at: OffsetDateTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,18 +239,11 @@ impl PaymentCandidate {
         }
         let mut candidates = BTreeMap::<String, PaymentCandidate>::new();
         for record in proofs {
-            if let Ok((_, hash, index, sender)) = parse_proof(context, record) {
-                let identity = format!("{USDT_CHAIN_ID}:{hash:#x}:{index}");
+            if let Ok(candidate) = parse_proof(context, record) {
                 candidates
-                    .entry(identity.clone())
-                    .or_insert_with(|| PaymentCandidate {
-                        identity,
-                        hash,
-                        index,
-                        senders: BTreeSet::new(),
-                    })
-                    .senders
-                    .insert(sender);
+                    .entry(candidate.identity.clone())
+                    .and_modify(|known| known.senders.extend(&candidate.senders))
+                    .or_insert(candidate);
             }
         }
         Some(candidates)
@@ -222,7 +268,7 @@ impl PaymentCandidate {
         let index = index
             .parse::<usize>()
             .map_err(|_| VerificationError::InvalidProof)?;
-        if identity != format!("{USDT_CHAIN_ID}:{hash:#x}:{index}") {
+        if identity != transfer_identity(hash, index) {
             return Err(VerificationError::InvalidProof);
         }
         Ok(Self {
@@ -437,22 +483,23 @@ impl ArbitrumVerifier {
         context: &PaymentContext<'_>,
         record: &PaymentProofRecord,
     ) -> Result<Option<VerifiedTransfer>, VerificationError> {
-        let (_, hash, index, sender) = parse_proof(context, record)?;
-        self.verify_candidate(
-            context,
-            &PaymentCandidate {
-                identity: format!("{USDT_CHAIN_ID}:{hash:#x}:{index}"),
-                hash,
-                index,
-                senders: BTreeSet::from([sender]),
-            },
-        )
-        .await
+        self.verify_candidate(context.recipient, &parse_proof(context, record)?)
+            .await
+    }
+
+    /// As [`Self::verify`], for a proof whose signature was checked before.
+    pub async fn verify_signed(
+        &self,
+        recipient: &UsdtAddress,
+        signed: &SignedTransfer,
+    ) -> Result<Option<VerifiedTransfer>, VerificationError> {
+        let candidate = PaymentCandidate::from_observation(&signed.identity, signed.sender)?;
+        self.verify_candidate(recipient, &candidate).await
     }
 
     pub(crate) async fn verify_candidate(
         &self,
-        context: &PaymentContext<'_>,
+        recipient: &UsdtAddress,
         candidate: &PaymentCandidate,
     ) -> Result<Option<VerifiedTransfer>, VerificationError> {
         let hash = candidate.hash;
@@ -466,9 +513,6 @@ impl ArbitrumVerifier {
         }
         if parse_hash(&receipt["transactionHash"])? != hash {
             return Err(VerificationError::Unavailable);
-        }
-        if quantity(&receipt["status"])? != 1 {
-            return Err(VerificationError::InvalidProof);
         }
         let number = quantity(&receipt["blockNumber"])?;
         if tip.head < number {
@@ -486,6 +530,9 @@ impl ArbitrumVerifier {
         if quantity(&block["number"])? != number {
             return Err(VerificationError::Unavailable);
         }
+        if quantity(&receipt["status"])? != 1 {
+            return Err(VerificationError::InvalidProof);
+        }
         let timestamp = i64::try_from(quantity(&block["timestamp"])?)
             .ok()
             .and_then(|value| OffsetDateTime::from_unix_timestamp(value).ok())
@@ -494,13 +541,16 @@ impl ArbitrumVerifier {
             .as_array()
             .ok_or(VerificationError::Unavailable)?;
         let log = logs.get(index).ok_or(VerificationError::InvalidProof)?;
-        let sender = parse_hash(&log["topics"][1]).map_err(|_| VerificationError::InvalidProof)?;
-        let sender = candidate
-            .senders
-            .iter()
-            .find(|address| address.into_word() == sender)
-            .ok_or(VerificationError::InvalidProof)?;
-        let amount = transfer_amount(log, *sender, context.recipient, hash, &receipt["blockHash"])?;
+        if log["removed"] == true
+            || log["transactionHash"] != format!("{hash:#x}")
+            || log["blockHash"] != receipt["blockHash"]
+        {
+            return Ok(None);
+        }
+        let (sender, paid_to, amount) = transfer_event(log)?;
+        if !candidate.senders.contains(&sender) || paid_to != recipient.address() || amount == 0 {
+            return Err(VerificationError::InvalidProof);
+        }
         let confirmations = tip
             .head
             .checked_sub(number)
@@ -509,7 +559,7 @@ impl ArbitrumVerifier {
             .ok_or(VerificationError::Unavailable)?;
         let finalized = tip.finalized.is_some_and(|block| block >= number);
         Ok(Some(VerifiedTransfer {
-            identity: format!("{USDT_CHAIN_ID}:{hash:#x}:{index}"),
+            identity: candidate.identity.clone(),
             amount,
             timestamp,
             confirmations,
@@ -541,14 +591,17 @@ pub fn payment_identity(
     context: &PaymentContext<'_>,
     record: &PaymentProofRecord,
 ) -> Result<String, VerificationError> {
-    let (_, hash, index, _) = parse_proof(context, record)?;
-    Ok(format!("{USDT_CHAIN_ID}:{hash:#x}:{index}"))
+    Ok(parse_proof(context, record)?.identity)
+}
+
+fn transfer_identity(hash: B256, index: usize) -> String {
+    format!("{USDT_CHAIN_ID}:{hash:#x}:{index}")
 }
 
 fn parse_proof(
     context: &PaymentContext<'_>,
     record: &PaymentProofRecord,
-) -> Result<(Proof, B256, usize, Address), VerificationError> {
+) -> Result<PaymentCandidate, VerificationError> {
     let invalid = VerificationError::InvalidProof;
     if record.payment_app_id.as_str() != crate::config::PAYKIT_APP_ID
         || record.payment_endpoint_identifier != USDT_ENDPOINT
@@ -558,8 +611,39 @@ fn parse_proof(
     {
         return Err(invalid);
     }
-    let proof: Proof =
-        serde_json::from_value(Value::Object(record.proof.clone())).map_err(|_| invalid)?;
+    let signed = signed_transfer(
+        &record.proof,
+        RequestBinding {
+            payer: context.payer.into(),
+            payee: context.payee.into(),
+            paymentAppId: crate::config::PAYKIT_APP_ID.into(),
+            paymentRequestId: context.request_id.into(),
+            paymentReference: context.reference.into(),
+            paymentEndpointIdentifier: USDT_ENDPOINT.into(),
+            periodStartsAt: String::new(),
+            periodEndsAt: String::new(),
+            conversionQuoteId: String::new(),
+        },
+    )?;
+    PaymentCandidate::from_observation(&signed.identity, signed.sender)
+}
+
+/// The transfer a proof names, before its signature is checked.
+struct NamedTransfer {
+    hash: B256,
+    index: usize,
+    signature: Vec<u8>,
+}
+
+/// The identity of the transfer a proof names, without checking its signature or the chain.
+pub(crate) fn named_identity(proof: &Map<String, Value>) -> Result<String, VerificationError> {
+    let transfer = named_transfer(proof)?;
+    Ok(transfer_identity(transfer.hash, transfer.index))
+}
+
+fn named_transfer(proof: &Map<String, Value>) -> Result<NamedTransfer, VerificationError> {
+    let invalid = VerificationError::InvalidProof;
+    let proof: Proof = serde_json::from_value(Value::Object(proof.clone())).map_err(|_| invalid)?;
     if proof.kind != "erc20-transfer-eip712" || proof.chain_id != USDT_CHAIN_ID {
         return Err(invalid);
     }
@@ -573,28 +657,39 @@ fn parse_proof(
     {
         return Err(invalid);
     }
-    let index = U256::from_str_radix(index_text, 10).map_err(|_| invalid)?;
-    let index_usize = usize::try_from(index).map_err(|_| invalid)?;
+    let index = index_text
+        .parse::<u32>()
+        .ok()
+        .and_then(|index| usize::try_from(index).ok())
+        .ok_or(invalid)?;
+    let signature =
+        alloy_primitives::hex::decode(canonical_hex(&proof.signature, 65)?).map_err(|_| invalid)?;
+    Ok(NamedTransfer {
+        hash,
+        index,
+        signature,
+    })
+}
+
+/// The transfer a proof names, with the account that signed it for `request`.
+pub(crate) fn signed_transfer(
+    proof: &Map<String, Value>,
+    request: RequestBinding,
+) -> Result<SignedTransfer, VerificationError> {
+    let invalid = VerificationError::InvalidProof;
+    let NamedTransfer {
+        hash,
+        index,
+        signature,
+    } = named_transfer(proof)?;
     let digest = Erc20Payment {
         transactionHash: hash,
-        receiptLogIndex: index,
-        request: RequestBinding {
-            payer: context.payer.into(),
-            payee: context.payee.into(),
-            paymentAppId: crate::config::PAYKIT_APP_ID.into(),
-            paymentRequestId: context.request_id.into(),
-            paymentReference: context.reference.into(),
-            paymentEndpointIdentifier: USDT_ENDPOINT.into(),
-            periodStartsAt: String::new(),
-            periodEndsAt: String::new(),
-            conversionQuoteId: String::new(),
-        },
+        receiptLogIndex: U256::from(index),
+        request,
     }
     .eip712_signing_hash(
         &eip712_domain! { name: "Paykit ERC20 Payment", version: "1", chain_id: 42161, },
     );
-    let signature =
-        alloy_primitives::hex::decode(canonical_hex(&proof.signature, 65)?).map_err(|_| invalid)?;
     let recovery = match signature[64] {
         27 => 0,
         28 => 1,
@@ -617,33 +712,23 @@ fn parse_proof(
     let sender = Address::from_slice(
         &alloy_primitives::keccak256(&public.serialize_uncompressed()[1..])[12..],
     );
-    Ok((proof, hash, index_usize, sender))
+    Ok(SignedTransfer {
+        identity: transfer_identity(hash, index),
+        sender: sender.into_array(),
+    })
 }
 
-fn transfer_amount(
-    log: &Value,
-    sender: Address,
-    recipient: &UsdtAddress,
-    hash: B256,
-    block_hash: &Value,
-) -> Result<u64, VerificationError> {
+/// The sender, the recipient and the amount of a USDT `Transfer` event.
+fn transfer_event(log: &Value) -> Result<(Address, Address, u64), VerificationError> {
     let invalid = VerificationError::InvalidProof;
     let topics = log["topics"]
         .as_array()
         .filter(|topics| topics.len() == 3)
         .ok_or(invalid)?;
-    if log["removed"] == true
-        || log["transactionHash"] != format!("{hash:#x}")
-        || log["blockHash"] != *block_hash
-        || Address::from_str(log["address"].as_str().ok_or(invalid)?).map_err(|_| invalid)?
-            != Address::from_str(USDT_TOKEN).map_err(|_| invalid)?
+    if Address::from_str(log["address"].as_str().ok_or(invalid)?).map_err(|_| invalid)?
+        != Address::from_str(USDT_TOKEN).map_err(|_| invalid)?
         || parse_hash(&topics[0])?
             != alloy_primitives::keccak256("Transfer(address,address,uint256)")
-        || parse_hash(&topics[1])? != sender.into_word()
-        || parse_hash(&topics[2])?
-            != Address::from_str(recipient.as_str())
-                .map_err(|_| invalid)?
-                .into_word()
     {
         return Err(invalid);
     }
@@ -653,11 +738,18 @@ fn transfer_amount(
             .map_err(|_| invalid)?
             .0,
     );
-    let amount = u64::try_from(amount).map_err(|_| invalid)?;
-    if amount == 0 {
-        return Err(invalid);
-    }
-    Ok(amount)
+    let account = |topic| {
+        let word = parse_hash(topic)?;
+        let account = Address::from_word(word);
+        (account.into_word() == word)
+            .then_some(account)
+            .ok_or(invalid)
+    };
+    Ok((
+        account(&topics[1])?,
+        account(&topics[2])?,
+        u64::try_from(amount).map_err(|_| invalid)?,
+    ))
 }
 
 fn canonical_hex(value: &str, bytes: usize) -> Result<&str, VerificationError> {
@@ -746,6 +838,53 @@ mod tests {
             len > paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN,
             "{len} bytes"
         );
+    }
+
+    /// An address in a topic of an event is padded with zeros.
+    #[test]
+    fn a_transfer_between_anything_but_two_addresses_is_none() {
+        let address = |first: &str| format!("0x{first}{}{}", "0".repeat(22), "11".repeat(20));
+        let transfer = |from: &str, to: &str| {
+            let kind = alloy_primitives::keccak256("Transfer(address,address,uint256)");
+            transfer_event(&json!({
+                "address": USDT_TOKEN,
+                "topics": [format!("{kind:#x}"), address(from), address(to)],
+                "data": format!("0x{:064x}", 5),
+            }))
+        };
+        let account = Address::repeat_byte(0x11);
+        assert_eq!(transfer("00", "00"), Ok((account, account, 5)));
+        for (from, to) in [("01", "00"), ("00", "80")] {
+            assert_eq!(transfer(from, to), Err(VerificationError::InvalidProof));
+        }
+    }
+
+    /// The parts of a second count, as for Paykit, although the chain gives none.
+    #[test]
+    fn a_transfer_can_be_two_hours_older_than_the_request_and_not_newer_than_its_deadline() {
+        let requested_at = OffsetDateTime::from_unix_timestamp(1_797_854_400).unwrap();
+        let order = OrderTerms {
+            amount: 5,
+            requested_at: requested_at + time::Duration::milliseconds(999),
+            deadline: requested_at + time::Duration::hours(1),
+        };
+        let fit = |amount, seconds| {
+            let transfer = VerifiedTransfer {
+                identity: String::new(),
+                amount,
+                timestamp: requested_at + time::Duration::seconds(seconds),
+                confirmations: 1,
+                finalized: false,
+                sender: [0; 20],
+            };
+            transfer.fit(&order)
+        };
+        assert_eq!(fit(5, -7_200), Fit::Older);
+        assert_eq!(fit(5, -7_199), Fit::Pays);
+        assert_eq!(fit(5, 3_600), Fit::Pays);
+        assert_eq!(fit(5, 3_601), Fit::Fails);
+        assert_eq!(fit(4, 0), Fit::Fails);
+        assert_eq!(fit(6, 0), Fit::Pays);
     }
 
     fn recoverable_proof() -> PaymentProofRecord {

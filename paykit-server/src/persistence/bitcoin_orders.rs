@@ -2,11 +2,10 @@
 
 use std::sync::Arc;
 
-use pubky_dispatch_core::enc::pubky_id;
 use sqlx::PgPool;
 use time::OffsetDateTime;
 
-use super::PersistenceError;
+use super::{PersistenceError, identity_lookup_hash};
 use crate::crypto::Crypto;
 
 /// The payments that alone reach the amount of an order of any kind and came within its payment
@@ -69,10 +68,7 @@ impl BitcoinOrders {
         seller: &[u8; 32],
     ) -> Result<Option<BitcoinOrder>, PersistenceError> {
         let address = self.crypto.bitcoin_address_lookup_hash(address.as_bytes());
-        let [buyer, seller] = [buyer, seller].map(|identity| {
-            let pubky = format!("pubky{}", pubky_id(identity));
-            self.crypto.lookup_hash(pubky.as_bytes())
-        });
+        let [buyer, seller] = [buyer, seller].map(|key| identity_lookup_hash(&self.crypto, key));
         let order: Option<(bool, Option<OffsetDateTime>)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}
              SELECT paid_orders.order_id IS NOT NULL, paid_orders.block_time

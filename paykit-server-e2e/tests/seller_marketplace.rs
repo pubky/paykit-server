@@ -18,8 +18,8 @@ use paykit_server::{
     Server,
     application::create_invoice::derive_bip84_p2wpkh_address,
     bitcoin::{ObservationTarget, ObservedOutput},
-    config::BitcoinNetwork,
-    domain::locks::CreatorPubky,
+    config::{BitcoinNetwork, Config, UsdtConfig},
+    domain::{locks::CreatorPubky, receiving::USDT_ENDPOINT},
     http::auth::signature_preimage,
     workers::observer::{ElectrumPort, ObserverError},
 };
@@ -29,12 +29,15 @@ use sellers::{Buyer, SellerWallet, World, run, stored_account};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::oneshot, task::JoinHandle};
+use usdt::{Account, Arbitrum, account_of, report_transfer};
 
 mod common;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+#[path = "fixtures/usdt.rs"]
+mod usdt;
 
 const SETUP_STATUS: &str = "/setup/status";
 const SHOP_QUERY: &str = "return_to=https%3A%2F%2Fshop.example%2Fmarketplace%2Fsettings&state=s";
@@ -47,12 +50,14 @@ const PRICE: u64 = 50_000;
 struct Terms {
     amount: u64,
     asset: &'static str,
+    accepted_assets: &'static [&'static str],
     window: u64,
 }
 
 const TERMS: Terms = Terms {
     amount: PRICE,
     asset: "BTC",
+    accepted_assets: &["BTC"],
     window: 1_800,
 };
 
@@ -107,8 +112,11 @@ impl Shop {
     }
 
     async fn start_on(world: &World, chain: Arc<Chain>) -> Self {
+        Self::start_with(world, chain, world.config()).await
+    }
+
+    async fn start_with(world: &World, chain: Arc<Chain>, mut config: Config) -> Self {
         let pool = world.database.pool().clone();
-        let mut config = world.config();
         config.exchange_rate.url = exchange_rates().await.parse().unwrap();
         let server =
             Server::build_with_sellers(config, pool, world.host(), Arc::clone(&chain) as _)
@@ -228,7 +236,7 @@ impl Shop {
             "operation_id": operation,
             "amount": terms.amount.to_string(),
             "asset": terms.asset,
-            "accepted_assets": ["BTC"],
+            "accepted_assets": terms.accepted_assets,
             "payment_window_seconds": terms.window,
             "description": "Two books",
         });
@@ -255,7 +263,7 @@ impl Shop {
             .await;
         assert_eq!(status, StatusCode::OK, "{prepared}");
         assert_eq!(prepared["state"], "prepared");
-        assert_eq!(prepared["accepted_assets"], json!(["BTC"]));
+        assert_eq!(prepared["accepted_assets"], json!(terms.accepted_assets));
         let invoice = prepared["invoice_id"].as_str().unwrap();
         let (status, activated) = self.activate(seller, invoice, terms).await;
         assert_eq!(status, StatusCode::OK, "{activated}");
@@ -688,6 +696,80 @@ fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
         world.dispatch.let_go();
         let accepted = json!({"request_state": "accepted", "paid_asset": "BTC"});
         shop.wait_for(&seller, &invoice, accepted, SOON).await;
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_sells_orders_in_usdt() {
+    const ADDRESS: &str = "0x6813Eb9362372EEF6200f3b1dbC3f819671cBA69";
+    let in_usdt = Terms {
+        amount: 5_000_000,
+        asset: "USDT",
+        accepted_assets: &["USDT"],
+        ..TERMS
+    };
+    let in_both = Terms {
+        accepted_assets: &["BTC", "USDT"],
+        ..in_usdt
+    };
+    run(async move |world| {
+        pay_with(&world, USDT_ENDPOINT);
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller_with_usdt(&seller, ADDRESS).await;
+        world.connect(&mut seller).await;
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
+        let arbitrum = Arbitrum::start().await;
+        let mut config = world.config();
+        config.usdt = Some(UsdtConfig {
+            rpc_url: arbitrum.url.clone(),
+        });
+        let shop = Shop::start_with(&world, Arc::default(), config).await;
+
+        let free = Terms {
+            amount: 0,
+            ..in_usdt
+        };
+        let reader = buyer.reader.to_string();
+        let (status, answer) = shop
+            .prepare_as(&seller, &reader, "order-0", "bind-0", free)
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+
+        // The seller cancels the first order.
+        let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
+        let canceled = shop.order_for(&seller, &buyer, "order-1", in_both).await;
+        let canceled = canceled["invoice_id"].as_str().unwrap();
+        shop.wait_for(&seller, canceled, sent.clone(), SOON).await;
+        let (status, answer) = shop.about(CANCEL, &seller, canceled).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let ended = json!({"request_state": "canceled"});
+        shop.wait_for(&seller, canceled, ended, SOON).await;
+        while buyer.requests().await[0].status == RequestStatus::Open {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+
+        // The buyer pays the second one.
+        let order = shop.order_for(&seller, &buyer, "order-2", in_usdt).await;
+        let invoice = order["invoice_id"].as_str().unwrap();
+        shop.wait_for(&seller, invoice, sent, SOON).await;
+        let request = buyer.open_request().await;
+        assert_eq!(request.amount.asset.as_str(), "usdt");
+        let address = account_of(&request);
+        assert_eq!(address.to_string(), ADDRESS);
+        let account = Account::new(1);
+        let transfer = arbitrum.transfer(&account, address, in_usdt.amount, now());
+        let reference = request.payment_reference;
+        report_transfer(&world, &mut buyer, &seller, &reference, &account, transfer).await;
+        let paid = json!({"request_state": "proof_submitted", "payment_state": "confirmed",
+            "paid_asset": "USDT"});
+        shop.wait_for(&seller, invoice, paid, SOON).await;
+        assert_eq!(receipted(&mut buyer).await, [reference]);
+        let (status, answer) = shop.about(CANCEL, &seller, invoice).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(answer["error"]["code"], error("payment_detected"));
         shop.stop().await;
         world.database.cleanup().await;
     });

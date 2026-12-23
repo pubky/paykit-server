@@ -214,9 +214,6 @@ that offers only USDT has no Bitcoin address: its settlement is never an Electru
 Fixtures captured from the real services over PostgreSQL are under
 `docs/fixtures/marketplace-payment-request-prepare-activate/`.
 
-Marketplace orders are paid in Bitcoin only for now: USDT isn't offered even if the
-deployment has `[usdt]`, and a filter that asks only for USDT is `409 asset_unsupported`.
-
 Before anything is stored, prepare checks the two people:
 
 - **The seller.** It reads the seller's Dispatch feed first, which shows whether they have
@@ -272,19 +269,43 @@ under `docs/fixtures/marketplace-payment-request-status/`. Unknown invoices and 
 Creators return the same `404`.
 
 Marketplace status also echoes `accepted_assets` and `payment_amounts` for every state,
-and reports USDT0 on Arbitrum One next to Bitcoin. Verified `erc20-transfer-eip712`
-proofs reach an active Marketplace request that offers USDT through the same attestation
-and Arbitrum receipt checks as Locks invoices, on the background reconciliation pass, keyed
-by the request's attributed SDK lifecycle record. `usdt_arbitrum` is `null` until a receipt
-is present, and again after a reorg removes it (the row is kept as evidence); otherwise it
-carries `tx_hash`, `observed_amount` (base-unit string), `confirmations`, `amount_matched`,
-`paid_on_time` (the receipt's block time is inside the window, which opens at the whole
-second of activation and closes at the deadline) and `finalized`. One receipt is chosen,
-never a sum of partial transfers, and a finalized receipt is never rewritten. A transfer
-belongs to one request for good. `paid_asset` is `"BTC"` or `"USDT"` for the rail whose
-receipt is `amount_matched` and `paid_on_time`, the earlier one if both qualify (Bitcoin by
-first observation, USDT by the block time of its earliest qualifying receipt, not of the
-receipt shown in `usdt_arbitrum`, which ranks by finality and confirmations), else `null`. The two times come from different
+and reports USDT0 on Arbitrum One next to Bitcoin. All orders of a seller share one USDT
+address, so only the buyer's payment proof says which transfer paid which order. The account
+that made the transfer signs the proof for this buyer and this seller. The server looks the
+transfer up on the chain, and the order is paid once Paykit has credited it: the seller's other
+apps, such as their Bitkit, take payments to the same address, and Paykit credits each transfer
+only once. `usdt_arbitrum` is `null` until the server has found the transfer, and again after a
+reorg removes it. Otherwise it carries `tx_hash`, `observed_amount` (base-unit string),
+`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, and `not_credited` in the last
+case:
+
+| The transfer | `confirmations` | `amount_matched` and `paid_on_time` | `paid_asset` |
+| --- | --- | --- | --- |
+| pays the order, and Paykit hasn't credited it yet | 0 | `true` | `null` |
+| is credited to the order | from the chain | `true` | `"USDT"` |
+| doesn't pay the order | from the chain | `false` | `null` |
+
+In the last case the money has arrived and the seller has to decide what becomes of it.
+`not_credited` says why the transfer doesn't pay the order. It is left out if the transfer is too
+small, and otherwise one of:
+
+- `late`: its block came after the payment deadline.
+- `request_ended`: the order was canceled or declined before the credit.
+- `seller_disconnected`: the seller removed the app that could credit it.
+- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out in nine
+  tries, which take about 45 minutes. A try counts only if the seller's Dispatch answered, so an
+  outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
+  then.
+
+A transfer from more than two hours before the buyer's request isn't shown, because it paid
+something else. The time of the block counts, not the time of the credit, so a payment in time stays
+`detected` after the deadline until Paykit has credited it. The buyer's proof can also come after
+the deadline: the server reads the seller's feed often for one more day, and then once a day. It
+looks at a transfer until its block is final, for at most seven days after the payment deadline.
+Partial transfers are never added up.
+
+`paid_asset` is `"BTC"` or `"USDT"` for the rail that has paid the order, the earlier one if both
+have (Bitcoin by first observation, USDT by the block time), else `null`. The two times come from different
 clocks, this server's first sighting of the output and the chain's whole-second block
 time, so they order two qualifying payments only approximately: a close race can name
 either rail, and Bitcoin wins an exact tie. Consumers that must not depend on the order
@@ -302,7 +323,7 @@ activation, so the caller must keep observing the live invoice, or that the requ
 cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg if the
-buyer has their Receipt; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
+buyer has their Receipt, or as long as they may have one for a USDT transfer; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
 terms and requires operator attention; `reference_in_use` means another activated invoice
 of the Creator already has this `reference`, so the caller voids this one and prepares one
 with a `reference` of its own. Exact activation and void replay still return their
@@ -312,11 +333,11 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 `POST /setup/status` is the readiness check for an authenticated Creator. Its closed body is `{"creator":"pubky..."}` with optional `asset: "BTC"`, `"USD"`, or `"USDT"` to check whether approved receiving details can accept that denomination, and optional `accepted_asset: "BTC"` or `"USDT"` to check whether the Creator has approved receiving details for that payment asset (see [Direct USDT0 invoices](#direct-usdt0-invoices)). Every signed route verifies Ed25519 over `b"paykit-http-signature-v1\0" + uppercase_method + b"\0" + exact_query_free_path + b"\0" + exact_raw_body`; there is no body-only fallback. It returns one coarse state from what the server has stored, and reads nothing over the network:
 
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
-- `setup_required`: the seller is unknown, or has to connect again and the question named an asset. USDT isn't offered yet, so a question for it gets this answer too.
+- `setup_required`: the seller is unknown, or has to connect again and the question named an asset. The setup doesn't ask for a USDT address yet, so a question for USDT gets this answer unless the seller has shared one with an earlier version.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
-A seller's feed is read often while they have open orders and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
+A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
 
 ### Setup iframe
 
@@ -911,8 +932,11 @@ other authorized apps through the SDK's recovery flow.
   immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
-- Marketplace orders take Bitcoin only, and Locks invoices don't work for sellers who
-  connected with Paykit v0.2.
+- Locks invoices don't work for sellers who connected with Paykit v0.2.
+- Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
+  has read the proof, the order shows no payment.
+- If two sellers of a deployment have the same USDT address, a transfer that fits an open order of
+  one of them never pays an order of the other.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is
   fixed when the order is prepared, and the window opens with the activation.
 - No spending custody, refunds, credits, or change.
