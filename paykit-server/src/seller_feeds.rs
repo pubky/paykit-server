@@ -9,7 +9,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_sdk_v02::{PayeeActivity, Paykit, PaykitError, Refusal, RequestDestination};
+use paykit_sdk_v02::{
+    PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination,
+};
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, WaitPace},
     transport::BoxFuture,
@@ -27,7 +29,7 @@ use crate::{
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{answer, look_up},
     seller_payments::usdt_transfer,
-    usdt::SignedTransfer,
+    usdt::ProvenTransfer,
     usdt_proof::is_usdt,
 };
 
@@ -495,11 +497,7 @@ async fn record_news(
     }
     for (order, request) in decided.iter().flatten() {
         let recorded = match request {
-            Some(request) => {
-                // Its proof couldn't be kept before the server knew the request, so it is read now.
-                app.proven.remove(&request.request_hash);
-                requests.sent(creator, order.attempt, request).await
-            }
+            Some(request) => requests.sent(creator, order.attempt, request).await,
             None => requests.not_sent(order.attempt, true).await,
         };
         // Trouble with one order holds up neither the others nor the answers.
@@ -526,6 +524,14 @@ async fn record_news(
         app.recorded = answers;
     }
     app.proven = proven;
+    // Another app of the seller can have credited a transfer. And what this one couldn't send can
+    // still become a credit, so until then a missing receipt says nothing.
+    let credits: Vec<_> = activity
+        .iter()
+        .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
+        .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
+        .collect();
+    requests.settle_credits(creator, &credits).await?;
     decided.map(|_| ())
 }
 
@@ -536,7 +542,7 @@ struct UsdtProofs {
     /// Those whose proof can't be read now.
     unread: HashSet<[u8; 32]>,
     /// The transfers that the new proofs name.
-    transfers: Vec<([u8; 32], SignedTransfer)>,
+    transfers: Vec<([u8; 32], ProvenTransfer)>,
 }
 
 /// A proof has to be read while the seller has the app: only it says which order a transfer is for.

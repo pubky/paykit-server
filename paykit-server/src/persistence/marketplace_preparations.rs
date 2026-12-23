@@ -1537,7 +1537,10 @@ impl MarketplacePreparationStore {
                           AND observation.active AND observation.present
                     ),
                     COALESCE(
-                        (SELECT credited FROM usdt_proofs WHERE outbox_id = outbox.id),
+                        (SELECT credited OR crediting AND EXISTS (
+                             SELECT 1 FROM seller_apps
+                             WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
+                         ) FROM usdt_proofs WHERE outbox_id = outbox.id),
                         outbox.owed IS NULL AND EXISTS (
                             SELECT 1 FROM payment_request_lifecycles lifecycle
                             WHERE lifecycle.sdk_payment_request_id
@@ -1572,7 +1575,8 @@ impl MarketplacePreparationStore {
             .is_some_and(|(usdt, _)| usdt.paid_on_time);
         // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
         // an order with a proof was owed. A USDT proof can also end without one, if Paykit has
-        // credited its transfer to something else.
+        // credited its transfer to something else. There may be one while Paykit is asked for the
+        // credit, and until the seller's app has shown how that ended.
         if detected || paid_in_usdt || receipted {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
@@ -1581,6 +1585,15 @@ impl MarketplacePreparationStore {
             // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
+        // From now on its transfer can pay an order of another seller with the same address.
+        sqlx::query(
+            "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE FROM outbox
+             WHERE outbox.id = outbox_id AND marketplace_preparation_id = $1",
+        )
+        .bind(row.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         let canceled_at = sqlx::query_scalar(
             "UPDATE outbox
              SET canceled_at = CLOCK_TIMESTAMP(),

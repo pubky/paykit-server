@@ -12,15 +12,16 @@ use super::{PersistenceError, identity_lookup_hash};
 use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{invoice::CriterionAsset, receiving::UsdtAddress},
-    usdt::{SignedTransfer, VerifiedTransfer},
+    usdt::{ProvenTransfer, SignedTransfer, VerifiedTransfer},
 };
 
 /// A buyer's proof, as `usdt_proofs` keeps it.
 #[derive(Serialize, Deserialize)]
 pub(super) struct StoredProof {
     pub(super) signed: SignedTransfer,
+    pub(super) requested_at: OffsetDateTime,
     /// What the chain said last. `None` while it has no such transfer, or only one that is too old
-    /// for the order.
+    /// for the request.
     pub(super) transfer: Option<TransferFacts>,
 }
 
@@ -55,9 +56,10 @@ impl TransferFacts {
 }
 
 impl StoredProof {
-    pub(super) fn new(signed: SignedTransfer) -> Self {
+    pub(super) fn new(proven: ProvenTransfer) -> Self {
         Self {
-            signed,
+            signed: proven.signed,
+            requested_at: proven.requested_at,
             transfer: None,
         }
     }
@@ -103,9 +105,9 @@ impl UsdtOrders {
         }
     }
 
-    /// The time of the block with the transfer, if it brought at least `amount` to `payload` and can
-    /// pay an order that `buyer` made with `seller`, both by their identity keys, and named it for.
-    /// An order that the seller has canceled takes no payment.
+    /// The time of the block with the transfer, if it brought at least `amount` to `payload` and pays
+    /// the order that Paykit is asked to credit it to now. `buyer` made that with `seller`, both by
+    /// their identity keys.
     pub async fn paid_at(
         &self,
         signed: &SignedTransfer,
@@ -124,9 +126,8 @@ impl UsdtOrders {
              JOIN creators ON creators.id = outbox.creator_id
              JOIN marketplace_payment_preparations preparation
                ON preparation.id = outbox.marketplace_preparation_id
-             WHERE proof.transfer_lookup_hash = $1 AND proof.pays AND outbox.canceled_at IS NULL
-               AND preparation.reader_lookup_hash = $2 AND creators.creator_lookup_hash = $3
-             LIMIT 1",
+             WHERE proof.transfer_lookup_hash = $1 AND proof.crediting AND proof.pays
+               AND preparation.reader_lookup_hash = $2 AND creators.creator_lookup_hash = $3",
         )
         .bind(transfer.as_bytes().as_slice())
         .bind(buyer.as_bytes().as_slice())

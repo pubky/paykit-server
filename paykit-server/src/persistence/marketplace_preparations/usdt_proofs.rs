@@ -20,7 +20,6 @@ struct DueProof {
     /// answer is newer.
     next_check_at: OffsetDateTime,
     preparation_id: Uuid,
-    activated_at: OffsetDateTime,
     payment_deadline: OffsetDateTime,
     creator_lookup_hash: Vec<u8>,
     payment_record_envelope: Vec<u8>,
@@ -64,8 +63,8 @@ impl MarketplacePreparationStore {
                  RETURNING outbox_id, proof_envelope, next_check_at
              )
              SELECT due.outbox_id, due.proof_envelope, due.next_check_at,
-                    preparation.id AS preparation_id, preparation.activated_at,
-                    preparation.payment_deadline, creators.creator_lookup_hash,
+                    preparation.id AS preparation_id, preparation.payment_deadline,
+                    creators.creator_lookup_hash,
                     settlement.payment_record_envelope
              FROM due
              JOIN outbox ON outbox.id = due.outbox_id
@@ -113,7 +112,7 @@ impl MarketplacePreparationStore {
             .ok_or(PersistenceError::CorruptOrMissing)?;
         let terms = OrderTerms {
             amount: order.usdt_required_amount()?,
-            opened_at: due.activated_at,
+            requested_at: proof.requested_at,
             deadline: due.payment_deadline,
         };
         let over = due.payment_deadline + LAST_CHECK < OffsetDateTime::now_utc();
@@ -157,14 +156,17 @@ impl MarketplacePreparationStore {
             "UPDATE usdt_proofs proof
              SET proof_envelope = $2,
                  pays = $3 AND EXISTS (
-                     SELECT 1 FROM outbox WHERE id = proof.outbox_id AND canceled_at IS NULL
+                     SELECT 1 FROM outbox JOIN payment_request_lifecycles lifecycle
+                       ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                     WHERE outbox.id = proof.outbox_id AND outbox.canceled_at IS NULL
+                       AND lifecycle.request_state NOT IN ('rejected', 'canceled')
                  ) AND NOT EXISTS (
                      SELECT 1 FROM usdt_proofs other
                      JOIN outbox theirs ON theirs.id = other.outbox_id
                      JOIN outbox ours ON ours.id = proof.outbox_id
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
-                       AND (other.pays OR other.credited)
+                       AND (other.pays OR other.crediting OR other.credited)
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
@@ -202,7 +204,7 @@ impl MarketplacePreparationStore {
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
-                    proof.pays AND NOT proof.credited
+                    (proof.pays OR proof.crediting) AND NOT proof.credited
                         AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
                     outbox.canceled_at IS NOT NULL OR EXISTS (
                         SELECT 1 FROM payment_request_lifecycles lifecycle

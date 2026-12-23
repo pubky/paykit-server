@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::{
     application::marketplace_preparation::{BuyerWalletUnknown, BuyerWallets},
     crypto::Crypto,
+    dispatch_answers::Observed,
     domain::locks::{ReaderPubky, parse_creator},
     persistence::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
@@ -263,7 +264,7 @@ impl SellerAppHost {
         let store = Arc::new(store);
         let env = AppEnv {
             store: StoreHandle::blocking(Arc::clone(&store) as _),
-            transport: Arc::clone(&self.env.transport),
+            transport: Arc::new(Observed(Arc::clone(&self.env.transport))),
             clock: Arc::clone(&self.env.clock),
             homeserver: Arc::clone(&self.env.homeserver),
             // The server has no public payment endpoint, so it publishes no app record.
