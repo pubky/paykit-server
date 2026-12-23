@@ -285,13 +285,15 @@ impl SellerRequests {
     }
 
     /// The seller's orders whose request still has to go out, oldest first. An order that is
-    /// paid already waits, as long as its payment stands.
+    /// paid already waits, as long as its payment stands. One that is outdated never goes out, see
+    /// [`Self::end_outdated`].
     pub async fn unsent(&self, creator: &CreatorPubky) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
             "WITH {PAID_ORDERS}
              SELECT outbox.id FROM outbox
              JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND {UNSENT} AND NOT {PAYMENT_SEEN}
+             WHERE creators.creator_lookup_hash = $1 AND {UNSENT} AND NOT outbox.outdated
+               AND NOT {PAYMENT_SEEN}
              ORDER BY outbox.created_at, outbox.id"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -333,7 +335,7 @@ impl SellerRequests {
                     CLOCK_TIMESTAMP()
              FROM outbox JOIN creators ON creators.id = outbox.creator_id
              WHERE outbox.id = $1 AND creators.creator_lookup_hash = $2 AND {UNSENT}
-               AND NOT {PAYMENT_SEEN}
+               AND NOT outbox.outdated AND NOT {PAYMENT_SEEN}
              FOR UPDATE OF outbox"
         ))
         .bind(id)
@@ -440,17 +442,8 @@ impl SellerRequests {
         .fetch_one(&mut *tx)
         .await
         .map_err(unavailable)?;
-        // The observer records a payment under the same lock, so one of the two notes it.
-        for order_row in [
-            "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
-            "SELECT 1 FROM invoices WHERE id = $1 FOR UPDATE",
-        ] {
-            sqlx::query(order_row)
-                .bind(order)
-                .execute(&mut *tx)
-                .await
-                .map_err(unavailable)?;
-        }
+        // One of this and the observer notes a payment.
+        lock_orders(&mut tx, &[order]).await?;
         let sent = sqlx::query(
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4,
@@ -496,15 +489,13 @@ impl SellerRequests {
     }
 
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
-    /// has been canceled or names an account or address that the seller has left. The order then
-    /// ends as a canceled one.
+    /// has been canceled. One that names an account or address that the seller has left waits for
+    /// [`Self::end_outdated`].
     pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(
             "UPDATE outbox
-             SET status = CASE WHEN $2 AND canceled_at IS NULL AND NOT outdated THEN 'queued'
+             SET status = CASE WHEN ($2 OR outdated) AND canceled_at IS NULL THEN 'queued'
                                ELSE 'permanently_failed' END,
-                 canceled_at = CASE WHEN outdated THEN COALESCE(canceled_at, CLOCK_TIMESTAMP())
-                                    ELSE canceled_at END,
                  updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
@@ -517,14 +508,16 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Withdraws the open requests that name an account or address the seller has left, except the
-    /// accepted ones, and all that an app sent which the seller has removed.
+    /// Withdraws the open requests that name an account or address the seller has left, except
+    /// those that a buyer has accepted, and all that an app sent which the seller has removed.
     ///
     /// One whose payment has been seen or proven stays, and is watched to its end. So does one that
     /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record,
     /// and one of which the app can never tell whether it went out: its buyer may have it, and can't
-    /// be told. If it does turn out that nothing went out, [`Self::not_sent`] ends it.
-    /// [`PersistenceError::Unavailable`] while the app can still tell more of one of them.
+    /// be told. [`PersistenceError::Unavailable`] while the app can still tell more of one of them.
+    ///
+    /// Those that stay and that the seller has left are outdated from here on: if it turns out that
+    /// the buyer doesn't have one, [`Self::end_outdated`] ends it.
     ///
     /// The caller has locked the seller, so no order is activated meanwhile.
     pub(super) async fn withdraw(
@@ -561,17 +554,19 @@ impl SellerRequests {
                 .map_err(unavailable)?;
         }
         let unpaid: Vec<&[u8]> = unpaid.iter().map(<[u8; 32]>::as_slice).collect();
-        let open: Vec<(Uuid, Vec<u8>, bool, bool, bool)> = sqlx::query_as(&format!(
+        // A payment alone makes an order accepted too, also one whose buyer has no request yet.
+        let open: Vec<(Uuid, Vec<u8>, bool, bool, bool, bool)> = sqlx::query_as(&format!(
             "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
              SELECT outbox.id, outbox.intent_envelope, {UNSENT}, {UNCLEAR},
-                    COALESCE(lifecycle.request_state = 'accepted', FALSE)
+                    outbox.status = 'delivered'
+                        AND COALESCE(lifecycle.request_state = 'accepted', FALSE),
+                    outbox.paid_unproven_at IS NOT NULL OR {PAYMENT_SEEN}
              FROM open_requests JOIN outbox ON outbox.id = open_requests.id
              LEFT JOIN payment_request_lifecycles lifecycle
                     ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
              WHERE outbox.creator_id = $1
                AND (outbox.request_hash = ANY($2) OR {UNSENT} OR {UNCLEAR})
                AND COALESCE(lifecycle.request_state, 'proposed') IN ('proposed', 'accepted')
-               AND outbox.paid_unproven_at IS NULL AND NOT {PAYMENT_SEEN}
              ORDER BY outbox.id
              FOR UPDATE OF outbox"
         ))
@@ -581,7 +576,7 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         let (mut withdrawn, mut outdated) = (Vec::new(), Vec::new());
-        for (id, envelope, unsent, unclear, accepted) in open {
+        for (id, envelope, unsent, unclear, accepted, paid) in open {
             let destinations = self
                 .open_intent(creator, id, envelope)
                 .and_then(|intent| InvoicePaymentRecordV1::from_intent(0, &intent));
@@ -589,13 +584,16 @@ impl SellerRequests {
             let left = destinations.map_or(bitcoin || usdt, |named| {
                 bitcoin && named.has_bitcoin() || usdt && named.has_usdt()
             });
-            if left && !accepted || new_app && !unsent {
-                match (unclear, complete) {
-                    (false, _) => withdrawn.push(id),
-                    (true, true) if left => outdated.push(id),
-                    (true, true) => {}
-                    (true, false) => return Err(PersistenceError::Unavailable),
-                }
+            if !(left && !accepted || new_app && !unsent && !paid) {
+                continue;
+            }
+            if unclear && !complete {
+                return Err(PersistenceError::Unavailable);
+            }
+            if !(unclear || paid) {
+                withdrawn.push(id);
+            } else if left {
+                outdated.push(id);
             }
         }
         for (change, ids) in [(WITHDRAWAL, withdrawn), ("outdated = TRUE", outdated)] {
@@ -606,6 +604,44 @@ impl SellerRequests {
                 .map_err(unavailable)?;
         }
         Ok(())
+    }
+
+    /// Withdraws the outdated requests that their buyers don't have, so that nobody is asked to pay
+    /// to an account or address that the seller has left. One whose payment has been seen waits for
+    /// as long as that stands, because it counts.
+    pub async fn end_outdated(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
+        let ends = format!(
+            "outbox.outdated AND outbox.canceled_at IS NULL AND outbox.paid_unproven_at IS NULL
+             AND outbox.status IN ('queued', 'retryable', 'sent', 'waiting_for_buyer')
+             AND NOT {PAYMENT_SEEN}"
+        );
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let orders: Vec<Uuid> = sqlx::query_scalar(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+             FROM outbox JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1 AND {ends}"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        if orders.is_empty() {
+            return Ok(());
+        }
+        // A payment that is being recorded still counts.
+        lock_orders(&mut tx, &orders).await?;
+        sqlx::query(&format!(
+            "WITH {PAID_ORDERS}
+             UPDATE outbox SET {WITHDRAWAL}
+             WHERE COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id) = ANY($1)
+               AND {ends}"
+        ))
+        .bind(orders)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)
     }
 
     /// The seller's requests that still have to arrive and be paid. One whose payment has been
@@ -843,8 +879,9 @@ impl SellerRequests {
 
     /// The requests of the seller's canceled and paid orders that may still wait in the app. `None`
     /// stands for one that can't be canceled yet: it may have gone out, which has to be found out
-    /// first, or its payment has been seen but is in no block, and may still be undone. One that
-    /// nobody can pay any more doesn't count.
+    /// first, or its payment has been seen but is in no block, and may still be undone, or that was
+    /// undone a moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more
+    /// doesn't count.
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
@@ -860,7 +897,8 @@ impl SellerRequests {
                AND (outbox.status IN ('sent', 'waiting_for_buyer')
                         AND (outbox.owed IN ('cancellation', 'closing')
                              OR outbox.id IN (SELECT id FROM open_requests)
-                                 AND outbox.paid_unproven_at IS NULL AND {PAYMENT_SEEN})
+                                 AND outbox.paid_unproven_at IS NULL
+                                 AND (outbox.outdated OR {PAYMENT_SEEN}))
                     OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN}))"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -1138,6 +1176,26 @@ impl SellerRequests {
     fn hash(&self, creator: &CreatorPubky) -> LookupHash {
         self.crypto.lookup_hash(creator.to_string().as_bytes())
     }
+}
+
+/// Locks orders as the observer does before it records their payments. Their requests come after
+/// that.
+async fn lock_orders(
+    tx: &mut Transaction<'_, Postgres>,
+    orders: &[Uuid],
+) -> Result<(), PersistenceError> {
+    for rows in [
+        "SELECT 1 FROM marketplace_settlements WHERE preparation_id = ANY($1)
+         ORDER BY preparation_id FOR UPDATE",
+        "SELECT 1 FROM invoices WHERE id = ANY($1) ORDER BY id FOR UPDATE",
+    ] {
+        sqlx::query(rows)
+            .bind(orders)
+            .execute(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+    }
+    Ok(())
 }
 
 /// Locks the requests of orders whose payments are recorded together, in the order in which the

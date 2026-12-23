@@ -459,7 +459,8 @@ the app has the renewed approval and has read its feed to the end, all of this h
   told. Those that a buyer has accepted, or whose payment has been seen, stay open and are watched
   at their address to the end. So are requests that went out on Paykit v0.1, and those that the
   app can't find in its records although they may have gone out, because no cancellation would
-  reach their buyers. If it turns out that one of these never went out, it ends too.
+  reach their buyers. A request that the buyer turns out not to have ends too, unless a payment for
+  it has been seen, and as soon as none is any more.
 
 The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
 example is built and installed only by `Dockerfile.local`; it is not a normal

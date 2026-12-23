@@ -520,7 +520,7 @@ fn an_unclear_request_that_never_went_out_ends_after_the_switch() {
         let order = shop_order(&world, &creator, &buyer, "order", HOUR).await;
         damage_record(&world, &creator).await;
         let requests = world.setups.feeds.host().requests();
-        for (index, state) in [(0, "queued"), (1, "permanently_failed")] {
+        for index in [0, 1] {
             let [unsent] = requests.unsent(&creator).await.unwrap()[..] else {
                 panic!("one unsent order");
             };
@@ -534,11 +534,110 @@ fn an_unclear_request_that_never_went_out_ends_after_the_switch() {
             let unclear = requests.unclear(&creator).await.unwrap();
             assert_eq!(unclear.len(), 1);
             requests.not_sent(unclear[0].attempt, true).await.unwrap();
-            assert_order(&world, order, state, None).await;
+            assert_order(&world, order, "queued", None).await;
         }
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, order, "permanently_failed", None).await;
         assert_states(&world, &creator, &[(order, "canceled")]).await;
+        assert_eq!(references(&buyer.requests().await), ["sent"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Its payment was seen before the switch. As long as that stands, it counts.
+#[test]
+fn an_order_that_did_not_go_out_ends_if_its_payment_is_undone_after_the_switch() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        offer(&world, &orders, &creator, &buyer, ["sent"]).await;
+        let unclear = shop_order(&world, &creator, &buyer, "unclear", HOUR).await;
+        damage_record(&world, &creator).await;
+        let requests = world.setups.feeds.host().requests();
+        let unsent = requests.unsent(&creator).await.unwrap()[0];
+        requests.start(&creator, unsent).await.unwrap().unwrap();
+        let queued = shop_order(&world, &creator, &buyer, "queued", HOUR).await;
+        let paid = shop_order(&world, &creator, &buyer, "paid", HOUR).await;
+        let undone = Payment(1, &[("unclear", AMOUNT), ("queued", AMOUNT)]);
+        undone.seen(&world, Some(0), now()).await;
+        let payment = Payment(2, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert_order(&world, unclear, "sending", None).await;
+        // As a later read finds out.
+        let attempt = requests.unclear(&creator).await.unwrap()[0].attempt;
+        requests.not_sent(attempt, true).await.unwrap();
+        orders.send(&creator).await.unwrap();
+        for id in [unclear, queued, paid] {
+            assert_order(&world, id, "queued", None).await;
+            assert!(!is_canceled(&world, id).await);
+        }
+
+        undone.seen(&world, None, now()).await;
+        payment.seen(&world, Some(1), now()).await;
         orders.send(&creator).await.unwrap();
         assert_eq!(references(&buyer.requests().await), ["sent"]);
+        for id in [unclear, queued] {
+            assert_order(&world, id, "permanently_failed", None).await;
+            let status = shop_status(&world, &creator, id).await;
+            assert_eq!(status, ["canceled", "undetected"]);
+        }
+        let status = shop_status(&world, &creator, paid).await;
+        assert_eq!(status, ["accepted", "confirmed"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// What waits in the app goes out together, also with a request to the new account.
+#[test]
+fn a_request_that_still_waits_does_not_arrive_after_the_switch() {
+    run(async |world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let mut stranger = world.buyer("stranger").await;
+        let undone = shop_order(&world, &creator, &stranger, "undone", HOUR).await;
+        let seen = shop_order(&world, &creator, &stranger, "seen", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        // This order counts as accepted, but its buyer hasn't answered.
+        let payment = Payment(1, &[("undone", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        payment.seen(&world, None, now()).await;
+        assert_order(&world, undone, "waiting_for_buyer", Some("accepted")).await;
+        let payment = Payment(2, &[("seen", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        assert_order(&world, seen, "waiting_for_buyer", Some("proposed")).await;
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert!(!is_canceled(&world, seen).await);
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, &creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        payment.seen(&world, None, now()).await;
+        let requests = world.setups.feeds.host().requests();
+        let send_again = async || {
+            let undelivered = requests.undelivered(&creator).await.unwrap();
+            orders.send_again(&creator, undelivered).await
+        };
+        assert!(send_again().await.is_err());
+        assert!(references(&stranger.requests().await).is_empty());
+
+        orders.send(&creator).await.unwrap();
+        give(&world, &orders, &creator).await;
+        send_again().await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert!(references(&stranger.requests().await).is_empty());
+        assert_states(
+            &world,
+            &creator,
+            &[(undone, "canceled"), (seen, "canceled")],
+        )
+        .await;
         world.database.cleanup().await;
     });
 }
