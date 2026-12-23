@@ -391,6 +391,45 @@ fn a_quiet_seller_is_read_once_a_day() {
 }
 
 #[test]
+fn a_quiet_seller_whose_dispatch_hangs_holds_up_no_other() {
+    run(async |world| {
+        for (index, name) in ["first", "second"].into_iter().enumerate() {
+            let mut seller = world.seller(name, index as u32).await;
+            world.connect(&mut seller).await;
+        }
+        let_a_day_pass(&world).await;
+        world.dispatch.hold_back_next("GET", "/feed");
+        let feeds = &world.setups.feeds;
+        let read = tokio::time::timeout(Duration::from_secs(60), feeds.read_quiet_sellers());
+        read.await.expect("it takes too long").unwrap();
+        let due = feeds.host().apps().unread_for_a_day().await.unwrap();
+        assert_eq!(due.len(), 1);
+        world.dispatch.let_go();
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_is_open_for_its_daily_read_only_as_long_as_that_takes() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        for was_open in [false, true] {
+            if was_open {
+                feeds.read(&seller.creator).await.unwrap();
+            }
+            let_a_day_pass(&world).await;
+            feeds.read_quiet_sellers().await.unwrap();
+            let daily = opening(&world).await;
+            feeds.read(&seller.creator).await.unwrap();
+            assert_eq!(opening(&world).await == daily, was_open);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_app_open_in_two_servers_answers_only_in_the_later_one() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;

@@ -2,7 +2,11 @@
 //!
 //! The SDK's futures are large, so each is boxed instead of growing its caller's.
 
-use std::{fmt::Display, sync::Arc};
+use std::{
+    fmt::Display,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use paykit_lib_v02::{
@@ -44,6 +48,8 @@ use crate::{
 pub(crate) const PAYKIT: &str = "paykit";
 /// The right of an app that pays for its owner (Paykit spec 3.1).
 const RIGHT_TO_PAY: &str = "paykit_pay";
+/// How long a read goes on while the Dispatch has more, before others can use the app.
+const LONGEST_READ: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Error)]
 pub enum SellerAppError {
@@ -52,8 +58,8 @@ pub enum SellerAppError {
     #[error("the seller has removed the app")]
     Removed,
     /// The app misses a key, its newest certificate or a list of the seller's requests, or can't
-    /// use that certificate, or the seller's Dispatch is moving or lost their account. A later
-    /// read goes on from there.
+    /// use that certificate, or the seller's Dispatch is moving or lost their account, or its feed
+    /// is long. A later read goes on from there.
     #[error("the app can't read its feed to the end yet")]
     Unfinished,
     #[error(transparent)]
@@ -61,9 +67,6 @@ pub enum SellerAppError {
 }
 
 impl SellerAppError {
-    /// Whether the app can't go on before the seller connects again.
-    pub(crate) fn needs_reconnect(&self) -> bool {
-        // An expired certificate, or an app that has left its seller or stopped on an alarm.
     /// What went wrong in the app, also with a batch that it keeps to send it again.
     fn in_app(&self) -> Option<&AppError> {
         match self {
@@ -72,6 +75,9 @@ impl SellerAppError {
         }
     }
 
+    /// Whether the app can't go on before the seller connects again.
+    pub(crate) fn needs_reconnect(&self) -> bool {
+        // An expired certificate, or an app that has left its seller or stopped on an alarm.
         matches!(self, Self::Removed)
             || matches!(self, Self::Paykit(error) if has_expired(error))
             || matches!(
@@ -425,6 +431,7 @@ fn has_expired(error: &PaykitError) -> bool {
 pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
     let mut refused = false;
     let mut read_again = false;
+    let started = Instant::now();
     loop {
         // The app takes over these events and those that the read reports. One that comes up
         // later in the read has to wait for the next one.
@@ -459,7 +466,10 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
             return Err(SellerAppError::Unfinished);
         }
         if report.more {
-            continue;
+            if started.elapsed() < LONGEST_READ {
+                continue;
+            }
+            return Err(SellerAppError::Unfinished);
         }
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.

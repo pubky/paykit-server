@@ -39,8 +39,8 @@ const WAIT_SECONDS: u32 = 25;
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// How often the server looks which apps it has to join, read or close.
 const UPKEEP: Duration = Duration::from_secs(60);
-/// How long one app may take to join before the next one's turn.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one app may take to join, or to be read once a day, before the next one's turn.
+const TURN: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum SellerFeedError {
@@ -273,7 +273,7 @@ impl SellerFeeds {
     pub async fn resume(self: &Arc<Self>) -> Result<usize, SellerFeedError> {
         let mut waiting = 0;
         for id in self.host.apps().not_joined().await? {
-            let joined = tokio::time::timeout(JOIN_TIMEOUT, self.connect(id)).await;
+            let joined = tokio::time::timeout(TURN, self.connect(id)).await;
             waiting += usize::from(!matches!(joined, Ok(Ok(_))));
         }
         Ok(waiting)
@@ -315,14 +315,35 @@ impl SellerFeeds {
         creator: &CreatorPubky,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
+            Box::pin(feeds.read_app(creator, seat))
+        })
+        .await
+    }
+
+    async fn read_app(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+    ) -> Result<(bool, FeedWait), SellerFeedError> {
+        let (requests, seller) = (self.host.requests().clone(), creator.clone());
+        let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
+        let (finished, wait) = read.await?;
+        if finished {
+            self.host.apps().mark_read(creator).await?;
+        }
+        Ok((finished, wait))
+    }
+
+    /// Like [`Self::read`], but leaves the app open only if it was so before.
+    async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
-                let read = feeds.use_app(creator, seat, |app| read_news(app, requests, seller));
-                let (finished, wait) = read.await?;
-                if finished {
-                    feeds.host.apps().mark_read(creator).await?;
+                let was_open = seat.is_some();
+                let read = feeds.read_app(creator, seat).await;
+                if !was_open {
+                    *seat = None;
                 }
-                Ok((finished, wait))
+                read.map(|_| ())
             })
         })
         .await
@@ -379,10 +400,10 @@ impl SellerFeeds {
     /// whether the seller has removed it.
     pub async fn read_quiet_sellers(self: &Arc<Self>) -> Result<(), SellerFeedError> {
         for id in self.host.apps().unread_for_a_day().await? {
-            // A seller whose app or Dispatch fails is due again at the next call, and holds up
-            // nobody else.
+            // A seller whose app or Dispatch fails or takes too long is due again at the next
+            // call, and holds up nobody else.
             if let Ok(app) = self.host.apps().load(id).await {
-                let _ = self.read(&app.creator).await;
+                let _ = tokio::time::timeout(TURN, self.read_quiet(&app.creator)).await;
             }
         }
         let sellers = self.unreadable();
