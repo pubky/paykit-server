@@ -33,6 +33,7 @@ use crate::{
     seller_app::{PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_payments::is_refused,
+    usdt_proof::is_usdt,
 };
 
 /// How often the server looks for new orders, and tries a new request again.
@@ -512,6 +513,8 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
         // An order keeps every address in an object. A buyer's app takes the address alone.
         let payload = if is_bitcoin(&identifier) {
             record.bitcoin_address()?.to_owned()
+        } else if !is_usdt(&identifier) {
+            return Err(PersistenceError::CorruptOrMissing);
         } else {
             let address = record.usdt_address()?;
             address.ok_or(PersistenceError::CorruptOrMissing)?.payload()
