@@ -13,7 +13,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::{OutPoint, Txid, hashes::Hash};
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
 use ed25519_dalek::{Signer, SigningKey};
-use orders::{make_it, market, now, pay_with, prove_payment_of, receipted};
+use orders::{make_it, market, now, pay_with, prove_payment_of, receipted, waiting};
 use paykit_sdk_v02::{PaykitError, Refusal, RequestStatus};
 use paykit_server::{
     Server,
@@ -792,6 +792,24 @@ fn a_seller_sells_orders_in_usdt() {
         let (status, answer) = shop.about(CANCEL, &seller, invoice).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(answer["error"]["code"], error("payment_detected"));
+
+        // An order that is being prepared while the seller changes the address doesn't name the
+        // one before.
+        let mut change = world.database.pool().begin().await.unwrap();
+        sqlx::query(
+            "UPDATE creators SET bitcoin_account_generation = bitcoin_account_generation + 1",
+        )
+        .execute(&mut *change)
+        .await
+        .unwrap();
+        let ((status, answer), ()) = tokio::join!(
+            shop.prepare_as(&seller, &reader, "order-3", "bind-3", in_usdt),
+            async {
+                waiting(&world, 1).await;
+                change.commit().await.unwrap();
+            }
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
         shop.stop().await;
         world.database.cleanup().await;
     });
