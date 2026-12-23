@@ -5,16 +5,17 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, damage_record, market, now, owed,
-    pass_payment_deadlines, pay, receipted, references, repeated_order, restarted, shop_order,
-    shop_status,
+    AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, damage_record, invoices, lock,
+    locks_order, market, now, owed, pass_payment_deadlines, pay, receipted, references,
+    repeated_order, restarted, shop_order, shop_status,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference, RequestDestination, RequestDraft, RequestStatus,
 };
 use paykit_server::{
-    domain::locks::CreatorPubky,
+    application::payment_request_status::PaymentRequestStatusOperations,
+    domain::locks::{CreatorPubky, parse_bundle_id},
     persistence::{PersistenceError, RequestDelivery, SentRequest, identity_key},
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
@@ -32,6 +33,8 @@ mod common;
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+
+const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
 
 /// A server that sends a seller's orders. It stops at once, with whatever it is doing.
 struct Server(Runtime);
@@ -91,11 +94,10 @@ async fn crash_while_sending(world: &World, creator: &CreatorPubky, id: Uuid) {
 async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
     let server = sending(world, creator, id).await;
     let mut order = world.database.pool().begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM outbox WHERE marketplace_preparation_id = $1 FOR UPDATE")
-        .bind(id)
-        .execute(&mut *order)
-        .await
-        .unwrap();
+    let row =
+        "SELECT 1 FROM outbox WHERE $1 IN (marketplace_preparation_id, invoice_id) FOR UPDATE";
+    let locked = sqlx::query(row).bind(id).execute(&mut *order).await;
+    assert_eq!(locked.unwrap().rows_affected(), 1);
     world.dispatch.let_go();
     until(async || {
         sqlx::query_scalar(
@@ -521,12 +523,77 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
             assert_order(&world, id, "sending", None).await;
         }
         assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
 
-        // The only request that the app shows is another one then.
-        world.setups.feeds.close_idle(Duration::ZERO);
-        ask_elsewhere(&world, creator, &buyer, "order").await;
-        restarted(&world).feeds().read(creator).await.unwrap();
-        assert_order(&world, id, "sending", None).await;
+/// The app can't tell any more whether the request went out, so nothing else will.
+#[test]
+fn a_payment_counts_although_the_app_cannot_open_the_record_of_its_request() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let shop = shop_order(&world, creator, &buyer, "shop", HOUR).await;
+        crash_before_saving(&world, creator, shop).await;
+        damage_record(&world, creator).await;
+        let bundle = parse_bundle_id(BUNDLE).unwrap();
+        let locks = locks_order(&world, creator, &buyer, &lock(creator, 'G'), BUNDLE).await;
+        crash_before_saving(&world, creator, locks).await;
+        damage_record(&world, creator).await;
+        let asked = references(&buyer.requests().await).len();
+        assert_eq!(asked, 2);
+
+        let paid = Payment(1, &[("shop", AMOUNT), (BUNDLE, AMOUNT)]);
+        let states = async || {
+            let [shop, _] = shop_status(&world, creator, shop).await;
+            let locks = invoices(&world).lookup(creator, &bundle).await.unwrap();
+            (shop, locks.unwrap().request_state().as_str())
+        };
+        paid.seen(&world, Some(1), now()).await;
+        // The buyer can have declined, as long as that can still be found out.
+        assert_eq!(states().await, (Value::Null, "proposed"));
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(creator).await.unwrap();
+            assert_eq!(states().await, ("accepted".into(), "accepted"));
+            paid.seen(&world, None, now()).await;
+            assert_eq!(states().await, (Value::Null, "proposed"));
+            // Its buyer may have the request, so they don't get another one.
+            orders.send(creator).await.unwrap();
+            paid.seen(&world, Some(1), now()).await;
+            assert_eq!(states().await, ("accepted".into(), "accepted"));
+        }
+        assert_eq!(references(&buyer.requests().await).len(), asked);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_record_that_the_app_cannot_open_holds_up_no_other_order() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "damaged", HOUR).await;
+        orders.send(creator).await.unwrap();
+        damage_record(&world, creator).await;
+        let sent = shop_order(&world, creator, &buyer, "sent", HOUR).await;
+        crash_before_saving(&world, creator, sent).await;
+        let unsent = shop_order(&world, creator, &buyer, "unsent", HOUR).await;
+        start_only(&world, creator).await;
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(creator).await.unwrap();
+            orders.send(creator).await.unwrap();
+            assert_order(&world, sent, "delivered", Some("proposed")).await;
+            // The damaged record could be of this one's request.
+            assert_order(&world, unsent, "sending", None).await;
+        }
+        assert_eq!(references(&buyer.requests().await), ["damaged", "sent"]);
+        // Nobody can pay it any more then.
+        pass_payment_deadlines(&world).await;
+        let requests = orders.feeds().host().requests();
+        assert!(!requests.has_work(creator).await.unwrap());
+        assert!(requests.apps_with_work().await.unwrap().is_empty());
         world.database.cleanup().await;
     });
 }

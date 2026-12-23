@@ -4,6 +4,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::VerifyingKey;
 use paykit_lib::PaykitAppId;
 use pubky::{ClientId, PublicKey};
+use pubky_dispatch_core::ops::MAX_OP_BYTES;
 use rustls_pki_types::ServerName;
 use serde::{Deserialize, de::IgnoredAny};
 use sqlx::postgres::PgConnectOptions;
@@ -242,6 +243,10 @@ impl Config {
             return Err(ConfigError::ValueTooLarge(
                 "rate_limits.max_pending_setup_flows",
             ));
+        }
+        // The server reads no more of anybody's public file.
+        if self.limits.lock_resource_bytes > MAX_OP_BYTES as u64 {
+            return Err(ConfigError::ValueTooLarge("limits.lock_resource_bytes"));
         }
         if self.http.trusted_proxy_hops > MAX_TRUSTED_PROXY_HOPS {
             return Err(ConfigError::ValueTooLarge("http.trusted_proxy_hops"));

@@ -52,6 +52,16 @@ struct UsdtObservationRow {
 }
 
 #[derive(sqlx::FromRow)]
+struct UsdtProofRow {
+    outbox_id: Uuid,
+    proof_envelope: Vec<u8>,
+    transfer_lookup_hash: Vec<u8>,
+    credited: bool,
+    /// Whether the transfer still waits for Paykit's credit.
+    waits: bool,
+}
+
+#[derive(sqlx::FromRow)]
 pub(super) struct UsdtInvoiceRow {
     pub(super) id: Uuid,
     pub(super) creator_lookup_hash: Vec<u8>,
@@ -643,9 +653,10 @@ impl InvoiceStore {
         required: u64,
     ) -> Result<Option<Option<(String, super::settlement::ObservedPayment)>>, PersistenceError>
     {
-        let row: Option<(Uuid, Vec<u8>, bool, bool)> = sqlx::query_as(&format!(
-            "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
-                    (proof.pays OR proof.crediting) AND {TRANSFER_PENDING}
+        let row: Option<UsdtProofRow> = sqlx::query_as(&format!(
+            "SELECT proof.outbox_id, proof.proof_envelope, proof.transfer_lookup_hash,
+                    proof.credited,
+                    (proof.pays OR proof.crediting) AND {TRANSFER_PENDING} AS waits
              FROM usdt_proofs proof
              JOIN outbox ON outbox.id = proof.outbox_id
              JOIN invoices ON invoices.id = outbox.invoice_id
@@ -655,21 +666,27 @@ impl InvoiceStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let Some((order, envelope, credited, waits)) = row else {
+        let Some(row) = row else {
             return Ok(None);
         };
-        let proof = StoredProof::open(&self.crypto, creator_hash, order, envelope)?;
+        let proof = StoredProof::open(
+            &self.crypto,
+            creator_hash,
+            row.outbox_id,
+            row.proof_envelope,
+            &row.transfer_lookup_hash,
+        )?;
         let Some(transfer) = proof.transfer else {
             return Ok(Some(None));
         };
-        let confirmations = if waits { 0 } else { transfer.confirmations };
+        let confirmations = if row.waits { 0 } else { transfer.confirmations };
         let payment = super::settlement::ObservedPayment {
             present: true,
             matched: transfer.amount >= required,
-            timely: credited || waits,
+            timely: row.credited || row.waits,
             confirmations: i32::try_from(confirmations)
                 .map_err(|_| PersistenceError::CorruptOrMissing)?,
-            finalized: transfer.finalized && !waits,
+            finalized: transfer.finalized && !row.waits,
             // The credit has marked the invoice.
             received_at: None,
         };

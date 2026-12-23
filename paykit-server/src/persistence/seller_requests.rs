@@ -46,6 +46,15 @@ const EXPIRED: &str = "proposal_expired";
 const UNCLEAR: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND outbox.status = 'sending'";
 
+/// The error of a request of which the seller's app can't tell whether it went out, although it
+/// has read everything. No other one is ever on a request that may have gone out.
+const UNKNOWN: &str = "request_unknown";
+
+/// Which rows of `outbox` are [`UNCLEAR`] requests of which the seller's app may still tell what
+/// became of them.
+const UNDECIDED: &str = "outbox.intent_kind = 'payment_request_proposal'
+    AND outbox.status = 'sending' AND outbox.error_class IS NULL";
+
 /// How a row of `outbox` changes when its request is withdrawn. One that hasn't gone out never
 /// does, and the buyer is told of one that has.
 pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
@@ -446,7 +455,7 @@ impl SellerRequests {
         lock_orders(&mut tx, &[order]).await?;
         let sent = sqlx::query(
             "UPDATE outbox
-             SET status = $2, message_id = $3, request_hash = $4,
+             SET status = $2, message_id = $3, request_hash = $4, error_class = NULL,
                  owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
                  updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $5",
@@ -496,11 +505,27 @@ impl SellerRequests {
             "UPDATE outbox
              SET status = CASE WHEN ($2 OR outdated) AND canceled_at IS NULL THEN 'queued'
                                ELSE 'permanently_failed' END,
-                 updated_at = NOW()
+                 error_class = NULL, updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
         .bind(attempt.order)
         .bind(again)
+        .bind(attempt.token)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// Records that the seller's app can't tell whether an order's request went out. It never goes
+    /// out again, and a payment counts without an answer from here on.
+    pub async fn unknown(&self, attempt: Attempt) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE outbox SET error_class = $2
+             WHERE id = $1 AND status = 'sending' AND claim_token = $3 AND error_class IS NULL",
+        )
+        .bind(attempt.order)
+        .bind(UNKNOWN)
         .bind(attempt.token)
         .execute(&self.pool)
         .await
@@ -826,19 +851,25 @@ impl SellerRequests {
     }
 
     /// Records which requests the buyer can no longer accept, and which orders can no longer
-    /// go out: nobody could pay them any more, or their seller has to connect again.
+    /// go out: nobody could pay them any more, or their seller has to connect again. One that is in
+    /// use, as while its payment is recorded, is left for the next call.
     pub async fn expire(&self) -> Result<(), PersistenceError> {
         for statement in [
             "UPDATE payment_request_lifecycles
              SET request_state = 'proposal_expired', last_event_at = NOW(), updated_at = NOW()
-             WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
+             WHERE sdk_payment_request_id IN (
+                 SELECT sdk_payment_request_id FROM payment_request_lifecycles
+                 WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()
+                 FOR UPDATE SKIP LOCKED
+             )",
             &format!(
                 "UPDATE outbox
                  SET status = 'permanently_failed', error_class = '{EXPIRED}',
                      maybe_sent = maybe_sent OR status = 'leased', updated_at = NOW()
-                 FROM seller_apps
-                 WHERE seller_apps.creator_id = outbox.creator_id
-                   AND (({UNSENT} AND seller_apps.stage = 'ended' AND NOT seller_apps.account_due)
+                 WHERE id IN (
+                     SELECT outbox.id FROM outbox
+                     JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
+                     WHERE ({UNSENT} AND seller_apps.stage = 'ended' AND NOT seller_apps.account_due)
                         OR (({UNSENT} OR {MAYBE_SENT}) AND (EXISTS (
                             SELECT 1 FROM marketplace_payment_preparations preparation
                             WHERE preparation.id = outbox.marketplace_preparation_id
@@ -847,7 +878,9 @@ impl SellerRequests {
                             SELECT 1 FROM invoices
                             WHERE invoices.id = outbox.invoice_id
                               AND invoices.payment_deadline <= NOW()
-                        ))))"
+                        )))
+                     FOR UPDATE OF outbox SKIP LOCKED
+                 )"
             ),
         ] {
             sqlx::query(statement)
@@ -1089,53 +1122,56 @@ impl SellerRequests {
         .execute(&self.pool)
         .await
         .map_err(unavailable)?;
-        sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
-            .bind(request.id)
-            .bind(request.owed.as_str())
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
+        give_no_more(&self.pool, request).await
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the
     /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer until it has
-    /// refused nine times.
-    pub async fn refused(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+    /// refused nine times. `false`, and nothing recorded, if a later opening than `store` has taken
+    /// over the seller's app: this one may not know the request.
+    pub async fn refused(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let mut over = false;
         if request.uncredited {
+            // Before the proof, as a cancellation does.
+            sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
+                .bind(request.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
             let refusals: i32 = sqlx::query_scalar(
                 "UPDATE usdt_proofs SET refusals = refusals + 1, crediting = FALSE
                  WHERE outbox_id = $1 RETURNING refusals",
             )
             .bind(request.id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(unavailable)?;
-            if refusals >= CREDIT_REFUSALS {
-                return self.given(request).await;
-            }
+            over = refusals >= CREDIT_REFUSALS;
         }
-        self.give_later(request).await
+        if over {
+            give_no_more(&mut *tx, request).await?;
+        } else {
+            put_off(&mut *tx, request).await?;
+        }
+        store.commit_changes(tx).await
     }
 
     /// Tries again to give a buyer what they are owed: after ten seconds, then each time after
-    /// twice as long, up to an hour.
-    pub async fn give_later(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        sqlx::query(
-            "UPDATE outbox
-             SET next_attempt_at = NOW() + LEAST(
-                     INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
-                     INTERVAL '1 hour'
-                 ),
-                 failure_count = failure_count + 1, updated_at = NOW()
-             WHERE id = $1 AND owed = $2",
-        )
-        .bind(request.id)
-        .bind(request.owed.as_str())
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(unavailable)
+    /// twice as long, up to an hour. `false`, and nothing recorded, if a later opening than `store`
+    /// has taken over the seller's app.
+    pub async fn give_later(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        put_off(&mut *tx, request).await?;
+        store.commit_changes(tx).await
     }
 
     /// Whether the buyer of one of the seller's orders can still answer or pay, or send the proof
@@ -1154,7 +1190,7 @@ impl SellerRequests {
                  WHERE creators.creator_lookup_hash = $1
              ) OR EXISTS (
                  SELECT 1 FROM outbox JOIN creators ON creators.id = outbox.creator_id
-                 WHERE creators.creator_lookup_hash = $1 AND {UNCLEAR}
+                 WHERE creators.creator_lookup_hash = $1 AND {UNDECIDED}
              )"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -1172,7 +1208,7 @@ impl SellerRequests {
                AND (creator_id IN (SELECT creator_id FROM open_requests)
                     OR creator_id IN (SELECT creator_id FROM awaited_proofs)
                     OR creator_id IN (SELECT creator_id FROM owed_requests)
-                    OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNCLEAR}))"
+                    OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNDECIDED}))"
         ))
         .fetch_all(&self.pool)
         .await
@@ -1282,6 +1318,41 @@ pub(super) async fn note_payment(
             .map_err(unavailable)?;
     }
     Ok(())
+}
+
+async fn give_no_more(
+    database: impl PgExecutor<'_>,
+    request: &OwedRequest,
+) -> Result<(), PersistenceError> {
+    sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
+        .bind(request.id)
+        .bind(request.owed.as_str())
+        .execute(database)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+}
+
+/// The next try to give a buyer what they are owed comes later, see [`SellerRequests::give_later`].
+async fn put_off(
+    database: impl PgExecutor<'_>,
+    request: &OwedRequest,
+) -> Result<(), PersistenceError> {
+    sqlx::query(
+        "UPDATE outbox
+         SET next_attempt_at = NOW() + LEAST(
+                 INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
+                 INTERVAL '1 hour'
+             ),
+             failure_count = failure_count + 1, updated_at = NOW()
+         WHERE id = $1 AND owed = $2",
+    )
+    .bind(request.id)
+    .bind(request.owed.as_str())
+    .execute(database)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
 }
 
 fn unavailable<E>(_: E) -> PersistenceError {

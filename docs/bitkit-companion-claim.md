@@ -39,8 +39,9 @@ certificate.
 | `paykit-server/v1/usdt-address` | Hash of the link's app request (32), the seller's public key (32), the address (20) |
 
 The message is encrypted with XSalsa20-Poly1305 under the link's secret, the 24-byte nonce
-first, and posted to the relay channel described below for the claim type of the link. It can
-arrive before or after the approval, and more than once.
+first, and posted to the relay channel described below for the claim type of the link. With the
+nonce and the 16-byte tag, the server takes at most 2,152 bytes. The message can arrive before or
+after the approval, and more than once.
 
 The server takes the account if all of this holds:
 

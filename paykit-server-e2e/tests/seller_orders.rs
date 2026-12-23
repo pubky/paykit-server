@@ -601,6 +601,34 @@ fn a_new_order_of_a_quiet_seller_goes_out_at_once() {
 /// The older sender has to leave these sellers' orders alone, and nothing here may end the
 /// orders of the others.
 #[test]
+fn an_order_that_is_in_use_holds_up_the_end_of_no_other() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let used = shop_order(&world, creator, &buyer, "used", HOUR).await;
+        let other = shop_order(&world, creator, &buyer, "other", HOUR).await;
+        pass_payment_deadlines(&world).await;
+        // As while a payment is recorded.
+        let mut payment = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM outbox WHERE marketplace_preparation_id = $1 FOR UPDATE")
+            .bind(used)
+            .execute(&mut *payment)
+            .await
+            .unwrap();
+        let requests = world.setups.feeds.host().requests();
+        let expired = tokio::time::timeout(Duration::from_secs(10), requests.expire());
+        expired.await.expect("it waits").unwrap();
+        assert_order(&world, other, "permanently_failed", None).await;
+        assert_order(&world, used, "queued", None).await;
+
+        payment.rollback().await.unwrap();
+        requests.expire().await.unwrap();
+        assert_order(&world, used, "permanently_failed", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn each_sender_takes_only_the_orders_of_its_own_sellers() {
     run(async |world| {
         let (seller, buyer, orders) = market(&world).await;

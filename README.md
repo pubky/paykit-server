@@ -362,10 +362,10 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
 - `setup_required`: the seller is unknown, or has to connect again and the question named an asset, or hasn't shared what was asked for. A seller adds a USDT address by connecting again.
-- `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
+- `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app or taking a right from it that it needs. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
-A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
+A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. The seller can also give the app its rights back in their wallet: the server looks for that every minute, so the status is `ready` again soon after. `prepare` always reads the feed first.
 
 ### Setup iframe
 

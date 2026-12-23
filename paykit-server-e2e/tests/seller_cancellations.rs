@@ -680,6 +680,31 @@ fn a_server_that_is_out_of_date_issues_no_receipt() {
     });
 }
 
+/// This server's app doesn't know the request, which another one has sent.
+#[test]
+fn a_server_that_is_out_of_date_puts_nothing_off() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        orders.feeds().read(creator).await.unwrap();
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        let later = restarted(&world);
+        later.send(creator).await.unwrap();
+        cancel(&world, creator, id).await;
+
+        assert_taken_over(orders.give(creator).await);
+        let tries: i32 = sqlx::query_scalar("SELECT failure_count FROM outbox")
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(tries, 0);
+        later.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(buyer.requests().await[0].status, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
 /// Another server takes over the app while this one records that there will be no receipt, and
 /// stops right before it finds out the same.
 #[test]

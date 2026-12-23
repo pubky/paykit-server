@@ -18,6 +18,7 @@ const LAST_CHECK: Duration = Duration::days(7);
 struct DueProof {
     outbox_id: Uuid,
     proof_envelope: Vec<u8>,
+    transfer_lookup_hash: Vec<u8>,
     /// Set when this check began. Another time or none shows that a later check has ended, whose
     /// answer is newer.
     next_check_at: OffsetDateTime,
@@ -33,6 +34,7 @@ struct DueProof {
 struct ProofStatusRow {
     outbox_id: Uuid,
     proof_envelope: Vec<u8>,
+    transfer_lookup_hash: Vec<u8>,
     credited: bool,
     /// Whether the transfer pays the order as soon as Paykit has credited it.
     uncredited: bool,
@@ -68,9 +70,10 @@ impl MarketplacePreparationStore {
                      SELECT outbox_id FROM usdt_proofs WHERE next_check_at <= NOW()
                      ORDER BY next_check_at LIMIT $1 FOR UPDATE SKIP LOCKED
                  )
-                 RETURNING outbox_id, proof_envelope, next_check_at
+                 RETURNING outbox_id, proof_envelope, transfer_lookup_hash, next_check_at
              )
-             SELECT due.outbox_id, due.proof_envelope, due.next_check_at,
+             SELECT due.outbox_id, due.proof_envelope, due.transfer_lookup_hash,
+                    due.next_check_at,
                     COALESCE(preparation.id, invoice.id) AS order_id,
                     invoice.id IS NOT NULL AS is_invoice,
                     COALESCE(preparation.payment_deadline, invoice.payment_deadline)
@@ -114,6 +117,7 @@ impl MarketplacePreparationStore {
             creator_hash,
             due.outbox_id,
             due.proof_envelope,
+            &due.transfer_lookup_hash,
         )?;
         let (order, record) = (due.order_id, due.payment_record_envelope);
         let order = if due.is_invoice {
@@ -174,7 +178,12 @@ impl MarketplacePreparationStore {
         // An invoice of Locks names no account, so an order can still do it.
         proof.found_first = match proof.transfer {
             _ if due.is_invoice => false,
-            Some(_) => proof.found_first || !self.found_before(&mut tx, due.outbox_id).await?,
+            Some(_) => {
+                proof.found_first
+                    || !self
+                        .found_before(&mut tx, due.outbox_id, &due.transfer_lookup_hash)
+                        .await?
+            }
             None => proof.found_first && !last,
         };
         let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
@@ -212,21 +221,21 @@ impl MarketplacePreparationStore {
         tx.commit().await.map_err(unavailable)
     }
 
-    /// Whether the transfer of this order was found for another one first.
+    /// Whether the `transfer` of this order was found for another one first.
     async fn found_before(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         outbox_id: Uuid,
+        transfer: &[u8],
     ) -> Result<bool, PersistenceError> {
         let others: Vec<(Uuid, Vec<u8>, Vec<u8>)> = sqlx::query_as(
             "SELECT other.outbox_id, other.proof_envelope, creators.creator_lookup_hash
-             FROM usdt_proofs proof
-             JOIN usdt_proofs other ON other.transfer_lookup_hash = proof.transfer_lookup_hash
-                                   AND other.outbox_id <> proof.outbox_id
+             FROM usdt_proofs other
              JOIN outbox ON outbox.id = other.outbox_id
              JOIN creators ON creators.id = outbox.creator_id
-             WHERE proof.outbox_id = $1",
+             WHERE other.transfer_lookup_hash = $1 AND other.outbox_id <> $2",
         )
+        .bind(transfer)
         .bind(outbox_id)
         .fetch_all(&mut **tx)
         .await
@@ -234,7 +243,9 @@ impl MarketplacePreparationStore {
         // One that can't be read has no status either, so it names no account.
         Ok(others.into_iter().any(|(id, envelope, creator)| {
             stored_hash(&creator)
-                .and_then(|creator| StoredProof::open(&self.crypto, creator, id, envelope))
+                .and_then(|creator| {
+                    StoredProof::open(&self.crypto, creator, id, envelope, transfer)
+                })
                 .is_ok_and(|other| other.found_first)
         }))
     }
@@ -256,7 +267,8 @@ impl MarketplacePreparationStore {
     ) -> Result<Option<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>>, PersistenceError>
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
-            "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
+            "SELECT proof.outbox_id, proof.proof_envelope, proof.transfer_lookup_hash,
+                    proof.credited,
                     proof.refusals >= $2 AS given_up,
                     EXISTS (
                         SELECT 1 FROM usdt_proofs same
@@ -296,6 +308,7 @@ impl MarketplacePreparationStore {
             creator_hash,
             row.outbox_id,
             row.proof_envelope,
+            &row.transfer_lookup_hash,
         )?;
         let Some(transfer) = proof.transfer else {
             return Ok(Some(None));
