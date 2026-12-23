@@ -261,7 +261,7 @@ impl Server {
                 SellerAppHost::new(&pool, crypto.clone(), env)
             }
         };
-        let seller_feeds = Arc::new(SellerFeeds::new(sellers).with_runtime(&runtime));
+        let seller_feeds = Arc::new(SellerFeeds::new(sellers).with_runtime(runtime.clone()));
         let seller_orders = Arc::new(SellerOrders::new(seller_feeds.clone()));
         let creators = CreatorStore::new(&pool, crypto.clone());
         let invoices = InvoiceStore::new(&pool, crypto.clone());
@@ -886,7 +886,7 @@ where
                 let draining = async {
                     let (bg_unwound, settling_clean) = tokio::join!(
                         runtime.abort_and_join_background_tasks(bg_deadline),
-                        abort_owned_workers(tasks, settling),
+                        abort_owned_workers(runtime, tasks, settling),
                     );
                     (bg_unwound, settling_clean)
                 };
@@ -958,7 +958,7 @@ where
                 let draining = async {
                     let _ = tokio::join!(
                         runtime.abort_and_join_background_tasks(bg_deadline),
-                        abort_owned_workers(tasks, settling),
+                        abort_owned_workers(runtime, tasks, settling),
                     );
                 };
                 tokio::pin!(draining);
@@ -1066,7 +1066,7 @@ where
                     } else {
                         true
                     };
-                    let settling_clean = abort_owned_workers(tasks, settling).await;
+                    let settling_clean = abort_owned_workers(runtime, tasks, settling).await;
                     (result, timed_out, background_clean, settling_clean)
                 };
                 tokio::pin!(graceful);
@@ -1210,12 +1210,20 @@ async fn settling_exited(settling: &mut JoinSet<()>) {
 
 /// Aborts the abortable owned workers, then waits for the settling ones, which
 /// are never aborted during clean shutdown: their running passes are SDK calls
-/// that must settle, and they start no new one once shutdown has begun. Returns `true` only when
-/// every settling root exited cleanly without panicking.
-async fn abort_owned_workers(tasks: &mut JoinSet<()>, settling: &mut JoinSet<()>) -> bool {
+/// that must settle, and they start no new one once shutdown has begun. Then waits for what is still
+/// under way on the sellers' apps, whoever began it: it can still write, and the worker that waits
+/// for it can have panicked. Returns `true` only when every settling root exited cleanly without
+/// panicking.
+async fn abort_owned_workers(
+    runtime: &Runtime,
+    tasks: &mut JoinSet<()>,
+    settling: &mut JoinSet<()>,
+) -> bool {
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
-    join_settling_workers(settling).await
+    let clean = join_settling_workers(settling).await;
+    runtime.settling_children().wait_until_empty().await;
+    clean
 }
 
 /// Bounds complete worker and background-task termination after lock loss to one
@@ -3724,7 +3732,7 @@ mod tests {
         // The sellers' apps run outside the abortable set.
         assert_eq!(settling.len(), 1);
         runtime.begin_shutdown();
-        assert!(abort_owned_workers(&mut tasks, &mut settling).await);
+        assert!(abort_owned_workers(&runtime, &mut tasks, &mut settling).await);
     }
 
     #[tokio::test]
@@ -3746,7 +3754,7 @@ mod tests {
         assert_eq!(tasks.len(), 6);
         assert_eq!(settling.len(), 2);
         runtime.begin_shutdown();
-        abort_owned_workers(&mut tasks, &mut settling).await;
+        abort_owned_workers(&runtime, &mut tasks, &mut settling).await;
     }
 
     #[tokio::test]
@@ -3770,6 +3778,79 @@ mod tests {
             .await
             .expect("nothing is under way any more")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_server_never_stops_before_the_work_on_the_sellers_apps_has_ended() {
+        enum End {
+            Shutdown,
+            Served,
+            WorkerExits,
+            SellerAppsPanic,
+        }
+        for end in [
+            End::Shutdown,
+            End::Served,
+            End::WorkerExits,
+            End::SellerAppsPanic,
+        ] {
+            let runtime = test_server().await.runtime;
+            let (_, under_way) = runtime.settling_children().reserve();
+            let (mut tasks, mut settling) = (JoinSet::new(), JoinSet::new());
+            let (mut shutdown, mut served, mut clean) = (false, false, false);
+            match end {
+                End::Shutdown => (shutdown, clean) = (true, true),
+                End::Served => (served, clean) = (true, true),
+                End::WorkerExits => _ = tasks.spawn(async {}),
+                End::SellerAppsPanic => _ = settling.spawn(async { panic!("sellers' apps") }),
+            }
+            let serving = async {
+                if !served {
+                    runtime.cancelled().await;
+                }
+                Ok(())
+            };
+            let shutdown = async {
+                if !shutdown {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::pin!(serving);
+            let stopping = run_serving_loop(
+                serving,
+                &mut tasks,
+                &mut settling,
+                &runtime,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                shutdown,
+                std::future::pending::<ProcessLockLoss>(),
+            );
+            tokio::pin!(stopping);
+            let early = tokio::time::timeout(Duration::from_millis(200), &mut stopping).await;
+            assert!(early.is_err(), "the work can still write");
+            drop(under_way);
+            let outcome = tokio::time::timeout(Duration::from_secs(5), stopping).await;
+            let outcome = outcome.expect("nothing is under way any more");
+            assert_eq!(outcome.clean_drain, clean);
+            assert_eq!(outcome.lock_loss, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn no_work_on_the_sellers_apps_begins_once_their_loop_has_ended() {
+        let server = test_server().await;
+        let runtime = server.runtime.clone();
+        let orders = server.workers.seller_orders;
+        runtime.begin_shutdown();
+        seller_apps_loop(orders.clone(), runtime).await;
+        // For a request or a setup that the server still finishes.
+        let creator = crate::domain::locks::parse_creator(CONFIG_KEY).unwrap();
+        let read = orders.feeds().read(&creator).await;
+        assert!(matches!(
+            read,
+            Err(crate::seller_feeds::SellerFeedError::Stopped)
+        ));
     }
 
     #[tokio::test]
@@ -3825,7 +3906,8 @@ mod tests {
         let drained = tokio::time::timeout(Duration::from_millis(10), std::future::pending::<()>());
         assert!(drained.await.is_err(), "the drain deadline passed");
 
-        abort_owned_workers(&mut tasks, &mut settling).await;
+        let runtime = test_server().await.runtime;
+        abort_owned_workers(&runtime, &mut tasks, &mut settling).await;
 
         assert!(
             settled.load(Ordering::SeqCst),

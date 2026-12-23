@@ -221,12 +221,13 @@ Before anything is stored, prepare checks the two people:
 
 - **The seller.** It reads the seller's Dispatch feed first, which shows whether they have
   removed the server's app. A seller who isn't connected or has to reconnect is
-  `409 creator_session_invalid`; one whose Dispatch can't be read is
-  `503 creator_session_unavailable`.
+  `409 creator_session_invalid`; one whose Dispatch can't be read, or whose app can't send
+  for now, is `503 creator_session_unavailable`.
 - **The buyer.** They need a wallet that takes Paykit requests, which their public Dispatch
   identity shows. Without one it is `409 buyer_wallet_required`; if the identity can't be
-  read it is `503 dependency_unavailable`. The buyer doesn't have to have allowed the
-  seller yet: such an order waits as `waiting_for_buyer`.
+  read it is `503 dependency_unavailable`. The app with which the buyer sells on this
+  server is no wallet. The buyer doesn't have to have allowed the seller yet: such an order
+  waits as `waiting_for_buyer`.
 
 The buyer's wallet doesn't show `reference`. The request carries a payment reference of its
 own, 32 hex characters that tell nothing about the order.
@@ -449,8 +450,9 @@ claims, readiness, and Creator session access before attempting to retake the
 lock (permanent worker loops stay alive while paused and skip claims until
 ownership is reconfirmed or shutdown begins). It resumes serving only if it
 retakes the advisory lock and PostgreSQL confirms the same unfenced ownership
-generation. It stops if another process took or fenced ownership, or if
-PostgreSQL stays unreachable for 20 seconds. On lock loss, complete
+generation. It stops if another process took or fenced ownership, or if it
+can't retake the lock for 20 seconds: because PostgreSQL stays unreachable, or
+because it still runs the last query of the old lock session. On lock loss, complete
 termination, including active settling work and detached setup completions, is
 bounded by one shared deadline of at most `min(shutdown.drain_timeout, 5s)`.
 Tasks still running at the deadline are aborted and joined while leaving
@@ -754,12 +756,11 @@ existing invoice without live registry discovery.
 Locks caller policy is code-specific, not status-class-wide. Its backend may
 retry `reader_setup_pending` and `reader_registry_malformed` only within the
 original fixed 10-minute invoice-admission deadline; retries must never extend
-that deadline. `reader_not_payable` is terminal. Marketplace UI must surface
-`Reader wallet setup needed` immediately for `reader_setup_pending`, even while
-bounded backend retries remain possible, and provide an explicit wallet-setup
-or user retry action instead of rendering generic `Paykit unavailable` or
-automatically following `503` responses. This UI mapping and retry orchestration
-are a required Marketplace-repository follow-up; they are not implemented here.
+that deadline. `reader_not_payable` is terminal. For a Marketplace order the code is
+`409` `buyer_wallet_required`: Marketplace UI must surface `Reader wallet setup needed`
+immediately and provide an explicit wallet-setup or user retry action instead of
+rendering generic `Paykit unavailable`. This UI mapping is a required
+Marketplace-repository follow-up; it is not implemented here.
 Readers resolve each Payment Request by ID through the SDK request-aware resolver.
 Bound destinations have no Payment List version and never fall back to mutable
 private or public lists. Another invoice or app cannot replace the destination.
@@ -826,8 +827,9 @@ Paykit Server sends Receipts only for a seller with a Paykit v0.2 app. It checks
 Bitcoin proof against its own record of the order, its buyer and its seller, and sends the
 Receipt once the order is paid. An order that is paid before its request goes out isn't asked for,
 unless the payment is undone. A request that is paid in time without a proof, as from another
-wallet, is reported as `accepted`. One hour later the server takes it back, so that nobody pays
-it again. It isn't reported as `canceled`, and a proof that comes later still gets its Receipt.
+wallet, is reported as `accepted`. The server takes it back at the payment's first
+confirmation, so that nobody pays it again. It isn't reported as `canceled`, and a proof that
+comes later still gets its Receipt.
 
 ## Retention and data lifecycle
 
@@ -903,8 +905,8 @@ other authorized apps through the SDK's recovery flow.
 - One Electrum endpoint; no failover pool.
 - `tcp://` Electrum has no transport authentication; use a CA-valid `ssl://` endpoint for production.
 - No configured Creator-count bound or runtime eviction.
-- One current xpub/account index per Creator. Explicit reconnect can rotate that Bitcoin
-  account after lifecycle reconciliation; no master-key or immutable-invariant rotation.
+- One xpub/account index per Creator, which can't be changed; no master-key or
+  immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
 - Marketplace orders take Bitcoin only, and Locks invoices don't work for sellers who
@@ -912,7 +914,8 @@ other authorized apps through the SDK's recovery flow.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is
   fixed when the order is prepared, and the window opens with the activation.
 - No spending custody, refunds, credits, or change.
-- No output aggregation and no deep-reorg repair after finality.
+- No output aggregation: only a single payment that reaches the amount pays an order. No
+  deep-reorg repair after finality.
 - Every prepared order uses up a Bitcoin address, paid or not. Bitkit looks for payments
   up to 1,000 addresses past the last one it knows, so after about 1,000 unpaid orders in
   a row a seller's Bitkit no longer shows new payments. The server still observes them.
@@ -932,8 +935,8 @@ the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 
 Setup requests the existing Bitcoin account plus `usdt-address-v1`. The user can
 skip USDT without blocking Bitcoin. Reconnect can add a previously omitted USDT
-address but cannot change an already-approved USDT address. An explicit full companion
-claim may rotate the Bitcoin account through the reconciliation and cutover flow above.
+address but cannot change an already-approved USDT address. The Bitcoin account cannot
+be changed.
 Signed `POST /setup/status` accepts two optional fields that answer different
 questions and return the same `{status}` response:
 

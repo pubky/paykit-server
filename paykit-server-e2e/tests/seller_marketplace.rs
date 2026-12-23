@@ -477,6 +477,31 @@ fn a_request_goes_out_right_after_the_activation() {
 }
 
 #[test]
+fn a_cancellation_goes_out_right_after_the_call() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let invoice = shop.order(&seller, &buyer, "order-1").await;
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        shop.wait_for(&seller, &invoice, sent, SOON).await;
+        // The server has looked for something to do and found nothing.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (status, canceled) = shop.about(CANCEL, &seller, &invoice).await;
+        assert_eq!(status, StatusCode::OK, "{canceled}");
+        let invoice = invoice.parse().unwrap();
+        let gone = async {
+            while orders::owed(&world, invoice).await.is_some() {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let gone = tokio::time::timeout(Duration::from_secs(5), gone).await;
+        gone.expect("the buyer still can't see the cancellation");
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_second_order_with_the_same_reference_is_refused() {
     run(async |world| {
         let (seller, mut buyer, _) = market(&world).await;
@@ -555,6 +580,58 @@ fn a_buyer_without_a_wallet_cannot_order() {
 }
 
 #[test]
+fn a_seller_is_no_wallet_for_their_own_purchases() {
+    run(async |world| {
+        let (seller, _, _) = market(&world).await;
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        let shop = Shop::start(&world).await;
+        // The only app of this buyer is the one that sells for them.
+        let buyer = other.creator.to_string();
+        let (status, answer) = shop.prepare(&seller, &buyer, "order-1").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], error("buyer_wallet_required"));
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_whose_app_cannot_send_gets_no_new_orders_until_it_can() {
+    run(async |world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let reader = buyer.reader.to_string();
+        let refused = async |seller: &SellerWallet| {
+            let (status, answer) = shop.prepare(seller, &reader, "order-1").await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            assert_eq!(
+                answer["error"]["code"],
+                error("creator_session_unavailable")
+            );
+        };
+        world.lose_account(&seller, true).await;
+        refused(&seller).await;
+        world.lose_account(&seller, false).await;
+
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let app = seller.app();
+        seller
+            .set_rights(app, vec![format!("paykit_request:{label}")])
+            .await;
+        refused(&seller).await;
+
+        // The app goes on once the seller gives it back what it asked for.
+        shop.set_up(&world, &mut seller).await;
+        let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(world.next_address().await, 1);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_seller_who_removed_the_app_gets_no_new_orders_until_they_reconnect() {
     run(async |world| {
         let (mut seller, buyer, _) = market(&world).await;
@@ -603,7 +680,7 @@ fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
         let invoice = shop.order(&seller, &buyer, "order-1").await;
         orders::wait_for(&world, invoice.parse().unwrap(), "sending", None).await;
         shop.chain.pay(&address(&seller, 1), PRICE);
-        let paid = json!({"proposal_delivery_state": "pending", "request_state": null,
+        let paid = json!({"proposal_delivery_state": "pending", "request_state": "accepted",
             "paid_asset": "BTC"});
         shop.wait_for(&seller, &invoice, paid, SOON).await;
         let status = shop.status(&seller, &invoice).await;

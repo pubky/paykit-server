@@ -30,7 +30,7 @@ use uuid::Uuid;
 use crate::{
     application::marketplace_preparation::{BuyerWalletUnknown, BuyerWallets},
     crypto::Crypto,
-    domain::locks::ReaderPubky,
+    domain::locks::{ReaderPubky, parse_creator},
     persistence::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
     },
@@ -196,6 +196,16 @@ impl SellerAppHost {
         Ok(Some(identity))
     }
 
+    /// The App ID of the app with which this server sells for somebody.
+    async fn selling_app(&self, pubky: &impl Display) -> Result<Option<[u8; 16]>, SellerAppError> {
+        let creator =
+            parse_creator(&pubky.to_string()).map_err(|_| PersistenceError::InvalidInput)?;
+        let Some((id, _)) = self.apps.app_of(&creator).await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.apps.load(id).await?.keys.app_id_bytes()))
+    }
+
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
     pub async fn open(
         &self,
@@ -265,10 +275,17 @@ impl SellerAppHost {
 
 #[async_trait]
 impl BuyerWallets for SellerAppHost {
-    /// A buyer with an app on their Dispatch can receive a request. Which app pays is up to them.
+    /// A buyer with an app on their Dispatch can receive a request. Which app pays is up to them,
+    /// but the one with which this server sells for them can't.
     async fn has_wallet(&self, buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
         let identity = self.identity(buyer).await.map_err(|_| BuyerWalletUnknown)?;
-        Ok(identity.is_some_and(|identity| !identity.body().apps.is_empty()))
+        let Some(identity) = identity else {
+            return Ok(false);
+        };
+        let selling = self.selling_app(buyer).await;
+        let selling = selling.map_err(|_| BuyerWalletUnknown)?;
+        let mut apps = identity.body().apps.iter();
+        Ok(apps.any(|app| Some(app.app_id) != selling))
     }
 }
 

@@ -30,6 +30,10 @@ impl InvoiceStore {
             "WITH candidate AS (
                  SELECT invoice_id FROM buyer_contacts
                  WHERE completed_at IS NULL AND next_attempt_at <= clock_timestamp()
+                   AND NOT EXISTS (
+                       SELECT 1 FROM seller_apps
+                       WHERE seller_apps.creator_id = buyer_contacts.creator_id
+                   )
                  ORDER BY next_attempt_at, invoice_id
                  FOR UPDATE SKIP LOCKED LIMIT 1
              ), claimed AS (

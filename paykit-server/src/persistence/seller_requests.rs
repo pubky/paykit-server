@@ -674,8 +674,8 @@ impl SellerRequests {
 }
 
 /// Notes a payment for an order in a block. If the order is paid now, and its buyer has neither
-/// declined it nor sent a proof, the payment stands for their acceptance. They have an hour for
-/// the proof before the request is closed.
+/// declined it nor sent a proof, the payment stands for their acceptance, and the request is
+/// closed, so that nobody pays it again. If their app did pay, its proof still counts after that.
 pub(super) async fn note_payment(
     tx: &mut Transaction<'_, Postgres>,
     order: Uuid,
@@ -694,7 +694,7 @@ pub(super) async fn note_payment(
          )
          UPDATE outbox
          SET paid_unproven_at = NOW(), owed = 'closing',
-             next_attempt_at = NOW() + INTERVAL '1 hour', failure_count = 0, updated_at = NOW()
+             next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
          FROM accepted WHERE outbox.id = accepted.id"
     ))
     .bind(order)
