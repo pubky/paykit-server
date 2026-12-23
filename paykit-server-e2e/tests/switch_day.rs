@@ -5,7 +5,10 @@ use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
-use orders::{BITCOIN, HOUR, now, pay_request, pay_with, references};
+use orders::{
+    BITCOIN, HOUR, market, now, pay_request, pay_with, prepared_order, references, shop_order,
+    wait_for,
+};
 use paykit_server::{
     config::{Config, OPEN_USDT_ORDERS, UsdtConfig},
     crypto::{EncryptedEnvelope, EnvelopeContext},
@@ -14,7 +17,7 @@ use paykit_server::{
     startup::{StartupError, initialize_database},
 };
 use running::{Chain, Running};
-use sellers::{Buyer, SellerWallet, WAIT, World, account, run_in, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, run, run_in, stored_account};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -824,6 +827,40 @@ fn an_order_goes_on_if_the_old_server_had_lost_touch_with_its_buyer() {
             let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
             server.says(&world, order, paid).await;
         }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// What sellers and their orders look like on a server that had Paykit v0.2 beside v0.1.
+const BESIDE_V01: &str = "
+    ALTER TABLE outbox ADD COLUMN lease_owner UUID, ADD COLUMN lease_expires_at TIMESTAMPTZ,
+        ADD COLUMN maybe_sent BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE creators ADD COLUMN setup_complete BOOLEAN NOT NULL DEFAULT TRUE;
+    CREATE TABLE buyer_contacts ();
+    DELETE FROM _sqlx_migrations WHERE version = 43;";
+
+#[test]
+fn a_seller_who_has_moved_before_keeps_the_orders_that_have_not_gone_out() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let queued = shop_order(&world, creator, &buyer, "queued", HOUR).await;
+        let prepared = prepared_order(&world, creator, &buyer, "prepared").await;
+        sqlx::raw_sql(BESIDE_V01)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        let seller = world.stored(creator).await;
+        initialize(&world.config()).await.unwrap();
+
+        assert_eq!(world.stored(creator).await, seller);
+        let server = Running::start(&world).await;
+        wait_for(&world, queued, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["queued"]);
+        let status = json!({"creator": creator.to_string(), "invoice_id": prepared});
+        let expected = json!({"state": "prepared"});
+        server.wait_for_answer(STATUS, status, expected).await;
         server.stop().await;
         world.database.cleanup().await;
     });

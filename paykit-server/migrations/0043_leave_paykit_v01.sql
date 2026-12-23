@@ -2,7 +2,9 @@
 -- each seller, and counts the open orders for USDT.
 --
 -- Everything that a payment needs stays as it is: the addresses, what was seen on the chains, and
--- the sellers' accounts with their counters.
+-- the sellers' accounts with their counters. So does what waits for a seller who has an app of
+-- Paykit v0.2 already, on a server that had both versions: it still goes out. Only the old sender
+-- wrote `leased` and `retryable`, for them too.
 
 -- A request that may have gone out has no message to show for it.
 ALTER TABLE outbox
@@ -24,17 +26,23 @@ WHERE intent_kind = 'payment_request_proposal'
            WHERE payment.active AND payment.present
              AND (payment.marketplace_preparation_id = outbox.marketplace_preparation_id
                   OR payment.invoice_id = outbox.invoice_id)
-       ));
+       ))
+  AND NOT (status = 'queued'
+           AND EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = outbox.creator_id));
 
 -- Everything else that is still waiting never goes out. Its order has ended.
 UPDATE outbox
 SET status = 'permanently_failed',
     canceled_at = CASE WHEN intent_kind = 'payment_request_proposal' THEN NOW() END,
     updated_at = NOW()
-WHERE status IN ('queued', 'retryable', 'leased');
+WHERE status IN ('queued', 'retryable', 'leased')
+  AND NOT (status = 'queued'
+           AND EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = outbox.creator_id));
 
-UPDATE marketplace_payment_preparations SET state = 'voided', voided_at = NOW()
-WHERE state = 'prepared';
+UPDATE marketplace_payment_preparations preparation
+SET state = 'voided', voided_at = NOW()
+WHERE state = 'prepared'
+  AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = preparation.creator_id);
 
 -- While the server couldn't reach a buyer, it kept this instead of what they had answered, and
 -- replaced it later. Nobody does that any more. A USDT transfer was only found with their proof.
