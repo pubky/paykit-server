@@ -79,6 +79,16 @@ impl SellerAppError {
             || matches!(self, Self::Paykit(PaykitError::Client(AppError::Store(_))))
     }
 
+    /// Whether the same call can go well later, without anybody doing something.
+    pub(crate) fn is_wait(&self) -> bool {
+        match self {
+            Self::Persistence(error) => *error == PersistenceError::Unavailable,
+            Self::Unfinished => true,
+            Self::Paykit(error) => error.is_wait(),
+            Self::Removed => false,
+        }
+    }
+
     /// Whether this version can't read the state that another one stored.
     pub(crate) fn is_unreadable(&self) -> bool {
         matches!(

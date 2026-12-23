@@ -357,15 +357,16 @@ impl SellerApps {
     /// one replaces. [`SellerRequests::withdraw`] says which ones stay. All of this happens at once
     /// or not at all.
     ///
-    /// The app has read its feed to the end, and what it knows of the seller's requests is
-    /// recorded. `unpaid` are those that it lists without a proof of payment. Until it could send
-    /// everything (`all_sent`), a request that may have gone out can still turn up.
+    /// The app has the approved certificate and has read its feed to the end, and what it knows of
+    /// the seller's requests is recorded. `unpaid` are those that it lists without a proof of
+    /// payment. `complete` once it has sent everything and nothing went wrong with that record.
+    /// Until then it can still tell of a request that may have gone out.
     pub async fn connected(
         &self,
         app: &SellerApp,
         store: &SellerAppStore,
         unpaid: &[[u8; 32]],
-        all_sent: bool,
+        complete: bool,
     ) -> Result<bool, PersistenceError> {
         let hash = self.crypto.lookup_hash(app.creator.to_string().as_bytes());
         let envelope = self.seal(
@@ -403,7 +404,7 @@ impl SellerApps {
             bitcoin,
             usdt,
             unpaid,
-            all_sent,
+            complete,
         };
         SellerRequests::new(&self.pool, Arc::clone(&self.crypto))
             .withdraw(&mut tx, &app.creator, seller.id, &reconnection)

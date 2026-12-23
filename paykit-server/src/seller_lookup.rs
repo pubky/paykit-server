@@ -20,7 +20,7 @@ use crate::{
 
 /// Decides for each of the `unclear` orders what became of its request: the request that went
 /// out, or `None` if nothing did. An order that this can't tell of yet is left out, and the next
-/// read decides.
+/// read decides. Also returns `false` if that is for trouble that can pass.
 ///
 /// `sales` are the requests in the app's records. The app must have read its feed to the end, have
 /// nothing left to send again and be able to open every record.
@@ -28,8 +28,9 @@ pub(crate) async fn look_up(
     paykit: &mut Paykit,
     unclear: Vec<UnclearRequest>,
     sales: &mut [PayeeActivity],
-) -> Result<Vec<(UnclearRequest, Option<SentRequest>)>, SellerAppError> {
+) -> Result<(Vec<(UnclearRequest, Option<SentRequest>)>, bool), SellerAppError> {
     let mut decided = Vec::new();
+    let mut looked_up_all = true;
     for order in &unclear {
         let like_it = |other: &&UnclearRequest| {
             other.buyer == order.buyer && other.payment_reference == order.payment_reference
@@ -41,10 +42,13 @@ pub(crate) async fn look_up(
                 Ok(request) => decided.push((order.clone(), Some(request))),
                 Err(error) if error.ends_use() => return Err(error),
                 // Trouble with one order doesn't hold up the others.
-                Err(_) => tracing::warn!(
-                    event = "paykit_unclear_request_lookup_failed",
-                    "The request of an order can't be looked up in the seller's app"
-                ),
+                Err(error) => {
+                    looked_up_all &= !error.is_wait();
+                    tracing::warn!(
+                        event = "paykit_unclear_request_lookup_failed",
+                        "The request of an order can't be looked up in the seller's app"
+                    );
+                }
             },
             (Some(_), _) => tracing::warn!(
                 event = "paykit_unclear_request_ambiguous",
@@ -53,7 +57,7 @@ pub(crate) async fn look_up(
             (None, _) => decided.push((order.clone(), None)),
         }
     }
-    Ok(decided)
+    Ok((decided, looked_up_all))
 }
 
 /// Whether `sale` can be the request of this order: one to its buyer, with its reference, and of

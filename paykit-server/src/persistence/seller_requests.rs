@@ -264,8 +264,8 @@ pub(super) struct Reconnection<'a> {
     pub usdt: bool,
     /// The requests that the app lists without a proof of payment.
     pub unpaid: &'a [[u8; 32]],
-    /// Whether the app has nothing left to send again.
-    pub all_sent: bool,
+    /// Whether the app can tell no more of the requests that may have gone out.
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -534,7 +534,7 @@ impl SellerRequests {
             bitcoin,
             usdt,
             unpaid,
-            all_sent,
+            complete,
         } = *reconnection;
         if !(new_app || bitcoin || usdt) {
             return Ok(());
@@ -585,7 +585,7 @@ impl SellerRequests {
                 bitcoin && named.has_bitcoin() || usdt && named.has_usdt()
             });
             if left && !accepted || new_app && !unsent {
-                match (unclear, all_sent) {
+                match (unclear, complete) {
                     (false, _) => withdrawn.push(id),
                     (true, true) => {}
                     (true, false) => return Err(PersistenceError::Unavailable),

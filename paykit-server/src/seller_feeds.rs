@@ -226,13 +226,14 @@ impl SellerFeeds {
         let mut open = OpenApp::new(id, paykit, store);
         let requests = self.host.requests();
         let unclear = requests.unclear(creator).await?;
-        record_news(&mut open, requests, creator, unclear, all_sent).await?;
+        let recorded = record_news(&mut open, requests, creator, unclear, all_sent).await?;
+        let complete = all_sent && recorded;
         let activity = open.paykit.payee_activity().await?;
         let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
         let apps = self.host.apps();
-        if apps.connected(&app, &open.store, &unpaid, all_sent).await? {
+        if apps.connected(&app, &open.store, &unpaid, complete).await? {
             Ok(())
         } else {
             Err(seller_app::in_use())
@@ -494,18 +495,19 @@ fn read_news(
 }
 
 /// Records what became of the `unclear` requests, and what the buyers have answered since the last
-/// time. The app can take an answer at any use, and doesn't tell of each.
+/// time. The app can take an answer at any use, and doesn't tell of each. Returns `false` if trouble
+/// that can pass left one of those requests unclear.
 async fn record_news(
     app: &mut OpenApp,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     unclear: Vec<UnclearRequest>,
     all_sent: bool,
-) -> Result<(), SellerAppError> {
+) -> Result<bool, SellerAppError> {
     let mut activity = match app.paykit.payee_activity().await {
         Ok(activity) => activity,
         // The app doesn't list all of the seller's requests yet.
-        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
+        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     // The request of an order can still wait, or be in a record that the app can't open and
@@ -515,19 +517,21 @@ async fn record_news(
     let decided = if complete {
         look_up(&mut app.paykit, unclear, &mut activity).await
     } else {
-        Ok(Vec::new())
+        Ok((Vec::new(), true))
     };
     // An app that another server has opened meanwhile may know too little.
     if !app.store.is_writer().await? {
-        return Ok(());
+        return Ok(false);
     }
-    for (order, request) in decided.iter().flatten() {
+    let mut recorded_all = true;
+    for (order, request) in decided.iter().flat_map(|(orders, _)| orders) {
         let recorded = match request {
             Some(request) => requests.sent(creator, order.attempt, request).await,
             None => requests.not_sent(order.attempt, true).await,
         };
         // Trouble with one order holds up neither the others nor the answers.
         if recorded.is_err() {
+            recorded_all = false;
             tracing::warn!(
                 event = "paykit_unclear_request_not_recorded",
                 "What became of an order's request can't be recorded"
@@ -558,7 +562,7 @@ async fn record_news(
         .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
         .collect();
     requests.settle_credits(creator, &credits).await?;
-    decided.map(|_| ())
+    decided.map(|(_, looked_up_all)| looked_up_all && recorded_all)
 }
 
 /// The requests that offer USDT and have a proof, also those that have ended.

@@ -493,6 +493,40 @@ fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
     });
 }
 
+/// The order would stay open, although its buyer can still be told.
+#[test]
+fn a_switch_waits_until_what_became_of_a_request_is_recorded() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [order] = offer(&world, &orders, &creator, &buyer, ["order"]).await;
+        forget_sending(&world, &[order]).await;
+        let before = world.stored(&creator).await;
+        let pool = world.database.pool();
+        sqlx::query("ALTER TABLE outbox ADD CONSTRAINT trouble CHECK (request_hash IS NULL)")
+            .execute(pool)
+            .await
+            .unwrap();
+        seller.account = account(1);
+        let mut setup = world.begin(Some(&creator)).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.stored(&creator).await, before);
+        assert_order(&world, order, "sending", None).await;
+
+        sqlx::query("ALTER TABLE outbox DROP CONSTRAINT trouble")
+            .execute(pool)
+            .await
+            .unwrap();
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        assert_states(&world, &creator, &[(order, "canceled")]).await;
+        give(&world, &orders, &creator).await;
+        assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_payment_that_is_recorded_first_keeps_its_order() {
     run(async |world| {
