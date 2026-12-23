@@ -730,6 +730,11 @@ fn corrupt<E>(_: E) -> PersistenceError {
 
 #[cfg(test)]
 mod tests {
+    use paykit_lib_v02::{
+        Label,
+        bodies::{PaymentDeadline, PaymentRequest},
+        kinds::MAX_RECORDED_KIND_LEN,
+    };
     use pubky_dispatch_client::{app::Refusal as ClientRefusal, store::StoreError};
 
     use super::*;
@@ -845,6 +850,37 @@ mod tests {
                 (*id, address)
             })));
         }
+    }
+
+    /// Paykit drops a larger message without an answer.
+    #[test]
+    fn the_largest_request_is_far_smaller_than_paykit_allows() {
+        let mut largest = draft(
+            "18446744073709.55",
+            "usd",
+            &["btc-regtest-p2wpkh", USDT],
+            &[("btc", "0.000000000345679012"), ("usdt", "1")],
+        );
+        largest.metadata = Some(serde_json::Map::from_iter([(
+            "note".into(),
+            "\u{1f6d2}".repeat(140).into(),
+        )]));
+        let end_of_time = 253_402_300_799_999;
+        let request = PaymentRequest {
+            amount: largest.amount,
+            payment_reference: largest.payment_reference,
+            proposal_expires_at: Some(end_of_time),
+            payment_deadline: Some(PaymentDeadline::At(end_of_time)),
+            recurrence: None,
+            destination: largest.destination,
+            per_period_endpoints: false,
+            label: Some(Label::new(&"a".repeat(32)).unwrap()),
+            accepted_payment_endpoint_identifiers: None,
+            conversion: largest.conversion,
+            metadata: largest.metadata,
+        };
+        let body = serde_json::to_vec(&request.to_body().unwrap()).unwrap();
+        assert!(8 * body.len() < MAX_RECORDED_KIND_LEN, "{}", body.len());
     }
 
     #[test]
