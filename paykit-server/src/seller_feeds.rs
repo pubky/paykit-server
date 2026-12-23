@@ -478,11 +478,17 @@ async fn record_news(
             );
         }
     }
+    let UsdtProofs {
+        proven,
+        unread,
+        transfers,
+    } = usdt_proofs(app, &activity).await;
+    // The transfer that a proof names is recorded together with the answer.
     let answers: Vec<_> = activity
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, answer(sale)?)))
+        .filter(|(request, _)| !unread.contains(request))
         .collect();
-    let (proven, transfers) = usdt_proofs(app, &activity).await;
     if answers != app.recorded || !transfers.is_empty() {
         requests.answered(creator, &answers, &transfers).await?;
         app.recorded = answers;
@@ -491,14 +497,19 @@ async fn record_news(
     decided.map(|_| ())
 }
 
-/// The requests that offer USDT and have a proof, also those that have ended, and the transfers
-/// that the new proofs name. A proof has to be read while the seller has the app: only it says
-/// which order a transfer is for.
-async fn usdt_proofs(
-    app: &OpenApp,
-    activity: &[PayeeActivity],
-) -> (HashSet<[u8; 32]>, Vec<([u8; 32], SignedTransfer)>) {
-    let (mut proven, mut transfers) = (HashSet::new(), Vec::new());
+/// The requests that offer USDT and have a proof, also those that have ended.
+#[derive(Default)]
+struct UsdtProofs {
+    proven: HashSet<[u8; 32]>,
+    /// Those whose proof can't be read now.
+    unread: HashSet<[u8; 32]>,
+    /// The transfers that the new proofs name.
+    transfers: Vec<([u8; 32], SignedTransfer)>,
+}
+
+/// A proof has to be read while the seller has the app: only it says which order a transfer is for.
+async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
+    let mut found = UsdtProofs::default();
     for sale in activity {
         let Some(request) = sale.request_hash else {
             continue;
@@ -513,13 +524,15 @@ async fn usdt_proofs(
         if !app.proven.contains(&request) {
             // Trouble with one order doesn't hold up the others. It is read again the next time.
             let Ok(record) = seller_app::activity(&app.paykit, &sale.record).await else {
+                found.unread.insert(request);
                 continue;
             };
-            transfers.extend(usdt_transfer(&record).map(|transfer| (request, transfer)));
+            let transfer = usdt_transfer(&record).map(|transfer| (request, transfer));
+            found.transfers.extend(transfer);
         }
-        proven.insert(request);
+        found.proven.insert(request);
     }
-    (proven, transfers)
+    found
 }
 
 /// Every change under these locks is a single one, so a panic leaves nothing half done.
