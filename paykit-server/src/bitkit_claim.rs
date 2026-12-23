@@ -284,7 +284,7 @@ pub fn parse_unsigned_payload(value: &[u8]) -> Result<SetupCompanionClaim, Claim
     })
 }
 
-/// Decrypts and verifies the answer to an [`AuthRequest::watch_only_account`] in the form that
+/// Decrypts and verifies the answer to an [`AuthRequest::with_approval`] in the form that
 /// the seller's identity key signs. Bitkit signs with its own key now, see `account_statement`.
 pub fn decrypt_and_verify_account(
     relay_body: &[u8],

@@ -396,7 +396,7 @@ separate type because a `paykit-setup-callback` without `error` means setup
 completed. The page on screen may go on with a link for a Creator that the server
 knows. If the server can't make one, the page posts the callback with an error.
 
-The link asks the Creator for two things at once, and both answers count for exactly this
+The link asks the Creator for these things at once, and each answer counts for exactly this
 link:
 
 - **A Dispatch approval.** It makes the server one of the Creator's apps, which may sell under
