@@ -408,6 +408,33 @@ fn a_request_whose_record_the_app_cannot_open_stays_open() {
     });
 }
 
+/// Its buyer may have it and can't be told, so the Shop doesn't hear that it is over.
+#[test]
+fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [order] = offer(&world, &orders, &creator, &buyer, ["order"]).await;
+        forget_sending(&world, &[order]).await;
+        damage_record(&world, &creator).await;
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(1))));
+        assert_order(&world, order, "sending", None).await;
+        assert!(!is_canceled(&world, order).await);
+        assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Open);
+
+        // It holds up no other order, and a payment at its address counts.
+        offer(&world, &orders, &creator, &buyer, ["new"]).await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        let status = shop_status(&world, &creator, order).await;
+        assert_eq!(status[1], "confirmed");
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_payment_that_is_recorded_first_keeps_its_order() {
     run(async |world| {

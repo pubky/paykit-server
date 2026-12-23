@@ -438,7 +438,9 @@ the app has read its feed to the end, all of this happens at once:
 - Prepared orders are voided, and requests that haven't gone out never do.
 - Sent requests that name the account or address from before are canceled, and the buyers are
   told. Those that a buyer has accepted, or whose payment has been seen, stay open and are watched
-  at their address to the end. So are requests that went out on Paykit v0.1.
+  at their address to the end. So are requests that went out on Paykit v0.1, and those that the
+  app can't find in its records although they may have gone out, because no cancellation would
+  reach their buyers.
 
 The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
 example is built and installed only by `Dockerfile.local`; it is not a normal

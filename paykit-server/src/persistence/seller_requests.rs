@@ -516,8 +516,10 @@ impl SellerRequests {
     /// accepted ones, and all that an app sent which the seller has removed.
     ///
     /// One whose payment has been seen or proven stays, and is watched to its end. So does one that
-    /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record.
-    /// [`PersistenceError::Unavailable`] while the app can still find out more about one of them.
+    /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record,
+    /// and one of which even an app that has sent everything can't tell whether it went out: its
+    /// buyer may have it, and can't be told. [`PersistenceError::Unavailable`] until the app has
+    /// sent everything, if it can still find out more about one of them.
     ///
     /// The caller has locked the seller, so no order is activated meanwhile.
     pub(super) async fn withdraw(
@@ -583,10 +585,11 @@ impl SellerRequests {
                 bitcoin && named.has_bitcoin() || usdt && named.has_usdt()
             });
             if left && !accepted || new_app && !unsent {
-                if unclear && !all_sent {
-                    return Err(PersistenceError::Unavailable);
+                match (unclear, all_sent) {
+                    (false, _) => withdrawn.push(id),
+                    (true, true) => {}
+                    (true, false) => return Err(PersistenceError::Unavailable),
                 }
-                withdrawn.push(id);
             }
         }
         sqlx::query(&format!(
