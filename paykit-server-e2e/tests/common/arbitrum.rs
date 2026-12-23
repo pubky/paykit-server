@@ -5,10 +5,12 @@ use std::sync::{Arc, Mutex};
 use axum::{Json, Router, extract::State, routing::post};
 use paykit_sdk::{PaymentProofRecord, PaymentRequestRecord};
 use paykit_server::{
+    crypto::Crypto,
     domain::receiving::{USDT_ENDPOINT, USDT_TOKEN},
     usdt::ArbitrumVerifier,
 };
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -41,6 +43,31 @@ pub fn record(index: usize) -> PaymentRequestRecord {
         "payment_proofs":[proof(index)],
     }))
     .unwrap()
+}
+
+/// The proof for this order on Paykit v0.2 names the transfer that all the proofs here name, which
+/// can pay it or not.
+pub async fn name_on_v02(pool: &PgPool, order: Uuid, pays: bool) {
+    let crypto = Crypto::from_master_key(&[7; 32]).unwrap();
+    let transaction = fixture(0)["proof"]["transaction_hash"].clone();
+    let transfer = format!("42161:{}:1", transaction.as_str().unwrap());
+    let named = sqlx::query(
+        "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope, pays)
+         SELECT id, $2, '', $3 FROM outbox WHERE $1 IN (invoice_id, marketplace_preparation_id)
+         ON CONFLICT (outbox_id) DO UPDATE SET pays = EXCLUDED.pays",
+    )
+    .bind(order)
+    .bind(
+        crypto
+            .usdt_transfer_lookup_hash(transfer.as_bytes())
+            .as_bytes()
+            .as_slice(),
+    )
+    .bind(pays)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(named.rows_affected(), 1);
 }
 
 #[derive(Clone)]

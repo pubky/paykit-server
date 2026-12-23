@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use paykit_sdk_v02::{Decimal, PaymentAmount, PaymentEndpointPayload};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -14,6 +14,23 @@ use crate::{
     domain::{invoice::CriterionAsset, receiving::UsdtAddress},
     usdt::{SignedTransfer, VerifiedTransfer},
 };
+
+/// Whether this transfer can pay an order on Paykit v0.2, and so none on v0.1. The check of a proof
+/// takes the same locks, so one of the two sees the other.
+pub(super) async fn pays_on_v02(
+    tx: &mut Transaction<'_, Postgres>,
+    transfer: LookupHash,
+) -> Result<bool, PersistenceError> {
+    let pays: Vec<bool> = sqlx::query_scalar(
+        "SELECT pays OR credited FROM usdt_proofs WHERE transfer_lookup_hash = $1
+         ORDER BY outbox_id FOR UPDATE",
+    )
+    .bind(transfer.as_bytes().as_slice())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| PersistenceError::Unavailable)?;
+    Ok(pays.contains(&true))
+}
 
 /// A buyer's proof, as `usdt_proofs` keeps it.
 #[derive(Serialize, Deserialize)]

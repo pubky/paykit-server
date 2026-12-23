@@ -3,7 +3,10 @@
 use paykit_sdk::{PaymentRequestLocalRole, PaymentRequestRecord};
 
 use super::*;
-use crate::persistence::usdt_attempts::{self, ProposalTimes, ReceiptOwner};
+use crate::persistence::{
+    usdt_attempts::{self, ProposalTimes, ReceiptOwner},
+    usdt_orders::pays_on_v02,
+};
 use crate::{
     application::marketplace_status::MarketplaceUsdtStatus,
     domain::receiving::USDT_CHAIN_ID,
@@ -316,6 +319,9 @@ impl MarketplacePreparationStore {
                     .map_err(|_| PersistenceError::Unavailable)?;
                 return Ok(true);
             }
+        }
+        if pays_on_v02(&mut tx, transfer_hash).await? {
+            return Ok(false);
         }
         let id = existing.map_or_else(Uuid::new_v4, |(id, _, _)| id);
         let facts = MarketplaceUsdtFacts {
