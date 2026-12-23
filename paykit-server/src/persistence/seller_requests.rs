@@ -1075,6 +1075,22 @@ impl SellerRequests {
                 .await
                 .map_err(unavailable)?;
         }
+        if starts {
+            // Since the last look at the transfer, another seller with the same address can have
+            // credited it in their Bitkit.
+            sqlx::query(
+                "UPDATE usdt_proofs proof SET pays = FALSE
+                 FROM outbox ours, usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                 WHERE proof.outbox_id = $1 AND ours.id = proof.outbox_id
+                   AND other.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND theirs.creator_id <> ours.creator_id
+                   AND (other.credited OR other.credited_elsewhere)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1

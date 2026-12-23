@@ -203,7 +203,8 @@ impl MarketplacePreparationStore {
                      JOIN outbox ours ON ours.id = proof.outbox_id
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
-                       AND (other.pays OR other.crediting OR other.credited)
+                       AND (other.pays OR other.crediting OR other.credited
+                            OR other.credited_elsewhere)
                  ) AND NOT EXISTS (
                      -- Orders and invoices on Paykit v0.1.
                      SELECT 1 FROM usdt_observations
