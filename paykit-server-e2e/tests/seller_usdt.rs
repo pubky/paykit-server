@@ -363,6 +363,34 @@ fn a_proof_that_comes_after_the_deadline_is_read_at_once() {
     });
 }
 
+/// The server stopped before it saved that the request went out, and learns that only after it has
+/// read the proof.
+#[test]
+fn a_proof_from_before_the_server_knew_its_request_is_kept() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        for statement in [
+            "DELETE FROM payment_request_lifecycles",
+            "UPDATE outbox SET status = 'queued', message_id = NULL, request_hash = NULL",
+        ] {
+            let pool = world.database.pool();
+            sqlx::query(statement).execute(pool).await.unwrap();
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+        sqlx::query("UPDATE outbox SET status = 'sending'")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn one_transfer_pays_one_order() {
     run(async |world| {
