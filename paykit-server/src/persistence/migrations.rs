@@ -70,8 +70,8 @@ impl MigrationLock {
         Ok(Self { connection })
     }
 
-    /// Takes a database from Paykit v0.1 to v0.2 in one step, so that a server on v0.1 can go on
-    /// with it if this fails. Does nothing with one that has left v0.1.
+    /// Takes a database from Paykit v0.1 to v0.2 in one step, so that the last server on v0.1 can
+    /// go on with it if this fails. Does nothing with one that has left v0.1.
     async fn leave_paykit_v01(
         &mut self,
         crypto: &Crypto,

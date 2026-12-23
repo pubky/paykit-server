@@ -569,8 +569,9 @@ The cryptographic envelope version, domain-separated KDF/AAD labels, and private
 ### From Paykit v0.1 to v0.2
 
 A server from before Paykit v0.2 has its database moved once, at the first start of this version.
-That is one transaction: if anything goes wrong, the database is as before and the old version can
-go on with it.
+That is one transaction: if anything goes wrong, the database is as before and the last version on
+Paykit v0.1 can go on with it. An older one can't: the migrations that it lacks, up to `0030`, come
+first and stay.
 
 What becomes of the stored records:
 
@@ -581,32 +582,55 @@ What becomes of the stored records:
 | A request that never went out | Never does: `failed` and `canceled`. |
 | A prepared order | Is voided. |
 | A USDT transfer that the old version had found | Stays with its order, and is looked at until its block is final. |
-| An open order in USDT without a transfer yet | Can't be paid in USDT any more, because only the old version receives the buyer's proof. |
+| An order in USDT that isn't paid | Can't be paid in USDT any more, because only the old version receives the buyer's proof. |
+| A request of a buyer whom the old version couldn't reach at the end | Is open until its order's deadline, because it isn't known whether they had accepted. A payment settles it. |
+| What waits for a Creator who has an app of Paykit v0.2 already | Still goes out. Only a server that had both versions has such Creators. |
 
 So let the USDT orders end first, and do the rest in this order:
 
-1. **Stop new USDT orders.** On the old server set `new_invoices = false` in `[usdt]` and restart it.
-   If it refuses the key, update it to the last version on Paykit v0.1 first. Keep it running until
-   the last USDT order can't be paid any more, as
+1. **Have the last version on Paykit v0.1 running**, also without USDT. Its newest migration is
+   `0030`, and `SELECT MAX(version) FROM _sqlx_migrations` tells which one the database has.
+2. **Stop new USDT orders.** On the old server set `new_invoices = false` in `[usdt]` and restart it.
+   Keep it running until the last USDT order can't be paid any more, as
    [Direct USDT0 invoices](#direct-usdt0-invoices) describes, and then for one more day, in which it
    still takes proofs that arrive late.
-2. **Stop the old server** and wait until it has exited.
-3. **Back up the database**, see [Backup and recovery](#backup-and-recovery). The master key stays
+3. **Look for old USDT payments that the old server still has to judge.** On its database, this has
+   to give `0`:
+
+   ```sql
+   SELECT count(*) FROM invoices
+   WHERE usdt_credit_reconcile AND NOT EXISTS (
+       SELECT 1 FROM payment_request_lifecycles request
+       WHERE request.invoice_id = invoices.id AND request.proposal_recorded_at IS NOT NULL
+   );
+   ```
+
+   These are Locks invoices from before migration `0023`. The old server judges them once it can read
+   their Creator's requests, and the new one never can. If some are left, have their Creator connect
+   again on the old server. Otherwise a drain of their lock may never end.
+4. **Stop the old server** and wait until it has exited.
+5. **Back up the database**, see [Backup and recovery](#backup-and-recovery). The master key stays
    the same.
-4. **Start the new version** with the same database, master key and config file.
-   If there are still open USDT orders, it stops with their number and has changed nothing:
+6. **Start the new version** with the same database, master key and config file.
+   If there are still open USDT orders, it stops with their number and hasn't moved the database:
    `4 open orders can no longer be paid in USDT after this upgrade`. Then either start the old
    version again and wait, or let them go: start the new one with `PAYKIT_OPEN_USDT_ORDERS` set to at
-   least this number. Every open Locks invoice of a Creator with a USDT address counts, also when its
-   Reader means to pay in Bitcoin, which stays possible. A USDT payment for one of these orders then
-   shows only in the Creator's wallet. To know the number in advance, start the new version on a
-   copy of the database without network access.
-5. **Check** that `GET /health/ready` answers `200`, and that signed `POST /setup/status` without an
+   least this number. A USDT payment for one of these orders then shows only in the Creator's wallet.
+   To know the number in advance, start the new version on a copy of the database without network
+   access.
+
+   An order counts until one day after its deadline, unless it was paid in time, its buyer has
+   declined, or it is resolved as `paid_manually` or `refunded`. A transfer that doesn't pay it
+   changes nothing. However long ago its deadline was, an unpaid order also counts if its buyer has
+   sent a proof, or may have sent one because the old server couldn't reach them at the end. Every
+   open Locks invoice of a Creator with a USDT address counts, also when its Reader means to pay in
+   Bitcoin, which stays possible.
+7. **Check** that `GET /health/ready` answers `200`, and that signed `POST /setup/status` without an
    asset says `reconnect_required` for a Creator you know. Remove `PAYKIT_OPEN_USDT_ORDERS`: it has
    no effect any more.
-6. **Have every Creator connect again**, with a Bitkit version that has Paykit v0.2. Until then their
+8. **Have every Creator connect again**, with a Bitkit version that has Paykit v0.2. Until then their
    new orders are refused.
-7. **Allow USDT again** by removing `new_invoices = false` and restarting. If you let open orders go,
+9. **Allow USDT again** by removing `new_invoices = false` and restarting. If you let open orders go,
    wait until two hours after the last of them could be paid. Until then a buyer could name a
    transfer for one of them in the proof for a new order.
 
