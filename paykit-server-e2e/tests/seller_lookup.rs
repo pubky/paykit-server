@@ -283,6 +283,47 @@ fn an_order_takes_over_what_became_of_its_request() {
     });
 }
 
+#[test]
+fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        for (ended, next) in [("canceled", "after canceled"), ("paid", "after paid")] {
+            let id = shop_order(&world, creator, &buyer, ended, HOUR).await;
+            crash_while_sending(&world, creator, id).await;
+            if ended == "canceled" {
+                cancel(&world, creator, id).await;
+            } else {
+                let payment = Payment(1, &[(ended, AMOUNT)]);
+                payment.seen(&world, Some(1), now()).await;
+            }
+
+            // Another order's request waits, and the server doesn't know yet about the first one.
+            let orders = restarted(&world);
+            let next = shop_order(&world, creator, &buyer, next, HOUR).await;
+            world.dispatch.unreachable("POST", "/inbox");
+            orders.send(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 0);
+            assert_order(&world, next, "sent", Some("proposed")).await;
+            let requests = orders.feeds().host().requests();
+            let undelivered = requests.undelivered(creator).await.unwrap();
+            let sent = orders.send_again(creator, undelivered).await;
+            let shown = buyer.requests().await;
+            assert!(!references(&shown).contains(&ended));
+            assert!(sent.is_err());
+            assert_order(&world, id, "sending", None).await;
+
+            orders.feeds().read(creator).await.unwrap();
+            let undelivered = requests.undelivered(creator).await.unwrap();
+            orders.send_again(creator, undelivered).await.unwrap();
+            assert_order(&world, next, "delivered", Some("proposed")).await;
+        }
+        let shown = buyer.requests().await;
+        assert_eq!(references(&shown), ["after canceled", "after paid"]);
+        world.database.cleanup().await;
+    });
+}
+
 /// Its buyer may have the request, so somebody has to look soon.
 #[test]
 fn an_order_canceled_after_a_crash_is_still_served() {

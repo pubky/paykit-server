@@ -230,6 +230,51 @@ fn a_request_does_not_arrive_while_its_cancellation_is_tried_again() {
 }
 
 #[test]
+fn a_canceled_request_does_not_arrive_with_that_of_another_order() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let delivered = shop_order(&world, creator, &buyer, "delivered", HOUR).await;
+        let waiting = shop_order(&world, creator, &stranger, "waiting", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
+        // The app keeps the first cancellation, and takes no other one before it is through.
+        for id in [delivered, waiting] {
+            cancel(&world, creator, id).await;
+            world.dispatch.unreachable("POST", "/ops");
+        }
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        // Now the canceled request could arrive.
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, next, "sent", Some("proposed")).await;
+
+        // While it can't be canceled, nothing goes out.
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        world.dispatch.unreachable("POST", "/ops");
+        let sent = orders.send_again(creator, undelivered).await;
+        assert!(shown(&mut stranger).await.is_empty());
+        assert!(sent.is_err());
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, next, "sent", Some("proposed")).await;
+
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert!(shown(&mut stranger).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_buyer_learns_that_their_order_was_canceled() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;

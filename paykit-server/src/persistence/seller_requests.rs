@@ -586,6 +586,43 @@ impl SellerRequests {
             .collect()
     }
 
+    /// The requests of the seller's canceled and paid orders that may still wait in the app, each
+    /// with what its buyer is owed. `None` stands for one that may have gone out, which has to be
+    /// found out first. One that nobody can pay any more doesn't count.
+    pub async fn ended_undelivered(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<Vec<Option<([u8; 32], Owed)>>, PersistenceError> {
+        let rows: Vec<(Option<Vec<u8>>, Option<String>)> = sqlx::query_as(&format!(
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
+             SELECT outbox.request_hash, outbox.owed
+             FROM open_orders
+             JOIN outbox ON outbox.id = open_orders.id
+             JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1
+               AND (outbox.status IN ('sent', 'waiting_for_buyer')
+                        AND outbox.owed IN ('cancellation', 'closing')
+                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR EXISTS (
+                        SELECT 1 FROM paid_orders
+                        WHERE order_id = COALESCE(outbox.marketplace_preparation_id,
+                                                  outbox.invoice_id)
+                    )))"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        rows.into_iter()
+            .map(|request| match request {
+                (Some(request), Some(owed)) => {
+                    let request = request.try_into().map_err(corrupt)?;
+                    Ok(Some((request, Owed::parse(&owed)?)))
+                }
+                _ => Ok(None),
+            })
+            .collect()
+    }
+
     /// Records that a buyer has got what they were owed.
     pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
         sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
