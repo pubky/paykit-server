@@ -21,6 +21,7 @@ use paykit_server::{
 };
 use pubky_dispatch_client::app::{KEPT_BATCH_ANSWER_MS, OpBatch};
 use sellers::{Buyer, World, run};
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{runtime::Runtime, task::JoinSet};
 use uuid::Uuid;
@@ -255,12 +256,23 @@ fn an_order_takes_over_what_became_of_its_request() {
         let [rejected, proven, elsewhere, canceled] = ids[..] else {
             unreachable!();
         };
-        let payment = Payment(1, &[("proven", AMOUNT), ("elsewhere", AMOUNT)]);
-        payment.seen(&world, Some(1), now()).await;
+        let paid = ["rejected", "proven", "elsewhere"].map(|reference| (reference, AMOUNT));
+        Payment(1, &paid).seen(&world, Some(1), now()).await;
+        for id in [rejected, proven, elsewhere] {
+            let status = shop_status(&world, creator, id).await;
+            assert_eq!(status, [Value::Null, "confirmed".into()]);
+        }
 
         let orders = restarted(&world);
         let requests = orders.feeds().host().requests();
         orders.feeds().read(creator).await.unwrap();
+        for (id, state) in [
+            (rejected, "rejected"),
+            (proven, "proof_submitted"),
+            (elsewhere, "accepted"),
+        ] {
+            assert_eq!(shop_status(&world, creator, id).await, [state, "confirmed"]);
+        }
         assert_order(&world, rejected, "delivered", Some("rejected")).await;
         assert_order(&world, proven, "delivered", Some("proof_submitted")).await;
         assert_order(&world, elsewhere, "delivered", Some("accepted")).await;

@@ -2233,8 +2233,9 @@ impl MarketplacePreparationStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         // A payment stands for the buyer's acceptance if their app has sent none. That is so while
-        // the request is still on its way, and when it went out through Paykit v0.1, where nobody
-        // reads the buyer's answers any more once the seller has a Paykit v0.2 app.
+        // the request still has to go out, and when it went out through Paykit v0.1, where nobody
+        // reads the buyer's answers any more once the seller has a Paykit v0.2 app. A buyer whose
+        // request may have gone out can have declined it, so that has to be found out first.
         let row = sqlx::query_as::<_, MarketplaceStatusRow>(&format!(
             "WITH {PAID_ORDERS}
              SELECT preparation.id, creators.creator_lookup_hash,
@@ -2260,6 +2261,10 @@ impl MarketplacePreparationStore {
                         SELECT 1 FROM outbox WHERE marketplace_preparation_id = preparation.id
                           AND canceled_at IS NOT NULL
                     ) THEN 'canceled'
+                    WHEN EXISTS (
+                        SELECT 1 FROM outbox WHERE marketplace_preparation_id = preparation.id
+                          AND status = 'sending'
+                    ) THEN NULL
                     WHEN COALESCE(lifecycle.request_state, 'proposed')
                              IN ('proposed', 'proposal_expired')
                         AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = preparation.id)
