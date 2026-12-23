@@ -40,6 +40,14 @@ fn asked(setup: &SellerSetup) -> String {
     claim.1.into_owned()
 }
 
+/// The only seller's record as it is stored, which is different each time it is written.
+async fn envelope(world: &World) -> Vec<u8> {
+    sqlx::query_scalar("SELECT credential_envelope FROM creators")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
 fn usdt_address(bytes: &[u8; 20]) -> UsdtAddress {
     let address = alloy_primitives::Address::from(bytes);
     address.to_string().try_into().unwrap()
@@ -672,7 +680,12 @@ fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
             usdt_address: Some(usdt_address(&[0x22; 20])),
             ..without
         };
-        for shared in [Some(&[0x22; 20]), None, Some(&[0x22; 20])] {
+        for (shared, is_new) in [
+            (Some(&[0x22; 20]), true),
+            (None, false),
+            (Some(&[0x22; 20]), false),
+        ] {
+            let before = envelope(&world).await;
             let mut setup = world.begin(Some(&creator)).await;
             world
                 .answer_in(&bitkit, &mut seller, setup.url(), shared)
@@ -680,6 +693,8 @@ fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
             let connected = world.setups.complete(&mut setup, WAIT).await;
             assert_eq!(connected, Ok(Some(creator.clone())));
             assert_eq!(world.stored(&creator).await.as_ref(), Some(&with));
+            // Nothing is written if nothing is new.
+            assert_eq!(envelope(&world).await != before, is_new);
             assert_eq!(world.assert_one_working_app().await, app);
         }
 
