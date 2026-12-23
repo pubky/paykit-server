@@ -906,7 +906,7 @@ impl MarketplacePreparationStore {
                     .to_vec()
             })
             .collect::<Vec<_>>();
-        sqlx::query(
+        let orders: Vec<Uuid> = sqlx::query_scalar(
             "SELECT settlement.preparation_id
              FROM marketplace_settlements settlement
              JOIN marketplace_payment_preparations preparation
@@ -921,6 +921,7 @@ impl MarketplacePreparationStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        super::seller_requests::lock_requests(&mut tx, &orders).await?;
         let observed_at = match observed_at {
             Some(observed_at) => observed_at,
             None => sqlx::query_scalar("SELECT clock_timestamp()")

@@ -795,6 +795,25 @@ impl SellerRequests {
     }
 }
 
+/// Locks the requests of orders whose payments are recorded together, in the order in which the
+/// buyers' answers lock them. Otherwise the two could wait for each other.
+pub(super) async fn lock_requests(
+    tx: &mut Transaction<'_, Postgres>,
+    orders: &[Uuid],
+) -> Result<(), PersistenceError> {
+    sqlx::query(
+        "SELECT 1 FROM outbox
+         WHERE (marketplace_preparation_id = ANY($1) OR invoice_id = ANY($1))
+           AND request_hash IS NOT NULL
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(orders)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
+}
+
 /// Notes a change of an order's payments. If the order is paid now, and its buyer has neither
 /// declined it nor sent a proof, the payment stands for their acceptance, and the request is
 /// closed, so that nobody pays it again. If their app did pay, its proof still counts after that.
