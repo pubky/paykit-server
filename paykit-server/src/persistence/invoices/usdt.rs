@@ -18,7 +18,7 @@ pub(super) const TRANSFER_PENDING: &str = "EXISTS (
     SELECT 1 FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
     WHERE outbox.invoice_id = invoices.id AND outbox.owed = 'receipt' AND NOT proof.credited
       AND CASE
-          WHEN proof.pays THEN EXISTS (
+          WHEN proof.pays OR proof.crediting THEN EXISTS (
               SELECT 1 FROM seller_apps
               WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
           )
@@ -641,7 +641,7 @@ impl InvoiceStore {
     {
         let row: Option<(Uuid, Vec<u8>, bool, bool)> = sqlx::query_as(&format!(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
-                    proof.pays AND {TRANSFER_PENDING}
+                    (proof.pays OR proof.crediting) AND {TRANSFER_PENDING}
              FROM usdt_proofs proof
              JOIN outbox ON outbox.id = proof.outbox_id
              JOIN invoices ON invoices.id = outbox.invoice_id

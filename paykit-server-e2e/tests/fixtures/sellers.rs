@@ -208,8 +208,17 @@ signed_burst = 5000
 
     /// Paykit in the seller's own Bitkit, which reads payments as the server does.
     pub async fn sellers_bitkit(&self, seller: &mut SellerWallet) -> Paykit {
-        let rights = AppScopes::new().pay().request().build().unwrap();
         let rail = SellerPayments::new(self.database.pool(), Arc::clone(&self.crypto));
+        self.sellers_bitkit_on(seller, rail).await
+    }
+
+    /// Paykit in the seller's own Bitkit, which reads payments its own way.
+    pub async fn sellers_bitkit_on(
+        &self,
+        seller: &mut SellerWallet,
+        rail: impl Rail + 'static,
+    ) -> Paykit {
+        let rights = AppScopes::new().pay().request().build().unwrap();
         let (identity, signer) = (&seller.identity, &mut seller.signer);
         self.wallet_app(identity, signer, rights, Arc::new(rail))
             .await

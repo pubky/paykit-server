@@ -12,7 +12,7 @@ use super::{PersistenceError, identity_lookup_hash};
 use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{invoice::CriterionAsset, receiving::UsdtAddress},
-    usdt::{SignedTransfer, VerifiedTransfer},
+    usdt::{ProvenTransfer, SignedTransfer, VerifiedTransfer},
 };
 
 /// Whether this transfer can pay an order on Paykit v0.2, and so none on v0.1. The check of a proof
@@ -22,7 +22,7 @@ pub(super) async fn pays_on_v02(
     transfer: LookupHash,
 ) -> Result<bool, PersistenceError> {
     let pays: Vec<bool> = sqlx::query_scalar(
-        "SELECT pays OR credited FROM usdt_proofs WHERE transfer_lookup_hash = $1
+        "SELECT pays OR crediting OR credited FROM usdt_proofs WHERE transfer_lookup_hash = $1
          ORDER BY outbox_id FOR UPDATE",
     )
     .bind(transfer.as_bytes().as_slice())
@@ -36,8 +36,9 @@ pub(super) async fn pays_on_v02(
 #[derive(Serialize, Deserialize)]
 pub(super) struct StoredProof {
     pub(super) signed: SignedTransfer,
+    pub(super) requested_at: OffsetDateTime,
     /// What the chain said last. `None` while it has no such transfer, or only one that is too old
-    /// for the order.
+    /// for the request.
     pub(super) transfer: Option<TransferFacts>,
 }
 
@@ -72,9 +73,10 @@ impl TransferFacts {
 }
 
 impl StoredProof {
-    pub(super) fn new(signed: SignedTransfer) -> Self {
+    pub(super) fn new(proven: ProvenTransfer) -> Self {
         Self {
-            signed,
+            signed: proven.signed,
+            requested_at: proven.requested_at,
             transfer: None,
         }
     }
@@ -120,9 +122,9 @@ impl UsdtOrders {
         }
     }
 
-    /// The time of the block with the transfer, if it brought at least `amount` to `payload` and can
-    /// pay an order that `buyer` made with `seller`, both by their identity keys, and named it for.
-    /// An order that the seller has canceled takes no payment.
+    /// The time of the block with the transfer, if it brought at least `amount` to `payload` and pays
+    /// the order that Paykit is asked to credit it to now. `buyer` made that with `seller`, both by
+    /// their identity keys.
     pub async fn paid_at(
         &self,
         signed: &SignedTransfer,
@@ -142,10 +144,9 @@ impl UsdtOrders {
              LEFT JOIN invoices invoice ON invoice.id = outbox.invoice_id
              LEFT JOIN marketplace_payment_preparations preparation
                     ON preparation.id = outbox.marketplace_preparation_id
-             WHERE proof.transfer_lookup_hash = $1 AND proof.pays AND outbox.canceled_at IS NULL
+             WHERE proof.transfer_lookup_hash = $1 AND proof.crediting AND proof.pays
                AND COALESCE(invoice.reader_lookup_hash, preparation.reader_lookup_hash) = $2
-               AND creators.creator_lookup_hash = $3
-             LIMIT 1",
+               AND creators.creator_lookup_hash = $3",
         )
         .bind(transfer.as_bytes().as_slice())
         .bind(buyer.as_bytes().as_slice())

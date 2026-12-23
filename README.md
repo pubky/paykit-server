@@ -293,11 +293,13 @@ small, and otherwise one of:
 - `late`: its block came after the payment deadline.
 - `request_ended`: the order was canceled or declined before the credit.
 - `seller_disconnected`: the seller removed the app that could credit it.
-- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out for about
-  45 minutes. An order that isn't paid otherwise can still be canceled then.
+- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out in nine
+  tries, which take about 45 minutes. A try counts only if the seller's Dispatch answered, so an
+  outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
+  then.
 
-A transfer from more than two hours before the activation isn't shown, because it paid something
-else. The time of the block counts, not the time of the credit, so a payment in time stays
+A transfer from more than two hours before the buyer's request isn't shown, because it paid
+something else. The time of the block counts, not the time of the credit, so a payment in time stays
 `detected` after the deadline until Paykit has credited it. The buyer's proof can also come after
 the deadline: the server reads the seller's feed often for one more day, and then once a day. It
 looks at a transfer until its block is final, for at most seven days after the payment deadline.
@@ -322,7 +324,7 @@ activation, so the caller must keep observing the live invoice, or that the requ
 cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg if the
-buyer has their Receipt; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
+buyer has their Receipt, or as long as they may have one for a USDT transfer; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
 terms and requires operator attention; `reference_in_use` means another activated invoice
 of the Creator already has this `reference`, so the caller voids this one and prepares one
 with a `reference` of its own. Exact activation and void replay still return their
@@ -811,8 +813,8 @@ In USDT, an invoice is paid once Paykit has credited the transfer to it. Until t
 `usdt_arbitrum` shows `confirmations: 0`, and `payment_state` is `detected`. A transfer that is
 too late, or that Paykit can't credit to this invoice, has `paid_on_time: false`: it may have paid
 for something else. The payment doesn't become `expired` while a transfer in time waits for its
-credit, or while the server can't find the transfer that a proof names. That can take up to a day
-after the deadline, and a drain waits as long.
+credit, which an outage of the Creator's Dispatch delays, or while the server can't find the transfer
+that a proof names, for up to a day after the deadline. A drain waits as long.
 
 `payment_state: confirmed` means a payment is included in a block, not that it
 meets Locks' settlement policy. Locks must check the request lifecycle, then
