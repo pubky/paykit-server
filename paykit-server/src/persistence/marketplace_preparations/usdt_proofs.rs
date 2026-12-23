@@ -2,9 +2,14 @@
 
 use super::usdt::transaction_hash;
 use super::*;
+use alloy_primitives::Address;
+
 use crate::{
     application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
-    persistence::usdt_orders::{StoredProof, TransferFacts},
+    persistence::{
+        seller_requests::CREDIT_REFUSALS,
+        usdt_orders::{StoredProof, TransferFacts},
+    },
     usdt::{ArbitrumVerifier, Fit, OrderTerms, VerificationError},
 };
 
@@ -38,6 +43,10 @@ struct ProofStatusRow {
     ended: bool,
     /// Whether the seller has an app that can credit it.
     connected: bool,
+    /// Whether another order has the transfer, or is about to get it.
+    taken: bool,
+    /// Whether Paykit couldn't tell to the last if something else has the transfer.
+    unclear: bool,
 }
 
 impl MarketplacePreparationStore {
@@ -221,6 +230,13 @@ impl MarketplacePreparationStore {
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
+                    proof.refusals >= $2 AS unclear,
+                    EXISTS (
+                        SELECT 1 FROM usdt_proofs other
+                        WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                          AND other.outbox_id <> proof.outbox_id
+                          AND (other.pays OR other.crediting OR other.credited)
+                    ) AS taken,
                     (proof.pays OR proof.crediting) AND NOT proof.credited
                         AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
                     outbox.canceled_at IS NOT NULL OR EXISTS (
@@ -236,6 +252,7 @@ impl MarketplacePreparationStore {
              WHERE outbox.marketplace_preparation_id = $1",
         )
         .bind(preparation_id)
+        .bind(CREDIT_REFUSALS)
         .fetch_optional(&mut **tx)
         .await
         .map_err(unavailable)?;
@@ -273,9 +290,17 @@ impl MarketplacePreparationStore {
         } else {
             Some(NotCredited::UsedElsewhere)
         };
+        // The Shop offers it for a refund, so not while another order has the transfer, or after
+        // Paykit has said that something else has it.
+        let elsewhere =
+            row.taken || not_credited == Some(NotCredited::UsedElsewhere) && !row.unclear;
+        let came = row.credited || !waits && !elsewhere;
+        let sender = came.then(|| format!("{:#x}", Address::from(proof.signed.sender)));
         let paid_at = row.credited.then_some(transfer.timestamp);
         Ok(Some(Some((
-            status.with_not_credited(not_credited),
+            status
+                .with_not_credited(not_credited)
+                .with_payment_address(sender),
             paid_at,
         ))))
     }

@@ -402,6 +402,71 @@ fn a_transfer_that_does_not_fit_the_order_is_for_the_seller_to_decide() {
     });
 }
 
+/// The Shop offers that address for a refund, so it needs the one of the money that has come for this
+/// order, and none otherwise.
+#[test]
+fn the_status_names_the_account_that_paid_the_order() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let account = Account::new(1);
+        let sender = Some(Value::from(format!("{:#x}", account.address())));
+        let paid_from = async |id: Uuid| {
+            let usdt = ask(&world, creator, id, "status").await.1["usdt_arbitrum"].take();
+            usdt.get("payment_address").cloned()
+        };
+
+        let paid = offer(&world, &orders, &seller, &buyer, "paid").await;
+        let same = offer(&world, &orders, &seller, &buyer, "same transfer").await;
+        let sent = transfer(&arbitrum, &mut buyer, "paid", &account, PRICE, now()).await;
+        report_transfer(&world, &mut buyer, &seller, "paid", &account, sent).await;
+        assert_eq!(paid_from(paid).await, None);
+        world.setups.feeds.read(creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        assert_eq!(seen(&world, creator, paid).await, detected());
+        assert_eq!(paid_from(paid).await, None);
+        orders.give(creator).await.unwrap();
+        assert_eq!(paid_from(paid).await, sender);
+
+        report_transfer(&world, &mut buyer, &seller, "same transfer", &account, sent).await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(seen(&world, creator, same).await, used_elsewhere());
+        assert_eq!(paid_from(same).await, None);
+        assert_eq!(paid_from(paid).await, sender);
+
+        for (reference, units, after) in [
+            ("too little", PRICE - 1, Duration::ZERO),
+            ("late", PRICE, MINUTE),
+        ] {
+            let id = offer(&world, &orders, &seller, &buyer, reference).await;
+            if reference == "late" {
+                end_payment(&world).await;
+            }
+            let time = now() + after;
+            let sent = transfer(&arbitrum, &mut buyer, reference, &account, units, time).await;
+            report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
+            settle(&world, &orders, &arbitrum, creator).await;
+            assert_eq!(paid_from(id).await, sender, "{reference}");
+        }
+
+        // Paykit can't rule out that this one has paid for something else, and knows of nothing.
+        offer(&world, &orders, &seller, &buyer, "damaged").await;
+        damage(&world, creator, "damaged").await;
+        let unclear = offer(&world, &orders, &seller, &buyer, "unclear").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "unclear").await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        sqlx::query("UPDATE usdt_proofs SET refusals = 8 WHERE refusals > 0")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, unclear).await, used_elsewhere());
+        assert_eq!(paid_from(unclear).await, sender);
+        world.database.cleanup().await;
+    });
+}
+
 /// The clocks of the chain, of the seller's app and of the server can differ. Paykit allows for two
 /// hours, and so does the seller's Bitkit.
 #[test]

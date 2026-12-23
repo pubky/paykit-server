@@ -204,9 +204,13 @@ mod tests {
         }
 
         fn message_with_usdt(&self) -> Vec<u8> {
+            self.message_with_usdt_at(&ADDRESS)
+        }
+
+        fn message_with_usdt_at(&self, address: &[u8; 20]) -> Vec<u8> {
             let mut message = self.message();
-            message.extend(ADDRESS);
-            message.extend(self.sign(USDT_LABEL, &REQUEST, &ADDRESS));
+            message.extend(address);
+            message.extend(self.sign(USDT_LABEL, &REQUEST, address));
             message
         }
 
@@ -430,5 +434,9 @@ mod tests {
         let mut message = seller.message();
         message[0] = 1;
         assert_eq!(seller.read(&message), NOT_READ);
+        assert_eq!(
+            seller.read(&seller.message_with_usdt_at(&[0; 20])),
+            NOT_READ
+        );
     }
 }

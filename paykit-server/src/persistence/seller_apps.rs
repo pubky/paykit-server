@@ -219,6 +219,9 @@ impl SellerApps {
         if !stored && app != approved.earlier {
             return Err(PersistenceError::Conflict);
         }
+        if stored && usdt == usdt_address {
+            return Ok(());
+        }
         let hash = self
             .crypto
             .lookup_hash(approved.creator.to_string().as_bytes());

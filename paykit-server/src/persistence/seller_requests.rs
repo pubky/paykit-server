@@ -230,7 +230,7 @@ pub struct OwedRequest {
 
 /// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
 /// seller has to decide what becomes of it.
-const CREDIT_REFUSALS: i32 = 9;
+pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
 /// went out, and what is owed also until the order is canceled or paid.
@@ -889,8 +889,8 @@ impl SellerRequests {
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the
-    /// seller's Dispatch. That can pass, so it is asked again, a USDT transfer until
-    /// [`CREDIT_REFUSALS`].
+    /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer at most nine
+    /// times.
     pub async fn refused(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
         if request.uncredited {
             let refusals: i32 = sqlx::query_scalar(

@@ -457,7 +457,8 @@ impl SellerSetup {
             account_index: account.account_index,
         };
         // Nothing is stored that the link didn't ask for.
-        Ok((account, usdt.filter(|_| setups.usdt)))
+        let asked = self.account.claim_type() == ACCOUNT_AND_USDT_CLAIM;
+        Ok((account, usdt.filter(|_| asked)))
     }
 
     /// Who approved the link: the seller that the certificate names, whose signature covers

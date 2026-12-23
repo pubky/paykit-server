@@ -50,6 +50,8 @@ struct UsdtResponse {
     finalized: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     not_credited: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_address: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -152,6 +154,7 @@ fn usdt_response(status: MarketplaceUsdtStatus) -> UsdtResponse {
         paid_on_time: status.paid_on_time,
         finalized: status.finalized,
         not_credited: status.not_credited.map(NotCredited::as_str),
+        payment_address: status.payment_address,
     }
 }
 
