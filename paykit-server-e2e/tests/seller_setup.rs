@@ -540,6 +540,57 @@ fn a_reconnect_without_the_account_changes_nothing() {
     });
 }
 
+/// The seller's Bitkit still has the app of such a try, and takes no second one under its label.
+#[test]
+fn a_try_that_came_to_nothing_does_not_stop_the_next_one() {
+    run(async |world| {
+        let other = world.seller("other", 1).await;
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let before = world.stored(&seller.creator).await;
+        seller.remove(seller.app()).await;
+
+        // No account comes, then one that somebody else has signed.
+        let mut expired = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &expired).await;
+        let tried = seller.app();
+        assert_eq!(world.setups.complete(&mut expired, SHORT).await, Ok(None));
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        let late = world.setups.complete(&mut expired, SHORT).await;
+        assert_eq!(late, Err(SellerSetupError::Expired));
+        let mut refused = world.begin(Some(&seller.creator)).await;
+        let signer = other.identity.key();
+        post_account(signer, &world.http, refused.url(), &other.account)
+            .await
+            .unwrap();
+        world.approve_only(&mut seller, &refused).await;
+        world.dispatch.advance_ms(1_000);
+        let refused = world.setups.complete(&mut refused, WAIT).await;
+        assert_eq!(refused, Err(SellerSetupError::InvalidAccount));
+        assert_eq!(world.stored(&seller.creator).await, before);
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        world.assert_one_working_app().await;
+        assert_eq!(seller.app(), tried);
+        let stored = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(1))));
+
+        // An app that the seller has removed after the try is over for good.
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        let tried = seller.app();
+        seller.remove(tried).await;
+        world.connect_again(&mut seller).await;
+        world.assert_one_working_app().await;
+        assert_ne!(seller.app(), tried);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn the_account_has_to_come_from_the_seller_who_approves() {
     run(async |world| {
@@ -897,7 +948,7 @@ fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
         earlier,
         creator: seller.creator.clone(),
         label: "label".into(),
-        bitcoin_account: stored_account(&seller.account),
+        bitcoin_account: Some(stored_account(&seller.account)),
         join: JoinRequest {
             identity: identity_key(&seller.creator).unwrap(),
             request: AppRequest::sign(&keys, request).unwrap(),

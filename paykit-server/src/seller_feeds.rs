@@ -258,10 +258,11 @@ impl SellerFeeds {
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<Option<EarlierApp>, SellerFeedError> {
-        let Some((id, stage)) = self.host.apps().app_of(creator).await? else {
+        let Some((id, _)) = self.host.apps().app_of(creator).await? else {
             return Ok(None);
         };
-        if stage == SellerAppStage::Approved {
+        let app = self.host.apps().load(id).await?;
+        if app.join.is_some() {
             match self.connect(id).await {
                 // It has joined, and what else ended its read is no reason to refuse a link.
                 Ok(_) | Err(SellerFeedError::App(SellerAppError::Unfinished)) => {}
@@ -269,7 +270,6 @@ impl SellerFeeds {
                 Err(error) => return Err(error),
             }
         }
-        let app = self.host.apps().load(id).await?;
         Ok(Some(EarlierApp {
             id,
             renewable: self.host.is_listed(&app).await?,

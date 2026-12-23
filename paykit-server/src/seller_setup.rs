@@ -111,7 +111,8 @@ impl SellerSetups {
     /// Makes a link for one seller, new or known, or for whoever approves it.
     ///
     /// A known seller renews their app. After they removed it, they get a new one under the
-    /// same label, which can still answer for the requests of the old one.
+    /// same label, which can still answer for the requests of the old one. If they approved that
+    /// one already and the setup came to nothing, the next link asks for the same app again.
     pub async fn begin(
         &self,
         creator: Option<&CreatorPubky>,
@@ -143,7 +144,7 @@ impl SellerSetups {
     /// there yet. `wait` bounds the wait for each.
     ///
     /// A seller may approve in an app that can't share an account. The link then stays open,
-    /// and nothing is stored, until Bitkit shares the account or the link expires.
+    /// and nothing changes, until Bitkit shares the account or the link expires.
     ///
     /// Once the approval is recorded, a failure ends only this call: the next one goes on
     /// from there, unless the app is over. If no call follows, a new app joins at
@@ -345,22 +346,32 @@ impl SellerSetup {
         };
         let now_ms = setups.feeds.host().now_ms();
         let (creator, join, approved) = self.check_approval(&delivery.claim, now_ms)?;
+        let mut accepted = ApprovedApp {
+            id: self.app,
+            earlier: self.earlier,
+            creator,
+            label: self.label.to_string(),
+            bitcoin_account: None,
+            usdt_address: None,
+            join,
+        };
+        // A new app in the place of one that the seller has removed.
+        if self.ended.is_some() {
+            if !setups.feeds.owns_database() {
+                return Err(SellerSetupError::Unavailable);
+            }
+            setups.feeds.host().apps().accept(&accepted).await?;
+        }
         let received = setups.companion.receive(&self.account, wait).await;
         let Some(body) = received.map_err(unavailable)? else {
             return Ok(None);
         };
         let (bitcoin_account, usdt_address) =
             self.check_account(&body, &approved.identity, setups, now_ms)?;
+        accepted.bitcoin_account = Some(bitcoin_account);
+        accepted.usdt_address = usdt_address;
         Ok(Some(ReceivedApproval {
-            approved: ApprovedApp {
-                id: self.app,
-                earlier: self.earlier,
-                creator,
-                label: self.label.to_string(),
-                bitcoin_account,
-                usdt_address,
-                join,
-            },
+            approved: accepted,
             issued_at: approved.cert.issued_at(),
             receipt: delivery.receipt,
         }))

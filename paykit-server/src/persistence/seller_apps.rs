@@ -51,7 +51,8 @@ pub struct ApprovedApp {
     pub earlier: Option<Uuid>,
     pub creator: CreatorPubky,
     pub label: String,
-    pub bitcoin_account: BitcoinAccount,
+    /// `None` while a known seller has approved a new app and hasn't shared an account yet.
+    pub bitcoin_account: Option<BitcoinAccount>,
     /// `None` if the seller doesn't share one now.
     pub usdt_address: Option<UsdtAddress>,
     pub join: JoinRequest,
@@ -73,7 +74,8 @@ pub enum SellerAppStage {
     /// The seller approved it, and it still has to join.
     Approved,
     Ready,
-    /// It can't go on until the seller connects again.
+    /// It can't go on until the seller connects again. Also a new app of theirs while they haven't
+    /// shared an account.
     Ended,
 }
 
@@ -191,6 +193,10 @@ impl SellerApps {
     /// [`PersistenceError::ReauthenticationMismatch`]. A first account or USDT address counts from
     /// here on, but one in the place of another only from [`Self::connected`] on. An approval
     /// without a USDT address leaves the seller's as it is.
+    ///
+    /// Without an account, only the new app is stored, and the seller isn't connected. Their wallet
+    /// lists that app from the approval on and takes no second one under its label. So whatever
+    /// comes of this setup, the next one has to renew the same app.
     pub async fn accept(&self, approved: &ApprovedApp) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let known = self.creator_row(&mut tx, &approved.creator, true).await?;
@@ -205,7 +211,8 @@ impl SellerApps {
         if label.is_some_and(|label| label != approved.label) {
             return Err(PersistenceError::ReauthenticationMismatch);
         }
-        let next_account = Some(approved.bitcoin_account.clone());
+        let account_due = approved.bitcoin_account.is_none();
+        let next_account = approved.bitcoin_account.clone().or_else(|| account.clone());
         let next_usdt = approved.usdt_address.clone().or_else(|| usdt.clone());
         let switches = replaced(&account, &next_account) || replaced(&usdt, &next_usdt);
         let creator_id = known.as_ref().map_or_else(Uuid::new_v4, |row| row.id);
@@ -219,6 +226,9 @@ impl SellerApps {
         let stored = app == Some(approved.id);
         if !stored && app != approved.earlier {
             return Err(PersistenceError::Conflict);
+        }
+        if stored && account_due {
+            return Ok(());
         }
         let hash = self
             .crypto
@@ -257,12 +267,17 @@ impl SellerApps {
             .map_err(conflict)?;
         if stored {
             // This also forgets the details of an earlier approval that never came to its end.
-            sqlx::query("UPDATE seller_apps SET next_credential_envelope = $2 WHERE id = $1")
-                .bind(approved.id)
-                .bind(next)
-                .execute(&mut *tx)
-                .await
-                .map_err(unavailable)?;
+            sqlx::query(
+                "UPDATE seller_apps
+                 SET next_credential_envelope = $2, account_due = FALSE,
+                     stage = CASE WHEN account_due THEN 'approved' ELSE stage END
+                 WHERE id = $1",
+            )
+            .bind(approved.id)
+            .bind(next)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
             return tx.commit().await.map_err(unavailable);
         }
 
@@ -285,13 +300,14 @@ impl SellerApps {
         )?;
         sqlx::query(
             "INSERT INTO seller_apps
-                 (id, creator_id, stage, app_envelope, next_credential_envelope)
-             VALUES ($1, $2, 'approved', $3, $4)",
+                 (id, creator_id, stage, app_envelope, next_credential_envelope, account_due)
+             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5)",
         )
         .bind(approved.id)
         .bind(creator_id)
         .bind(app)
         .bind(next)
+        .bind(account_due)
         .execute(&mut *tx)
         .await
         .map_err(conflict)?;
@@ -314,7 +330,8 @@ impl SellerApps {
     }
 
     /// Records that an app has joined or goes on with a renewal, and forgets its approval;
-    /// `false`, and nothing recorded, if a later opening than `store` has taken it over.
+    /// `false`, and nothing recorded, if a later opening than `store` has taken it over. The app is
+    /// in use from here on, unless its seller still has to share an account.
     ///
     /// If the seller approved another account or USDT address, new orders use it from here on, and
     /// the orders that name the one before end. So do those whose requests an app sent that this
@@ -372,7 +389,8 @@ impl SellerApps {
             .await?;
         sqlx::query(
             "UPDATE seller_apps
-             SET stage = 'ready', app_envelope = $2, next_credential_envelope = NULL
+             SET stage = CASE WHEN account_due THEN stage ELSE 'ready' END,
+                 app_envelope = $2, next_credential_envelope = NULL
              WHERE id = $1",
         )
         .bind(app.id)

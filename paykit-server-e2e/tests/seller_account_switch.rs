@@ -1,7 +1,7 @@
 //! Sellers who connect again with another account or USDT address, or with a new app.
 #![recursion_limit = "256"]
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use orders::{
     AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, market, now, order,
@@ -29,6 +29,9 @@ mod orders;
 mod sellers;
 #[path = "fixtures/usdt.rs"]
 mod usdt;
+
+/// For a read that finds nothing.
+const SHORT: Duration = Duration::from_millis(300);
 
 /// The buyer pays the order with this reference in Bitcoin, and their app proves it.
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
@@ -301,6 +304,46 @@ fn a_new_app_switches_the_account_once_it_goes_on() {
             &[(open, "canceled"), (unsent, "canceled")],
         )
         .await;
+        give(&world, &orders, &creator).await;
+        assert_eq!(shown(&mut buyer, "open").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller has approved the new app, but shares an account only with the next link.
+#[test]
+fn a_new_app_without_an_account_cancels_nothing_until_it_has_one() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [open] = offer(&world, &orders, &creator, &buyer, ["open"]).await;
+        assert_eq!(shown(&mut buyer, "open").await, RequestStatus::Open);
+        seller.remove(seller.app()).await;
+        let before = world.stored(&creator).await;
+        let mut setup = world.begin(Some(&creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, SHORT).await;
+        assert_eq!(connected, Ok(None));
+
+        // With the next link it joins, and still isn't in use.
+        let tried = seller.app();
+        world.begin(Some(&creator)).await;
+        let [(app, stage)] = &world.apps().await[..] else {
+            panic!("one app");
+        };
+        assert_eq!(world.app_id(*app).await, tried);
+        assert_eq!(stage, "ended");
+        assert_eq!(restarted(&world).feeds().resume().await.unwrap(), 0);
+        assert_eq!(world.apps().await[0].1, "ended");
+        assert_eq!(world.stored(&creator).await, before);
+        assert!(!is_canceled(&world, open).await);
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert_eq!(seller.app(), tried);
+        world.assert_one_working_app().await;
+        assert_states(&world, &creator, &[(open, "canceled")]).await;
         give(&world, &orders, &creator).await;
         assert_eq!(shown(&mut buyer, "open").await, RequestStatus::Cancelled);
         world.database.cleanup().await;
