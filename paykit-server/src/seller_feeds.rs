@@ -139,10 +139,30 @@ impl SellerFeeds {
             + Send
             + 'static,
     {
+        self.with_store(creator, move |paykit, _| work(paykit))
+            .await
+    }
+
+    /// Like [`Self::with`], for work that also records something which only the app's latest
+    /// opening may record.
+    pub(crate) async fn with_store<T, W>(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        T: Send + 'static,
+        W: for<'a> FnOnce(
+                &'a mut Paykit,
+                &'a SellerAppStore,
+            ) -> BoxFuture<'a, Result<T, SellerAppError>>
+            + Send
+            + 'static,
+    {
         self.on_seat(creator, move |feeds, creator, seat| {
             Box::pin(async move {
                 feeds
-                    .use_app(creator, seat, |app| work(&mut app.paykit))
+                    .use_app(creator, seat, |app| work(&mut app.paykit, &app.store))
                     .await
             })
         })

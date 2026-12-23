@@ -6,7 +6,9 @@ use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key};
+use super::{
+    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, seller_app_state::SellerAppStore,
+};
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
@@ -684,28 +686,45 @@ impl SellerRequests {
 
     /// Records that the receipt for an order is being made. From here on its buyer may have it,
     /// whatever becomes of the payment, so the order can't be canceled any more. `false`: the
-    /// payment is in no block any more, or no receipt is owed.
-    pub async fn issue_receipt(&self, request: &OwedRequest) -> Result<bool, PersistenceError> {
-        sqlx::query(&format!(
+    /// payment is in no block any more, or no receipt is owed. `None`, and nothing recorded, if a
+    /// later opening than `store` has taken over the seller's app.
+    pub async fn issue_receipt(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<Option<bool>, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let issuing = sqlx::query(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
              UPDATE outbox SET receipted_at = COALESCE(receipted_at, NOW()), updated_at = NOW()
              WHERE id = $1 AND owed = 'receipt' AND id IN (SELECT id FROM due_requests)"
         ))
         .bind(request.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map(|issuing| issuing.rows_affected() == 1)
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        let issuing = issuing.rows_affected() == 1;
+        Ok(store.commit_changes(tx).await?.then_some(issuing))
     }
 
-    /// Records that a buyer has no receipt after all, although [`Self::issue_receipt`] said so.
-    pub async fn no_receipt(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        sqlx::query("UPDATE outbox SET receipted_at = NULL, updated_at = NOW() WHERE id = $1")
-            .bind(request.id)
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
+    /// Records that a buyer has no receipt after all, although [`Self::issue_receipt`] said so;
+    /// `false`, and nothing recorded, if a later opening than `store` has taken over the seller's
+    /// app.
+    pub async fn no_receipt(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query(
+            "UPDATE outbox SET receipted_at = NULL, updated_at = NOW()
+             WHERE id = $1 AND owed = 'receipt'",
+        )
+        .bind(request.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        store.commit_changes(tx).await
     }
 
     /// Records that a buyer has got what they were owed.
@@ -828,6 +847,7 @@ pub(super) async fn note_payment(
         "WITH {PAID_ORDERS}, paid AS (
              SELECT id, request_hash FROM outbox
              WHERE (marketplace_preparation_id = $1 OR invoice_id = $1)
+               AND request_hash IS NOT NULL
                AND canceled_at IS NULL AND paid_unproven_at IS NULL
                AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = $1)
              FOR UPDATE

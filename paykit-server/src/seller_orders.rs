@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_lib_v02::{Rate, bodies::Conversion};
+use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
@@ -28,9 +28,9 @@ use crate::{
     },
     persistence::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
-        SellerRequests, SentRequest, UndeliveredRequest, identity_key,
+        SellerAppStore, SellerRequests, SentRequest, UndeliveredRequest, identity_key,
     },
-    seller_app::{PAYKIT, SellerAppError, activity},
+    seller_app::{self, PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_payments::is_refused,
 };
@@ -271,7 +271,7 @@ impl SellerOrders {
         closes: bool,
     ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
-        let given = self.feeds.with(creator, move |paykit| {
+        let given = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
                 let mut owed = requests.owed(&seller).await?;
                 owed.retain(|request| closes || request.owed != Owed::Closing);
@@ -285,7 +285,7 @@ impl SellerOrders {
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
-                    match give(paykit, &requests, &seller, sale, &request).await {
+                    match give(paykit, store, &requests, &seller, sale, &request).await {
                         Ok(true) => requests.given(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
@@ -395,21 +395,27 @@ fn can_go_later(error: &PaykitError) -> bool {
 /// app's own records before it goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
+    store: &SellerAppStore,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<bool, SellerAppError> {
     let message = match request.owed {
-        Owed::Receipt if !requests.issue_receipt(request).await? => return Ok(false),
-        Owed::Receipt => match receipt(paykit, sale).await? {
-            Receipt::Issued(message) => message,
-            Receipt::Unclear => return Ok(false),
-            Receipt::None { over } => {
-                requests.no_receipt(request).await?;
-                return Ok(over);
+        Owed::Receipt => {
+            let issuing = requests.issue_receipt(store, request).await?;
+            if !issuing.ok_or_else(seller_app::in_use)? {
+                return Ok(false);
             }
-        },
+            match receipt(paykit, sale).await? {
+                Receipt::Issued(message) => message,
+                Receipt::Unclear => return Ok(false),
+                Receipt::None { over } => {
+                    let recorded = requests.no_receipt(store, request).await?;
+                    return recorded.then_some(over).ok_or_else(seller_app::in_use);
+                }
+            }
+        }
         Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
     if request.tried && waits(paykit, &message).await? {
@@ -445,7 +451,11 @@ async fn receipt(paykit: &mut Paykit, sale: &PayeeActivity) -> Result<Receipt, S
     }
     // The app's records don't show a receipt whose way out was cut off.
     let queued = paykit.app().queued_messages(PAYKIT).await?;
-    if queued.iter().any(|queued| queued.kept_batch.is_some()) {
+    if queued.iter().any(|queued| {
+        queued.kept_batch.is_some()
+            && queued.kind == Kind::PaymentReceipt.as_str()
+            && queued.to == sale.payer
+    }) {
         return Ok(Receipt::Unclear);
     }
     // A request takes only one proof, so one that doesn't fit the order ends it.

@@ -455,6 +455,26 @@ fn the_payments_and_the_refusals_of_two_orders_do_not_wait_for_each_other() {
 }
 
 #[test]
+fn a_payment_does_not_wait_for_a_request_that_is_not_out_yet() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        let mut lock = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM outbox WHERE marketplace_preparation_id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        let seen = payment.seen(&world, Some(1), now());
+        let seen = tokio::time::timeout(Duration::from_secs(10), seen).await;
+        lock.commit().await.unwrap();
+        seen.expect("the payment is recorded");
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_proof_that_comes_after_the_closing_still_gets_its_receipt() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
