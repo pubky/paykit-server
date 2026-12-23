@@ -1201,7 +1201,6 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     .fetch_one(database.pool())
     .await
     .unwrap();
-    insert_app(&database, creator_id).await;
     let (accepted_invoice, _) = insert_invoice(
         &database,
         &crypto,
@@ -1301,6 +1300,8 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
         .iter()
         .find(|claim| claim.id() == proposal_outbox_id)
         .expect("proposal retry is claimed before drain");
+    // The outbox of Paykit v0.1 leaves a creator with an app alone, so they get it only now.
+    insert_app(&database, creator_id).await;
 
     let lock = lock_resource();
     let (left, right) = tokio::join!(store.create(&lock), store.create(&lock));
