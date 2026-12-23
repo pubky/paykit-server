@@ -435,6 +435,38 @@ fn a_payment_that_was_undone_closes_nothing() {
 }
 
 #[test]
+fn a_payment_that_was_replaced_closes_nothing() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        for (transaction, reference, confirmations) in [(1, "unconfirmed", 0), (3, "confirmed", 1)]
+        {
+            let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
+            orders.send(creator).await.unwrap();
+            // Its block is undone first.
+            let payment = Payment(transaction, &[(reference, AMOUNT)]);
+            for confirmations in [1, 0] {
+                payment.seen(&world, Some(confirmations), now()).await;
+                assert_owed(&world, id, Some("closing")).await;
+            }
+            let less = Payment(transaction + 1, &[(reference, AMOUNT - 1)]);
+            less.seen(&world, Some(confirmations), now()).await;
+            assert_owed(&world, id, None).await;
+
+            let requests = buyer.requests().await;
+            let request = requests
+                .iter()
+                .find(|request| request.payment_reference == reference);
+            let request = request.unwrap().request;
+            buyer.app.reject_request(&request, None).await.unwrap();
+            world.setups.feeds.read(creator).await.unwrap();
+            assert_order(&world, id, "delivered", Some("rejected")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_buyer_can_decline_an_order_again_once_its_payment_was_undone() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
