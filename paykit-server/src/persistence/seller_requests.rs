@@ -631,6 +631,7 @@ impl SellerRequests {
         }
         // A payment that is being recorded still counts.
         lock_orders(&mut tx, &orders).await?;
+        lock_requests(&mut tx, &orders).await?;
         sqlx::query(&format!(
             "WITH {PAID_ORDERS}
              UPDATE outbox SET {WITHDRAWAL}
