@@ -14,7 +14,7 @@ use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
-    RequestView, Timer, rail::FakeRail,
+    RequestView, RequestedScopes, Timer, rail::FakeRail,
 };
 use paykit_server::{
     config::{BitcoinNetwork, Config, ConfigEnvironment},
@@ -178,8 +178,28 @@ signed_burst = 5000
     pub async fn buyer(&self, name: &str) -> Buyer {
         let (identity, _, mut signer) = self.signer(name).await;
         let rights = AppScopes::new().pay().manage_contacts().build().unwrap();
+        let app = self.wallet_app(&identity, &mut signer, rights).await;
+        Buyer {
+            reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
+            app,
+        }
+    }
+
+    /// Paykit in the seller's own Bitkit.
+    pub async fn sellers_bitkit(&self, seller: &mut SellerWallet) -> Paykit {
+        let rights = AppScopes::new().pay().request().build().unwrap();
+        self.wallet_app(&seller.identity, &mut seller.signer, rights)
+            .await
+    }
+
+    async fn wallet_app(
+        &self,
+        identity: &TestIdentity,
+        signer: &mut Signer,
+        rights: RequestedScopes,
+    ) -> Paykit {
         let rights: Vec<_> = rights.scopes.iter().map(String::as_str).collect();
-        let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
+        let keys = self.dispatch.app_keys(identity, "bitkit").unwrap();
         let asking = Asking::for_scopes(keys, &rights).unwrap();
         let review = signer
             .review(asking.request.signed(), &asking.auth)
@@ -195,10 +215,7 @@ signed_burst = 5000
         .await
         .unwrap();
         read_all(&mut app).await;
-        Buyer {
-            reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
-            app,
-        }
+        app
     }
 
     async fn signer(&self, name: &str) -> (TestIdentity, String, Signer) {
