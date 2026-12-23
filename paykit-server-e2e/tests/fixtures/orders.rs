@@ -7,7 +7,8 @@ use axum::{Extension, http::StatusCode};
 use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::Hash};
 use ed25519_dalek::SigningKey;
 use paykit_lib::{ConversionRate, PaymentConversion, PaymentRequestTerms};
-use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestDestination, RequestView};
+use paykit_lib_v02::{Label, bodies::PaymentProof};
+use paykit_sdk_v02::{AttemptId, PaymentEndpointIdentifier, RequestDestination, RequestView};
 use paykit_server::{
     application::{
         marketplace_lifecycle::MarketplaceLifecycleService,
@@ -34,6 +35,7 @@ use paykit_server::{
     seller_orders::SellerOrders,
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
+use pubky_dispatch_client::app::OutgoingMessage;
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -146,7 +148,8 @@ impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
     }
 }
 
-fn shop(world: &World) -> MarketplacePreparationStore {
+/// The server's records of the Shop's orders.
+pub fn shop(world: &World) -> MarketplacePreparationStore {
     MarketplacePreparationStore::new(world.database.pool(), Arc::clone(&world.crypto))
 }
 
@@ -553,6 +556,39 @@ pub async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
     let paid = prove_payment_of(world, &buyer.open_request().await);
     assert_eq!(paid, address(reference));
     buyer.pay().await;
+}
+
+/// The buyer reports a payment of the order with this reference by a proof that they have changed,
+/// as Paykit in their app wouldn't.
+pub async fn report_changed(
+    seller: &SellerWallet,
+    buyer: &mut Buyer,
+    reference: &str,
+    (endpoint, proof): (&str, Map<String, Value>),
+    change: impl FnOnce(&mut PaymentProof),
+) {
+    let requests = buyer.requests().await;
+    let mut requests = requests.into_iter();
+    let request = requests.find(|request| request.payment_reference == reference);
+    let request = request.expect("a request of this order");
+    let mut proof = PaymentProof {
+        attempt_id: AttemptId::from_bytes([1; 16]),
+        billing_period: None,
+        payment_endpoint_identifier: PaymentEndpointIdentifier::new(endpoint).unwrap(),
+        payment_app_id: seller.app(),
+        list_version: None,
+        amount: None,
+        allowance_id: None,
+        label: request.label.map(|label| Label::parse(&label).unwrap()),
+        payment_reference: None,
+        proof,
+    };
+    change(&mut proof);
+    let body = proof.to_body(1).unwrap();
+    let payee = seller.identity.public();
+    let mut message = OutgoingMessage::new(payee, "paykit.payment_proof", body);
+    message.refs.push(request.request.request_hash);
+    buyer.app.app_mut().send(message).await.unwrap();
 }
 
 /// The message IDs of the buyer's receipts, by the references of their orders.

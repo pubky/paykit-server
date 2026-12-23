@@ -14,6 +14,7 @@ mod seller_app_state;
 mod seller_apps;
 mod seller_requests;
 mod usdt_attempts;
+mod usdt_orders;
 
 pub use bitcoin_orders::{BitcoinOrder, BitcoinOrders};
 pub use creators::{CreatorCredentials, CreatorSetupLock, CreatorStore, PersistedCreator};
@@ -43,8 +44,10 @@ pub use process_lock::{
     release_process_ownership,
 };
 pub use seller_app_state::SellerAppStore;
+use seller_apps::identity_lookup_hash;
 pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerAppStage, SellerApps, identity_key};
 pub use seller_requests::{
     Attempt, Owed, OwedRequest, RequestDelivery, SellerRequests, SentRequest, UnclearRequest,
     UndeliveredRequest,
 };
+pub use usdt_orders::UsdtOrders;

@@ -41,6 +41,7 @@ fn routes(world: &World) -> Router {
         client_id: world.setups.client_id.clone(),
         relay: world.setups.relay.clone(),
         network: world.setups.network.clone(),
+        usdt: world.setups.usdt,
         http: world.http.clone(),
         companion: Arc::clone(&world.setups.companion),
     };
@@ -330,7 +331,7 @@ fn the_status_tells_a_new_seller_from_one_who_has_to_reconnect() {
         let mut seller = world.seller("seller", 0).await;
         let earlier = world.seller("earlier", 1).await;
         world.add_v01_seller(&earlier).await;
-        let status = seller_status(Arc::clone(&world.setups.feeds));
+        let status = seller_status(Arc::clone(&world.setups.feeds), false);
         let bitcoin = AcceptedAsset::Btc;
 
         assert_eq!(

@@ -6,10 +6,8 @@ use crypto_secretbox::{
     aead::{Aead, OsRng, rand_core::RngCore},
 };
 use ed25519_dalek::{Signer as _, SigningKey};
-use paykit_server::bitkit_claim::{
-    AuthRequest, QUERY_PARAMETER, WATCH_ONLY_ACCOUNT_CLAIM, derive_channel_id,
-};
-use pubky_dispatch_client::approval::ApprovalLink;
+use paykit_server::bitkit_claim::{AuthRequest, QUERY_PARAMETER, derive_channel_id};
+use pubky_dispatch_client::{app::App, approval::ApprovalLink};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_signer::{ApprovedRequest, Signer};
 use sha2::{Digest, Sha256};
@@ -26,8 +24,19 @@ pub struct Account {
     pub xpub: [u8; 78],
 }
 
+impl Account {
+    fn payload(&self) -> Vec<u8> {
+        let mut payload = vec![1];
+        payload.extend(self.index.to_be_bytes());
+        payload.push(0);
+        payload.extend(self.xpub);
+        payload
+    }
+}
+
 /// Approves a setup link as Bitkit does: it posts the account, then the signed approval.
-/// Bitkit also posts the Pubky grant, which the server never reads.
+/// Bitkit also posts the Pubky grant, which the server never reads. The account comes in the
+/// earlier form, see [`signed_account`] for today's.
 pub async fn approve_setup_link(
     signer: &mut Signer,
     key: &IdentityKey,
@@ -55,7 +64,8 @@ pub async fn post_approval(http: &reqwest::Client, link: &str, claim: &[u8]) -> 
     Ok(())
 }
 
-/// Posts the account, signed by `key`, where the server waits for the one of `link`.
+/// Posts the account in the earlier form, signed by the seller's identity key, where the server
+/// waits for the one of `link`.
 pub async fn post_account(
     key: &IdentityKey,
     http: &reqwest::Client,
@@ -63,27 +73,58 @@ pub async fn post_account(
     account: &Account,
 ) -> Result<()> {
     let secret = ApprovalLink::parse(link)?.auth().secret;
-    let relay = Url::parse(link)?
-        .query_pairs()
-        .find_map(|(name, value)| (name == "relay").then(|| Url::parse(&value)))
-        .context("a setup link names its relay")??;
-
-    let mut claim = vec![1];
-    claim.extend(account.index.to_be_bytes());
-    claim.push(0);
-    claim.extend(account.xpub);
-    let mut signed = format!("{QUERY_PARAMETER}|{WATCH_ONLY_ACCOUNT_CLAIM}|").into_bytes();
+    let mut claim = account.payload();
+    let asked = query(link, QUERY_PARAMETER)?;
+    let mut signed = format!("{QUERY_PARAMETER}|{asked}|").into_bytes();
     signed.extend(Sha256::digest(secret));
     signed.extend(&claim);
     let key = SigningKey::from_bytes(&key.secret_bytes());
     claim.extend(key.sign(&signed).to_bytes());
+    post_message(http, link, &claim).await
+}
+
+/// The account for `link` as a seller's Bitkit signs it with the key of its own app, and the
+/// USDT address if the seller shares it.
+pub fn signed_account(
+    bitkit: &App,
+    link: &str,
+    account: &Account,
+    usdt_address: Option<&[u8; 20]>,
+) -> Result<Vec<u8>> {
+    let request = ApprovalLink::parse(link)?.request().hash();
+    let seller = bitkit.cert().identity();
+    let sign = |label, shared: &[u8]| bitkit.sign_protocol(label, &[&request, &seller, shared]);
+
+    let account = account.payload();
+    let mut message = vec![2];
+    message.extend(&account);
+    message.extend(sign("paykit-server/v1/watch-only-account", &account)?);
+    message.extend(bitkit.cert().signed().doc_bytes()?);
+    if let Some(address) = usdt_address {
+        message.extend(address);
+        message.extend(sign("paykit-server/v1/usdt-address", address)?);
+    }
+    Ok(message)
+}
+
+fn query(link: &str, name: &str) -> Result<String> {
+    Url::parse(link)?
+        .query_pairs()
+        .find_map(|(key, value)| (key == name).then(|| value.into_owned()))
+        .with_context(|| format!("a setup link has `{name}`"))
+}
+
+/// Posts a message that holds the account where the server waits for the one of `link`.
+pub async fn post_message(http: &reqwest::Client, link: &str, message: &[u8]) -> Result<()> {
+    let secret = ApprovalLink::parse(link)?.auth().secret;
+    let relay = Url::parse(&query(link, "relay")?)?;
 
     let mut nonce = [0; 24];
     OsRng.fill_bytes(&mut nonce);
     let sealed = XSalsa20Poly1305::new((&secret).into())
-        .encrypt((&nonce).into(), claim.as_slice())
-        .map_err(|_| anyhow::anyhow!("the account claim does not encrypt"))?;
-    let request = AuthRequest::watch_only_account(relay.clone(), secret);
+        .encrypt((&nonce).into(), message)
+        .map_err(|_| anyhow::anyhow!("the message does not encrypt"))?;
+    let request = AuthRequest::with_approval(relay.clone(), secret, &query(link, QUERY_PARAMETER)?);
     let channel = format!(
         "{}/{}",
         relay.as_str().trim_end_matches('/'),

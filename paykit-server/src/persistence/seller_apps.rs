@@ -3,7 +3,12 @@
 use std::{fmt::Display, sync::Arc};
 
 use paykit_sdk_v02::JoinRequest;
-use pubky_dispatch_core::{enc::pubky_key, keys::AppKeys, records::AppRequest, sig::SignedDoc};
+use pubky_dispatch_core::{
+    enc::{pubky_id, pubky_key},
+    keys::AppKeys,
+    records::AppRequest,
+    sig::SignedDoc,
+};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
@@ -16,7 +21,7 @@ use super::{
 };
 use crate::{
     application::create_invoice::ReceivingDetails,
-    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
+    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
         locks::{CreatorPubky, parse_creator},
         receiving::{BitcoinAccount, UsdtAddress},
@@ -46,6 +51,8 @@ pub struct ApprovedApp {
     pub creator: CreatorPubky,
     pub label: String,
     pub bitcoin_account: BitcoinAccount,
+    /// `None` if the seller doesn't share one now.
+    pub usdt_address: Option<UsdtAddress>,
     pub join: JoinRequest,
 }
 
@@ -175,12 +182,13 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
-    /// Records an approval. A renewal leaves everything stored as it is; a new app takes the
-    /// place of one that the seller has removed. If the seller's app is not the one the link
+    /// Records an approval. A renewal leaves the stored app as it is; a new one takes the place
+    /// of an app that the seller has removed. If the seller's app is not the one the link
     /// was made for, another link came first: [`PersistenceError::Conflict`].
     ///
-    /// The seller's label and account never change here. An approval with another label or
-    /// account is a [`PersistenceError::ReauthenticationMismatch`].
+    /// The seller's label, account and USDT address never change here. An approval with
+    /// another one is a [`PersistenceError::ReauthenticationMismatch`]. A seller without a USDT
+    /// address can add one, and an approval without one leaves theirs as it is.
     pub async fn accept(&self, approved: &ApprovedApp) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let known = self.creator_row(&mut tx, &approved.creator, true).await?;
@@ -188,12 +196,14 @@ impl SellerApps {
             .as_ref()
             .map(|row| self.open_seller(row))
             .transpose()?;
-        let (label, account) = match &current {
-            Some(seller) => (seller.label.as_ref(), seller.bitcoin_account.as_ref()),
-            None => (None, None),
+        let (label, account, usdt) = match current {
+            Some(seller) => (seller.label, seller.bitcoin_account, seller.usdt_address),
+            None => (None, None, None),
         };
-        if label.is_some_and(|label| *label != approved.label)
-            || account.is_some_and(|account| *account != approved.bitcoin_account)
+        let usdt_address = approved.usdt_address.clone().or_else(|| usdt.clone());
+        if label.is_some_and(|label| label != approved.label)
+            || account.is_some_and(|account| account != approved.bitcoin_account)
+            || (usdt.is_some() && usdt != usdt_address)
         {
             return Err(PersistenceError::ReauthenticationMismatch);
         }
@@ -205,15 +215,10 @@ impl SellerApps {
                 .await
                 .map_err(unavailable)?;
         // A renewal, or an approval that an earlier try stored without hearing of it.
-        if app == Some(approved.id) {
-            return Ok(());
-        }
-        if app != approved.earlier {
+        let stored = app == Some(approved.id);
+        if !stored && app != approved.earlier {
             return Err(PersistenceError::Conflict);
         }
-        let usdt_address = current
-            .as_ref()
-            .and_then(|seller| seller.usdt_address.clone());
         let hash = self
             .crypto
             .lookup_hash(approved.creator.to_string().as_bytes());
@@ -241,6 +246,9 @@ impl SellerApps {
             .execute(&mut *tx)
             .await
             .map_err(conflict)?;
+        if stored {
+            return tx.commit().await.map_err(unavailable);
+        }
 
         sqlx::query("DELETE FROM seller_apps WHERE creator_id = $1")
             .bind(creator_id)
@@ -446,6 +454,11 @@ impl SellerApps {
 pub fn identity_key(pubky: &impl Display) -> Result<[u8; 32], PersistenceError> {
     let text = pubky.to_string();
     pubky_key(text.strip_prefix("pubky").unwrap_or(&text)).map_err(corrupt)
+}
+
+/// The value that finds a seller or a buyer by the key that [`identity_key`] returns.
+pub(super) fn identity_lookup_hash(crypto: &Crypto, identity: &[u8; 32]) -> LookupHash {
+    crypto.lookup_hash(format!("pubky{}", pubky_id(identity)).as_bytes())
 }
 
 #[derive(Serialize, Deserialize)]

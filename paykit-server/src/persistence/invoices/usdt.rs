@@ -237,7 +237,10 @@ impl InvoiceStore {
                     continue;
                 }
             }
-            let verified = match verifier.verify_candidate(&context, candidate).await {
+            let verified = match verifier
+                .verify_candidate(context.recipient, candidate)
+                .await
+            {
                 Ok(value) => value,
                 Err(VerificationError::InvalidProof) => None,
                 Err(VerificationError::Unavailable) => return Err(PersistenceError::Unavailable),

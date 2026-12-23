@@ -1,0 +1,267 @@
+//! What the chain says about the buyers' USDT proofs on Paykit v0.2.
+
+use super::usdt::transaction_hash;
+use super::*;
+use crate::{
+    application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
+    persistence::usdt_orders::{StoredProof, TransferFacts},
+    usdt::{ArbitrumVerifier, Fit, OrderTerms, VerificationError},
+};
+
+/// How long after an order's deadline the chain is still asked about its transfer.
+const LAST_CHECK: Duration = Duration::days(7);
+
+/// A proof whose transfer has to be looked up.
+#[derive(sqlx::FromRow)]
+struct DueProof {
+    outbox_id: Uuid,
+    proof_envelope: Vec<u8>,
+    /// Set when this check began. Another time or none shows that a later check has ended, whose
+    /// answer is newer.
+    next_check_at: OffsetDateTime,
+    preparation_id: Uuid,
+    activated_at: OffsetDateTime,
+    payment_deadline: OffsetDateTime,
+    creator_lookup_hash: Vec<u8>,
+    payment_record_envelope: Vec<u8>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ProofStatusRow {
+    outbox_id: Uuid,
+    proof_envelope: Vec<u8>,
+    credited: bool,
+    /// Whether the transfer pays the order as soon as Paykit has credited it.
+    uncredited: bool,
+    /// Whether the order was canceled or declined.
+    ended: bool,
+    /// Whether the seller has an app that can credit it.
+    connected: bool,
+}
+
+impl MarketplacePreparationStore {
+    /// Looks up the transfers that the buyers' proofs name, at most `limit` of those that are due.
+    /// This only records what is on the chain: an order is paid once Paykit has credited the
+    /// transfer.
+    pub async fn check_usdt_proofs(
+        &self,
+        verifier: &ArbitrumVerifier,
+        limit: i64,
+    ) -> Result<(), PersistenceError> {
+        // The next check is set first, so a proof that can't be checked waits longer each time.
+        let due: Vec<DueProof> = sqlx::query_as(
+            "WITH due AS (
+                 UPDATE usdt_proofs
+                 SET next_check_at = NOW() + LEAST(
+                         INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
+                         INTERVAL '1 hour'
+                     ),
+                     failure_count = failure_count + 1
+                 WHERE outbox_id IN (
+                     SELECT outbox_id FROM usdt_proofs WHERE next_check_at <= NOW()
+                     ORDER BY next_check_at LIMIT $1 FOR UPDATE SKIP LOCKED
+                 )
+                 RETURNING outbox_id, proof_envelope, next_check_at
+             )
+             SELECT due.outbox_id, due.proof_envelope, due.next_check_at,
+                    preparation.id AS preparation_id, preparation.activated_at,
+                    preparation.payment_deadline, creators.creator_lookup_hash,
+                    settlement.payment_record_envelope
+             FROM due
+             JOIN outbox ON outbox.id = due.outbox_id
+             JOIN marketplace_payment_preparations preparation
+               ON preparation.id = outbox.marketplace_preparation_id
+             JOIN marketplace_settlements settlement
+               ON settlement.preparation_id = preparation.id
+             JOIN creators ON creators.id = outbox.creator_id",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        for proof in due {
+            // Trouble with one proof doesn't hold up the others.
+            if self.check_usdt_proof(verifier, proof).await.is_err() {
+                tracing::warn!(
+                    event = "usdt_proof_not_checked",
+                    "The transfer that a buyer's proof names can't be looked up"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn check_usdt_proof(
+        &self,
+        verifier: &ArbitrumVerifier,
+        due: DueProof,
+    ) -> Result<(), PersistenceError> {
+        let creator_hash = stored_hash(&due.creator_lookup_hash)?;
+        let mut proof = StoredProof::open(
+            &self.crypto,
+            creator_hash,
+            due.outbox_id,
+            due.proof_envelope,
+        )?;
+        let order = self.decrypt_settlement_payment_record(
+            creator_hash,
+            due.preparation_id,
+            due.payment_record_envelope,
+        )?;
+        let recipient = order
+            .usdt_address()?
+            .ok_or(PersistenceError::CorruptOrMissing)?;
+        let terms = OrderTerms {
+            amount: order.usdt_required_amount()?,
+            opened_at: due.activated_at,
+            deadline: due.payment_deadline,
+        };
+        let over = due.payment_deadline + LAST_CHECK < OffsetDateTime::now_utc();
+        // The chain can still take a transfer back until its block is final.
+        let (transfer, last) = match verifier.verify_signed(&recipient, &proof.signed).await {
+            Ok(Some(transfer)) => {
+                let last = over || transfer.finalized;
+                (Some(transfer), last)
+            }
+            Ok(None) => (None, over),
+            Err(VerificationError::InvalidProof) => (None, true),
+            Err(VerificationError::Unavailable) => return Ok(()),
+        };
+        let found = transfer.is_some();
+        // A much older transfer paid something else, so the seller doesn't see it with this order.
+        let transfer = transfer.filter(|transfer| transfer.fit(&terms) != Fit::Older);
+        proof.transfer = transfer
+            .as_ref()
+            .map(|transfer| TransferFacts::new(recipient, transfer));
+        let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);
+        let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        // A cancellation holds this lock too, so one of the two sees the other.
+        sqlx::query("SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE")
+            .bind(due.preparation_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        // Two sellers can have the same address, and a buyer can sign one transfer for both. It pays
+        // only one of them, also when both are checked at the same time.
+        sqlx::query(
+            "SELECT 1 FROM usdt_proofs WHERE transfer_lookup_hash = (
+                 SELECT transfer_lookup_hash FROM usdt_proofs WHERE outbox_id = $1
+             ) ORDER BY outbox_id FOR UPDATE",
+        )
+        .bind(due.outbox_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        sqlx::query(
+            "UPDATE usdt_proofs proof
+             SET proof_envelope = $2,
+                 pays = $3 AND EXISTS (
+                     SELECT 1 FROM outbox WHERE id = proof.outbox_id AND canceled_at IS NULL
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM usdt_proofs other
+                     JOIN outbox theirs ON theirs.id = other.outbox_id
+                     JOIN outbox ours ON ours.id = proof.outbox_id
+                     WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                       AND theirs.creator_id <> ours.creator_id
+                       AND (other.pays OR other.credited)
+                 ),
+                 next_check_at = CASE WHEN $4 THEN NULL
+                                      WHEN $5 THEN NOW() + INTERVAL '1 minute'
+                                      ELSE next_check_at END,
+                 failure_count = CASE WHEN $5 THEN 0 ELSE failure_count END
+             WHERE outbox_id = $1 AND next_check_at = $6",
+        )
+        .bind(due.outbox_id)
+        .bind(envelope.as_bytes())
+        .bind(pays)
+        .bind(last)
+        .bind(found)
+        .bind(due.next_check_at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)
+    }
+
+    /// As [`Self::status_usdt`], for an order whose buyer sent a proof on Paykit v0.2. `None` for
+    /// any other order.
+    ///
+    /// Paykit's credit makes the order paid. The Shop settles an order by a transfer that has a
+    /// confirmation: one that still waits for its credit shows none, and one that Paykit can't
+    /// credit to this order never matches, because it may have paid for something else. If it is
+    /// large enough, the status says why.
+    pub(super) async fn status_usdt_proof(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        creator_hash: LookupHash,
+        preparation_id: Uuid,
+        payment: &InvoicePaymentRecordV1,
+        payment_deadline: OffsetDateTime,
+    ) -> Result<Option<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>>, PersistenceError>
+    {
+        let row: Option<ProofStatusRow> = sqlx::query_as(
+            "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
+                    proof.pays AND NOT proof.credited
+                        AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
+                    outbox.canceled_at IS NOT NULL OR EXISTS (
+                        SELECT 1 FROM payment_request_lifecycles lifecycle
+                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                          AND lifecycle.request_state IN ('rejected', 'canceled')
+                    ) AS ended,
+                    EXISTS (
+                        SELECT 1 FROM seller_apps
+                        WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
+                    ) AS connected
+             FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
+             WHERE outbox.marketplace_preparation_id = $1",
+        )
+        .bind(preparation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let proof = StoredProof::open(
+            &self.crypto,
+            creator_hash,
+            row.outbox_id,
+            row.proof_envelope,
+        )?;
+        let Some(transfer) = proof.transfer else {
+            return Ok(Some(None));
+        };
+        let waits = row.uncredited && row.connected;
+        let pays = row.credited || waits;
+        let status = MarketplaceUsdtStatus::new(
+            transaction_hash(&proof.signed.identity)?,
+            transfer.amount,
+            transfer.timestamp,
+            if waits { 0 } else { transfer.confirmations },
+            pays,
+            pays,
+            transfer.finalized && !waits,
+        );
+        let not_credited = if pays || transfer.amount < payment.usdt_required_amount()? {
+            None
+        } else if transfer.timestamp > payment_deadline {
+            Some(NotCredited::Late)
+        } else if row.ended {
+            Some(NotCredited::RequestEnded)
+        } else if row.uncredited {
+            Some(NotCredited::SellerDisconnected)
+        } else {
+            Some(NotCredited::UsedElsewhere)
+        };
+        let paid_at = row.credited.then_some(transfer.timestamp);
+        Ok(Some(Some((
+            status.with_not_credited(not_credited),
+            paid_at,
+        ))))
+    }
+}
+
+fn unavailable(_: sqlx::Error) -> PersistenceError {
+    PersistenceError::Unavailable
+}

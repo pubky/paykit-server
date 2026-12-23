@@ -6,11 +6,14 @@ use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key};
+use super::{
+    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, usdt_orders::StoredProof,
+};
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
+    usdt::SignedTransfer,
 };
 
 /// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
@@ -75,18 +78,37 @@ const OPEN_REQUESTS: &str = "open_orders AS (
       AND open_orders.canceled_at IS NULL
 )";
 
-/// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a payment brings about
-/// is due only while that is in a block. The `owed_requests` are those for which the server can
-/// send something now, because no earlier try failed a moment ago.
+/// The requests that a buyer can have paid in USDT, also after the deadline: only their proof tells
+/// of that, and it can come later than the payment.
+const AWAITED_PROOFS: &str = "awaited_proofs AS (
+    SELECT outbox.creator_id FROM outbox
+    JOIN payment_request_lifecycles lifecycle
+      ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+    WHERE outbox.usdt_proof_until > NOW()
+      AND outbox.canceled_at IS NULL AND outbox.paid_unproven_at IS NULL
+      AND lifecycle.request_state NOT IN ('rejected', 'canceled', 'proof_submitted')
+)";
+
+/// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a Bitcoin payment
+/// brings about is due only while that is in a block. For a USDT transfer the receipt comes first:
+/// it is Paykit's credit, which makes the order paid. From then on it is due, whatever becomes of
+/// the transfer. The `owed_requests` are those for which the server can send something now, because
+/// no earlier try failed a moment ago.
 const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
-           outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled
-    FROM outbox
+           outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
+           proof.pays AND NOT proof.credited AS uncredited
+    FROM outbox LEFT JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
     WHERE outbox.owed IS NOT NULL
-      AND (outbox.owed = 'cancellation' OR EXISTS (
-          SELECT 1 FROM paid_orders
-          WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
-      ))
+      AND CASE
+          WHEN outbox.owed = 'cancellation' THEN TRUE
+          WHEN outbox.owed = 'receipt' AND proof.outbox_id IS NOT NULL
+              THEN proof.pays OR proof.credited
+          ELSE EXISTS (
+              SELECT 1 FROM paid_orders
+              WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
+          )
+      END
 ), owed_requests AS (
     SELECT * FROM due_requests WHERE next_attempt_at <= NOW()
 )";
@@ -200,15 +222,22 @@ pub struct OwedRequest {
     pub canceled: bool,
     /// Whether an earlier try failed.
     pub tried: bool,
+    /// Whether the seller has to decide what becomes of a USDT transfer if Paykit doesn't credit
+    /// it now either.
+    pub last_try: bool,
 }
 
+/// How often Paykit is asked to credit a USDT transfer, within about 45 minutes.
+const CREDIT_TRIES: i32 = 9;
+
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
-/// went out, and what is owed also until the order is canceled or paid.
-type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, i32);
+/// went out, and what is owed also until the order is canceled or paid. The last field says whether
+/// Paykit still has to credit a USDT transfer to it.
+type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, i32, bool);
 
 impl OwedRequest {
     fn read(row: OwedRow) -> Result<Option<Self>, PersistenceError> {
-        let (id, Some(request_hash), Some(owed), canceled, failures) = row else {
+        let (id, Some(request_hash), Some(owed), canceled, failures, uncredited) = row else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -217,6 +246,7 @@ impl OwedRequest {
             owed: Owed::parse(&owed)?,
             canceled,
             tried: failures > 0,
+            last_try: uncredited && failures + 1 >= CREDIT_TRIES,
         }))
     }
 }
@@ -527,12 +557,62 @@ impl SellerRequests {
     /// declined or canceled any more, also not by the server's own [`Owed::Closing`]: an answer
     /// and a payment that come at once are recorded one after the other, by the lock on the
     /// order's row.
+    ///
+    /// `transfers` are the USDT transfers that new proofs name. The chain is asked about them next,
+    /// also for an order that has ended, so that the seller learns of the money.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
+        transfers: &[([u8; 32], SignedTransfer)],
     ) -> Result<(), PersistenceError> {
-        self.record_answers(&self.pool, creator, answers).await
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        self.record_answers(&mut *tx, creator, answers).await?;
+        for (request, transfer) in transfers {
+            self.keep_transfer(&mut tx, creator, request, transfer)
+                .await?;
+        }
+        tx.commit().await.map_err(unavailable)
+    }
+
+    /// A request takes only one proof. One that isn't the server's is passed over, and so is one of
+    /// Locks, whose orders can't be paid in USDT on Paykit v0.2 yet.
+    async fn keep_transfer(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        creator: &CreatorPubky,
+        request: &[u8; 32],
+        transfer: &SignedTransfer,
+    ) -> Result<(), PersistenceError> {
+        let creator = self.hash(creator);
+        let id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT outbox.id FROM outbox JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = $2
+               AND outbox.marketplace_preparation_id IS NOT NULL",
+        )
+        .bind(creator.as_bytes().as_slice())
+        .bind(request.as_slice())
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some(id) = id else {
+            return Ok(());
+        };
+        let named = self
+            .crypto
+            .usdt_transfer_lookup_hash(transfer.identity.as_bytes());
+        let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
+        sqlx::query(
+            "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(named.as_bytes().as_slice())
+        .bind(envelope.as_bytes())
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
     }
 
     async fn record_answers(
@@ -622,7 +702,8 @@ impl SellerRequests {
     pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
         let rows: Vec<OwedRow> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
-             SELECT owed_requests.id, request_hash, owed, canceled, failure_count
+             SELECT owed_requests.id, request_hash, owed, canceled, failure_count,
+                    COALESCE(uncredited, FALSE)
              FROM owed_requests JOIN creators ON creators.id = creator_id
              WHERE creators.creator_lookup_hash = $1
              ORDER BY owed_requests.next_attempt_at, owed_requests.id"
@@ -647,7 +728,7 @@ impl SellerRequests {
         let rows: Vec<OwedRow> = sqlx::query_as(&format!(
             "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
              SELECT outbox.id, outbox.request_hash, outbox.owed, outbox.canceled_at IS NOT NULL,
-                    outbox.failure_count
+                    outbox.failure_count, FALSE
              FROM open_orders
              JOIN outbox ON outbox.id = open_orders.id
              JOIN creators ON creators.id = outbox.creator_id
@@ -682,6 +763,17 @@ impl SellerRequests {
         Ok(closing.rows_affected() == 1)
     }
 
+    /// Records that Paykit has credited the payment of an order, which makes an order paid in USDT
+    /// a paid one. In Bitcoin the payment itself did that already.
+    pub async fn credited(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query("UPDATE usdt_proofs SET credited = TRUE WHERE outbox_id = $1")
+            .bind(request.id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
+    }
+
     /// Records that a buyer has got what they were owed.
     pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
         sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
@@ -713,13 +805,16 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Whether the buyer of one of the seller's orders can still answer or pay, or is owed
-    /// something, or it is unclear whether they have the request.
+    /// Whether the buyer of one of the seller's orders can still answer or pay, or send the proof
+    /// of a payment, or is owed something, or it is unclear whether they have the request.
     pub async fn has_work(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {AWAITED_PROOFS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT EXISTS (
                  SELECT 1 FROM open_requests JOIN creators ON creators.id = creator_id
+                 WHERE creators.creator_lookup_hash = $1
+             ) OR EXISTS (
+                 SELECT 1 FROM awaited_proofs JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
              ) OR EXISTS (
                  SELECT 1 FROM owed_requests JOIN creators ON creators.id = creator_id
@@ -738,10 +833,11 @@ impl SellerRequests {
     /// The apps of the sellers for whom [`Self::has_work`] holds.
     pub async fn apps_with_work(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {AWAITED_PROOFS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT id FROM seller_apps
              WHERE stage = 'ready'
                AND (creator_id IN (SELECT creator_id FROM open_requests)
+                    OR creator_id IN (SELECT creator_id FROM awaited_proofs)
                     OR creator_id IN (SELECT creator_id FROM owed_requests)
                     OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNCLEAR}))"
         ))

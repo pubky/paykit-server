@@ -9,6 +9,7 @@ use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
 mod usdt;
+mod usdt_proofs;
 
 use crate::{
     application::{
@@ -34,6 +35,10 @@ use crate::{
 };
 
 const OPERATION_BINDING_UNIQUE_CONSTRAINT: &str = "marketplace_preparation_operation_binding_key";
+
+/// How long after an order's deadline the seller's feed is still read often for the proof of a
+/// USDT payment. A later one is found by the daily read.
+const LATE_USDT_PROOF: Duration = Duration::days(1);
 
 /// Opaque inputs for one atomic Marketplace preparation.
 pub struct MarketplacePreparationInput<'a> {
@@ -1373,17 +1378,21 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(classify_settlement_insert_error)?;
+        let proof_until = payment_record
+            .has_usdt()
+            .then(|| payment_deadline + LATE_USDT_PROOF);
         let inserted = sqlx::query(
             "INSERT INTO outbox
              (id, creator_id, marketplace_preparation_id, intent_envelope, intent_kind,
-              status, proposal_lookup_hash)
-             SELECT $1, creator_id, id, $2, 'payment_request_proposal', 'queued', $3
+              status, proposal_lookup_hash, usdt_proof_until)
+             SELECT $1, creator_id, id, $2, 'payment_request_proposal', 'queued', $3, $5
              FROM marketplace_payment_preparations WHERE id = $4",
         )
         .bind(outbox_id)
         .bind(intent_envelope.as_bytes())
         .bind(proposal_lookup_hash.as_bytes().as_slice())
         .bind(row.id)
+        .bind(proof_until)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
@@ -1527,10 +1536,14 @@ impl MarketplacePreparationStore {
                         WHERE observation.marketplace_preparation_id = $1
                           AND observation.active AND observation.present
                     ),
-                    outbox.owed IS NULL AND EXISTS (
-                        SELECT 1 FROM payment_request_lifecycles lifecycle
-                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
-                          AND lifecycle.request_state = 'proof_submitted'
+                    COALESCE(
+                        (SELECT credited FROM usdt_proofs WHERE outbox_id = outbox.id),
+                        outbox.owed IS NULL AND EXISTS (
+                            SELECT 1 FROM payment_request_lifecycles lifecycle
+                            WHERE lifecycle.sdk_payment_request_id
+                                  = ENCODE(outbox.request_hash, 'hex')
+                              AND lifecycle.request_state = 'proof_submitted'
+                        )
                     )
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
@@ -1556,9 +1569,10 @@ impl MarketplacePreparationStore {
                 payment_deadline,
             )
             .await?
-            .is_some_and(|(_, paid_at)| paid_at.is_some());
+            .is_some_and(|(usdt, _)| usdt.paid_on_time);
         // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
-        // an order with a proof was owed.
+        // an order with a proof was owed. A USDT proof can also end without one, if Paykit has
+        // credited its transfer to something else.
         if detected || paid_in_usdt || receipted {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
@@ -2517,7 +2531,11 @@ impl MarketplacePreparationStore {
                     || usdt
                         .as_ref()
                         .is_some_and(|usdt| usdt.observed_at > payment_deadline);
-                let payment_state = if deadline_passed && !paid_on_time {
+                // A USDT payment came in time, but Paykit hasn't credited it yet.
+                let waits_for_credit = usdt
+                    .as_ref()
+                    .is_some_and(|usdt| usdt.paid_on_time && usdt.confirmations == 0);
+                let payment_state = if deadline_passed && !paid_on_time && !waits_for_credit {
                     "expired"
                 } else if projected_payment_status == "confirmed"
                     || usdt.as_ref().is_some_and(|usdt| usdt.confirmations > 0)

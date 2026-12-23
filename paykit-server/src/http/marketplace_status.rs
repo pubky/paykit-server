@@ -16,7 +16,7 @@ use crate::{
     application::{
         marketplace_status::{
             MarketplaceBitcoinStatus, MarketplaceInvoiceStatus, MarketplaceStatusError,
-            MarketplaceStatusService, MarketplaceUsdtStatus,
+            MarketplaceStatusService, MarketplaceUsdtStatus, NotCredited,
         },
         setup_status::AcceptedAsset,
     },
@@ -48,6 +48,8 @@ struct UsdtResponse {
     amount_matched: bool,
     paid_on_time: bool,
     finalized: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_credited: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -149,6 +151,7 @@ fn usdt_response(status: MarketplaceUsdtStatus) -> UsdtResponse {
         amount_matched: status.amount_matched,
         paid_on_time: status.paid_on_time,
         finalized: status.finalized,
+        not_credited: status.not_credited.map(NotCredited::as_str),
     }
 }
 

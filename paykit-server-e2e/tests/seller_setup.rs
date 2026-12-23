@@ -4,18 +4,23 @@ use std::{sync::Arc, time::Duration};
 
 use paykit_sdk_v02::JoinRequest;
 use paykit_server::{
-    persistence::{ApprovedApp, PersistenceError, identity_key},
+    bitkit_claim::QUERY_PARAMETER,
+    domain::receiving::UsdtAddress,
+    persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
     runtime::{PostgresDependency, Runtime},
     seller_feeds::SellerFeeds,
     seller_setup::{SellerSetup, SellerSetupError},
 };
-use paykit_server_e2e::bitkit::{approve_setup_link, post_account, post_approval};
+use paykit_server_e2e::bitkit::{
+    approve_setup_link, post_account, post_approval, post_message, signed_account,
+};
 use pubky_dispatch_core::{
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH},
 };
 use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
 use tokio::time::Instant;
+use url::Url;
 use uuid::Uuid;
 
 #[path = "fixtures/sellers.rs"]
@@ -26,6 +31,19 @@ const SHORT: Duration = Duration::from_millis(300);
 const FIVE_MINUTES_MS: u64 = 5 * 60 * 1000;
 /// No certificate lasts longer.
 const TWO_YEARS_MS: u64 = 730 * 24 * 60 * 60 * 1000;
+
+/// What the link asks Bitkit to share.
+fn asked(setup: &SellerSetup) -> String {
+    let link = Url::parse(setup.url()).unwrap();
+    let mut query = link.query_pairs();
+    let claim = query.find(|(name, _)| name == QUERY_PARAMETER).unwrap();
+    claim.1.into_owned()
+}
+
+fn usdt_address(bytes: &[u8; 20]) -> UsdtAddress {
+    let address = alloy_primitives::Address::from(bytes);
+    address.to_string().try_into().unwrap()
+}
 
 #[test]
 fn one_link_connects_a_seller_with_their_account() {
@@ -551,10 +569,198 @@ fn the_account_has_to_come_from_the_seller_who_approves() {
 }
 
 #[test]
+fn bitkit_shares_the_account_with_its_own_key() {
+    run(async |world| {
+        // Bitkit approves the shop itself, once it has sent the account. An answer that got
+        // lost makes it send the same message again.
+        let mut seller = world.seller("seller", 0).await;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        let mut setup = world.begin(None).await;
+        let message = signed_account(bitkit.app(), setup.url(), &seller.account, None).unwrap();
+        for _ in 0..2 {
+            post_message(&world.http, setup.url(), &message)
+                .await
+                .unwrap();
+        }
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        let before = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(
+            before.bitcoin_account,
+            Some(stored_account(&seller.account))
+        );
+        let app = world.assert_one_working_app().await;
+
+        // Nor does it matter if the same message comes once more afterwards.
+        post_message(&world.http, setup.url(), &message)
+            .await
+            .unwrap();
+        assert_eq!(
+            world.setups.complete(&mut setup, SHORT).await,
+            Err(SellerSetupError::AlreadyUsed)
+        );
+        world.dispatch.advance_ms(1_000);
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        let message = signed_account(bitkit.app(), setup.url(), &seller.account, None).unwrap();
+        world.approve_only(&mut seller, &setup).await;
+        post_message(&world.http, setup.url(), &message)
+            .await
+            .unwrap();
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        assert_eq!(world.stored(&seller.creator).await, Some(before));
+        assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn bitkit_shares_the_account_after_another_app_approved_the_shop() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        let mut setup = world.begin(None).await;
+        world.approve_only(&mut seller, &setup).await;
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        assert_eq!(world.stored(&seller.creator).await, None);
+
+        // The link didn't ask for the USDT address, so the server keeps nothing of it.
+        let usdt = Some(&[0x22; 20]);
+        let message = signed_account(bitkit.app(), setup.url(), &seller.account, usdt).unwrap();
+        post_message(&world.http, setup.url(), &message)
+            .await
+            .unwrap();
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        let stored = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(
+            stored.bitcoin_account,
+            Some(stored_account(&seller.account))
+        );
+        assert_eq!(stored.usdt_address, None);
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
+    run(async |mut world| {
+        let mut seller = world.seller("seller", 0).await;
+        let creator = seller.creator.clone();
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        assert_eq!(asked(&world.begin(None).await), "watch-only-account-v1");
+        world.setups.usdt = true;
+        let mut setup = world.begin(None).await;
+        assert_eq!(asked(&setup), "watch-only-account-v1.usdt-address-v1");
+        world
+            .answer_in(&bitkit, &mut seller, setup.url(), None)
+            .await;
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        let without = world.stored(&creator).await.unwrap();
+        assert_eq!(without.usdt_address, None);
+        let app = world.assert_one_working_app().await;
+
+        // They can share it later. From then on it stays, also if they leave it out again.
+        let with = Seller {
+            usdt_address: Some(usdt_address(&[0x22; 20])),
+            ..without
+        };
+        for shared in [Some(&[0x22; 20]), None, Some(&[0x22; 20])] {
+            let mut setup = world.begin(Some(&creator)).await;
+            world
+                .answer_in(&bitkit, &mut seller, setup.url(), shared)
+                .await;
+            let connected = world.setups.complete(&mut setup, WAIT).await;
+            assert_eq!(connected, Ok(Some(creator.clone())));
+            assert_eq!(world.stored(&creator).await.as_ref(), Some(&with));
+            assert_eq!(world.assert_one_working_app().await, app);
+        }
+
+        let mut setup = world.begin(Some(&creator)).await;
+        world
+            .answer_in(&bitkit, &mut seller, setup.url(), Some(&[0x33; 20]))
+            .await;
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::OtherBinding)
+        );
+        assert_eq!(world.stored(&creator).await, Some(with));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_account_that_bitkit_did_not_sign_for_this_link_is_refused() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        let mut other = world.seller("other", 1).await;
+        let others = world.sellers_bitkit(&mut other).await;
+
+        let earlier = world.begin(None).await;
+        let used = signed_account(bitkit.app(), earlier.url(), &seller.account, None).unwrap();
+        let mut second = world.begin(None).await;
+        let mut third = world.begin(None).await;
+        let foreign = signed_account(others.app(), third.url(), &other.account, None).unwrap();
+        for (setup, message) in [(&mut second, used), (&mut third, foreign)] {
+            world.approve_only(&mut seller, setup).await;
+            post_message(&world.http, setup.url(), &message)
+                .await
+                .unwrap();
+            world.dispatch.advance_ms(1_000);
+            assert_eq!(
+                world.setups.complete(setup, WAIT).await,
+                Err(SellerSetupError::InvalidAccount)
+            );
+        }
+
+        // The seller removes this Bitkit before they approve the shop in another app.
+        let mut setup = world.begin(None).await;
+        let message = signed_account(bitkit.app(), setup.url(), &seller.account, None).unwrap();
+        seller.remove(bitkit.app().cert().app_id()).await;
+        world.approve_only(&mut seller, &setup).await;
+        post_message(&world.http, setup.url(), &message)
+            .await
+            .unwrap();
+        world.dispatch.advance_ms(1_000);
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::InvalidAccount)
+        );
+
+        // Five minutes after the link was made, the right message is too late as well.
+        let mut setup = world.begin(None).await;
+        world.approve_only(&mut other, &setup).await;
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        let message = signed_account(others.app(), setup.url(), &other.account, None).unwrap();
+        post_message(&world.http, setup.url(), &message)
+            .await
+            .unwrap();
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Expired)
+        );
+        assert_eq!(world.stored(&seller.creator).await, None);
+        assert_eq!(world.stored(&other.creator).await, None);
+        assert_eq!(world.apps().await, []);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_seller_from_v01_keeps_the_account_and_the_address_counter() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        let usdt = usdt_address(&[0x22; 20]);
+        world.add_v01_seller_with_usdt(&seller, usdt.as_str()).await;
         world.set_next_address(7).await;
 
         seller.account = account(1);
@@ -574,6 +780,7 @@ fn a_seller_from_v01_keeps_the_account_and_the_address_counter() {
             .unwrap();
         let stored = world.stored(&seller.creator).await.unwrap();
         assert_eq!(stored.bitcoin_account, Some(stored_account(&account(0))));
+        assert_eq!(stored.usdt_address, Some(usdt));
         assert!(stored.label.is_some());
         assert_eq!(world.next_address().await, 7);
         world.assert_one_working_app().await;
@@ -711,6 +918,7 @@ fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
     };
     let request = AppRequestBody::new(&keys, vec!["paykit_contacts".into()], &auth);
     ApprovedApp {
+        usdt_address: None,
         id: Uuid::new_v4(),
         earlier,
         creator: seller.creator.clone(),
