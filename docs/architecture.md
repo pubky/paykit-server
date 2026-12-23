@@ -54,8 +54,8 @@ account is reconciled, generation-fenced, and rotated while historical accepted 
 remain monitored. When USDT is enabled, setup and reconnect also request an optional
 Arbitrum receiving address; a reconnect with `asset=USDT` requests that address
 without account material. The server never receives Bitcoin spending keys or the Pubky
-identity secret. A previously omitted USDT address may be added, but an approved USDT
-address cannot change through reauthorization.
+identity secret. A reconnect can add a USDT address or bring another one; if it shares none, the
+one from before stays.
 
 The companion claim is bound to the AUTH identity, secret, and exact permission
 list. Before delegation or private app publication, the identity owner uses
