@@ -301,8 +301,8 @@ void or prepared-state resolution and must stop; `invoice_active` means void los
 activation, so the caller must keep observing the live invoice, or that the request to
 cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
-means cancellation lost to a timely payment of the full amount, also after a reorg if the
-buyer has their Receipt; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
+means cancellation lost to a timely payment of the full amount, also after a reorg once the
+buyer's Receipt was issued; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
 terms and requires operator attention; `reference_in_use` means another activated invoice
 of the Creator already has this `reference`, so the caller voids this one and prepares one
 with a `reference` of its own. Exact activation and void replay still return their

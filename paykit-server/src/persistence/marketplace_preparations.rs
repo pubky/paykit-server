@@ -1527,11 +1527,7 @@ impl MarketplacePreparationStore {
                         WHERE observation.marketplace_preparation_id = $1
                           AND observation.active AND observation.present
                     ),
-                    outbox.owed IS NULL AND EXISTS (
-                        SELECT 1 FROM payment_request_lifecycles lifecycle
-                        WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
-                          AND lifecycle.request_state = 'proof_submitted'
-                    )
+                    outbox.receipted_at IS NOT NULL
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
              FOR UPDATE",
@@ -1557,8 +1553,7 @@ impl MarketplacePreparationStore {
             )
             .await?
             .is_some_and(|(_, paid_at)| paid_at.is_some());
-        // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
-        // an order with a proof was owed.
+        // The buyer keeps a receipt, whatever becomes of the payment.
         if detected || paid_in_usdt || receipted {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }

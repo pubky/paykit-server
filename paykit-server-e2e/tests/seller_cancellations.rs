@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, market, now, owed, pass_pause, pay, prepared_order,
-    receipted, references, restarted, shop_order, shop_status,
+    AMOUNT, HOUR, Payment, ask, assert_order, market, now, owed, pass_pause, pay, pay_with,
+    prepared_order, proof, receipted, references, restarted, shop_order, shop_status, usdt_order,
 };
 use paykit_sdk_v02::RequestStatus;
-use paykit_server::domain::locks::CreatorPubky;
+use paykit_server::domain::{locks::CreatorPubky, receiving::USDT_ENDPOINT};
 use sellers::{Buyer, World, run};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -467,6 +467,139 @@ fn an_order_with_a_receipt_is_not_canceled() {
             shop_status(&world, creator, id).await,
             ["proof_submitted", "undetected"]
         );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_whose_receipt_is_on_its_way_is_not_canceled() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        payment.seen(&world, None, now()).await;
+        let refused = refusal(&world, creator, id, "cancel").await;
+        assert_eq!(refused, "payment_detected");
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        pass_pause(&world).await;
+        restarted(&world).give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The app has no record of the receipt until its Dispatch has answered.
+#[test]
+fn an_order_is_not_canceled_while_it_is_unclear_whether_it_has_a_receipt() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        world.dispatch.unreachable("POST", "/ops");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        payment.seen(&world, None, now()).await;
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        let refused = refusal(&world, creator, id, "cancel").await;
+        assert_eq!(refused, "payment_detected");
+        // The next read sends it again.
+        world.setups.feeds.read(creator).await.unwrap();
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The server can stop right before the app makes the receipt.
+#[test]
+fn an_order_is_not_canceled_until_it_is_known_that_it_has_no_receipt() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        let requests = world.setups.feeds.host().requests();
+        let receipt = requests.owed(creator).await.unwrap().remove(0);
+        payment.seen(&world, Some(0), now()).await;
+        assert!(!requests.issue_receipt(&receipt).await.unwrap());
+        payment.seen(&world, Some(1), now()).await;
+        assert!(requests.issue_receipt(&receipt).await.unwrap());
+
+        payment.seen(&world, None, now()).await;
+        let refused = refusal(&world, creator, id, "cancel").await;
+        assert_eq!(refused, "payment_detected");
+        orders.give(creator).await.unwrap();
+        cancel(&world, creator, id).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert!(receipted(&mut buyer).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_without_a_receipt_can_be_canceled_once_its_payment_was_undone() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let unfit = shop_order(&world, creator, &buyer, "unfit", HOUR).await;
+        orders.send(creator).await.unwrap();
+        world.rail.set_next_proof(proof("no order"));
+        buyer.pay().await;
+        // The block of this one comes too late for a receipt.
+        let late = shop_order(&world, creator, &buyer, "late", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "late").await;
+        // The server can't check the proof of this one yet.
+        let unchecked = usdt_order(&world, creator, &buyer, "unchecked").await;
+        orders.send(creator).await.unwrap();
+        pay_with(&world, USDT_ENDPOINT);
+        buyer.pay().await;
+        world.setups.feeds.read(creator).await.unwrap();
+
+        let ids = [unfit, late, unchecked];
+        let paid = ["unfit", "late", "unchecked"].map(|reference| (reference, AMOUNT));
+        let payment = Payment(1, &paid);
+        payment.seen(&world, Some(0), now()).await;
+        payment.seen(&world, Some(1), now() + 26 * HOUR).await;
+        orders.give(creator).await.unwrap();
+        for id in ids {
+            let refused = refusal(&world, creator, id, "cancel").await;
+            assert_eq!(refused, "payment_detected");
+        }
+        payment.seen(&world, None, now() + 27 * HOUR).await;
+        for id in ids {
+            cancel(&world, creator, id).await;
+        }
+        orders.give(creator).await.unwrap();
+        for id in ids {
+            assert_eq!(owed(&world, id).await, None);
+            assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
+        }
+        assert!(receipted(&mut buyer).await.is_empty());
         world.database.cleanup().await;
     });
 }

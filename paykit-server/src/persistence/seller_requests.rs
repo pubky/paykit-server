@@ -69,14 +69,15 @@ const OPEN_REQUESTS: &str = "open_orders AS (
 )";
 
 /// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a payment brings about
-/// is due only while that is in a block. The `owed_requests` are those for which the server can
-/// send something now, because no earlier try failed a moment ago.
+/// is due only while that is in a block, but a receipt that was issued always is. The
+/// `owed_requests` are those for which the server can send something now, because no earlier try
+/// failed a moment ago.
 const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled
     FROM outbox
     WHERE outbox.owed IS NOT NULL
-      AND (outbox.owed = 'cancellation' OR EXISTS (
+      AND (outbox.owed = 'cancellation' OR outbox.receipted_at IS NOT NULL OR EXISTS (
           SELECT 1 FROM paid_orders
           WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
       ))
@@ -673,6 +674,32 @@ impl SellerRequests {
         .map_err(unavailable)?;
         request.owed = Owed::Cancellation;
         Ok(closing.rows_affected() == 1)
+    }
+
+    /// Records that the receipt for an order is being made. From here on its buyer may have it,
+    /// whatever becomes of the payment, so the order can't be canceled any more. `false`: the
+    /// payment is in no block any more, or no receipt is owed.
+    pub async fn issue_receipt(&self, request: &OwedRequest) -> Result<bool, PersistenceError> {
+        sqlx::query(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             UPDATE outbox SET receipted_at = COALESCE(receipted_at, NOW()), updated_at = NOW()
+             WHERE id = $1 AND owed = 'receipt' AND id IN (SELECT id FROM due_requests)"
+        ))
+        .bind(request.id)
+        .execute(&self.pool)
+        .await
+        .map(|issuing| issuing.rows_affected() == 1)
+        .map_err(unavailable)
+    }
+
+    /// Records that a buyer has no receipt after all, although [`Self::issue_receipt`] said so.
+    pub async fn no_receipt(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+        sqlx::query("UPDATE outbox SET receipted_at = NULL, updated_at = NOW() WHERE id = $1")
+            .bind(request.id)
+            .execute(&self.pool)
+            .await
+            .map(|_| ())
+            .map_err(unavailable)
     }
 
     /// Records that a buyer has got what they were owed.

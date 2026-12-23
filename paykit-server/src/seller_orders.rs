@@ -401,13 +401,14 @@ async fn give(
     request: &OwedRequest,
 ) -> Result<bool, SellerAppError> {
     let message = match request.owed {
-        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
-            Ok(Some(receipt)) => receipt,
-            // A request takes only one proof, so one that doesn't fit the order ends it.
-            Ok(None) => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
-            // The block came too late for a receipt, although the order is paid.
-            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
-            Err(error) => return Err(error.into()),
+        Owed::Receipt if !requests.issue_receipt(request).await? => return Ok(false),
+        Owed::Receipt => match receipt(paykit, sale).await? {
+            Receipt::Issued(message) => message,
+            Receipt::Unclear => return Ok(false),
+            Receipt::None { over } => {
+                requests.no_receipt(request).await?;
+                return Ok(over);
+            }
         },
         Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
@@ -416,6 +417,40 @@ async fn give(
     }
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
     Ok(!waits(paykit, &message).await?)
+}
+
+/// Whether there is a receipt for a buyer's proof.
+enum Receipt {
+    /// This message is it.
+    Issued(String),
+    /// The app doesn't know yet whether its message counts.
+    Unclear,
+    /// There is none, and if it is `over`, there will be none.
+    None { over: bool },
+}
+
+/// Makes the receipt for the proof of an order, unless there is one.
+async fn receipt(paykit: &mut Paykit, sale: &PayeeActivity) -> Result<Receipt, SellerAppError> {
+    let too_late = match Box::pin(paykit.confirm_payment(&sale.record)).await {
+        Ok(Some(message)) => return Ok(Receipt::Issued(message)),
+        Ok(None) | Err(PaykitError::Rail(_)) => false,
+        // The block came too late for a receipt, although the order is paid.
+        Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => true,
+        Err(error) => return Err(error.into()),
+    };
+    // Paykit confirms no payment that was undone, but a receipt from before stays.
+    let record = activity(paykit, &sale.record).await?;
+    if let Some(receipt) = &record.receipt {
+        return Ok(Receipt::Issued(receipt.message().msg_id.clone()));
+    }
+    // The app's records don't show a receipt whose way out was cut off.
+    let queued = paykit.app().queued_messages(PAYKIT).await?;
+    if queued.iter().any(|queued| queued.kept_batch.is_some()) {
+        return Ok(Receipt::Unclear);
+    }
+    // A request takes only one proof, so one that doesn't fit the order ends it.
+    let over = too_late || is_refused(&record);
+    Ok(Receipt::None { over })
 }
 
 /// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns
