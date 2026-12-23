@@ -838,7 +838,7 @@ impl SellerRequests {
                      maybe_sent = maybe_sent OR status = 'leased', updated_at = NOW()
                  FROM seller_apps
                  WHERE seller_apps.creator_id = outbox.creator_id
-                   AND (({UNSENT} AND seller_apps.stage = 'ended')
+                   AND (({UNSENT} AND seller_apps.stage = 'ended' AND NOT seller_apps.account_due)
                         OR (({UNSENT} OR {MAYBE_SENT}) AND (EXISTS (
                             SELECT 1 FROM marketplace_payment_preparations preparation
                             WHERE preparation.id = outbox.marketplace_preparation_id

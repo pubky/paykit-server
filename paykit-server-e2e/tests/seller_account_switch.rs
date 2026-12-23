@@ -375,6 +375,31 @@ fn an_older_approval_does_not_take_the_place_of_a_newer_one() {
     });
 }
 
+/// The new app is approved, and its seller hasn't shared the account yet.
+#[test]
+fn an_order_that_did_not_go_out_waits_for_the_account_of_a_new_app() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let unsent = shop_order(&world, &creator, &buyer, "unsent", HOUR).await;
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        let connected = world.setups.complete(&mut setup, SHORT).await;
+        assert_eq!(connected, Ok(None));
+        let requests = world.setups.feeds.host().requests();
+        requests.expire().await.unwrap();
+        assert_order(&world, unsent, "queued", None).await;
+
+        world.connect_again(&mut seller).await;
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, unsent, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["unsent"]);
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller has approved the new app, but shares an account only with the next link: the one
 /// they had, or another.
 #[test]
