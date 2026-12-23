@@ -3186,8 +3186,8 @@ async fn barrier_held_worker_claims_release_without_penalty_when_suspended_mid_c
         ))
         .await
         .unwrap();
-    let binding = Uuid::new_v4();
-    let address = format!("tb1qbarrier{}", binding.simple());
+    let binding = Uuid::new_v4().simple().to_string();
+    let address = format!("tb1qbarrier{binding}");
     let payloads = TestPayloads {
         reader: reader.clone(),
         address: address.clone(),

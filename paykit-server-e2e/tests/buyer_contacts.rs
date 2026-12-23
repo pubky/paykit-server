@@ -141,7 +141,7 @@ impl Fixture {
 
     async fn claim(&self, buyer: &PubkyPublicKey) -> PendingBuyerContact {
         let reader = parse_reader(&buyer.to_app_key()).unwrap();
-        let binding = uuid::Uuid::new_v4();
+        let binding = uuid::Uuid::new_v4().to_string();
         let address = format!("bitcoin-address-{binding}");
         let payloads = Payloads {
             reader: reader.clone(),
