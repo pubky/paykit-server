@@ -29,7 +29,7 @@ use paykit_server::{
         AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore,
         MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, PersistenceError,
+        MarketplacePreparationStore, PersistenceError, ProviderV2AtomicInvoiceInput,
     },
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
@@ -61,7 +61,7 @@ impl MarketplacePreparationPayloadFactory for Order<'_> {
         index: i64,
         _: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
-        InvoicePayloadFactory::for_child_index(self, index).map(|order| {
+        InvoicePayloadFactory::for_child_index(self, index, "").map(|order| {
             MarketplacePreparationPayloads {
                 payment_request_intent: order.payment_request_intent,
             }
@@ -70,7 +70,7 @@ impl MarketplacePreparationPayloadFactory for Order<'_> {
 }
 
 impl InvoicePayloadFactory for Order<'_> {
-    fn for_child_index(&self, _: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(&self, _: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent_with_reference(
                 self.0,
@@ -354,6 +354,11 @@ pub fn lock(creator: &CreatorPubky, last: char) -> PubkyLockResource {
     .unwrap()
 }
 
+/// The server's records of the invoices of Locks.
+pub fn invoices(world: &World) -> InvoiceStore {
+    InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto))
+}
+
 pub async fn locks_order(
     world: &World,
     creator: &CreatorPubky,
@@ -361,7 +366,7 @@ pub async fn locks_order(
     lock: &PubkyLockResource,
     reference: &str,
 ) -> Uuid {
-    InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto))
+    invoices(world)
         .create_atomic(AtomicInvoiceInput {
             creator,
             reader: &buyer.reader,
@@ -371,6 +376,32 @@ pub async fn locks_order(
             invoice_payloads: &Order(&buyer.reader, reference),
             proposal_acceptance_seconds: 30 * 60,
             payment_window_seconds: 60 * 60,
+        })
+        .await
+        .unwrap()
+        .invoice_id()
+}
+
+/// As [`locks_order`], with a deadline and a number of confirmations that Locks sets.
+pub async fn locks_order_v2(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    lock: &PubkyLockResource,
+    reference: &str,
+    minimum_confirmations: u8,
+) -> Uuid {
+    let request = world.crypto.lookup_hash(reference.as_bytes());
+    invoices(world)
+        .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
+            creator,
+            reader: &buyer.reader,
+            bundle_binding: reference.as_bytes(),
+            lock_resource_binding: lock.to_string().as_bytes(),
+            request_hash: *request.as_bytes(),
+            deadline: (now() + HOUR).replace_nanosecond(0).unwrap(),
+            minimum_confirmations,
+            invoice_payloads: &Order(&buyer.reader, reference),
         })
         .await
         .unwrap()
@@ -532,6 +563,13 @@ pub fn prove_payment_of(world: &World, request: &RequestView) -> String {
     address.unwrap().to_string()
 }
 
+/// The buyer pays their only open request in Bitkit. Returns the address they paid.
+pub async fn pay_request(world: &World, buyer: &mut Buyer) -> String {
+    let address = prove_payment_of(world, &buyer.open_request().await);
+    buyer.pay().await;
+    address
+}
+
 /// A transaction that pays the orders with these references this many sats each.
 pub struct Payment<'a>(pub u8, pub &'a [(&'a str, u64)]);
 
@@ -558,13 +596,12 @@ impl Payment<'_> {
             Batch(outputs)
         };
         let network = &BitcoinNetwork::Regtest;
-        let (pool, crypto) = (world.database.pool(), &world.crypto);
         let shop = shop(world);
         let targets = shop.observation_targets_at(at).await.unwrap();
         observe_marketplace_once_at(&outputs(&targets), &shop, network, &targets, at)
             .await
             .unwrap();
-        let locks = InvoiceStore::new(pool, Arc::clone(crypto));
+        let locks = invoices(world);
         let targets = locks.observation_targets_at(at).await.unwrap();
         observe_once_at(&outputs(&targets), &locks, network, &targets, at)
             .await

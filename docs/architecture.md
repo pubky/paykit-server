@@ -5,9 +5,9 @@ Locks invoice workflows and direct Bitcoin/USDT observation, but delegates Payki
 state, Encrypted Links, App Registry updates, and private message delivery to the
 published Paykit SDK. Domain terminology follows the dependency's `THESAURUS.md`.
 
-The server is moving from Paykit v0.1 to v0.2. Sellers connect with v0.2 and Marketplace
-orders run on it, as the next section says. The sections after it describe v0.1, which Locks
-invoices still use.
+The server is moving from Paykit v0.1 to v0.2. Sellers connect with v0.2, and Marketplace
+orders and Locks invoices run on it, as the next section says. The Creator of a lock is a seller
+too. The sections after it describe v0.1, except where they name v0.2.
 
 ## Sellers on Paykit v0.2
 
@@ -36,12 +36,20 @@ requests are then given to the buyers like any other cancellation. A seller who 
 after removing the old one goes through the same transaction, which withdraws the old app's
 unpaid requests.
 
-An activated Marketplace order goes out right away. The server saves that it is sending the
-order before it hands the request to Paykit. After a crash in between, it looks in the
-seller's app for a request with the order's payment reference, and sends one only if there is
-none. The reference is a keyed hash of
-the invoice ID, so it tells the buyer nothing and no two orders share one. A buyer who hasn't
-allowed the seller yet keeps the order waiting.
+An activated Marketplace order or a new Locks invoice goes out right away. The server saves that
+it is sending the order before it hands the request to Paykit. After a crash in between, it looks
+in the seller's app for a request with the order's payment reference, and sends one only if there
+is none. The reference is a keyed hash of the invoice ID, so it tells the buyer nothing and no two
+orders share one. A Locks invoice's is `locks-` and a keyed hash of the Creator and the bundle, so
+Bitkit knows that the request is for a lock. A buyer who hasn't allowed the seller yet keeps the
+order waiting.
+
+The status routes answer from PostgreSQL, which the server keeps up to date from the seller's
+Dispatch feed and the chain. Draining a lock withdraws the requests that are still open and waits
+for those that the reader has accepted or begun to pay. A request that is just going out, that went
+out through v0.1, or whose seller has no working app any more, can't be withdrawn, so the drain waits
+for its payment or its deadline. A payment that came in time is watched until it has the
+confirmations that Locks asks for, at least one, also after the deadline.
 
 One seller's trouble, such as an unreachable Dispatch, delays only that seller's orders. It
 shows in `POST /setup/status` and on the orders, not in `GET /health/ready`.
@@ -150,9 +158,8 @@ A database transaction allocates one fresh BIP84 address per invoice and persist
 the complete Payment Request with that address in `payment_endpoints` and
 `required_app_id = "paykit-server"`. Exact replay returns the same invoice,
 assignment, terms, and outbox row. Invoices accepting Bitcoin cannot reuse its address. Invoices accepting USDT share the approved address and attribute individual transfers through verified request proofs. Both options may belong to one invoice; fixed conversion rates and per-option amounts are persisted with its immutable terms.
-Reader discovery requires a Noise key and at least one registered app supporting
-both Payment Requests and outgoing payments; Private Payment List sharing is not
-required. Discovery does not select a receiver path.
+The Reader needs an app that may pay, other than the one with which this server sells
+for them. Which of their apps pays is up to them.
 
 SDK proposal handoff uses the durable outbox UUID as its Payment Request ID, so
 retries recover one proposal and the same Event and outbound IDs. Transport
@@ -170,7 +177,7 @@ Larger histories skip new evidence, but still refresh up to eight owned, nonfina
 Within the proof-count bound, each pass checks at most eight distinct receipt events, rotating through larger candidate sets. Changed proof sets for retained contexts are eligible immediately; discovery of unchanged sets in cooldown skips signature recovery. Multiple account attestations for one event share a receipt read. A scan containing unmatched or unavailable evidence retains its retry delay even when other receipts are present; a truncated discovery batch cannot be marked fully observed.
 
 Retry scheduling retains at most 1,024 request contexts and does not create database observations for missing transfers. Active retry delays are never evicted: new contexts wait when every slot is cooling down. Partially scanned contexts revisited within five minutes keep their cursor until a full proof sweep completes; inactive cursors may be reclaimed and restart on their next visit. The request currently being scanned keeps its slot. One additional deferred context is remembered in circular key order and reserves the next eligible slot so later requests can progress in a stable reconciliation order. Unused reservations expire after 15 seconds.
-No spending, refunds, or horizontal replicas are supported. Receipts are sent only for Marketplace orders of sellers on Paykit v0.2.
+No spending, refunds, or horizontal replicas are supported. Receipts are sent only for the orders of sellers on Paykit v0.2.
 
 ### Buyer contacts
 

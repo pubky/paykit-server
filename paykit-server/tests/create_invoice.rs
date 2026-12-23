@@ -25,10 +25,10 @@ use locks_core::{
 };
 use paykit_server::{
     application::create_invoice::{
-        AppRegistryDiscovery, CreateInvoiceError, CreateInvoiceRequest, CreateInvoiceService,
-        CreatorReceivingProvider, DeadlineClock, IntentBuilder, InvoicePersistence, LockFetchError,
-        LockFetcher, PaykitIntentBuilder, ReaderAuthorization, RegistryDiscoveryError,
-        RegistryRetryDelay, SessionValidationError, SessionValidator, derive_bip84_p2wpkh_address,
+        CreateInvoiceError, CreateInvoiceRequest, CreateInvoiceService, CreatorReceivingProvider,
+        DeadlineClock, IntentBuilder, InvoicePersistence, LockFetchError, LockFetcher,
+        PaykitIntentBuilder, ReaderWallet, ReaderWalletError, ReaderWallets,
+        SessionValidationError, SessionValidator, derive_bip84_p2wpkh_address,
     },
     application::semantic_intent::DeliveryIntentV1,
     config::{BitcoinNetwork, Config, ConfigEnvironment},
@@ -47,6 +47,7 @@ use tracing_subscriber::{Layer, layer::Context, prelude::*};
 const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
 const LOCK_RESOURCE: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy/pub/app.locks/000G40R40M30E209185GR38E1W8124GK2GAHC5RR34D1P70X3RFG.json";
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
+const PAYMENT_REFERENCE: &str = "locks-00112233445566778899aabbccddeeff";
 
 type CapturedEvents = Vec<Vec<(String, String)>>;
 
@@ -130,33 +131,17 @@ fn valid_lock() -> ContentLock {
     }
 }
 
-fn capable_registry() -> paykit_lib::PaykitAppRegistry {
-    let mut registry = paykit_lib::PaykitAppRegistry::new(Some(
-        paykit_lib::derive_paykit_noise_public_key(&[8; 32]),
-    ));
-    registry
-        .register_app(
-            paykit_lib::PaykitAppId::new("bitkit").unwrap(),
-            paykit_lib::PaykitApp::new(
-                "Bitkit",
-                paykit_lib::PaykitAppCapabilities {
-                    private_payments: false,
-                    payment_requests: true,
-                    receipts: false,
-                    outgoing_payments: true,
-                },
-            )
-            .unwrap(),
-        )
-        .unwrap();
-    registry
-}
-
 #[test]
 fn library_payment_request_has_exact_terms_amount_and_metadata() {
     let request = request();
     let terms = PaykitIntentBuilder::new(BitcoinNetwork::Mainnet)
-        .payment_request_terms(&request, &valid_lock(), &bitcoin_receiving("address"), &[])
+        .payment_request_terms(
+            &request,
+            &valid_lock(),
+            PAYMENT_REFERENCE,
+            &bitcoin_receiving("address"),
+            &[],
+        )
         .unwrap();
     assert_eq!(terms.amount().value(), "0.00050000");
     assert_eq!(terms.amount().asset(), "btc");
@@ -185,6 +170,7 @@ fn payment_request_bound_endpoint_uses_the_configured_network() {
             .payment_request_terms(
                 &request(),
                 &valid_lock(),
+                PAYMENT_REFERENCE,
                 &bitcoin_receiving("address"),
                 &[],
             )
@@ -231,7 +217,13 @@ fn payment_request_binds_derived_bech32_p2wpkh_address() {
     let address = derive_bip84_p2wpkh_address(&xpub, 0, &BitcoinNetwork::Mainnet, 0)
         .expect("valid account xpub derives an address");
     let terms = PaykitIntentBuilder::new(BitcoinNetwork::Mainnet)
-        .payment_request_terms(&request(), &valid_lock(), &bitcoin_receiving(&address), &[])
+        .payment_request_terms(
+            &request(),
+            &valid_lock(),
+            PAYMENT_REFERENCE,
+            &bitcoin_receiving(&address),
+            &[],
+        )
         .expect("canonical library types accept endpoint");
     let (identifier, payload) = terms.payment_endpoints().unwrap().iter().next().unwrap();
     assert_eq!(identifier.as_str(), "btc-bitcoin-p2wpkh");
@@ -297,7 +289,7 @@ impl InvoicePersistence for FakeStore {
         self.created.lock().unwrap().push((
             input
                 .invoice_payloads
-                .for_child_index(0)?
+                .for_child_index(0, PAYMENT_REFERENCE)?
                 .payment_request_intent,
             input.proposal_acceptance_seconds,
             input.payment_window_seconds,
@@ -409,10 +401,7 @@ fn service(
     CreateInvoiceService::new(
         session,
         locks,
-        Arc::new(FakeRegistries {
-            registry: Some(capable_registry()),
-            calls: AtomicUsize::default(),
-        }),
+        Arc::new(Readers::with(Ok(ReaderWallet::Ready))),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         Arc::new(FakeCredentials),
         BitcoinNetwork::Mainnet,
@@ -461,8 +450,7 @@ async fn invoice_stages_emit_elapsed_outcomes_without_domain_identifiers() {
             "creator_session",
             "lock_fetch",
             "lock_validation",
-            "reader_registry",
-            "reader_authorization",
+            "reader_wallet",
             "quote_preflight",
             "creator_receiving",
             "quote",
@@ -691,10 +679,7 @@ async fn fifteen_second_deadline_is_safe_and_does_not_commit() {
     let service = CreateInvoiceService::with_clock(
         session.clone(),
         locks.clone(),
-        Arc::new(FakeRegistries {
-            registry: Some(capable_registry()),
-            calls: AtomicUsize::default(),
-        }),
+        Arc::new(Readers::with(Ok(ReaderWallet::Ready))),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         Arc::new(FakeCredentials),
         BitcoinNetwork::Mainnet,
@@ -712,7 +697,7 @@ async fn fifteen_second_deadline_is_safe_and_does_not_commit() {
 }
 
 #[tokio::test]
-async fn registry_discovery_cannot_start_after_the_whole_request_deadline() {
+async fn the_check_of_a_reader_cannot_start_after_the_whole_request_deadline() {
     let session = Arc::new(FakeSession {
         result: Ok(()),
         calls: AtomicUsize::default(),
@@ -722,16 +707,13 @@ async fn registry_discovery_cannot_start_after_the_whole_request_deadline() {
         result: Ok(valid_lock()),
         calls: AtomicUsize::default(),
     });
-    let registries = Arc::new(FakeRegistries {
-        registry: Some(capable_registry()),
-        calls: AtomicUsize::default(),
-    });
+    let readers = Arc::new(Readers::with(Ok(ReaderWallet::Ready)));
     let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
     let start = Instant::now();
     let service = CreateInvoiceService::with_clock(
         session,
         locks,
-        registries.clone(),
+        readers.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         Arc::new(FakeCredentials),
         BitcoinNetwork::Mainnet,
@@ -750,7 +732,7 @@ async fn registry_discovery_cannot_start_after_the_whole_request_deadline() {
         service.create(request()).await,
         Err(CreateInvoiceError::DeadlineExceeded)
     );
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(readers.calls.load(Ordering::SeqCst), 0);
     assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
 }
 
@@ -771,10 +753,7 @@ async fn signed_router_maps_deadline_exhaustion_to_dependency_timeout() {
     let service = CreateInvoiceService::with_clock(
         session,
         locks,
-        Arc::new(FakeRegistries {
-            registry: Some(capable_registry()),
-            calls: AtomicUsize::default(),
-        }),
+        Arc::new(Readers::with(Ok(ReaderWallet::Ready))),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         Arc::new(FakeCredentials),
         BitcoinNetwork::Mainnet,
@@ -1029,103 +1008,29 @@ async fn signed_router_maps_session_invalid_and_unavailable_and_rejects_bad_iden
     assert_eq!(session.calls.load(Ordering::SeqCst), 0);
 }
 
-struct FakeRegistries {
-    registry: Option<paykit_lib::PaykitAppRegistry>,
+/// Everybody's wallet, as their public files would show it.
+struct Readers {
+    answer: Result<ReaderWallet, ReaderWalletError>,
     calls: AtomicUsize,
 }
 
-#[async_trait]
-impl AppRegistryDiscovery for FakeRegistries {
-    async fn discover(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        Ok(self.registry.clone())
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
-    }
-}
-
-struct SequencedRegistries {
-    results: Mutex<VecDeque<Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError>>>,
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl AppRegistryDiscovery for SequencedRegistries {
-    async fn discover(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        self.calls.fetch_add(1, Ordering::SeqCst);
-        self.results.lock().unwrap().pop_front().unwrap()
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
-    }
-}
-
-/// A Reader with a capable App Registry and a scripted authorization answer.
-struct AuthorizationRegistries {
-    authorization: Result<ReaderAuthorization, RegistryDiscoveryError>,
-    capable: bool,
-    registry_calls: AtomicUsize,
-    authorization_calls: AtomicUsize,
-}
-
-impl AuthorizationRegistries {
-    fn new(authorization: Result<ReaderAuthorization, RegistryDiscoveryError>) -> Self {
+impl Readers {
+    fn with(answer: Result<ReaderWallet, ReaderWalletError>) -> Self {
         Self {
-            authorization,
-            capable: true,
-            registry_calls: AtomicUsize::default(),
-            authorization_calls: AtomicUsize::default(),
+            answer,
+            calls: AtomicUsize::default(),
         }
     }
 }
 
 #[async_trait]
-impl AppRegistryDiscovery for AuthorizationRegistries {
-    async fn discover(
+impl ReaderWallets for Readers {
+    async fn wallet(
         &self,
         _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        self.registry_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(Some(if self.capable {
-            capable_registry()
-        } else {
-            paykit_lib::PaykitAppRegistry::new(None)
-        }))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &paykit_server::domain::locks::ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        self.authorization_calls.fetch_add(1, Ordering::SeqCst);
-        self.authorization
-    }
-}
-
-#[derive(Default)]
-struct ImmediateRetryDelay {
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl RegistryRetryDelay for ImmediateRetryDelay {
-    async fn wait(&self, _retry_index: usize) {
+    ) -> Result<ReaderWallet, ReaderWalletError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
+        self.answer
     }
 }
 
@@ -1145,13 +1050,12 @@ impl CreatorReceivingProvider for CountingCredentials {
     }
 }
 
-fn registry_service(
-    registries: Arc<dyn AppRegistryDiscovery>,
-    retry_delay: Arc<dyn RegistryRetryDelay>,
+fn service_for(
+    readers: Arc<Readers>,
     credentials: Arc<dyn CreatorReceivingProvider>,
     store: Arc<FakeStore>,
 ) -> CreateInvoiceService {
-    CreateInvoiceService::with_registry_retry(
+    CreateInvoiceService::new(
         Arc::new(FakeSession {
             result: Ok(()),
             calls: AtomicUsize::default(),
@@ -1161,88 +1065,21 @@ fn registry_service(
             result: Ok(valid_lock()),
             calls: AtomicUsize::default(),
         }),
-        registries,
+        readers,
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         credentials,
         BitcoinNetwork::Mainnet,
         store,
         Arc::new(PaykitIntentBuilder::new(BitcoinNetwork::Mainnet)),
-        retry_delay,
     )
-}
-
-#[tokio::test]
-async fn missing_registry_retries_twice_then_accepts_capable_reader() {
-    let registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([
-            Ok(None),
-            Ok(None),
-            Ok(Some(capable_registry())),
-        ])),
-        calls: AtomicUsize::default(),
-    });
-    let retry_delay = Arc::new(ImmediateRetryDelay::default());
-    let credentials = Arc::new(CountingCredentials {
-        calls: AtomicUsize::default(),
-    });
-    let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-
-    let result = registry_service(
-        registries.clone(),
-        retry_delay.clone(),
-        credentials.clone(),
-        store.clone(),
-    )
-    .create(request())
-    .await;
-
-    assert!(result.is_ok());
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 3);
-    assert_eq!(retry_delay.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(credentials.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn exhausted_missing_registry_returns_setup_pending_without_side_effects() {
-    let registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([Ok(None), Ok(None), Ok(None)])),
-        calls: AtomicUsize::default(),
-    });
-    let retry_delay = Arc::new(ImmediateRetryDelay::default());
-    let credentials = Arc::new(CountingCredentials {
-        calls: AtomicUsize::default(),
-    });
-    let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-
-    assert_eq!(
-        registry_service(
-            registries.clone(),
-            retry_delay.clone(),
-            credentials.clone(),
-            store.clone(),
-        )
-        .create(request())
-        .await,
-        Err(CreateInvoiceError::ReaderSetupPending)
-    );
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 3);
-    assert_eq!(retry_delay.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(credentials.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn setup_pending_emits_one_redacted_source_diagnostic_with_request_id() {
     let request_id = "d9428888-122b-4b85-bc8f-2c2e0bf7c874";
     let key = SigningKey::from_bytes(&[15; 32]);
-    let registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([Ok(None), Ok(None), Ok(None)])),
-        calls: AtomicUsize::default(),
-    });
-    let service = registry_service(
-        registries,
-        Arc::new(ImmediateRetryDelay::default()),
+    let service = service_for(
+        Arc::new(Readers::with(Ok(ReaderWallet::Missing))),
         Arc::new(CountingCredentials {
             calls: AtomicUsize::default(),
         }),
@@ -1290,10 +1127,7 @@ async fn setup_pending_emits_one_redacted_source_diagnostic_with_request_id() {
         .cloned()
         .collect();
     assert_eq!(events.len(), 1);
-    assert_eq!(
-        event_field(&events[0], "stage"),
-        Some("reader_app_registry_check")
-    );
+    assert_eq!(event_field(&events[0], "stage"), Some("reader_wallet"));
     assert_eq!(
         event_field(&events[0], "category"),
         Some("reader_setup_pending")
@@ -1308,208 +1142,114 @@ async fn setup_pending_emits_one_redacted_source_diagnostic_with_request_id() {
 }
 
 #[tokio::test]
-async fn incapable_transport_and_malformed_registry_are_not_retried_or_persisted() {
+async fn a_reader_who_cannot_pay_gets_no_invoice() {
+    let key = SigningKey::from_bytes(&[17; 32]);
     let cases = [
         (
-            Err(RegistryDiscoveryError::InvalidRequest),
-            CreateInvoiceError::InvalidRequest,
+            Ok(ReaderWallet::Missing),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "reader_setup_pending",
+            "reader wallet setup needed",
         ),
         (
-            Ok(Some(paykit_lib::PaykitAppRegistry::new(None))),
-            CreateInvoiceError::ReaderNotPayable,
+            Ok(ReaderWallet::CannotPay),
+            StatusCode::CONFLICT,
+            "reader_not_payable",
+            "reader has no Paykit app able to pay requests",
         ),
         (
-            Err(RegistryDiscoveryError::Unavailable),
-            CreateInvoiceError::ReaderRegistryUnavailable,
+            Err(ReaderWalletError::Unavailable),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "reader_registry_unavailable",
+            "reader registry is unavailable",
         ),
         (
-            Err(RegistryDiscoveryError::Malformed),
-            CreateInvoiceError::ReaderRegistryMalformed,
+            Err(ReaderWalletError::Malformed),
+            StatusCode::BAD_GATEWAY,
+            "reader_registry_malformed",
+            "reader registry is malformed",
         ),
     ];
-
-    for (registry_result, expected) in cases {
-        let registries = Arc::new(SequencedRegistries {
-            results: Mutex::new(VecDeque::from([registry_result])),
-            calls: AtomicUsize::default(),
-        });
-        let retry_delay = Arc::new(ImmediateRetryDelay::default());
+    for (answer, status, code, message) in cases {
+        let readers = Arc::new(Readers::with(answer));
         let credentials = Arc::new(CountingCredentials {
             calls: AtomicUsize::default(),
         });
         let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
+        let service = service_for(readers.clone(), credentials.clone(), store.clone());
+        let router = invoices_router(Arc::new(service)).layer(Extension(signed_auth(&key)));
+        let body = serde_json_canonicalizer::to_vec(&serde_json::json!({
+            "bundle_id": BUNDLE,
+            "lock_resource": LOCK_RESOURCE,
+            "reader": reader()
+        }))
+        .unwrap();
 
+        let response = router
+            .oneshot(signed_invoice_request(&key, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert!(!response.headers().contains_key("retry-after"));
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
         assert_eq!(
-            registry_service(
-                registries.clone(),
-                retry_delay.clone(),
-                credentials.clone(),
-                store.clone(),
-            )
-            .create(request())
-            .await,
-            Err(expected)
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+            serde_json::json!({"error":{"code":code,"message":message}})
         );
-        assert_eq!(registries.calls.load(Ordering::SeqCst), 1);
-        assert_eq!(retry_delay.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(readers.calls.load(Ordering::SeqCst), 1);
         assert_eq!(credentials.calls.load(Ordering::SeqCst), 0);
         assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
     }
 }
 
 #[tokio::test]
-async fn signed_router_distinguishes_invalid_reader_from_malformed_remote_registry() {
+async fn a_reader_that_is_no_pubky_is_an_invalid_request() {
     let key = SigningKey::from_bytes(&[16; 32]);
-    let invalid_registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([Ok(Some(capable_registry()))])),
-        calls: AtomicUsize::default(),
-    });
-    let invalid_store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-    let invalid_router = invoices_router(Arc::new(registry_service(
-        invalid_registries.clone(),
-        Arc::new(ImmediateRetryDelay::default()),
-        Arc::new(CountingCredentials {
-            calls: AtomicUsize::default(),
-        }),
-        invalid_store.clone(),
-    )))
-    .layer(Extension(signed_auth(&key)));
-    let invalid_body = serde_json_canonicalizer::to_vec(&serde_json::json!({
+    let readers = Arc::new(Readers::with(Ok(ReaderWallet::Ready)));
+    let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
+    let service = service_for(readers.clone(), Arc::new(FakeCredentials), store.clone());
+    let router = invoices_router(Arc::new(service)).layer(Extension(signed_auth(&key)));
+    let body = serde_json_canonicalizer::to_vec(&serde_json::json!({
         "bundle_id": BUNDLE,
         "lock_resource": LOCK_RESOURCE,
         "reader": "not-a-reader"
     }))
     .unwrap();
 
-    let invalid_response = invalid_router
-        .oneshot(signed_invoice_request(&key, invalid_body))
+    let response = router
+        .oneshot(signed_invoice_request(&key, body))
         .await
         .unwrap();
-    assert_eq!(invalid_response.status(), StatusCode::BAD_REQUEST);
-    assert!(!invalid_response.headers().contains_key("retry-after"));
-    let invalid_response_body = axum::body::to_bytes(invalid_response.into_body(), 4096)
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
         .await
         .unwrap();
     assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&invalid_response_body).unwrap(),
+        serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
         serde_json::json!({"error":{"code":"invalid_request","message":"request is invalid"}})
     );
-    assert_eq!(invalid_registries.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(invalid_store.create_calls.load(Ordering::SeqCst), 0);
-
-    let malformed_registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([Err(RegistryDiscoveryError::Malformed)])),
-        calls: AtomicUsize::default(),
-    });
-    let malformed_store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-    let malformed_router = invoices_router(Arc::new(registry_service(
-        malformed_registries.clone(),
-        Arc::new(ImmediateRetryDelay::default()),
-        Arc::new(CountingCredentials {
-            calls: AtomicUsize::default(),
-        }),
-        malformed_store.clone(),
-    )))
-    .layer(Extension(signed_auth(&key)));
-    let malformed_body = serde_json_canonicalizer::to_vec(&serde_json::json!({
-        "bundle_id": BUNDLE,
-        "lock_resource": LOCK_RESOURCE,
-        "reader": reader()
-    }))
-    .unwrap();
-
-    let malformed_response = malformed_router
-        .oneshot(signed_invoice_request(&key, malformed_body))
-        .await
-        .unwrap();
-    assert_eq!(malformed_response.status(), StatusCode::BAD_GATEWAY);
-    assert!(!malformed_response.headers().contains_key("retry-after"));
-    let malformed_response_body = axum::body::to_bytes(malformed_response.into_body(), 4096)
-        .await
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&malformed_response_body).unwrap(),
-        serde_json::json!({"error":{"code":"reader_registry_malformed","message":"reader registry is malformed"}})
-    );
-    assert_eq!(malformed_registries.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(malformed_store.create_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(readers.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
-async fn exact_replay_skips_missing_registry_and_retry_delay() {
-    let registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([Ok(None)])),
-        calls: AtomicUsize::default(),
-    });
-    let retry_delay = Arc::new(ImmediateRetryDelay::default());
+async fn an_exact_replay_does_not_look_at_the_reader_again() {
+    let readers = Arc::new(Readers::with(Ok(ReaderWallet::Missing)));
     let credentials = Arc::new(CountingCredentials {
         calls: AtomicUsize::default(),
     });
     let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::ExactReplay));
 
-    let result = registry_service(
-        registries.clone(),
-        retry_delay.clone(),
-        credentials.clone(),
-        store,
-    )
-    .create(request())
-    .await
-    .unwrap();
+    let result = service_for(readers.clone(), credentials.clone(), store)
+        .create(request())
+        .await
+        .unwrap();
 
     assert!(result.replayed());
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(retry_delay.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(readers.calls.load(Ordering::SeqCst), 0);
     assert_eq!(credentials.calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn missing_registry_retry_stays_inside_request_deadline() {
-    let registries = Arc::new(SequencedRegistries {
-        results: Mutex::new(VecDeque::from([Ok(None), Ok(Some(capable_registry()))])),
-        calls: AtomicUsize::default(),
-    });
-    let retry_delay = Arc::new(ImmediateRetryDelay::default());
-    let credentials = Arc::new(CountingCredentials {
-        calls: AtomicUsize::default(),
-    });
-    let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-    let start = Instant::now();
-    let service = CreateInvoiceService::with_clock_and_registry_retry(
-        Arc::new(FakeSession {
-            result: Ok(()),
-            calls: AtomicUsize::default(),
-            creators: Mutex::new(vec![]),
-        }),
-        Arc::new(FakeLocks {
-            result: Ok(valid_lock()),
-            calls: AtomicUsize::default(),
-        }),
-        registries.clone(),
-        paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
-        credentials.clone(),
-        BitcoinNetwork::Mainnet,
-        store.clone(),
-        Arc::new(PaykitIntentBuilder::new(BitcoinNetwork::Mainnet)),
-        Arc::new(FixedClock::new([
-            start,
-            start,
-            start,
-            start,
-            start,
-            start + Duration::from_secs(15),
-        ])),
-        retry_delay.clone(),
-    );
-
-    assert_eq!(
-        service.create(request()).await,
-        Err(CreateInvoiceError::DeadlineExceeded)
-    );
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(retry_delay.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(credentials.calls.load(Ordering::SeqCst), 0);
-    assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
 }
 
 struct CapturingIntentStore {
@@ -1541,7 +1281,9 @@ impl InvoicePersistence for CapturingIntentStore {
         &self,
         input: AtomicInvoiceInput<'_>,
     ) -> Result<AtomicInvoiceResult, PersistenceError> {
-        let invoice = input.invoice_payloads.for_child_index(0)?;
+        let invoice = input
+            .invoice_payloads
+            .for_child_index(0, PAYMENT_REFERENCE)?;
         self.captured
             .lock()
             .unwrap()
@@ -1559,12 +1301,8 @@ impl InvoicePersistence for CapturingIntentStore {
 }
 
 #[tokio::test]
-async fn new_invoice_checks_registry_and_binds_invoice_address_to_request() {
-    let registry = capable_registry();
-    let registries = Arc::new(FakeRegistries {
-        registry: Some(registry.clone()),
-        calls: AtomicUsize::default(),
-    });
+async fn new_invoice_checks_the_reader_and_binds_invoice_address_to_request() {
+    let readers = Arc::new(Readers::with(Ok(ReaderWallet::Ready)));
     let store = Arc::new(CapturingIntentStore {
         captured: Mutex::new(vec![]),
     });
@@ -1578,7 +1316,7 @@ async fn new_invoice_checks_registry_and_binds_invoice_address_to_request() {
             result: Ok(valid_lock()),
             calls: AtomicUsize::default(),
         }),
-        registries.clone(),
+        readers.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         Arc::new(FakeCredentials),
         BitcoinNetwork::Mainnet,
@@ -1588,14 +1326,15 @@ async fn new_invoice_checks_registry_and_binds_invoice_address_to_request() {
 
     service.create(request()).await.unwrap();
 
-    assert_eq!(registries.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(readers.calls.load(Ordering::SeqCst), 1);
     let captured = store.captured.lock().unwrap();
     assert_eq!(captured.len(), 1);
     for intent in captured.iter() {
         assert_eq!(intent.app_id(), "paykit-server");
     }
-    assert!(uuid::Uuid::parse_str(&captured[0].terms().unwrap().payment_reference).is_ok());
-    assert_eq!(captured[0].terms().unwrap().payment_endpoints.len(), 1);
+    let terms = captured[0].terms().unwrap();
+    assert_eq!(terms.payment_reference, PAYMENT_REFERENCE);
+    assert_eq!(terms.payment_endpoints.len(), 1);
 }
 
 #[test]
@@ -1604,6 +1343,7 @@ fn delivery_intent_is_closed_and_contains_complete_sdk_inputs_not_final_wire_ids
         .payment_request_terms(
             &request(),
             &valid_lock(),
+            PAYMENT_REFERENCE,
             &bitcoin_receiving("bc1qmeaningfuladdress"),
             &[],
         )
@@ -1641,6 +1381,7 @@ fn usdt_request_uses_exact_token_units_and_the_approved_address() {
         .payment_request_terms(
             &request(),
             &lock,
+            PAYMENT_REFERENCE,
             &paykit_server::application::create_invoice::ReceivingAddresses {
                 bitcoin: None,
                 usdt: Some(
@@ -1725,50 +1466,6 @@ impl paykit_server::application::invoice_pricing::ExchangeRates for Rates {
 }
 
 #[tokio::test]
-async fn reader_authorization_gates_admission_before_any_side_effect() {
-    let cases = [
-        (
-            Ok(ReaderAuthorization::Missing),
-            CreateInvoiceError::ReaderSetupPending,
-        ),
-        (
-            Ok(ReaderAuthorization::Invalid),
-            CreateInvoiceError::ReaderNotPayable,
-        ),
-        (
-            Err(RegistryDiscoveryError::Unavailable),
-            CreateInvoiceError::ReaderRegistryUnavailable,
-        ),
-        (
-            Err(RegistryDiscoveryError::InvalidRequest),
-            CreateInvoiceError::InvalidRequest,
-        ),
-    ];
-    for (authorization, expected) in cases {
-        let registries = Arc::new(AuthorizationRegistries::new(authorization));
-        let credentials = Arc::new(CountingCredentials {
-            calls: AtomicUsize::default(),
-        });
-        let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-
-        assert_eq!(
-            registry_service(
-                registries.clone(),
-                Arc::new(ImmediateRetryDelay::default()),
-                credentials.clone(),
-                store.clone(),
-            )
-            .create(request())
-            .await,
-            Err(expected)
-        );
-        assert_eq!(registries.authorization_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(credentials.calls.load(Ordering::SeqCst), 0);
-        assert_eq!(store.create_calls.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test]
 async fn invoices_publish_both_approved_methods_with_fixed_rates_for_as_long_as_they_hold() {
     for (asset, amount, window) in [
         ("BTC", "50000", 3600),
@@ -1789,10 +1486,7 @@ async fn invoices_publish_both_approved_methods_with_fixed_rates_for_as_long_as_
                 result: Ok(lock),
                 calls: AtomicUsize::default(),
             }),
-            Arc::new(FakeRegistries {
-                registry: Some(capable_registry()),
-                calls: AtomicUsize::default(),
-            }),
+            Arc::new(Readers::with(Ok(ReaderWallet::Ready))),
             paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
             Arc::new(BothReceiving),
             BitcoinNetwork::Mainnet,
@@ -1891,10 +1585,7 @@ async fn rate_failure_prevents_new_quotes_but_does_not_block_an_exact_replay() {
             result: Ok(valid_lock()),
             calls: AtomicUsize::default(),
         }),
-        Arc::new(FakeRegistries {
-            registry: Some(capable_registry()),
-            calls: AtomicUsize::default(),
-        }),
+        Arc::new(Readers::with(Ok(ReaderWallet::Ready))),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
         Arc::new(BothReceiving),
         BitcoinNetwork::Mainnet,
@@ -1910,114 +1601,4 @@ async fn rate_failure_prevents_new_quotes_but_does_not_block_an_exact_replay() {
     assert!(store.created.lock().unwrap().is_empty());
     *store.preflight.lock().unwrap() = InvoicePreflight::ExactReplay;
     assert!(service.create(request()).await.is_ok());
-}
-
-#[tokio::test]
-async fn verified_reader_authorization_admits_the_invoice() {
-    let registries = Arc::new(AuthorizationRegistries::new(Ok(
-        ReaderAuthorization::Verified,
-    )));
-    let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
-
-    let result = registry_service(
-        registries.clone(),
-        Arc::new(ImmediateRetryDelay::default()),
-        Arc::new(CountingCredentials {
-            calls: AtomicUsize::default(),
-        }),
-        store.clone(),
-    )
-    .create(request())
-    .await;
-
-    assert!(result.is_ok());
-    assert_eq!(registries.authorization_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(store.create_calls.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn incapable_registry_and_exact_replay_never_read_the_authorization() {
-    let mut incapable = AuthorizationRegistries::new(Ok(ReaderAuthorization::Verified));
-    incapable.capable = false;
-    let incapable = Arc::new(incapable);
-    assert_eq!(
-        registry_service(
-            incapable.clone(),
-            Arc::new(ImmediateRetryDelay::default()),
-            Arc::new(CountingCredentials {
-                calls: AtomicUsize::default(),
-            }),
-            Arc::new(FakeStore::with_preflight(InvoicePreflight::New)),
-        )
-        .create(request())
-        .await,
-        Err(CreateInvoiceError::ReaderNotPayable)
-    );
-    assert_eq!(incapable.authorization_calls.load(Ordering::SeqCst), 0);
-
-    let replayed = Arc::new(AuthorizationRegistries::new(Ok(
-        ReaderAuthorization::Missing,
-    )));
-    let result = registry_service(
-        replayed.clone(),
-        Arc::new(ImmediateRetryDelay::default()),
-        Arc::new(CountingCredentials {
-            calls: AtomicUsize::default(),
-        }),
-        Arc::new(FakeStore::with_preflight(InvoicePreflight::ExactReplay)),
-    )
-    .create(request())
-    .await
-    .unwrap();
-    assert!(result.replayed());
-    assert_eq!(replayed.authorization_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn signed_router_maps_missing_and_invalid_reader_authorization() {
-    let key = SigningKey::from_bytes(&[17; 32]);
-    for (authorization, status, code, message) in [
-        (
-            ReaderAuthorization::Missing,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "reader_setup_pending",
-            "reader wallet setup needed",
-        ),
-        (
-            ReaderAuthorization::Invalid,
-            StatusCode::CONFLICT,
-            "reader_not_payable",
-            "reader has no Paykit app able to pay requests",
-        ),
-    ] {
-        let router = invoices_router(Arc::new(registry_service(
-            Arc::new(AuthorizationRegistries::new(Ok(authorization))),
-            Arc::new(ImmediateRetryDelay::default()),
-            Arc::new(CountingCredentials {
-                calls: AtomicUsize::default(),
-            }),
-            Arc::new(FakeStore::with_preflight(InvoicePreflight::New)),
-        )))
-        .layer(Extension(signed_auth(&key)));
-        let body = serde_json_canonicalizer::to_vec(&serde_json::json!({
-            "bundle_id": BUNDLE,
-            "lock_resource": LOCK_RESOURCE,
-            "reader": reader()
-        }))
-        .unwrap();
-
-        let response = router
-            .oneshot(signed_invoice_request(&key, body))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), status);
-        assert!(!response.headers().contains_key("retry-after"));
-        let body = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
-            serde_json::json!({"error":{"code":code,"message":message}})
-        );
-    }
 }

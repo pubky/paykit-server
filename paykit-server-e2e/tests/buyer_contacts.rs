@@ -141,7 +141,7 @@ impl Fixture {
 
     async fn claim(&self, buyer: &PubkyPublicKey) -> PendingBuyerContact {
         let reader = parse_reader(&buyer.to_app_key()).unwrap();
-        let binding = uuid::Uuid::new_v4();
+        let binding = uuid::Uuid::new_v4().to_string();
         let address = format!("bitcoin-address-{binding}");
         let payloads = Payloads {
             reader: reader.clone(),
@@ -189,7 +189,11 @@ struct Payloads {
     address: String,
 }
 impl InvoicePayloadFactory for Payloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(&self.reader, self.address.clone()),
         })

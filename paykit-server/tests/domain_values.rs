@@ -89,6 +89,19 @@ fn domain_identifier_boundaries_reject_locks_core_normalizations() {
         })
     );
 
+    // The last character of a lock ID holds a single bit of it. `locks-core` doesn't look at the
+    // others, so several spellings read as the same lock, and only one of them is its address.
+    let lock_id = LOCK_ID.strip_suffix('G').unwrap();
+    let misspelled = format!("{CREATOR}/pub/app.locks/{lock_id}H.json");
+    let read_as = RawPubkyLockResource::from_str(&misspelled).unwrap();
+    assert_eq!(read_as.to_string(), normalized_resource);
+    assert_eq!(
+        parse_addressed_lock_resource(&misspelled),
+        Err(LocksIdentifierParseError::NonCanonical {
+            kind: "addressed lock resource"
+        })
+    );
+
     assert_eq!(parse_creator(CREATOR).unwrap().to_string(), CREATOR);
     assert_eq!(parse_reader(READER).unwrap().to_string(), READER);
     assert_eq!(parse_bundle_id(BUNDLE).unwrap().to_string(), BUNDLE);

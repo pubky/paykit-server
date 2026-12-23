@@ -31,7 +31,11 @@ const REGTEST_ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
 struct Payloads;
 impl InvoicePayloadFactory for Payloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(
                 &reader(),
@@ -180,32 +184,31 @@ async fn provider_v2_current_sample_changes_but_first_threshold_evidence_is_immu
             .unwrap();
     assert_eq!(current_observation_id, replacement_id);
 
+    // A payment that came too late doesn't take the place of the one that came in time, whose
+    // sample still changes after the deadline.
     let late = persisted_outpoint("provider-v2-late");
-    store
-        .apply_bitcoin_observation_at(
-            address,
-            &late,
-            100,
-            6,
-            true,
-            deadline + time::Duration::microseconds(1),
-        )
-        .await
-        .unwrap();
-    let late_current_id: uuid::Uuid = sqlx::query_scalar(
-        "SELECT observation_id FROM invoice_provider_v2_current_sample WHERE invoice_id = $1",
-    )
-    .bind(created.invoice_id())
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    let late_id: uuid::Uuid =
-        sqlx::query_scalar("SELECT id FROM bitcoin_observations WHERE invoice_id = $1 AND active")
-            .bind(created.invoice_id())
-            .fetch_one(database.pool())
+    for (outpoint, confirmations, shown) in [(&late, 1, 6), (&replacement, 5, 5)] {
+        store
+            .apply_bitcoin_observation_at(
+                address,
+                outpoint,
+                100,
+                confirmations,
+                true,
+                deadline + time::Duration::microseconds(1),
+            )
             .await
             .unwrap();
-    assert_eq!(late_current_id, late_id);
+        let current: (uuid::Uuid, i16) = sqlx::query_as(
+            "SELECT observation_id, confirmations
+             FROM invoice_provider_v2_current_sample WHERE invoice_id = $1",
+        )
+        .bind(created.invoice_id())
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(current, (replacement_id, shown));
+    }
     let evidence_after_late: String = sqlx::query_scalar(
         "SELECT row_to_json(evidence)::text
          FROM invoice_provider_v2_first_threshold_evidence evidence
@@ -808,7 +811,11 @@ async fn invoice_for(
 
 struct FixedPayloads(&'static str);
 impl InvoicePayloadFactory for FixedPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(&reader(), self.0.to_owned()),
         })

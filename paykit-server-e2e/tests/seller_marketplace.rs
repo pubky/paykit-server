@@ -1,40 +1,31 @@
 //! The Shop's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! sellers' and buyers' wallets, and the server's own workers.
 
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
-use async_trait::async_trait;
-use axum::{Json, Router, http::StatusCode, routing::get};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use bitcoin::{OutPoint, Txid, hashes::Hash};
+use axum::http::StatusCode;
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
-use ed25519_dalek::{Signer, SigningKey};
-use orders::{make_it, market, now, pay_with, prove_payment_of, receipted, waiting};
+use orders::{make_it, market, now, pay_request, pay_with, receipted, waiting};
 use paykit_sdk_v02::{PaykitError, Refusal, RequestStatus};
 use paykit_server::{
-    Server,
     application::create_invoice::derive_bip84_p2wpkh_address,
-    bitcoin::{ObservationTarget, ObservedOutput},
-    config::{BitcoinNetwork, Config, UsdtConfig},
+    config::{BitcoinNetwork, UsdtConfig},
     domain::{locks::CreatorPubky, receiving::USDT_ENDPOINT},
-    http::auth::signature_preimage,
-    workers::observer::{ElectrumPort, ObserverError},
 };
 use paykit_server_e2e::bitkit::approve_setup_link;
 use pubky_dispatch_core::records::IDENTITY_PATH;
+use running::Running as Shop;
 use sellers::{Buyer, SellerWallet, World, run, stored_account};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::{sync::oneshot, task::JoinHandle};
 use usdt::{Account, Arbitrum, account_of, report_transfer};
 
 mod common;
 #[path = "fixtures/orders.rs"]
 mod orders;
+#[path = "fixtures/running.rs"]
+mod running;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
 #[path = "fixtures/usdt.rs"]
@@ -62,107 +53,7 @@ const TERMS: Terms = Terms {
     window: 1_800,
 };
 
-/// The chain, as the server's Electrum server shows it.
-#[derive(Default)]
-struct Chain(Mutex<Vec<ObservedOutput>>);
-
-#[async_trait]
-impl ElectrumPort for Chain {
-    async fn observations(
-        &self,
-        targets: &[ObservationTarget],
-    ) -> Result<Vec<ObservedOutput>, ObserverError> {
-        let outputs = self.0.lock().unwrap();
-        let asked = |output: &&ObservedOutput| {
-            let mut targets = targets.iter();
-            targets.any(|target| target.address() == output.address)
-        };
-        Ok(outputs.iter().filter(asked).cloned().collect())
-    }
-}
-
-impl Chain {
-    /// A block with a payment to this address.
-    fn pay(&self, address: &str, sats: u64) {
-        let mut outputs = self.0.lock().unwrap();
-        let transaction = u8::try_from(outputs.len() + 1).unwrap();
-        outputs.push(ObservedOutput {
-            network: BitcoinNetwork::Regtest,
-            address: address.to_owned(),
-            outpoint: OutPoint::new(Txid::from_byte_array([transaction; 32]), 0),
-            sats,
-            confirmations: 1,
-            block_time: Some(now()),
-            present: true,
-        });
-    }
-}
-
-/// The running server and the Shop's key.
-struct Shop {
-    address: String,
-    http: reqwest::Client,
-    chain: Arc<Chain>,
-    stop: oneshot::Sender<()>,
-    running: JoinHandle<()>,
-}
-
 impl Shop {
-    async fn start(world: &World) -> Self {
-        Self::start_on(world, Arc::default()).await
-    }
-
-    async fn start_on(world: &World, chain: Arc<Chain>) -> Self {
-        Self::start_with(world, chain, world.config()).await
-    }
-
-    async fn start_with(world: &World, chain: Arc<Chain>, mut config: Config) -> Self {
-        let pool = world.database.pool().clone();
-        config.exchange_rate.url = exchange_rates().await.parse().unwrap();
-        let server =
-            Server::build_with_sellers(config, pool, world.host(), Arc::clone(&chain) as _)
-                .await
-                .unwrap();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = format!("http://{}", listener.local_addr().unwrap());
-        let (stop, stopped) = oneshot::channel::<()>();
-        let running = tokio::spawn(async move {
-            let stopped = async {
-                let _ = stopped.await;
-            };
-            server.run_until(listener, stopped).await.unwrap();
-        });
-        Self {
-            address,
-            http: world.http.clone(),
-            chain,
-            stop,
-            running,
-        }
-    }
-
-    /// Stops the server. The chain goes on without it.
-    async fn stop(self) -> Arc<Chain> {
-        self.stop.send(()).unwrap();
-        self.running.await.unwrap();
-        self.chain
-    }
-
-    /// A signed request of the Shop's server.
-    async fn ask(&self, path: &str, body: Value) -> (StatusCode, Value) {
-        let key = SigningKey::from_bytes(&sellers::SHOP_KEY);
-        let body = serde_json_canonicalizer::to_vec(&body).unwrap();
-        let signature = key.sign(&signature_preimage("POST", path, &body));
-        let request = self.http.post(format!("{}{path}", self.address)).header(
-            "X-Paykit-Signature",
-            URL_SAFE_NO_PAD.encode(signature.to_bytes()),
-        );
-        let response = request.body(body).send().await.unwrap();
-        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
-        let answer = response.text().await.unwrap();
-        (status, serde_json::from_str(&answer).unwrap_or(Value::Null))
-    }
-
     async fn setup_status(&self, creator: &CreatorPubky) -> Value {
         let mut answers = Vec::new();
         for asset in [None, Some("BTC")] {
@@ -337,21 +228,6 @@ impl Shop {
     }
 }
 
-/// A feed in which a bitcoin costs 81,000 dollars. Returns its address.
-async fn exchange_rates() -> String {
-    let answer = async || {
-        let now = now().unix_timestamp() * 1_000;
-        Json(json!({"tickers": [
-            {"base": "BTC", "quote": "USD", "lastPrice": "81000", "lastUpdatedAt": now},
-        ]}))
-    };
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
-    let feed = Router::new().route("/", get(answer));
-    tokio::spawn(async { axum::serve(listener, feed).await.unwrap() });
-    address
-}
-
 /// The Shop's own reference of an order.
 fn reference(order: &str) -> String {
     let mut bytes = [0; 16];
@@ -365,13 +241,6 @@ fn address(seller: &SellerWallet, index: i64) -> String {
     let account = stored_account(&seller.account);
     let network = BitcoinNetwork::Regtest;
     derive_bip84_p2wpkh_address(&account.xpub, account.account_index, &network, index).unwrap()
-}
-
-/// The buyer pays their only open request in Bitkit. Returns the address they paid.
-async fn pay(world: &World, buyer: &mut Buyer) -> String {
-    let address = prove_payment_of(world, &buyer.open_request().await);
-    buyer.pay().await;
-    address
 }
 
 fn error(code: &str) -> Value {
@@ -402,7 +271,7 @@ fn a_seller_sets_up_and_sells_an_order() {
 
         // The payment is found and the receipt is sent after a restart.
         let chain = shop.stop().await;
-        let address = pay(&world, &mut buyer).await;
+        let address = pay_request(&world, &mut buyer).await;
         assert_eq!(address, self::address(&seller, 0));
         chain.pay(&address, PRICE);
         let shop = Shop::start_on(&world, chain).await;
@@ -457,7 +326,7 @@ fn a_buyer_can_start_to_pay_until_a_minute_before_the_deadline() {
             let deadline = order["payment_deadline"].as_str().unwrap();
             let deadline = OffsetDateTime::parse(deadline, &Rfc3339).unwrap();
             make_it(&world, deadline - Duration::from_secs(75)).await;
-            let address = pay(&world, &mut buyer).await;
+            let address = pay_request(&world, &mut buyer).await;
             let price = order["payment_amounts"]["BTC"].as_str().unwrap();
             shop.chain.pay(&address, price.parse().unwrap());
             let paid = json!({"request_state": "proof_submitted", "paid_asset": "BTC"});
@@ -728,7 +597,8 @@ fn a_seller_who_removed_the_app_can_come_back_with_another_account() {
         };
         let ended = tokio::time::timeout(SOON, ended).await;
         ended.expect("the buyer can still pay an earlier request");
-        assert_eq!(pay(&world, &mut buyer).await, address(&seller, 0));
+        let paid_to = pay_request(&world, &mut buyer).await;
+        assert_eq!(paid_to, address(&seller, 0));
         shop.stop().await;
         world.database.cleanup().await;
     });

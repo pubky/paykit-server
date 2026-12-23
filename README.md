@@ -23,7 +23,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
   cargo test --locked -p paykit-server-e2e -- --test-threads=1
 ```
 
-Provider-v2 drain fencing also has a deterministic protocol-real Compose gate:
+Provider-v2 drain fencing also has a deterministic Compose gate:
 
 ```bash
 docker compose -p paykit-provider-v2-drain \
@@ -31,19 +31,15 @@ docker compose -p paykit-provider-v2-drain \
   up --abort-on-container-exit --exit-code-from provider-v2-drain-e2e
 ```
 
-The gate starts PostgreSQL plus a Pubky testnet, then launches a `paykit-server`
-OS process and races it against a second, in-process server instance on the same
-database; the binary's process lock admits only one OS process per database.
-Signed HTTP requests exercise delayed create versus drain ordering, drain-first
-rejection, exact replay, and restart of a replacement `paykit-server` process
-against one durable database. It then runs the complete invoice, drain, and
-migration integration targets.
+The gate starts PostgreSQL and tests whole servers with signed HTTP requests: drains, exact replays,
+refused invoices for a drained lock, and restarts on one durable database. It then runs the complete
+invoice, drain, and migration integration targets, where a delayed create races a drain.
 
 The two live-adapter tests remain ignored by default because they require either a local Pubky static testnet or a recorded public Electrum fixture. See [`docs/live-adapter-smoke.md`](docs/live-adapter-smoke.md) before running them explicitly.
 
 For a complete local SDK payment without a frontend or Bitkit, run
 [`sdk-example/run.sh`](sdk-example/README.md). It starts disposable Docker
-infrastructure, authorizes a Creator, delivers an invoice over Paykit, and pays
+infrastructure, connects a Creator, delivers an invoice over Paykit, and pays
 it with regtest Bitcoin.
 
 Before submitting changes, read [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security problems through the private process in [`SECURITY.md`](SECURITY.md), not a public issue.
@@ -60,11 +56,11 @@ payment-method tolerance, as paying the request
 Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
 The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
-`paykit-sdk-v02` (`v0.2.0-rc5`). Setup and Marketplace orders run on v0.2: each seller
-has an app of their own on their Dispatch, and new orders need a seller who connected
-that way. Locks invoices, their status and drain routes still run on v0.1. They are
-refused for sellers who connected with v0.2, and the local Locks demo can't connect a
-seller until Locks invoices have moved too.
+`paykit-sdk-v02` (`v0.2.0-rc5`). Setup, Marketplace orders and Locks invoices run on v0.2:
+each seller or Creator has an app of their own on their Dispatch, and new orders and invoices
+need one who connected that way. The helpers of the
+[local Locks demo image](#local-locks-demo-image) still speak v0.1 and don't work with this
+version.
 
 Shared-state recovery requires Homeserver `0.16.2` or newer with the required GCS
 behavior on every serving instance. Drain older writes and coordinate all
@@ -115,17 +111,19 @@ never receive a service signing secret. Setup uses the Bitkit Pubky Auth
 companion-claim flow and an exact configured browser origin.
 
 Successful invoice creation and exact replay return `200 OK` with only RFC 3339
-`invoice_created_at` and `payment_deadline` timestamps; they do not expose Noise
-state. `POST /connections/status` is the separate read-only lookup. Its closed
-body is `{"bundle_id":"...","creator":"pubky..."}`. Paykit Server derives
-the exact Reader identity from persisted invoice state, then returns
-`{"state":"none|handshake|connected|recovery_required|blocked"}`. Unknown
-invoices return `404`; authentication, storage, malformed-state, and dependency
-failures remain typed errors. `connected` is the identity's shared Noise state,
-not payment or verification completion.
-Shared-state lock contention returns `503 dependency_unavailable`; callers can
-retry the read. Other storage or state-validation failures remain errors, not
-connection-state responses.
+`invoice_created_at` and `payment_deadline` timestamps. `POST /connections/status`
+tells how far the invoice's request has come to the Reader. Its closed body is
+`{"bundle_id":"...","creator":"pubky..."}`, and it answers from the server's own
+records with one of four states:
+
+- `none`: the request hasn't gone out yet.
+- `handshake`: it has gone out, but it hasn't reached the Reader's Dispatch. That can
+  wait for the Reader to allow the Creator.
+- `connected`: the Reader's Dispatch has it. That says nothing about a payment.
+- `recovery_required`: it goes no further until the Creator has connected this server
+  again.
+
+Unknown invoices return `404`; authentication and storage failures remain typed errors.
 
 The additive provider-v2 API supports a closed denomination vocabulary of exact
 uppercase `BTC` and `USDT`; every v1 route remains unchanged. `POST /v2/invoices`
@@ -145,11 +143,20 @@ authenticated request-bound ERC-20 transfer proof with exact amount, timely
 observation, verified Arbitrum inclusion, and existing reorg/finality handling;
 a transaction hash alone is not proof.
 Exact replay is local and returns the persisted `invoice_created_at`, separate
-`proposal_expires_at`, and exact accepted `deadline`; a changed binding, a v1/v2
-handle collision, or a new request at or after its deadline returns `409`. A
+`proposal_expires_at`, and exact accepted `deadline`. That expiry lies right before
+the deadline, because the proof of a payment that began in time can come until then; the
+request itself lets the reader start to pay until a minute before the deadline. A
+changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. A
 successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
-won the database order are included; later new creates return `409`. Exact replay
+won the database order are included; later new creates return `409`. The drain withdraws
+the requests that are still open, and ends once those that the Reader has accepted or begun
+to pay, or that are just going out, are paid or past their deadline. The drain first reads the
+Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
+A Creator who has removed the app, or whose app this server can't open, can drain a lock without
+that, but it waits for every request that has gone out, because nobody can tell its Reader. A
+provider-v2 invoice is paid once a full payment that came in time has its `minimum_confirmations`,
+also if it gets them after the deadline. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps
 this provider-v2 tombstone while preserving the existing v1 generation boundary.
 
@@ -160,14 +167,10 @@ threshold-satisfying evidence. USDT adds independent `bitcoin` and
 `usdt_arbitrum` rail evidence from the canonical payment-status projection.
 Threshold zero still requires a detected amount-matched output. Evidence observed exactly at the
 deadline is timely; later replacement, disappearance, reorg, or confirmation
-decrease may change `current_sample` but never rewrites first evidence. The
-status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
-
-Overlapping polls in one Server process for the same Creator and persisted Reader
-share an in-flight SDK read. Each
-request still authenticates and loads its invoice binding; completed observations
-and errors are not cached. Payment authorization, handoff, and verification keep
-their own fresh checks.
+decrease may change `current_sample` but never rewrites first evidence. A payment that came in
+time is watched after the deadline too, until it has its `minimum_confirmations`, at least one, or
+is gone. Only then is `payment_state` `expired`: confirmations after the deadline are no evidence.
+The status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
 
 Marketplace prepare and activate carry one request for every asset the buyer may pay
 with, derived from the seller's Paykit setup exactly as Locks invoices are.
@@ -470,8 +473,8 @@ companion-approval operation, and returns only a coarse result. It accepts no
 URL, secret, or xpub through argv or `postMessage` and never writes those values
 to output. It does not accept a Paykit Server URL or perform a helper-to-server
 exchange. See [`docs/local-locks-demo.md`](docs/local-locks-demo.md) for the
-local-only logging and trust boundary. The helper still approves the older way, so the
-demo can't connect a Creator to this version.
+local-only logging and trust boundary. The helper still approves the older way, so it
+can't connect a Creator to this version.
 
 The composed PostgreSQL tests cover two independent Creators across restart and
 ephemeral Pubky AUTH/shared-state integration. Separate external adapter tests
@@ -792,30 +795,16 @@ The invoice API returns after durable intent commit. It does not wait for Encryp
 
 The rest of this section is about Locks invoices. For Marketplace orders see `prepare` above.
 
-Requests address the Reader identity, not a receiver folder. The Reader's App
-Registry must advertise a Noise key and at least one app with `payment_requests`
-and `outgoing_payments` enabled. Private Payment List sharing (`private_payments`)
-is not required: the invoice includes its payment destination. New
-invoice admission reads a cleanly missing registry at most three times, using
-full-jitter delays whose combined maximum is one second inside the existing
-15-second request deadline. Exhausted clean absence returns `503`
-`reader_setup_pending` with the safe message `reader wallet setup needed` and
-no `Retry-After` header; a present but incapable registry returns terminal `409`
-`reader_not_payable`. Transport/read failures return `503`
-`reader_registry_unavailable`, malformed or oversized registry data returns
-`502` `reader_registry_malformed`, and request-wide exhaustion remains `503`
-`dependency_timeout`. Invalid Reader identifiers return `400` `invalid_request`
-before discovery; malformed remote registry data remains a distinct `502`.
-A capable registry is not enough on its own: admission then reads the Reader's
-identity-signed Paykit Noise Key Authorization once. A missing record returns
-`503` `reader_setup_pending` (no `Retry-After`), and a record that fails
-verification (bad signature, another owner, unreadable) returns `409`
-`reader_not_payable`. A read failure returns `503` `reader_registry_unavailable`.
-Link setup still verifies the authorization before any delivery, because it can
-change after admission.
-These failures occur before xpub loading, address allocation, invoice
-persistence, or outbox insertion. Exact replay is checked first and returns its
-existing invoice without live registry discovery.
+A Reader needs a wallet: an app in their signed identity document whose certificate gives it the
+right to pay. The Creator's app on this server doesn't count as one. A Reader without a wallet gets
+`503` `reader_setup_pending`, with the safe message `reader wallet setup needed` and no
+`Retry-After` header. If none of their apps may pay, the answer is a terminal `409`
+`reader_not_payable`. A Homeserver that can't be read returns `503` `reader_registry_unavailable`,
+an identity document that isn't the Reader's own or can't be verified `502`
+`reader_registry_malformed`, and a request that takes longer than 15 seconds `503`
+`dependency_timeout`. Invalid Reader identifiers return `400` `invalid_request`.
+These failures occur before address allocation, invoice persistence, or outbox insertion. Exact
+replay is checked first and returns its existing invoice without looking for a wallet.
 
 Locks caller policy is code-specific, not status-class-wide. Its backend may
 retry `reader_setup_pending` and `reader_registry_malformed` only within the
@@ -825,9 +814,7 @@ that deadline. `reader_not_payable` is terminal. For a Marketplace order the cod
 immediately and provide an explicit wallet-setup or user retry action instead of
 rendering generic `Paykit unavailable`. This UI mapping is a required
 Marketplace-repository follow-up; it is not implemented here.
-Readers resolve each Payment Request by ID through the SDK request-aware resolver.
-Bound destinations have no Payment List version and never fall back to mutable
-private or public lists. Another invoice or app cannot replace the destination.
+Each Payment Request names its own destination, and nothing else can replace it.
 
 ## Bitcoin settlement semantics
 
@@ -855,12 +842,10 @@ payment window. Arbitrum additionally reports `finalized` from the verified
 canonical receipt and the RPC finalized block. Amounts and confirmation counts
 are never combined across rails.
 
-A request that Paykit before `v0.1.1-rc3` recorded as invalid only because the
-server fetched an in-time Acceptance after the proposal expiry is no longer
-invalid. Paykit now derives `accepted` for it, `proof_submitted` once a Payment
-Proof arrived, or `canceled` if the Acceptance crossed a payee Cancellation.
-The server stores that state. A status read that answered with a `409` conflict
-for such a request reports that lifecycle after the upgrade.
+A request is `accepted` once the Reader's proof of payment has arrived, or once a full payment
+that came in time is in a block, with or without a proof. Until the payment deadline a request
+without either stays `proposed`, because a payment that began in time can still show up. What the
+Reader declined or the Creator's side withdrew stays `rejected` or `canceled`.
 
 `payment_state: confirmed` means a payment is included in a block, not that it
 meets Locks' settlement policy. Locks must check the request lifecycle, then
@@ -871,21 +856,13 @@ finality. When both assets are paid, both observations remain available.
 
 Deploy this contract together with the matching Locks consumer.
 
-Before returning status, the server receives from the bundle's required
-counterparties, with exact required-target freshness checks, Creator-local SDK
-mutation serialization, and transactional target revalidation. Overlapping
-lookups for the same Creator, App, and bundle share receive work;
-each caller still projects current SDK state, looks up status, and revalidates its targets. Neither
-completed receive evidence nor payment status is cached. Missing or failed required-peer intake returns
-unavailable. Transport maintenance gives foreground work a turn between complete
-peer operations without interrupting admitted SDK work. Background lifecycle
-refresh retains bulk intake with bounded parallel inbox probes. Exact terminal
-response fixtures for Locks are published under
-`docs/fixtures/payment-request-status/`.
+The answer comes from the server's own records, which its workers keep up to date from the Creator's
+Dispatch feed and the chain. A Creator who has to connect again therefore still gets one. Exact
+terminal response fixtures for Locks are published under `docs/fixtures/payment-request-status/`.
 
 ## Payer, proof, and receipt exclusions
 
-The server receives and durably projects Paykit Payment Request acceptance, rejection, proof, and cancellation records, for Marketplace orders from the seller's Dispatch feed and for Locks invoices from the identity's shared SDK state. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
+The server receives and durably projects Paykit Payment Request acceptance, rejection, proof, and cancellation records from the seller's Dispatch feed. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
 
 Paykit Server sends Receipts only for a seller with a Paykit v0.2 app. It checks each
 Bitcoin proof against its own record of the order, its buyer and its seller, and sends the
@@ -972,7 +949,7 @@ other authorized apps through the SDK's recovery flow.
 - One xpub/account index per Creator at a time; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
-- Locks invoices don't work for sellers who connected with Paykit v0.2.
+- Marketplace orders take Bitcoin and USDT, Locks invoices only Bitcoin.
 - Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
   has read the proof, the order shows no payment.
 - If two sellers of a deployment have the same USDT address, a transfer that fits an open order of

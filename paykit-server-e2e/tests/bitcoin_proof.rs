@@ -184,7 +184,11 @@ struct LocksOrder {
 struct LocksPayloads;
 
 impl InvoicePayloadFactory for LocksPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let reader = parse_reader(BUYER).unwrap();
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(&reader, LOCKS_ADDRESS.to_owned()),

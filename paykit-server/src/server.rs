@@ -9,27 +9,19 @@ use std::{
 
 use crate::{
     application::{
-        connection_status::ConnectionStatusService,
-        create_invoice::{
-            AppRegistryDiscovery, CreateInvoiceService, LockFetchError, LockFetcher,
-            PaykitIntentBuilder, ReaderAuthorization, RegistryDiscoveryError,
-            SessionValidationError, SessionValidator,
-        },
+        create_invoice::{LockFetchError, LockFetcher},
         marketplace_lifecycle::MarketplaceLifecycleService,
         marketplace_status::MarketplaceStatusService,
         payment_drain::{
             PaymentDrainCleanupToken, PaymentDrainError, PaymentDrainOperations,
             PaymentDrainSummary,
         },
-        payment_request_status::{
-            PaymentRequestStatusError, PaymentRequestStatusOperations, PaymentRequestStatusSummary,
-        },
+        payment_request_status::PaymentRequestStatusOperations,
         payment_status::PaymentStatusService,
-        provider_v2::ProviderV2Service,
     },
     config::{Config, OutboxConfig, PaykitConfig, PaykitNetwork},
     crypto::Crypto,
-    domain::locks::{BundleId, CreatorPubky, PubkyLockResource, ReaderPubky},
+    domain::locks::{CreatorPubky, PubkyLockResource},
     http::{self, auth::SignedServiceAuth},
     paykit::{
         ALLOWANCE_INTAKE_COOLDOWN, ALLOWANCE_INTAKE_PASS_DEADLINE, AllowanceIntake,
@@ -39,13 +31,16 @@ use crate::{
     persistence::{
         CreatorStore, InvoiceStore, MarketplacePreparationStore, OutboxRetryClass, OutboxStore,
         PaymentDrainStore, PaymentRequestLifecycleStore, PersistenceError, ProcessLock,
-        ProcessLockLoss, ProcessLockState, ProcessLockTiming, ProcessOwnership,
-        release_process_ownership,
+        ProcessLockLoss, ProcessLockState, ProcessLockTiming, ProcessOwnership, SellerAppStage,
+        identity_key, release_process_ownership,
     },
     runtime::{PostgresDependency, Runtime, operational_router},
     seller_app::{SellerAppEnv, SellerAppHost},
-    seller_connections::{SellerConnections, seller_preparation, seller_status},
-    seller_feeds::SellerFeeds,
+    seller_connections::{
+        SellerConnections, seller_connection_status, seller_invoices, seller_invoices_v2,
+        seller_preparation, seller_status,
+    },
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     seller_payments::SellerPayments,
     seller_setup::SellerSetups,
@@ -65,11 +60,9 @@ use crate::{
 use async_trait::async_trait;
 use axum::{Extension, Router};
 use locks_core::lock_policy::ContentLock;
-use paykit_lib::{
-    PaykitAppRegistry, PaykitError, get_paykit_app_registry, get_paykit_noise_key_authorization,
-};
-use paykit_sdk::{PaykitSdkError, PubkyPublicKey, PubkySessionProvider};
-use pubky::{Pubky, errors::RequestError};
+use paykit_sdk::PaykitSdkError;
+use pubky::Pubky;
+use pubky_dispatch_client::{app::HomeserverReader, transport::TransportError};
 use sqlx::PgPool;
 use thiserror::Error;
 use tokio::{task::JoinSet, time::MissedTickBehavior};
@@ -321,52 +314,32 @@ impl Server {
         .with_bitcoin_network(config.deployment_invariants().bitcoin_network.clone())
         .with_runtime(runtime.clone());
 
-        let session_validator = Arc::new(CreatorSessionValidator {
-            creators: creators.clone(),
-            sessions: sessions.clone(),
-            identity_states: IdentityStateReads::default(),
-        });
         let exchange_rates: Arc<dyn crate::application::invoice_pricing::ExchangeRates> = Arc::new(
             crate::application::invoice_pricing::FeedRates::new(&config.exchange_rate)
                 .map_err(|_| ServerBuildError::ExchangeRates)?,
         );
+        let network = &config.deployment_invariants().bitcoin_network;
         let invoice_service = Arc::new(
-            CreateInvoiceService::with_invoice_windows(
-                session_validator.clone(),
-                Arc::new(PubkyLockFetcher {
-                    storage: pubky.public_storage(),
+            seller_invoices(
+                seller_orders.clone(),
+                Arc::new(PublicLocks {
+                    files: seller_feeds.host().homeserver().clone(),
                     max_bytes: config.limits.lock_resource_bytes,
                     timeout: config.limits.lock_fetch_timeout,
                 }),
-                Arc::new(PubkyAppRegistryDiscovery {
-                    storage: pubky.public_storage(),
-                }),
-                config.paykit.app_id.clone(),
-                Arc::new(creators.clone()),
-                config.deployment_invariants().bitcoin_network.clone(),
-                Arc::new(invoices.clone()),
-                Arc::new(PaykitIntentBuilder::new(
-                    config.deployment_invariants().bitcoin_network.clone(),
-                )),
-                config.paykit.payment_window,
+                invoices.clone(),
+                &config.paykit,
+                network.clone(),
             )
-            .with_usdt(usdt.is_some())
-            .with_conversion_payment_window(config.paykit.conversion_payment_window)
             .with_exchange_rates(exchange_rates.clone()),
         );
         let provider_v2_service = Arc::new(
-            ProviderV2Service::new(
-                session_validator.clone(),
-                Arc::new(PubkyAppRegistryDiscovery {
-                    storage: pubky.public_storage(),
-                }),
-                Arc::new(creators.clone()),
+            seller_invoices_v2(
+                seller_orders.clone(),
                 invoices.clone(),
-                config.paykit.app_id.clone(),
-                config.deployment_invariants().bitcoin_network.clone(),
+                &config.paykit,
+                network.clone(),
             )
-            .with_usdt(usdt.is_some())
-            .with_conversion_payment_window(config.paykit.conversion_payment_window)
             .with_exchange_rates(exchange_rates.clone()),
         );
         let marketplace_preparation_service = Arc::new(
@@ -374,7 +347,7 @@ impl Server {
                 seller_feeds.clone(),
                 marketplace_preparations.clone(),
                 &config.paykit,
-                config.deployment_invariants().bitcoin_network.clone(),
+                network.clone(),
             )
             .with_usdt(usdt.is_some())
             .with_exchange_rates(exchange_rates),
@@ -386,31 +359,19 @@ impl Server {
         let marketplace_status_service = Arc::new(MarketplaceStatusService::new(
             marketplace_preparations.clone(),
         ));
-        let connection_status_service = Arc::new(ConnectionStatusService::new(
-            Arc::new(invoices.clone()),
-            Arc::new(sessions.clone()),
+        let connection_status_service = Arc::new(seller_connection_status(
+            seller_feeds.clone(),
+            invoices.clone(),
         ));
         let status_service = Arc::new(PaymentStatusService::new(Arc::new(invoices.clone())));
         let payment_drain_operations: Arc<dyn PaymentDrainOperations> =
             Arc::new(ProductionPaymentDrainOperations {
                 crypto: crypto.clone(),
-                creators: creators.clone(),
-                sessions: sessions.clone(),
-                lifecycles: payment_request_lifecycles.clone(),
                 drains: payment_drains,
-                invoices: invoices.clone(),
-                usdt: usdt.clone(),
-                paykit: config.paykit.clone(),
+                orders: seller_orders.clone(),
             });
         let payment_request_status_operations: Arc<dyn PaymentRequestStatusOperations> =
-            Arc::new(ProductionPaymentRequestStatusOperations {
-                creators: creators.clone(),
-                sessions: sessions.clone(),
-                lifecycles: payment_request_lifecycles.clone(),
-                statuses: invoices.clone(),
-                usdt: usdt.clone(),
-                paykit: config.paykit.clone(),
-            });
+            Arc::new(invoices.clone());
         let setup_status_service = Arc::new(seller_status(seller_feeds, usdt.is_some()));
         let signed_auth = Arc::new(SignedServiceAuth::from_config(&config));
         let business_routes = http::setup::setup_router_with_trusted_proxy_hops(
@@ -1782,13 +1743,8 @@ impl AdapterBuildError {
 #[derive(Clone)]
 struct ProductionPaymentDrainOperations {
     crypto: Arc<Crypto>,
-    creators: CreatorStore,
-    sessions: CreatorSessions,
-    lifecycles: PaymentRequestLifecycleStore,
     drains: PaymentDrainStore,
-    invoices: InvoiceStore,
-    usdt: Option<crate::usdt::ArbitrumVerifier>,
-    paykit: PaykitConfig,
+    orders: Arc<SellerOrders>,
 }
 
 #[async_trait]
@@ -1797,30 +1753,19 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
         &self,
         lock_resource: &PubkyLockResource,
     ) -> Result<PaymentDrainSummary, PaymentDrainError> {
-        if let Some(replay) = self
-            .drains
-            .exact_replay(lock_resource)
-            .await
-            .map_err(|_| PaymentDrainError::Unavailable)?
-        {
-            return Ok(self.summary(replay));
+        let creator = lock_resource.creator();
+        if let Some(replay) = self.lookup(lock_resource).await? {
+            return Ok(replay);
         }
-        let (creator_id, credentials) = self
-            .creators
-            .load_with_id(lock_resource.creator())
-            .await
-            .map_err(|_| PaymentDrainError::Unavailable)?;
-        if credentials.creator() != lock_resource.creator() {
-            return Err(PaymentDrainError::Unavailable);
-        }
-        let sessions = self.sessions.provider(lock_resource.creator());
-        let adapter = PaykitAdapter::new(creator_id, sessions, &self.paykit)
-            .map_err(|_| PaymentDrainError::Unavailable)?
-            .with_usdt(self.invoices.clone(), self.usdt.clone());
-        adapter
-            .reconcile_and_create_payment_drain(&self.lifecycles, &self.drains, lock_resource)
-            .await
-            .map(|snapshot| self.summary(snapshot))
+        let feed_read = self.read_answers(creator).await?;
+        let drain = self.drains.create(lock_resource, feed_read).await;
+        let drain = drain.map_err(|error| match error {
+            PersistenceError::Conflict => PaymentDrainError::Conflict,
+            _ => PaymentDrainError::Unavailable,
+        })?;
+        // The readers hear of the withdrawn requests now.
+        self.orders.new_order(creator);
+        Ok(self.summary(drain))
     }
 
     async fn lookup(
@@ -1850,82 +1795,34 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
 }
 
 impl ProductionPaymentDrainOperations {
+    /// Reads the creator's feed to its end, because a reader's answer can still be waiting there.
+    /// An approved app joins first. Returns `false` without a working app: nobody can read the feed,
+    /// and the lock goes all the same.
+    async fn read_answers(&self, creator: &CreatorPubky) -> Result<bool, PaymentDrainError> {
+        let feeds = self.orders.feeds();
+        let app = feeds.host().apps().app_of(creator).await;
+        let app = app.map_err(|_| PaymentDrainError::Unavailable)?;
+        if let Some((id, SellerAppStage::Approved)) = app {
+            match feeds.connect(id).await {
+                Ok(_) => {}
+                // It can't join any more.
+                Err(SellerFeedError::App(error)) if error.needs_reconnect() => {}
+                Err(_) => return Err(PaymentDrainError::Unavailable),
+            }
+        }
+        match feeds.read(creator).await {
+            Ok((true, _)) => Ok(true),
+            Err(SellerFeedError::ReconnectRequired) => Ok(false),
+            Ok((false, _)) | Err(_) => Err(PaymentDrainError::Unavailable),
+        }
+    }
+
     fn summary(&self, snapshot: crate::persistence::PaymentDrainSnapshot) -> PaymentDrainSummary {
         let token = self.crypto.payment_drain_cleanup_token(snapshot.drain_id());
         PaymentDrainSummary::from_snapshot(
             snapshot,
             PaymentDrainCleanupToken::from_bytes(*token.as_bytes()),
         )
-    }
-}
-
-#[derive(Clone)]
-struct ProductionPaymentRequestStatusOperations {
-    creators: CreatorStore,
-    sessions: CreatorSessions,
-    lifecycles: PaymentRequestLifecycleStore,
-    statuses: InvoiceStore,
-    usdt: Option<crate::usdt::ArbitrumVerifier>,
-    paykit: PaykitConfig,
-}
-
-#[async_trait]
-impl PaymentRequestStatusOperations for ProductionPaymentRequestStatusOperations {
-    async fn lookup(
-        &self,
-        creator: &CreatorPubky,
-        bundle_id: &BundleId,
-    ) -> Result<Option<PaymentRequestStatusSummary>, PaymentRequestStatusError> {
-        if !self
-            .statuses
-            .invoice_exists(creator, bundle_id)
-            .await
-            .map_err(|error| {
-                crate::diagnostics::failure(
-                    "payment_request_status",
-                    "invoice_existence_check",
-                    error.diagnostic_label(),
-                );
-                PaymentRequestStatusError::Unavailable
-            })?
-        {
-            return Ok(None);
-        }
-        let (creator_id, credentials) =
-            self.creators.load_with_id(creator).await.map_err(|error| {
-                crate::diagnostics::failure(
-                    "payment_request_status",
-                    "creator_credentials_load",
-                    error.diagnostic_label(),
-                );
-                PaymentRequestStatusError::Unavailable
-            })?;
-        if credentials.creator() != creator {
-            crate::diagnostics::failure(
-                "payment_request_status",
-                "creator_credentials_check",
-                "creator_mismatch",
-            );
-            return Err(PaymentRequestStatusError::Unavailable);
-        }
-        let sessions = self.sessions.provider(creator);
-        let adapter = PaykitAdapter::new(creator_id, sessions, &self.paykit)
-            .map_err(|_| {
-                crate::diagnostics::failure(
-                    "payment_request_status",
-                    "paykit_adapter_construction",
-                    "invalid_configuration",
-                );
-                PaymentRequestStatusError::Unavailable
-            })?
-            .with_usdt(self.statuses.clone(), self.usdt.clone());
-        adapter
-            .reconcile_and_lookup_payment_request_status(
-                &self.lifecycles,
-                &self.statuses,
-                bundle_id,
-            )
-            .await
     }
 }
 
@@ -2789,310 +2686,63 @@ fn map_electrum_error(_: ObserverError) -> ServerBuildError {
     ServerBuildError::Electrum
 }
 
-#[derive(Clone)]
-struct CreatorSessionValidator {
-    creators: CreatorStore,
-    sessions: CreatorSessions,
-    identity_states: IdentityStateReads,
-}
-
-/// How long a Creator's last identity state read stands in for one that lost
-/// the shared-state lock. It outlasts the SDK's 5-minute uncertain-write
-/// cooldown, during which another holder keeps the lock.
-const IDENTITY_STATE_BUSY_GRACE: Duration = Duration::from_secs(10 * 60);
-
-/// When each Creator's identity state was last read. Reading it takes the
-/// Creator's shared-state write lock, which Bitkit, the outbox workers and
-/// concurrent readiness checks also take, so a busy lock says nothing about
-/// whether the state is there.
-#[derive(Clone, Default)]
-struct IdentityStateReads {
-    read_at: Arc<std::sync::Mutex<std::collections::HashMap<String, tokio::time::Instant>>>,
-}
-
-impl IdentityStateReads {
-    /// The outcome of the identity state step: a read state is recorded, and a
-    /// read that lost the lock passes when the state was read within
-    /// [`IDENTITY_STATE_BUSY_GRACE`]. Every other failure is unchanged.
-    fn outcome(
-        &self,
-        creator: &CreatorPubky,
-        loaded: Result<bool, PaykitSdkError>,
-        now: tokio::time::Instant,
-    ) -> Result<(), SessionValidationError> {
-        let mut read_at = self
-            .read_at
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        match loaded {
-            Ok(true) => {
-                read_at.retain(|_, at| now.duration_since(*at) < IDENTITY_STATE_BUSY_GRACE);
-                read_at.insert(creator.to_string(), now);
-                Ok(())
-            }
-            Ok(false) => {
-                read_at.remove(&creator.to_string());
-                Err(SessionValidationError::Invalid)
-            }
-            Err(PaykitSdkError::SharedStateBusy { .. })
-                if read_at
-                    .get(&creator.to_string())
-                    .is_some_and(|at| now.duration_since(*at) < IDENTITY_STATE_BUSY_GRACE) =>
-            {
-                Ok(())
-            }
-            Err(error) => {
-                let mapped = map_session_validation_error(error);
-                Err(session_failure("identity_state_load", mapped))
-            }
-        }
-    }
-}
-
-#[async_trait]
-impl SessionValidator for CreatorSessionValidator {
-    async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
-        if !self
-            .creators
-            .setup_complete(creator)
-            .await
-            .map_err(|error| {
-                crate::diagnostics::failure(
-                    "creator_session_validation",
-                    "setup_state_load",
-                    error.diagnostic_label(),
-                );
-                SessionValidationError::Unavailable
-            })?
-        {
-            return Err(SessionValidationError::Invalid);
-        }
-        let provider = self.sessions.provider(creator);
-        let access = provider
-            .load_session_access()
-            .await
-            .map_err(|error| {
-                let mapped = map_session_validation_error(error);
-                session_failure("session_access_load", mapped)
-            })?
-            .ok_or(SessionValidationError::Invalid)?;
-        access
-            .session
-            .revalidate()
-            .await
-            .map_err(|error| {
-                let mapped = classify_pubky_session_error(&error);
-                session_failure("session_revalidation", mapped)
-            })?
-            .ok_or(SessionValidationError::Invalid)?;
-        let owner = access
-            .public_key()
-            .and_then(|key| key.to_public_key())
-            .map_err(|error| {
-                let mapped = map_session_validation_error(error);
-                session_failure("session_public_key", mapped)
-            })?;
-        let authorization = paykit_lib::get_paykit_noise_key_authorization(
-            &access.outbox_client.public_storage(),
-            &owner,
-        )
-        .await
-        .map_err(|error| match error {
-            paykit_lib::PaykitError::Transport { .. } => session_failure(
-                "creator_noise_key_authorization_fetch",
-                SessionValidationError::Unavailable,
-            ),
-            _ => SessionValidationError::Invalid,
-        })?
-        .ok_or(SessionValidationError::Invalid)?;
-        let registry =
-            paykit_lib::get_paykit_app_registry(&access.outbox_client.public_storage(), &owner)
-                .await
-                .map_err(|_| {
-                    session_failure(
-                        "creator_app_registry_fetch",
-                        SessionValidationError::Unavailable,
-                    )
-                })?
-                .ok_or(SessionValidationError::Invalid)?;
-        let key = access
-            .paykit_identity_secret_key
-            .as_ref()
-            .ok_or(SessionValidationError::Invalid)?;
-        crate::real_setup::verify_authorized_key(&authorization, key)
-            .map_err(|_| SessionValidationError::Invalid)?;
-        let app_id =
-            paykit_lib::PaykitAppId::new(crate::config::PAYKIT_APP_ID).expect("static app id");
-        if registry.apps().get(&app_id) != Some(&crate::real_setup::server_app()) {
-            return Err(SessionValidationError::Invalid);
-        }
-        use paykit_sdk::StorageAdapter;
-        let loaded = paykit_sdk::PubkySharedStateStorage::new(provider)
-            .transaction(|tx| Ok(tx.load_identity_state()))
-            .await
-            .map(|state| state.is_some());
-        self.identity_states
-            .outcome(creator, loaded, tokio::time::Instant::now())
-    }
-}
-
-fn session_failure(stage: &'static str, error: SessionValidationError) -> SessionValidationError {
-    if error == SessionValidationError::Unavailable {
-        crate::diagnostics::failure("creator_session_validation", stage, "unavailable");
-    }
-    error
-}
-
-fn map_session_validation_error(error: PaykitSdkError) -> SessionValidationError {
-    match error {
-        PaykitSdkError::Identity { source, .. } => match source {
-            None => SessionValidationError::Invalid,
-            Some(source) => match source.downcast_ref::<pubky::Error>() {
-                Some(error) => classify_pubky_session_error(error),
-                None => SessionValidationError::Unavailable,
-            },
-        },
-        PaykitSdkError::Protocol { .. } | PaykitSdkError::Policy { .. } => {
-            SessionValidationError::Invalid
-        }
-        _ => SessionValidationError::Unavailable,
-    }
-}
-
-fn classify_pubky_session_error(error: &pubky::Error) -> SessionValidationError {
-    match error {
-        pubky::Error::Authentication(_) | pubky::Error::Parse(_) => SessionValidationError::Invalid,
-        pubky::Error::Request(RequestError::Validation { .. }) => SessionValidationError::Invalid,
-        // Untyped HTTP errors cannot distinguish revoked grants from recoverable PoP failures.
-        pubky::Error::Request(_) | pubky::Error::Pkarr(_) | pubky::Error::Build(_) => {
-            SessionValidationError::Unavailable
-        }
-    }
-}
-
-#[derive(Clone)]
-struct PubkyLockFetcher {
-    storage: pubky::PublicStorage,
+/// Reads locks from the Creators' public files.
+struct PublicLocks {
+    files: Arc<dyn HomeserverReader>,
     max_bytes: u64,
     timeout: Duration,
 }
 
 #[async_trait]
-impl LockFetcher for PubkyLockFetcher {
+impl LockFetcher for PublicLocks {
     async fn fetch(&self, resource: &PubkyLockResource) -> Result<ContentLock, LockFetchError> {
-        tokio::time::timeout(self.timeout, self.fetch_inner(resource))
+        let failure = |stage, class, error| {
+            crate::diagnostics::failure("invoice_create", stage, class);
+            error
+        };
+        let creator = resource.creator();
+        let invalid = |_| LockFetchError::Invalid;
+        let key = identity_key(creator).map_err(invalid)?;
+        let address = resource.to_string();
+        let path = address
+            .strip_prefix(&creator.to_string())
+            .ok_or(LockFetchError::Invalid)?;
+        let file = tokio::time::timeout(self.timeout, self.files.get(key, path.to_owned()))
             .await
-            .map_err(|_| {
-                crate::diagnostics::failure("invoice_create", "lock_fetch", "timeout");
-                LockFetchError::Unavailable
-            })?
-    }
-}
-
-impl PubkyLockFetcher {
-    async fn fetch_inner(
-        &self,
-        resource: &PubkyLockResource,
-    ) -> Result<ContentLock, LockFetchError> {
-        let mut response =
-            self.storage
-                .get(resource.to_string())
-                .await
-                .map_err(|error| match error {
-                    pubky::Error::Request(RequestError::Server { status, .. })
-                        if status.as_u16() == 404 =>
-                    {
-                        crate::diagnostics::failure("invoice_create", "lock_fetch", "not_found");
-                        LockFetchError::NotFound
-                    }
-                    _ => {
-                        crate::diagnostics::failure("invoice_create", "lock_fetch", "unavailable");
-                        LockFetchError::Unavailable
-                    }
-                })?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| {
-            crate::diagnostics::failure("invoice_create", "lock_body_read", "unavailable");
-            LockFetchError::Unavailable
-        })? {
-            let next_len = bytes
-                .len()
-                .checked_add(chunk.len())
-                .ok_or(LockFetchError::Invalid)?;
-            if u64::try_from(next_len).map_err(|_| LockFetchError::Invalid)? > self.max_bytes {
-                crate::diagnostics::failure(
-                    "invoice_create",
-                    "lock_body_read",
-                    "payload_too_large",
-                );
-                return Err(LockFetchError::Invalid);
+            .map_err(|_| failure("lock_fetch", "timeout", LockFetchError::Unavailable))?;
+        let too_large = || {
+            failure(
+                "lock_body_read",
+                "payload_too_large",
+                LockFetchError::Invalid,
+            )
+        };
+        let bytes = match file {
+            Ok(Some(bytes)) if bytes.len() as u64 > self.max_bytes => return Err(too_large()),
+            Err(TransportError::TooLarge(_)) => return Err(too_large()),
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Err(failure("lock_fetch", "not_found", LockFetchError::NotFound)),
+            Err(_) => {
+                return Err(failure(
+                    "lock_fetch",
+                    "unavailable",
+                    LockFetchError::Unavailable,
+                ));
             }
-            bytes.extend_from_slice(&chunk);
-        }
-        let lock: ContentLock = serde_json::from_slice(&bytes).map_err(|_| {
-            crate::diagnostics::failure("invoice_create", "lock_parse", "invalid_json");
-            LockFetchError::Invalid
-        })?;
-        let path = lock.content_lock_path().map_err(|_| {
-            crate::diagnostics::failure("invoice_create", "lock_parse", "invalid_path");
-            LockFetchError::Invalid
-        })?;
-        if format!("{}{}", resource.creator(), path) != resource.to_string() {
-            crate::diagnostics::failure("invoice_create", "lock_validation", "resource_mismatch");
-            return Err(LockFetchError::Invalid);
+        };
+        let lock: ContentLock = serde_json::from_slice(&bytes)
+            .map_err(|_| failure("lock_parse", "invalid_json", LockFetchError::Invalid))?;
+        let locks_path = lock
+            .content_lock_path()
+            .map_err(|_| failure("lock_parse", "invalid_path", LockFetchError::Invalid))?;
+        if locks_path.to_string() != path {
+            return Err(failure(
+                "lock_validation",
+                "resource_mismatch",
+                LockFetchError::Invalid,
+            ));
         }
         Ok(lock)
-    }
-}
-
-#[derive(Clone)]
-struct PubkyAppRegistryDiscovery {
-    storage: pubky::PublicStorage,
-}
-
-#[async_trait]
-impl AppRegistryDiscovery for PubkyAppRegistryDiscovery {
-    async fn discover(
-        &self,
-        reader: &ReaderPubky,
-    ) -> Result<Option<PaykitAppRegistry>, RegistryDiscoveryError> {
-        let reader = PubkyPublicKey::from_raw_or_app_key(reader.to_string())
-            .and_then(|key| key.to_public_key())
-            .map_err(|_| RegistryDiscoveryError::InvalidRequest)?;
-        get_paykit_app_registry(&self.storage, &reader)
-            .await
-            .or_else(|error| match error {
-                PaykitError::NotFound(_) => Ok(None),
-                PaykitError::Transport { .. } => Err(RegistryDiscoveryError::Unavailable),
-                PaykitError::InvalidData { .. } | PaykitError::Validation(_) => {
-                    Err(RegistryDiscoveryError::Malformed)
-                }
-            })
-    }
-
-    async fn authorization(
-        &self,
-        reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        let reader = PubkyPublicKey::from_raw_or_app_key(reader.to_string())
-            .and_then(|key| key.to_public_key())
-            .map_err(|_| RegistryDiscoveryError::InvalidRequest)?;
-        reader_authorization(get_paykit_noise_key_authorization(&self.storage, &reader).await)
-    }
-}
-
-/// Deserializing the record verifies the identity signature and pins the owner,
-/// so only `Ok(Some(_))` is verified.
-fn reader_authorization<T>(
-    fetched: Result<Option<T>, PaykitError>,
-) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-    match fetched {
-        Ok(Some(_)) => Ok(ReaderAuthorization::Verified),
-        Ok(None) | Err(PaykitError::NotFound(_)) => Ok(ReaderAuthorization::Missing),
-        Err(PaykitError::InvalidData { .. } | PaykitError::Validation(_)) => {
-            Ok(ReaderAuthorization::Invalid)
-        }
-        Err(PaykitError::Transport { .. }) => Err(RegistryDiscoveryError::Unavailable),
     }
 }
 
@@ -3461,94 +3111,6 @@ mod tests {
         );
     }
 
-    fn busy() -> Result<bool, PaykitSdkError> {
-        Err(PaykitSdkError::SharedStateBusy {
-            context: "Pubky shared state remains locked; retry later".into(),
-            source: None,
-        })
-    }
-
-    #[test]
-    fn a_busy_shared_state_lock_keeps_a_recently_read_identity_state() {
-        let reads = IdentityStateReads::default();
-        let creator = crate::domain::locks::parse_creator(
-            "pubky3f4khszd4gzg38bsazw88dmcfws36js9ct19s9dikb3a9ht3r84y",
-        )
-        .expect("creator");
-        let start = tokio::time::Instant::now();
-
-        assert_eq!(
-            reads.outcome(&creator, busy(), start),
-            Err(SessionValidationError::Unavailable),
-            "a busy lock with no earlier read cannot say"
-        );
-        assert_eq!(reads.outcome(&creator, Ok(true), start), Ok(()));
-        assert_eq!(
-            reads.outcome(&creator, busy(), start + Duration::from_secs(5 * 60)),
-            Ok(()),
-            "a busy lock within the grace keeps the earlier read"
-        );
-        assert_eq!(
-            reads.outcome(&creator, busy(), start + IDENTITY_STATE_BUSY_GRACE),
-            Err(SessionValidationError::Unavailable),
-            "the grace runs from the last read, not the last busy answer"
-        );
-        assert_eq!(
-            reads.outcome(
-                &creator,
-                Err(PaykitSdkError::Transport {
-                    context: "read encrypted Pubky shared state".into(),
-                    source: None,
-                }),
-                start + Duration::from_secs(1),
-            ),
-            Err(SessionValidationError::Unavailable),
-            "only a busy lock is covered"
-        );
-        assert_eq!(
-            reads.outcome(&creator, Ok(false), start + Duration::from_secs(2)),
-            Err(SessionValidationError::Invalid)
-        );
-        assert_eq!(
-            reads.outcome(&creator, busy(), start + Duration::from_secs(3)),
-            Err(SessionValidationError::Unavailable),
-            "missing identity state forgets the earlier read"
-        );
-    }
-
-    #[test]
-    fn reader_authorization_is_verified_only_for_a_fetched_record() {
-        let cases = [
-            (Ok(Some(())), Ok(ReaderAuthorization::Verified)),
-            (Ok(None), Ok(ReaderAuthorization::Missing)),
-            (
-                Err(PaykitError::NotFound("gone".into())),
-                Ok(ReaderAuthorization::Missing),
-            ),
-            (
-                Err(PaykitError::InvalidData {
-                    context: "bad signature".into(),
-                    source: None,
-                }),
-                Ok(ReaderAuthorization::Invalid),
-            ),
-            (
-                Err(PaykitError::Validation("other owner".into())),
-                Ok(ReaderAuthorization::Invalid),
-            ),
-            (
-                Err(PaykitError::Transport {
-                    context: "read failed".into(),
-                    source: anyhow::anyhow!("connection reset"),
-                }),
-                Err(RegistryDiscoveryError::Unavailable),
-            ),
-        ];
-        for (fetched, expected) in cases {
-            assert_eq!(reader_authorization(fetched), expected);
-        }
-    }
-
     #[test]
     fn setup_auth_relay_matches_the_configured_pubky_network() {
         let configured = Url::parse("https://relay.shop.example/inbox").unwrap();
@@ -3564,104 +3126,6 @@ mod tests {
 
     const CONFIG_KEY: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
     const CONFIG_MASTER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
-
-    #[test]
-    fn invalid_grant_session_is_invalid_not_dependency_unavailable() {
-        let error = PaykitSdkError::Identity {
-            context: "expired grant".into(),
-            source: None,
-        };
-        assert_eq!(
-            map_session_validation_error(error),
-            SessionValidationError::Invalid
-        );
-    }
-
-    #[tokio::test]
-    async fn untyped_pubky_unauthorized_restore_does_not_require_setup() {
-        use crate::application::setup_status::{SetupStatus, SetupStatusService};
-
-        struct UnauthorizedSession(&'static str);
-
-        #[async_trait]
-        impl SessionValidator for UnauthorizedSession {
-            async fn validate(&self, _: &CreatorPubky) -> Result<(), SessionValidationError> {
-                Err(map_session_validation_error(PaykitSdkError::Identity {
-                    context: "restore Pubky grant session".into(),
-                    source: Some(
-                        pubky::Error::Request(RequestError::Server {
-                            status: pubky::StatusCode::UNAUTHORIZED,
-                            message: self.0.into(),
-                        })
-                        .into(),
-                    ),
-                }))
-            }
-        }
-
-        let creator = crate::domain::locks::parse_creator(CONFIG_KEY).unwrap();
-        for message in [
-            "invalid PoP proof: PoP audience mismatch",
-            "invalid PoP proof: PoP timestamp out of range",
-            "PoP nonce already used",
-            "Grant has been revoked",
-            "Unauthorized",
-        ] {
-            let sessions = Arc::new(UnauthorizedSession(message));
-            assert_eq!(
-                sessions.validate(&creator).await,
-                Err(SessionValidationError::Unavailable)
-            );
-            assert_eq!(
-                SetupStatusService::new(sessions).status(&creator).await,
-                SetupStatus::Unavailable
-            );
-        }
-    }
-
-    #[test]
-    fn transient_pubky_server_errors_remain_unavailable() {
-        for status in [
-            pubky::StatusCode::MISDIRECTED_REQUEST,
-            pubky::StatusCode::SERVICE_UNAVAILABLE,
-            pubky::StatusCode::TOO_MANY_REQUESTS,
-        ] {
-            let error = PaykitSdkError::Identity {
-                context: "restore Pubky grant session".into(),
-                source: Some(
-                    pubky::Error::Request(pubky::errors::RequestError::Server {
-                        status,
-                        message: "temporary outage".into(),
-                    })
-                    .into(),
-                ),
-            };
-
-            assert_eq!(
-                map_session_validation_error(error),
-                SessionValidationError::Unavailable
-            );
-        }
-    }
-
-    #[test]
-    fn definitive_pubky_auth_parse_and_validation_errors_are_invalid() {
-        for error in [
-            pubky::Error::Authentication(pubky::errors::AuthError::RequestExpired),
-            pubky::Error::Parse(url::ParseError::EmptyHost),
-            pubky::Error::Request(pubky::errors::RequestError::Validation {
-                message: "malformed stored grant".into(),
-            }),
-        ] {
-            assert_eq!(
-                map_session_validation_error(PaykitSdkError::Identity {
-                    context: "restore Pubky grant session".into(),
-                    source: Some(error.into()),
-                }),
-                SessionValidationError::Invalid
-            );
-        }
-    }
 
     #[test]
     fn pending_links_do_not_inflate_failure_backoff() {

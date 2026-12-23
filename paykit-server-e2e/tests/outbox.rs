@@ -911,7 +911,11 @@ struct Payloads {
 }
 
 impl InvoicePayloadFactory for Payloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = format!("outbox-test-address-{child_index}");
         let base = common::payment_intent(&self.reader, address);
         let mut terms = base.terms().unwrap().clone();

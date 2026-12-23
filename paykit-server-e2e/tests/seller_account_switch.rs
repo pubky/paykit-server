@@ -841,7 +841,7 @@ fn an_order_of_locks_follows_the_same_rule() {
         let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
         assert_eq!(status.request_state().as_str(), "canceled");
         let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
-        assert!(drains.create(&drained).await.unwrap().completed());
+        assert!(drains.create(&drained, true).await.unwrap().completed());
         world.database.cleanup().await;
     });
 }
