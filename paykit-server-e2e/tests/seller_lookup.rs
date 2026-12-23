@@ -459,6 +459,28 @@ fn an_order_never_takes_the_request_of_another() {
     });
 }
 
+#[test]
+fn a_request_that_two_orders_could_have_sent_is_given_to_neither() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let first = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_before_saving(&world, creator, first).await;
+        let second = repeated_order(&world, creator, &buyer, "order", "second").await;
+        start_only(&world, creator).await;
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(creator).await.unwrap();
+            orders.send(creator).await.unwrap();
+            for order in [first, second] {
+                assert_order(&world, order, "sending", None).await;
+            }
+            assert_eq!(references(&buyer.requests().await), ["order"]);
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// Another app of the seller can have used the same reference.
 #[test]
 fn an_order_takes_no_request_that_may_not_be_its_own() {

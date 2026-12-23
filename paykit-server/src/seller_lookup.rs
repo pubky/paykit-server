@@ -30,11 +30,15 @@ pub(crate) async fn look_up(
     all_sent: bool,
 ) -> Result<Vec<(UnclearRequest, Option<SentRequest>)>, SellerAppError> {
     let mut decided = Vec::new();
-    for order in unclear {
-        let mut found = sales.iter_mut().filter(|sale| may_be_of(sale, &order));
+    for order in &unclear {
+        let like_it = |other: &&UnclearRequest| {
+            other.buyer == order.buyer && other.payment_reference == order.payment_reference
+        };
+        let alone = unclear.iter().filter(like_it).count() == 1;
+        let mut found = sales.iter_mut().filter(|sale| may_be_of(sale, order));
         match (found.next(), found.next()) {
-            (Some(sale), None) => match recorded(paykit, &order, sale).await {
-                Ok(request) => decided.push((order, Some(request))),
+            (Some(sale), None) if alone => match recorded(paykit, order, sale).await {
+                Ok(request) => decided.push((order.clone(), Some(request))),
                 Err(error) if error.ends_use() => return Err(error),
                 // Trouble with one order doesn't hold up the others.
                 Err(_) => tracing::warn!(
@@ -42,11 +46,11 @@ pub(crate) async fn look_up(
                     "The request of an order can't be looked up in the seller's app"
                 ),
             },
-            (Some(_), Some(_)) => tracing::warn!(
+            (Some(_), _) => tracing::warn!(
                 event = "paykit_unclear_request_ambiguous",
-                "Several requests in a seller's app could be the one of an order"
+                "A request in a seller's app could be the one of an order, or belong to another"
             ),
-            (None, _) if all_sent => decided.push((order, None)),
+            (None, _) if all_sent => decided.push((order.clone(), None)),
             (None, _) => {}
         }
     }
