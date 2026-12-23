@@ -295,7 +295,7 @@ impl SellerOrders {
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
-                        requests.refused(&request).await?;
+                        in_time(requests.refused(store, &request).await?)?;
                         continue;
                     };
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
@@ -303,10 +303,14 @@ impl SellerOrders {
                     }
                     match give(paykit, store, &requests, &seller, sale, &request).await {
                         Ok(Given::Done) => {}
-                        Ok(Given::Refused) => requests.refused(&request).await?,
+                        Ok(Given::Refused) => {
+                            in_time(requests.refused(store, &request).await?)?;
+                        }
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
-                        Ok(Given::Later) | Err(_) => requests.give_later(&request).await?,
+                        Ok(Given::Later) | Err(_) => {
+                            in_time(requests.give_later(store, &request).await?)?;
+                        }
                     }
                 }
                 Ok(())
@@ -409,6 +413,15 @@ fn can_go_later(error: &PaykitError) -> bool {
     )
 }
 
+/// Ends the use of an app that a later opening has taken over, so that nothing was `recorded`.
+fn in_time(recorded: bool) -> Result<(), SellerAppError> {
+    if recorded {
+        Ok(())
+    } else {
+        Err(seller_app::in_use())
+    }
+}
+
 /// How a try to give a buyer what they are owed has ended.
 enum Given {
     /// They have it, or never get it. That is recorded.
@@ -463,8 +476,8 @@ async fn give(
                         if over {
                             requests.given(request).await?;
                         }
-                    } else if !requests.no_receipt(store, request, over).await? {
-                        return Err(seller_app::in_use());
+                    } else {
+                        in_time(requests.no_receipt(store, request, over).await?)?;
                     }
                     return Ok(given);
                 }

@@ -1122,53 +1122,56 @@ impl SellerRequests {
         .execute(&self.pool)
         .await
         .map_err(unavailable)?;
-        sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
-            .bind(request.id)
-            .bind(request.owed.as_str())
-            .execute(&self.pool)
-            .await
-            .map(|_| ())
-            .map_err(unavailable)
+        give_no_more(&self.pool, request).await
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the
     /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer until it has
-    /// refused nine times.
-    pub async fn refused(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+    /// refused nine times. `false`, and nothing recorded, if a later opening than `store` has taken
+    /// over the seller's app: this one may not know the request.
+    pub async fn refused(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let mut over = false;
         if request.uncredited {
+            // Before the proof, as a cancellation does.
+            sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
+                .bind(request.id)
+                .execute(&mut *tx)
+                .await
+                .map_err(unavailable)?;
             let refusals: i32 = sqlx::query_scalar(
                 "UPDATE usdt_proofs SET refusals = refusals + 1, crediting = FALSE
                  WHERE outbox_id = $1 RETURNING refusals",
             )
             .bind(request.id)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(unavailable)?;
-            if refusals >= CREDIT_REFUSALS {
-                return self.given(request).await;
-            }
+            over = refusals >= CREDIT_REFUSALS;
         }
-        self.give_later(request).await
+        if over {
+            give_no_more(&mut *tx, request).await?;
+        } else {
+            put_off(&mut *tx, request).await?;
+        }
+        store.commit_changes(tx).await
     }
 
     /// Tries again to give a buyer what they are owed: after ten seconds, then each time after
-    /// twice as long, up to an hour.
-    pub async fn give_later(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        sqlx::query(
-            "UPDATE outbox
-             SET next_attempt_at = NOW() + LEAST(
-                     INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
-                     INTERVAL '1 hour'
-                 ),
-                 failure_count = failure_count + 1, updated_at = NOW()
-             WHERE id = $1 AND owed = $2",
-        )
-        .bind(request.id)
-        .bind(request.owed.as_str())
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(unavailable)
+    /// twice as long, up to an hour. `false`, and nothing recorded, if a later opening than `store`
+    /// has taken over the seller's app.
+    pub async fn give_later(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        put_off(&mut *tx, request).await?;
+        store.commit_changes(tx).await
     }
 
     /// Whether the buyer of one of the seller's orders can still answer or pay, or send the proof
@@ -1315,6 +1318,41 @@ pub(super) async fn note_payment(
             .map_err(unavailable)?;
     }
     Ok(())
+}
+
+async fn give_no_more(
+    database: impl PgExecutor<'_>,
+    request: &OwedRequest,
+) -> Result<(), PersistenceError> {
+    sqlx::query("UPDATE outbox SET owed = NULL, updated_at = NOW() WHERE id = $1 AND owed = $2")
+        .bind(request.id)
+        .bind(request.owed.as_str())
+        .execute(database)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+}
+
+/// The next try to give a buyer what they are owed comes later, see [`SellerRequests::give_later`].
+async fn put_off(
+    database: impl PgExecutor<'_>,
+    request: &OwedRequest,
+) -> Result<(), PersistenceError> {
+    sqlx::query(
+        "UPDATE outbox
+         SET next_attempt_at = NOW() + LEAST(
+                 INTERVAL '10 seconds' * POWER(2, LEAST(failure_count, 10)),
+                 INTERVAL '1 hour'
+             ),
+             failure_count = failure_count + 1, updated_at = NOW()
+         WHERE id = $1 AND owed = $2",
+    )
+    .bind(request.id)
+    .bind(request.owed.as_str())
+    .execute(database)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
 }
 
 fn unavailable<E>(_: E) -> PersistenceError {
