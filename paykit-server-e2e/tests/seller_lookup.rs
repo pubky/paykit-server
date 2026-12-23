@@ -439,6 +439,12 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
             assert_order(&world, id, "sending", None).await;
         }
         assert_eq!(references(&buyer.requests().await), ["order"]);
+
+        // The only request that the app shows is another one then.
+        world.setups.feeds.close_idle(Duration::ZERO);
+        ask_elsewhere(&world, creator, &buyer, "order").await;
+        restarted(&world).feeds().read(creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
         world.database.cleanup().await;
     });
 }
@@ -559,6 +565,24 @@ fn an_order_takes_no_request_that_may_not_be_its_own() {
             references(&buyer.requests().await),
             ["order", "twice", "twice"]
         );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_takes_no_other_request_while_its_own_still_waits() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        ask_elsewhere(&world, creator, &buyer, "order").await;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_while_sending(&world, creator, id).await;
+        let orders = restarted(&world);
+        world.dispatch.unreachable("POST", "/ops");
+        orders.feeds().read(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, id, "sending", None).await;
+        assert_eq!(references(&buyer.requests().await), ["order"]);
         world.database.cleanup().await;
     });
 }
