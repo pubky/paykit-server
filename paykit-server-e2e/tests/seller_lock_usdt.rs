@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use orders::{
-    AMOUNT, HOUR, Payment, invoices, lock, locks_usdt_order, locks_usdt_order_v2, market, now,
+    AMOUNT, HOUR, Payment, ask, invoices, lock, locks_usdt_order, locks_usdt_order_v2, market, now,
     pass_pause, pay_with, receipted, usdt_order,
 };
 use paykit_server::{
@@ -228,6 +228,32 @@ fn one_transfer_pays_one_order_or_one_invoice() {
             assert_eq!(paid, 1);
         }
         assert_eq!(receipted(&mut shop.reader).await.len(), 1);
+        world.database.cleanup().await;
+    });
+}
+
+/// The Shop refunds an order that names the account. An invoice names none, also if its proof came
+/// first.
+#[test]
+fn an_order_names_the_account_of_a_transfer_that_was_too_small_for_an_invoice_too() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        let creator = shop.creator.creator.clone();
+        let order = usdt_order(&world, &creator, &shop.reader, "order").await;
+        shop.ask(&world, FIRST).await;
+        let too_small = shop.transfer(FIRST, PRICE - 1, now()).await;
+        for reference in [FIRST, "order"] {
+            shop.report(&world, reference, too_small).await;
+            shop.look(&world).await;
+        }
+        shop.arbitrum.finalize();
+        shop.look(&world).await;
+        let (_, status) = ask(&world, &creator, order, "status").await;
+        let account = format!("{:#x}", Account::new(1).address());
+        assert_eq!(
+            status["usdt_arbitrum"]["payment_address"], account,
+            "{status}"
+        );
         world.database.cleanup().await;
     });
 }
