@@ -618,6 +618,43 @@ fn a_closing_that_has_begun_ends_also_when_the_payment_was_undone() {
     });
 }
 
+/// What waits in the app goes out together, so a paid request is taken back before that.
+#[test]
+fn a_request_taken_back_for_another_order_does_not_open_again() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        assert_owed(&world, paid, Some("closing")).await;
+
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+
+        // The app never sends that request any more, so its order can't open again.
+        payment.seen(&world, None, now()).await;
+        assert_owed(&world, paid, Some("cancellation")).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, paid, None).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("accepted")).await;
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        assert!(stranger.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_buyer_can_decline_an_order_again_once_its_payment_was_undone() {
     run(async |world| {
