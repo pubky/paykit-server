@@ -2,6 +2,8 @@
 
 use super::usdt::transaction_hash;
 use super::*;
+use alloy_primitives::Address;
+
 use crate::{
     application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
     persistence::usdt_orders::{StoredProof, TransferFacts},
@@ -36,6 +38,10 @@ struct ProofStatusRow {
     ended: bool,
     /// Whether the seller has an app that can credit it.
     connected: bool,
+    /// Whether Paykit never credits the transfer to it any more.
+    given_up: bool,
+    /// Whether the transfer has paid an order or may have paid something, or can still do so here.
+    claimed: bool,
 }
 
 impl MarketplacePreparationStore {
@@ -133,7 +139,6 @@ impl MarketplacePreparationStore {
             .as_ref()
             .map(|transfer| TransferFacts::new(recipient, transfer));
         let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);
-        let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         // A cancellation holds this lock too, so one of the two sees the other.
         sqlx::query("SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE")
@@ -152,6 +157,12 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        // The order keeps this while a reorg has removed the transfer, as long as it can come back.
+        proof.found_first = match proof.transfer {
+            Some(_) => proof.found_first || !self.found_before(&mut tx, due.outbox_id).await?,
+            None => proof.found_first && !last,
+        };
+        let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         sqlx::query(
             "UPDATE usdt_proofs proof
              SET proof_envelope = $2,
@@ -186,6 +197,33 @@ impl MarketplacePreparationStore {
         tx.commit().await.map_err(unavailable)
     }
 
+    /// Whether the transfer of this order was found for another one first.
+    async fn found_before(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        outbox_id: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        let others: Vec<(Uuid, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT other.outbox_id, other.proof_envelope, creators.creator_lookup_hash
+             FROM usdt_proofs proof
+             JOIN usdt_proofs other ON other.transfer_lookup_hash = proof.transfer_lookup_hash
+                                   AND other.outbox_id <> proof.outbox_id
+             JOIN outbox ON outbox.id = other.outbox_id
+             JOIN creators ON creators.id = outbox.creator_id
+             WHERE proof.outbox_id = $1",
+        )
+        .bind(outbox_id)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        // One that can't be read has no status either, so it names no account.
+        Ok(others.into_iter().any(|(id, envelope, creator)| {
+            stored_hash(&creator)
+                .and_then(|creator| StoredProof::open(&self.crypto, creator, id, envelope))
+                .is_ok_and(|other| other.found_first)
+        }))
+    }
+
     /// As [`Self::status_usdt`], for an order whose buyer sent a proof on Paykit v0.2. `None` for
     /// any other order.
     ///
@@ -204,6 +242,18 @@ impl MarketplacePreparationStore {
     {
         let row: Option<ProofStatusRow> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.credited,
+                    proof.refusals >= $2 AS given_up,
+                    EXISTS (
+                        SELECT 1 FROM usdt_proofs same
+                        WHERE same.transfer_lookup_hash = proof.transfer_lookup_hash
+                          AND (same.pays OR same.crediting OR same.credited OR same.refusals > 0
+                               OR same.outbox_id <> proof.outbox_id
+                                  AND same.next_check_at IS NOT NULL)
+                    ) OR EXISTS (
+                        -- Orders and invoices on Paykit v0.1.
+                        SELECT 1 FROM usdt_observations
+                        WHERE transfer_lookup_hash = proof.transfer_lookup_hash
+                    ) AS claimed,
                     (proof.pays OR proof.crediting) AND NOT proof.credited
                         AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
                     outbox.canceled_at IS NOT NULL OR EXISTS (
@@ -219,6 +269,7 @@ impl MarketplacePreparationStore {
              WHERE outbox.marketplace_preparation_id = $1",
         )
         .bind(preparation_id)
+        .bind(CREDIT_REFUSALS)
         .fetch_optional(&mut **tx)
         .await
         .map_err(unavailable)?;
@@ -247,6 +298,9 @@ impl MarketplacePreparationStore {
         );
         let not_credited = if pays || transfer.amount < payment.usdt_required_amount()? {
             None
+        } else if row.given_up {
+            // A cancellation doesn't change that.
+            Some(NotCredited::UsedElsewhere)
         } else if transfer.timestamp > payment_deadline {
             Some(NotCredited::Late)
         } else if row.ended {
@@ -256,9 +310,15 @@ impl MarketplacePreparationStore {
         } else {
             Some(NotCredited::UsedElsewhere)
         };
+        // The Shop offers it for a refund, so it is left out in any doubt. The buyer can name one
+        // transfer for several orders, and only one of them has it.
+        let refundable = row.credited || proof.found_first && !row.claimed;
+        let sender = refundable.then(|| format!("{:#x}", Address::from(proof.signed.sender)));
         let paid_at = row.credited.then_some(transfer.timestamp);
         Ok(Some(Some((
-            status.with_not_credited(not_credited),
+            status
+                .with_not_credited(not_credited)
+                .with_payment_address(sender),
             paid_at,
         ))))
     }

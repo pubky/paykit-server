@@ -68,7 +68,7 @@ impl Account {
         Self(SecretKey::from_slice(&[number; 32]).unwrap())
     }
 
-    fn address(&self) -> Address {
+    pub fn address(&self) -> Address {
         let public = PublicKey::from_secret_key(&Secp256k1::new(), &self.0);
         Address::from_slice(&keccak256(&public.serialize_uncompressed()[1..])[12..])
     }

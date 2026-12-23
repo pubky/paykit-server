@@ -28,6 +28,10 @@ impl fmt::Debug for BitcoinAccount {
 pub struct UsdtAddress(String);
 
 impl UsdtAddress {
+    pub fn from_bytes(address: &[u8; 20]) -> Result<Self, InvalidUsdtAddress> {
+        Address::from(address).to_string().try_into()
+    }
+
     pub fn as_str(&self) -> &str {
         &self.0
     }

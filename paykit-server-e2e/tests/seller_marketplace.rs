@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use alloy_primitives::Address;
 use async_trait::async_trait;
 use axum::{Json, Router, http::StatusCode, routing::get};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -186,7 +187,22 @@ impl Shop {
     /// The seller approves the link of the setup page in Bitkit, and the page asks for the
     /// outcome.
     async fn set_up(&self, world: &World, seller: &mut SellerWallet) {
-        let creator = &seller.creator;
+        let (link, flow) = self.open_setup(&seller.creator).await;
+        approve_setup_link(
+            &mut seller.signer,
+            seller.identity.key(),
+            &world.http,
+            &link,
+            &seller.account,
+        )
+        .await
+        .unwrap();
+        world.dispatch.advance_ms(1_000);
+        self.finish_setup(&flow).await;
+    }
+
+    /// Opens the setup page and returns its link and its flow.
+    async fn open_setup(&self, creator: &CreatorPubky) -> (String, String) {
         let (status, page) = self
             .get(&format!("/setup?creator={creator}&{SHOP_QUERY}"))
             .await;
@@ -195,17 +211,11 @@ impl Shop {
             let (_, rest) = page.split_once(before).unwrap();
             rest.split_once(after).unwrap().0.replace("&amp;", "&")
         };
-        approve_setup_link(
-            &mut seller.signer,
-            seller.identity.key(),
-            &world.http,
-            &between("data-url=\"", "\""),
-            &seller.account,
-        )
-        .await
-        .unwrap();
-        world.dispatch.advance_ms(1_000);
         let flow = between("const flowId=\"", "\"");
+        (between("data-url=\"", "\""), flow)
+    }
+
+    async fn finish_setup(&self, flow: &str) {
         let outcome = format!("{}/setup/{flow}/complete", self.address);
         let outcome = self.http.post(outcome).send().await.unwrap();
         assert_eq!(outcome.text().await.unwrap(), r#"{"status":"complete"}"#);
@@ -717,16 +727,28 @@ fn a_seller_sells_orders_in_usdt() {
     run(async move |world| {
         pay_with(&world, USDT_ENDPOINT);
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller_with_usdt(&seller, ADDRESS).await;
-        world.connect(&mut seller).await;
-        let mut buyer = world.buyer("buyer").await;
-        buyer.allow(&seller).await;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
         let arbitrum = Arbitrum::start().await;
         let mut config = world.config();
         config.usdt = Some(UsdtConfig {
             rpc_url: arbitrum.url.clone(),
         });
         let shop = Shop::start_with(&world, Arc::default(), config).await;
+        let takes_usdt = json!({
+            "creator": seller.creator.to_string(), "accepted_asset": "USDT"
+        });
+        let (_, answer) = shop.ask(SETUP_STATUS, takes_usdt.clone()).await;
+        assert_eq!(answer["status"], "setup_required");
+        let (link, flow) = shop.open_setup(&seller.creator).await;
+        let shared = ADDRESS.parse::<Address>().unwrap().into_array();
+        world
+            .answer_in(&bitkit, &mut seller, &link, Some(&shared))
+            .await;
+        shop.finish_setup(&flow).await;
+        let (_, answer) = shop.ask(SETUP_STATUS, takes_usdt).await;
+        assert_eq!(answer["status"], "ready");
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
 
         let free = Terms {
             amount: 0,

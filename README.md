@@ -276,8 +276,8 @@ transfer up on the chain, and the order is paid once Paykit has credited it: the
 apps, such as their Bitkit, take payments to the same address, and Paykit credits each transfer
 only once. `usdt_arbitrum` is `null` until the server has found the transfer, and again after a
 reorg removes it. Otherwise it carries `tx_hash`, `observed_amount` (base-unit string),
-`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, and `not_credited` in the last
-case:
+`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, `not_credited` in the last
+case, and `payment_address` in the last two:
 
 | The transfer | `confirmations` | `amount_matched` and `paid_on_time` | `paid_asset` |
 | --- | --- | --- | --- |
@@ -295,7 +295,30 @@ small, and otherwise one of:
 - `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out in nine
   tries, which take about 45 minutes. A try counts only if the seller's Dispatch answered, so an
   outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
-  then.
+  then, and the reason stays. An order that is canceled after the seller removed the app in the
+  middle of a try gets it too.
+
+`payment_address` is the account that the transfer came from as the chain shows it, `0x` and 40
+lower-case hex digits. It is there to help with a refund, only for orders on Paykit v0.2, and left
+out in any doubt:
+
+- while the transfer can still be credited to an order here that the buyer reported it for, also
+  after the seller has removed the app, because a new one would go on with it;
+- if the transfer has paid another order here, or Paykit couldn't rule out that it paid something
+  else, also after a cancellation;
+- on all orders but one, if the buyer reported the transfer for several: they show the same
+  `tx_hash`, and only the first one that the server found the transfer for has the address, once
+  the transfer is final on the others.
+
+The server returns nothing by itself, and it doesn't know everything: a transfer that is late or
+too small here, or came for an order that has ended, can have paid something that the seller sold
+with their Bitkit. So before a refund the seller checks in their wallet that it paid nothing else.
+Refund a transfer only once it is `finalized`, and each `tx_hash` at most once: a transfer that was
+too late for one order can still pay a later one, and the address moves there.
+
+Paykit doesn't know about refunds, so a refunded transfer can still be credited to another order of
+the same buyer that it fits, also a later one. Record each `tx_hash` you refund, and don't deliver an
+order that shows one of them.
 
 A transfer from more than two hours before the buyer's request isn't shown, because it paid
 something else. The time of the block counts, not the time of the credit, so a payment in time stays
@@ -333,7 +356,7 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 `POST /setup/status` is the readiness check for an authenticated Creator. Its closed body is `{"creator":"pubky..."}` with optional `asset: "BTC"`, `"USD"`, or `"USDT"` to check whether approved receiving details can accept that denomination, and optional `accepted_asset: "BTC"` or `"USDT"` to check whether the Creator has approved receiving details for that payment asset (see [Direct USDT0 invoices](#direct-usdt0-invoices)). Every signed route verifies Ed25519 over `b"paykit-http-signature-v1\0" + uppercase_method + b"\0" + exact_query_free_path + b"\0" + exact_raw_body`; there is no body-only fallback. It returns one coarse state from what the server has stored, and reads nothing over the network:
 
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
-- `setup_required`: the seller is unknown, or has to connect again and the question named an asset. The setup doesn't ask for a USDT address yet, so a question for USDT gets this answer unless the seller has shared one with an earlier version.
+- `setup_required`: the seller is unknown, or has to connect again and the question named an asset, or hasn't shared what was asked for. A seller adds a USDT address by connecting again.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
@@ -392,7 +415,7 @@ separate type because a `paykit-setup-callback` without `error` means setup
 completed. The page on screen may go on with a link for a Creator that the server
 knows. If the server can't make one, the page posts the callback with an error.
 
-The link asks the Creator for two things at once, and both answers count for exactly this
+The link asks the Creator for these things at once, and each answer counts for exactly this
 link:
 
 - **A Dispatch approval.** It makes the server one of the Creator's apps, which may sell under
@@ -402,23 +425,28 @@ link:
   their Dispatch (`paykit_contacts`). The server can't change those lists or pay, and never
   receives the Creator's identity key or Bitcoin spending keys.
 - **The watch-only Bitcoin account** (`x-bitkit-claim=watch-only-account-v1`), a BIP84
-  account xpub for `bitcoin.network`. Orders get their addresses from it. Bitkit signs it as
-  one of the Creator's apps, also when another app, such as Pubky Ring, approves the server.
-  The Creator has to have approved Bitkit before. See the
-  [companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
+  account xpub for `bitcoin.network`. Orders get their addresses from it.
+- **The USDT address on Arbitrum One**, if this deployment has `[usdt]` (then
+  `x-bitkit-claim=watch-only-account-v1.usdt-address-v1`). The Creator can leave it out and
+  sell for Bitcoin only.
+
+Bitkit signs what it shares as one of the Creator's apps, also when another app, such as Pubky
+Ring, approves the server. The Creator has to have approved Bitkit before. See the
+[companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
 
 A link can be approved for five minutes. If it was approved in an app that can't share an
 account, it stays open until Bitkit shares one or it expires. A pending setup lives in
 memory, so after a restart the Creator scans a new link. Once an approval is stored, the
 server finishes joining by itself, also after a restart.
 
-`GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for both
-again. The approval renews the same app, so open requests stay payable. A Creator who removed
+`GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
+it again. The approval renews the same app, so open requests stay payable. A Creator who removed
 the app gets a new one, and the server can still answer for the requests of the old one. A
 Creator from Paykit v0.1 connects the same way and keeps their Bitcoin account and address
-counter. A Creator's Bitcoin account can't be changed: an approval with another one fails and
-leaves everything as it was. `asset=USDT` is refused. A rejected or abandoned approval stores
-nothing.
+counter. A Creator can add a USDT address at a reconnect; if they leave out one that they shared
+before, it stays. Neither the Bitcoin account nor the USDT address can be changed: an approval
+with another one fails and leaves everything as it was. `asset=USDT` is refused, because Bitkit
+shares no USDT address without an account. A rejected or abandoned approval stores nothing.
 
 The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
 example is built and installed only by `Dockerfile.local`; it is not a normal
@@ -959,10 +987,8 @@ the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` (including `finalized`) and
 `eth_blockNumber`; archive history scanning is unnecessary.
 
-Setup requests the existing Bitcoin account plus `usdt-address-v1`. The user can
-skip USDT without blocking Bitcoin. Reconnect can add a previously omitted USDT
-address but cannot change an already-approved USDT address. The Bitcoin account cannot
-be changed.
+With `[usdt]`, every setup link also asks for the seller's USDT address, see
+[Setup iframe](#setup-iframe).
 Signed `POST /setup/status` accepts two optional fields that answer different
 questions and return the same `{status}` response:
 
@@ -975,7 +1001,7 @@ questions and return the same `{status}` response:
 - `accepted_asset: "BTC"` or `"USDT"` is the payment asset. It is `ready` only when
   the Creator has approved receiving details for that asset: `BTC` needs the
   Bitcoin account and `USDT` needs the `usdt-address-v1` address, on a deployment
-  with `[usdt]` configured. A Bitcoin-only Creator who declined the USDT address
+  with `[usdt]` configured. A Bitcoin-only Creator who left the USDT address out
   gets `setup_required` for `accepted_asset: "USDT"`, and a reconnect that adds
   the address makes it `ready`. `USD` is a denomination, not a payment asset, and
   any other value is `400 invalid_request`. An explicit `"accepted_asset": null`

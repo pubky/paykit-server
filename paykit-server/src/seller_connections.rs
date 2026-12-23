@@ -82,7 +82,7 @@ impl SetupCompleter for SellerConnections {
         creator: &CreatorPubky,
         scope: ReconnectScope,
     ) -> Result<StartedSetup, Completion> {
-        // Sellers on Paykit v0.2 share only a Bitcoin account.
+        // On Paykit v0.2 Bitkit shares no USDT address without the account.
         if scope == ReconnectScope::UsdtOnly || !self.creator_held(creator).await? {
             return Err(Completion::DefinitiveFailure);
         }

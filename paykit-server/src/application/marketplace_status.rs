@@ -61,6 +61,8 @@ pub struct MarketplaceUsdtStatus {
     pub(crate) paid_on_time: bool,
     pub(crate) finalized: bool,
     pub(crate) not_credited: Option<NotCredited>,
+    /// The account that the money for the order came from, if it has come.
+    pub(crate) payment_address: Option<String>,
 }
 
 /// Why a transfer that is large enough doesn't pay its order.
@@ -107,12 +109,19 @@ impl MarketplaceUsdtStatus {
             paid_on_time,
             finalized,
             not_credited: None,
+            payment_address: None,
         }
     }
 
     #[must_use]
     pub fn with_not_credited(mut self, reason: Option<NotCredited>) -> Self {
         self.not_credited = reason;
+        self
+    }
+
+    #[must_use]
+    pub fn with_payment_address(mut self, address: Option<String>) -> Self {
+        self.payment_address = address;
         self
     }
 }

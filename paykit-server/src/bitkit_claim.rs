@@ -24,6 +24,8 @@ pub(crate) const ACCOUNT_PAYLOAD_LEN: usize = 84;
 pub const UNSIGNED_PAYLOAD_LEN: usize = 124;
 pub const RECONNECT_PAYLOAD_LEN: usize = 41;
 pub const USDT_ADDRESS_CLAIM: &str = "usdt-address-v1";
+/// The account and, if the seller agrees, the USDT address.
+pub const ACCOUNT_AND_USDT_CLAIM: &str = "watch-only-account-v1.usdt-address-v1";
 const NONCE_LEN: usize = 24;
 const MAX_PAYLOAD_LEN: usize = 2048;
 
@@ -46,13 +48,12 @@ impl core::fmt::Debug for AuthRequest {
 }
 
 impl AuthRequest {
-    /// The request for a watch-only account alone, which accompanies a Paykit v0.2 approval
-    /// with the same `secret`.
-    pub fn watch_only_account(relay: Url, secret: [u8; 32]) -> Self {
+    /// What a link asks Bitkit to share next to a Paykit v0.2 approval with the same `secret`.
+    pub fn with_approval(relay: Url, secret: [u8; 32], claim_type: &str) -> Self {
         Self {
             relay,
             secret: Zeroizing::new(secret),
-            claim_type: WATCH_ONLY_ACCOUNT_CLAIM.to_owned(),
+            claim_type: claim_type.to_owned(),
             reconnect: false,
         }
     }
@@ -283,7 +284,7 @@ pub fn parse_unsigned_payload(value: &[u8]) -> Result<SetupCompanionClaim, Claim
     })
 }
 
-/// Decrypts and verifies the answer to an [`AuthRequest::watch_only_account`] in the form that
+/// Decrypts and verifies the answer to an [`AuthRequest::with_approval`] in the form that
 /// the seller's identity key signs. Bitkit signs with its own key now, see `account_statement`.
 pub fn decrypt_and_verify_account(
     relay_body: &[u8],

@@ -286,6 +286,7 @@ impl Server {
                 client_id: config.paykit.client_id.clone(),
                 relay: setup_relay(config.paykit.network, config.setup.auth_relay.as_ref()),
                 network: config.deployment_invariants().bitcoin_network.clone(),
+                usdt: usdt.is_some(),
                 http: reqwest::Client::builder()
                     .timeout(PUBKY_REQUEST_TIMEOUT)
                     .redirect(reqwest::redirect::Policy::none())
