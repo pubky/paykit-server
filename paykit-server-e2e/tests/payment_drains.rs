@@ -9,9 +9,9 @@ use paykit_sdk::{
     PubkyPublicKey, PubkySessionAccess, PubkySessionBootstrap, PubkySharedStateStorage,
 };
 use paykit_server::{
-    application::semantic_intent::{DeliveryIntentV1, DeliveryOperationV1, PaymentTermsV1},
+    application::semantic_intent::{DeliveryIntentV1, PaymentTermsV1},
     config::{PaykitConfig, PaykitNetwork},
-    crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
+    crypto::{Crypto, EnvelopeContext},
     domain::{
         locks::{
             PubkyLockResource, parse_addressed_lock_resource, parse_bundle_id, parse_creator,
@@ -32,7 +32,6 @@ use paykit_server::{
 use paykit_server_e2e::postgres::TestDatabase;
 use pubky::ClientId;
 use pubky_testnet::{EphemeralTestnet, pubky::Keypair};
-use sqlx::Row;
 use std::collections::HashMap;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -135,7 +134,11 @@ fn proposal_intent_for_reader(
 struct RacePayloads;
 
 impl InvoicePayloadFactory for RacePayloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let address = format!("race-address-{child_index}");
         Ok(InvoicePayloads {
             payment_request_intent: proposal_intent_for_reference(
@@ -188,6 +191,19 @@ async fn wait_for_lock_wait(database: &TestDatabase, query_fragment: &str) {
     })
     .await
     .unwrap_or_else(|_| panic!("expected query containing {query_fragment:?} to wait on a lock"));
+}
+
+/// Without an app a drain waits for every request that has gone out.
+async fn insert_app(database: &TestDatabase, creator_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
+         VALUES ($1, $2, 'ready', 'encrypted-app')",
+    )
+    .bind(Uuid::new_v4())
+    .bind(creator_id)
+    .execute(database.pool())
+    .await
+    .unwrap();
 }
 
 async fn insert_invoice(
@@ -278,8 +294,9 @@ async fn insert_invoice_with_receiver_path(
         "INSERT INTO outbox (
              id, creator_id, invoice_id, intent_envelope, intent_kind, status,
              sdk_outbound_message_id, sdk_event_id, sdk_payment_request_id,
-             proposal_lookup_hash
-         ) VALUES ($1, $2, $3, $4, 'payment_request_proposal', 'delivered', $5, $6, $7, $8)",
+             proposal_lookup_hash, message_id, request_hash
+         ) VALUES ($1, $2, $3, $4, 'payment_request_proposal', 'delivered', $5, $6, $7, $8,
+                   $6, $9)",
     )
     .bind(outbox_id)
     .bind(creator_id)
@@ -294,6 +311,7 @@ async fn insert_invoice_with_receiver_path(
             .as_bytes()
             .as_slice(),
     )
+    .bind(hash("request"))
     .execute(database.pool())
     .await
     .unwrap();
@@ -446,7 +464,7 @@ async fn current_generation_nonterminal_attempts_are_the_only_required_receive_t
         PaymentRequestLifecycleState::Proposed,
     )
     .await;
-    insert_invoice_with_receiver_path(
+    let (terminal_invoice, _) = insert_invoice_with_receiver_path(
         &database,
         &crypto,
         creator_id,
@@ -456,7 +474,7 @@ async fn current_generation_nonterminal_attempts_are_the_only_required_receive_t
         "terminal/wallet",
     )
     .await;
-    insert_invoice_with_receiver_path(
+    let (historical_invoice, _) = insert_invoice_with_receiver_path(
         &database,
         &crypto,
         creator_id,
@@ -482,27 +500,31 @@ async fn current_generation_nonterminal_attempts_are_the_only_required_receive_t
     .await
     .unwrap();
 
-    let targets = PaymentRequestLifecycleStore::new(database.pool(), crypto.clone())
-        .required_receive_targets_for_lock(creator_id, &lock_resource())
-        .await
-        .unwrap();
+    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto.clone());
+    let bundle = parse_bundle_id(BUNDLE).unwrap();
+    let mut targets = Vec::new();
+    for invoice in [terminal_invoice, historical_invoice, mixed_invoice] {
+        assert!(targets.is_empty());
+        sqlx::query("UPDATE invoices SET bundle_lookup_hash = sha256(id::text::bytea)")
+            .execute(database.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE invoices SET bundle_lookup_hash = $1 WHERE id = $2")
+            .bind(crypto.lookup_hash(BUNDLE.as_bytes()).as_bytes().as_slice())
+            .bind(invoice)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        targets = lifecycles
+            .required_receive_targets_for_bundle(creator_id, &bundle)
+            .await
+            .unwrap();
+    }
 
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].counterparty(), READER);
     let sdk_counterparty = PubkyPublicKey::from_raw_or_app_key(targets[0].counterparty()).unwrap();
     assert_eq!(sdk_counterparty.to_app_key(), targets[0].counterparty());
-
-    sqlx::query("UPDATE invoices SET bundle_lookup_hash = $1 WHERE id = $2")
-        .bind(crypto.lookup_hash(BUNDLE.as_bytes()).as_bytes().as_slice())
-        .bind(mixed_invoice)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    let status_targets = PaymentRequestLifecycleStore::new(database.pool(), crypto.clone())
-        .required_receive_targets_for_bundle(creator_id, &parse_bundle_id(BUNDLE).unwrap())
-        .await
-        .unwrap();
-    assert_eq!(status_targets, targets);
 
     sqlx::query(
         "UPDATE payment_request_lifecycles
@@ -514,8 +536,8 @@ async fn current_generation_nonterminal_attempts_are_the_only_required_receive_t
     .await
     .unwrap();
     assert!(
-        PaymentRequestLifecycleStore::new(database.pool(), crypto)
-            .required_receive_targets_for_lock(creator_id, &lock_resource())
+        lifecycles
+            .required_receive_targets_for_bundle(creator_id, &bundle)
             .await
             .unwrap()
             .is_empty()
@@ -523,7 +545,7 @@ async fn current_generation_nonterminal_attempts_are_the_only_required_receive_t
 }
 
 #[tokio::test]
-async fn missing_required_intake_blocks_drain_snapshot_and_status_lookup() {
+async fn missing_required_intake_blocks_status_lookup() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let crypto = Arc::new(Crypto::from_master_key(&[49; 32]).unwrap());
@@ -569,26 +591,6 @@ async fn missing_required_intake_blocks_drain_snapshot_and_status_lookup() {
         .unwrap();
 
     let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto.clone());
-    let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
-
-    let drain_result = drains
-        .create_after_receive(&lifecycles, &lock_resource(), &[])
-        .await;
-
-    assert_eq!(drain_result, Err(PersistenceError::Unavailable));
-    assert!(
-        drains
-            .exact_replay(&lock_resource())
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let drain_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_drains")
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-    assert_eq!(drain_count, 0);
-
     let status_result = InvoiceStore::new(database.pool(), crypto)
         .payment_request_status_after_receive(
             &lifecycles,
@@ -601,7 +603,7 @@ async fn missing_required_intake_blocks_drain_snapshot_and_status_lookup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn shared_foreign_app_records_do_not_poison_existing_invoice_refresh_or_new_drain() {
+async fn shared_foreign_app_records_do_not_poison_existing_invoice_refresh() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let testnet = build_pubky_testnet().await;
@@ -1010,25 +1012,12 @@ async fn shared_foreign_app_records_do_not_poison_existing_invoice_refresh_or_ne
             .unwrap();
     assert_eq!(projected_lifecycle_count, 2);
 
-    let drain = adapter
-        .reconcile_and_create_payment_drain(
-            &lifecycles,
-            &PaymentDrainStore::new(database.pool(), crypto),
-            &dynamic_lock,
-        )
-        .await
-        .unwrap();
-    assert!(drain.completed());
-    assert_eq!(drain.accepted_count(), 0);
-    assert_eq!(drain.terminal_count(), 1);
-    assert_eq!(drain.cancellation_enqueued_count(), 0);
-
     drop(testnet);
     database.cleanup().await;
 }
 
 #[tokio::test]
-async fn concurrent_invoice_admission_precedes_drain_freshness_decision() {
+async fn a_drain_takes_in_an_invoice_that_is_admitted_before_it() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let crypto = Arc::new(Crypto::from_master_key(&[48; 32]).unwrap());
@@ -1065,13 +1054,6 @@ async fn concurrent_invoice_admission_precedes_drain_freshness_decision() {
     .execute(database.pool())
     .await
     .unwrap();
-    let lifecycles = PaymentRequestLifecycleStore::new(database.pool(), crypto.clone());
-    let stale_evidence = lifecycles
-        .required_receive_targets_for_lock(creator_id, &lock_resource())
-        .await
-        .unwrap();
-    assert!(stale_evidence.is_empty());
-
     let lock_hash = crypto.lookup_hash(lock_resource().to_string().as_bytes());
     let mut generation_blocker = database.pool().begin().await.unwrap();
     sqlx::query(
@@ -1096,27 +1078,21 @@ async fn concurrent_invoice_admission_precedes_drain_freshness_decision() {
     wait_for_lock_wait(&database, "lock_payment_generations").await;
 
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let competing_drain = tokio::spawn(async move {
-        drains
-            .create_after_receive(&lifecycles, &lock_resource(), &stale_evidence)
-            .await
-    });
+    let competing_drain = tokio::spawn(async move { drains.create(&lock_resource(), true).await });
     wait_for_lock_wait(&database, "FROM creators").await;
 
     generation_blocker.commit().await.unwrap();
-    admission.await.unwrap().unwrap();
-    assert_eq!(
-        competing_drain.await.unwrap(),
-        Err(PersistenceError::Unavailable)
-    );
-    let drains = PaymentDrainStore::new(database.pool(), crypto);
-    assert!(
-        drains
-            .exact_replay(&lock_resource())
+    let admitted = admission.await.unwrap().unwrap().invoice_id();
+    let drain = competing_drain.await.unwrap().unwrap();
+    assert!(drain.completed());
+    assert_eq!(drain.terminal_count(), 2);
+    let classification: String =
+        sqlx::query_scalar("SELECT classification FROM payment_drain_items WHERE invoice_id = $1")
+            .bind(admitted)
+            .fetch_one(database.pool())
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap();
+    assert_eq!(classification, "canceled");
 }
 
 #[tokio::test]
@@ -1212,7 +1188,7 @@ async fn concurrent_lifecycle_projection_precedes_status_freshness_decision() {
 }
 
 #[tokio::test]
-async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exact_replay() {
+async fn drain_atomically_freezes_classification_for_exact_replay() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let crypto = Arc::new(Crypto::from_master_key(&[51; 32]).unwrap());
@@ -1270,44 +1246,27 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
         PaymentRequestLifecycleState::ProposalExpired,
     )
     .await;
+    // A request ends with its payment deadline.
+    sqlx::query(
+        "UPDATE invoices SET invoice_created_at = invoice_created_at - INTERVAL '1 year',
+             proposal_expires_at = proposal_expires_at - INTERVAL '1 year',
+             payment_deadline = payment_deadline - INTERVAL '1 year'
+         WHERE id = $1",
+    )
+    .bind(expired_invoice)
+    .execute(database.pool())
+    .await
+    .unwrap();
 
     let store = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let (proposal_outbox_id, proposal_envelope): (Uuid, Vec<u8>) = sqlx::query_as(
-        "SELECT id, intent_envelope FROM outbox
-         WHERE invoice_id = $1 AND sdk_payment_request_id = $2",
+    let proposal_outbox_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM outbox WHERE invoice_id = $1 AND sdk_payment_request_id = $2",
     )
     .bind(proposed_invoice)
     .bind(&proposed_request_id)
     .fetch_one(database.pool())
     .await
     .unwrap();
-    sqlx::query("UPDATE outbox SET intent_envelope = $1 WHERE id = $2")
-        .bind(b"corrupt-cancellation-source".as_slice())
-        .bind(proposal_outbox_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        store.create(&lock_resource()).await,
-        Err(PersistenceError::CorruptOrMissing)
-    );
-    let rollback_counts: (i64, i64, i64) = sqlx::query_as(
-        "SELECT
-           (SELECT COUNT(*) FROM payment_drains),
-           (SELECT COUNT(*) FROM payment_drain_items),
-           (SELECT COUNT(*) FROM outbox)",
-    )
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(rollback_counts, (0, 0, 5));
-    sqlx::query("UPDATE outbox SET intent_envelope = $1 WHERE id = $2")
-        .bind(proposal_envelope)
-        .bind(proposal_outbox_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-
     sqlx::query(
         "UPDATE outbox
          SET status = 'retryable', next_attempt_at = transaction_timestamp()
@@ -1341,9 +1300,11 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
         .iter()
         .find(|claim| claim.id() == proposal_outbox_id)
         .expect("proposal retry is claimed before drain");
+    // The outbox of Paykit v0.1 leaves a creator with an app alone, so they get it only now.
+    insert_app(&database, creator_id).await;
 
     let lock = lock_resource();
-    let (left, right) = tokio::join!(store.create(&lock), store.create(&lock));
+    let (left, right) = tokio::join!(store.create(&lock, true), store.create(&lock, true));
     let left = left.unwrap();
     let right = right.unwrap();
     assert_eq!(left.drain_id(), right.drain_id());
@@ -1351,8 +1312,8 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
     let first = if left.replayed() { right } else { left };
     assert!(!first.replayed());
     assert_eq!(first.accepted_count(), 1);
-    assert_eq!(first.terminal_count(), 3);
-    assert_eq!(first.cancellation_enqueued_count(), 1);
+    assert_eq!(first.terminal_count(), 4);
+    assert_eq!(first.cancellation_enqueued_count(), 0);
     assert!(!first.completed());
     assert!(
         !outbox
@@ -1388,7 +1349,7 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
     assert!(items.contains(&(rejected_invoice, "rejected".into())));
     assert!(items.contains(&(canceled_invoice, "canceled".into())));
     assert!(items.contains(&(expired_invoice, "proposal_expired".into())));
-    assert!(items.contains(&(proposed_invoice, "cancellation_enqueued".into())));
+    assert!(items.contains(&(proposed_invoice, "canceled".into())));
     sqlx::query(
         "UPDATE payment_drain_items SET classification = 'canceled'
          WHERE drain_id = $1 AND invoice_id = $2",
@@ -1431,124 +1392,6 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
     .execute(database.pool())
     .await
     .unwrap();
-    let cancellation_outbox_id: Uuid = sqlx::query_scalar(
-        "SELECT cancellation_outbox_id
-         FROM payment_drain_cancellations
-         WHERE drain_id = $1 AND invoice_id = $2 AND sdk_payment_request_id = $3",
-    )
-    .bind(first.drain_id())
-    .bind(proposed_invoice)
-    .bind(&proposed_request_id)
-    .fetch_one(database.pool())
-    .await
-    .expect("proposed request has a durable cancellation intent");
-    let cancellation_envelope: Vec<u8> =
-        sqlx::query_scalar("SELECT intent_envelope FROM outbox WHERE id = $1")
-            .bind(cancellation_outbox_id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    sqlx::query("UPDATE outbox SET intent_envelope = $1 WHERE id = $2")
-        .bind(b"corrupt-frozen-cancellation".as_slice())
-        .bind(cancellation_outbox_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    assert_eq!(
-        store.exact_replay(&lock_resource()).await,
-        Err(PersistenceError::CorruptOrMissing)
-    );
-    sqlx::query("UPDATE outbox SET intent_envelope = $1 WHERE id = $2")
-        .bind(cancellation_envelope)
-        .bind(cancellation_outbox_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-
-    sqlx::query(
-        "DELETE FROM payment_drain_cancellations
-         WHERE drain_id = $1 AND sdk_payment_request_id = $2",
-    )
-    .bind(first.drain_id())
-    .bind(&proposed_request_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        store.exact_replay(&lock_resource()).await,
-        Err(PersistenceError::CorruptOrMissing)
-    );
-    sqlx::query(
-        "INSERT INTO payment_drain_cancellations
-             (drain_id, invoice_id, sdk_payment_request_id, cancellation_outbox_id)
-         VALUES ($1, $2, $3, $4)",
-    )
-    .bind(first.drain_id())
-    .bind(proposed_invoice)
-    .bind(&proposed_request_id)
-    .bind(cancellation_outbox_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let substituted = sqlx::query(
-        "UPDATE payment_drain_cancellations
-         SET cancellation_outbox_id = $1
-         WHERE drain_id = $2 AND sdk_payment_request_id = $3",
-    )
-    .bind(proposal_outbox_id)
-    .bind(first.drain_id())
-    .bind(&proposed_request_id)
-    .execute(database.pool())
-    .await;
-    if substituted.is_ok() {
-        sqlx::query(
-            "UPDATE payment_drain_cancellations
-             SET cancellation_outbox_id = $1
-             WHERE drain_id = $2 AND sdk_payment_request_id = $3",
-        )
-        .bind(cancellation_outbox_id)
-        .bind(first.drain_id())
-        .bind(&proposed_request_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    }
-    assert!(
-        substituted.is_err(),
-        "database must reject an outbox row that is not the exact cancellation intent"
-    );
-
-    let cancellation_row = sqlx::query(
-        "SELECT intent_envelope, invoice_id, status
-         FROM outbox WHERE id = $1",
-    )
-    .bind(cancellation_outbox_id)
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        cancellation_row.get::<Option<Uuid>, _>("invoice_id"),
-        Some(proposed_invoice)
-    );
-    assert_eq!(cancellation_row.get::<String, _>("status"), "queued");
-    let plaintext = crypto
-        .decrypt(
-            &EnvelopeContext::outbox_semantic_intent(
-                crypto.lookup_hash(CREATOR.as_bytes()),
-                cancellation_outbox_id,
-            ),
-            &EncryptedEnvelope::from_bytes(cancellation_row.get::<Vec<u8>, _>("intent_envelope")),
-        )
-        .unwrap();
-    let cancellation = DeliveryIntentV1::decode(&plaintext).unwrap();
-    match cancellation.operation() {
-        DeliveryOperationV1::PaymentRequestCancellation { payment_request_id } => {
-            assert_eq!(payment_request_id, &proposed_request_id);
-        }
-        operation => panic!("unexpected cancellation operation: {operation:?}"),
-    }
-
     sqlx::query(
         "UPDATE payment_request_lifecycles
          SET request_state = 'accepted', state_event_id = $1,
@@ -1563,15 +1406,15 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
     .unwrap();
 
     let replay = PaymentDrainStore::new(database.pool(), crypto.clone())
-        .create(&lock_resource())
+        .create(&lock_resource(), true)
         .await
         .unwrap();
     assert!(replay.replayed());
     assert_eq!(replay.drain_id(), first.drain_id());
     assert_eq!(replay.created_at(), first.created_at());
     assert_eq!(replay.accepted_count(), 1);
-    assert_eq!(replay.terminal_count(), 3);
-    assert_eq!(replay.cancellation_enqueued_count(), 1);
+    assert_eq!(replay.terminal_count(), 4);
+    assert_eq!(replay.cancellation_enqueued_count(), 0);
     let replayed_classifications: Vec<String> = sqlx::query_scalar(
         "SELECT classification FROM payment_drain_items
          WHERE drain_id = $1 ORDER BY classification",
@@ -1585,7 +1428,7 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
         vec![
             "accepted",
             "canceled",
-            "cancellation_enqueued",
+            "canceled",
             "proposal_expired",
             "rejected",
         ]
@@ -1594,7 +1437,7 @@ async fn drain_atomically_freezes_classification_and_cancellation_intent_for_exa
         .fetch_one(database.pool())
         .await
         .unwrap();
-    assert_eq!(outbox_count, 6);
+    assert_eq!(outbox_count, 5);
 
     sqlx::query(
         "UPDATE payment_drains
@@ -1654,7 +1497,7 @@ async fn replay_monotonically_completes_accepted_item_after_timely_amount_match(
     )
     .await;
     let store = PaymentDrainStore::new(database.pool(), crypto);
-    let active = store.create(&lock_resource()).await.unwrap();
+    let active = store.create(&lock_resource(), true).await.unwrap();
     assert!(!active.completed());
     assert_eq!(active.accepted_count(), 1);
     assert_eq!(active.terminal_count(), 0);
@@ -1722,7 +1565,7 @@ async fn paid_provider_v2_invoice_completes_cleanup_and_allows_next_invoice() {
     .unwrap();
 
     let store = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let active = store.create(&lock_resource()).await.unwrap();
+    let active = store.create(&lock_resource(), true).await.unwrap();
     assert!(!active.completed());
     assert_eq!(active.accepted_count(), 1);
     assert_eq!(active.terminal_count(), 0);
@@ -1800,7 +1643,7 @@ async fn paid_provider_v2_invoice_completes_cleanup_and_allows_next_invoice() {
 }
 
 #[tokio::test]
-async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
+async fn a_drain_of_open_requests_completes_at_once_and_is_removed() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let crypto = Arc::new(Crypto::from_master_key(&[52; 32]).unwrap());
@@ -1813,7 +1656,8 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
     .fetch_one(database.pool())
     .await
     .unwrap();
-    let (historical_proposed, historical_request_id) = insert_invoice(
+    insert_app(&database, creator_id).await;
+    let (historical_proposed, _) = insert_invoice(
         &database,
         &crypto,
         creator_id,
@@ -1842,11 +1686,11 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
     .unwrap();
 
     let store = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let drain = store.create(&lock_resource()).await.unwrap();
+    let drain = store.create(&lock_resource(), true).await.unwrap();
     assert!(drain.completed());
     assert_eq!(drain.accepted_count(), 0);
-    assert_eq!(drain.terminal_count(), 1);
-    assert_eq!(drain.cancellation_enqueued_count(), 1);
+    assert_eq!(drain.terminal_count(), 2);
+    assert_eq!(drain.cancellation_enqueued_count(), 0);
     let durable: (String, bool) =
         sqlx::query_as("SELECT status, completed_at IS NOT NULL FROM payment_drains WHERE id = $1")
             .bind(drain.drain_id())
@@ -1855,7 +1699,7 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
             .unwrap();
     assert_eq!(durable, ("completed".into(), true));
 
-    let replay = store.create(&lock_resource()).await.unwrap();
+    let replay = store.create(&lock_resource(), true).await.unwrap();
     assert!(replay.replayed());
     assert!(replay.completed());
     assert_eq!(replay.drain_id(), drain.drain_id());
@@ -1868,43 +1712,6 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
     assert!(replay_only.completed());
     assert_eq!(replay_only.drain_id(), drain.drain_id());
     let drain_token = crypto.payment_drain_cleanup_token(drain.drain_id());
-
-    let cancellation_outbox_id: Uuid = sqlx::query_scalar(
-        "SELECT cancellation_outbox_id FROM payment_drain_cancellations
-         WHERE drain_id = $1 AND sdk_payment_request_id = $2",
-    )
-    .bind(drain.drain_id())
-    .bind(&historical_request_id)
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "DELETE FROM payment_drain_cancellations
-         WHERE drain_id = $1 AND sdk_payment_request_id = $2",
-    )
-    .bind(drain.drain_id())
-    .bind(&historical_request_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(
-        store
-            .cleanup_completed(&lock_resource(), drain_token.as_bytes())
-            .await,
-        Err(PersistenceError::CorruptOrMissing)
-    );
-    sqlx::query(
-        "INSERT INTO payment_drain_cancellations
-             (drain_id, invoice_id, sdk_payment_request_id, cancellation_outbox_id)
-         VALUES ($1, $2, $3, $4)",
-    )
-    .bind(drain.drain_id())
-    .bind(historical_proposed)
-    .bind(&historical_request_id)
-    .bind(cancellation_outbox_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
 
     store
         .cleanup_completed(&lock_resource(), drain_token.as_bytes())
@@ -1920,7 +1727,7 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
     .fetch_one(database.pool())
     .await
     .unwrap();
-    assert_eq!(remaining, (0, 3, 2, 2));
+    assert_eq!(remaining, (0, 2, 2, 2));
     let retained_observation: (String, bool) =
         sqlx::query_as("SELECT payment_status, amount_matched FROM invoices WHERE id = $1")
             .bind(historical_rejected)
@@ -1951,35 +1758,6 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
     .unwrap();
     assert_eq!(idempotent_boundary, boundary);
 
-    sqlx::query(
-        "UPDATE payment_request_lifecycles
-         SET request_state = 'accepted', state_event_id = $1,
-             last_stream_item_id = last_stream_item_id + 1,
-             last_event_at = last_event_at + INTERVAL '1 second'
-         WHERE invoice_id = $2",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(historical_proposed)
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let outbox = OutboxStore::new(database.pool(), crypto.clone());
-    let claim = outbox
-        .claim(Uuid::new_v4(), 10, Duration::from_secs(30))
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|claim| claim.id() == cancellation_outbox_id)
-        .expect("drain-required cancellation remains claimable after cleanup");
-    assert!(
-        !outbox
-            .rotation_cancellation_target_is_accepted(&claim)
-            .await
-            .unwrap(),
-        "acceptance after the frozen drain snapshot must not obsolete its cancellation"
-    );
-
     let (fresh_invoice, _) = insert_invoice(
         &database,
         &crypto,
@@ -1989,11 +1767,11 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
         PaymentRequestLifecycleState::Proposed,
     )
     .await;
-    let fresh_drain = store.create(&lock_resource()).await.unwrap();
+    let fresh_drain = store.create(&lock_resource(), true).await.unwrap();
     assert!(fresh_drain.completed());
     assert_eq!(fresh_drain.accepted_count(), 0);
-    assert_eq!(fresh_drain.terminal_count(), 0);
-    assert_eq!(fresh_drain.cancellation_enqueued_count(), 1);
+    assert_eq!(fresh_drain.terminal_count(), 1);
+    assert_eq!(fresh_drain.cancellation_enqueued_count(), 0);
     let fresh_items: Vec<Uuid> =
         sqlx::query_scalar("SELECT invoice_id FROM payment_drain_items WHERE drain_id = $1")
             .bind(fresh_drain.drain_id())
@@ -2086,10 +1864,10 @@ async fn durable_cancellation_enqueue_is_sufficient_for_completion() {
 }
 
 #[tokio::test]
-async fn multi_attempt_drain_counts_invoices_and_cancels_each_live_proposal_once() {
+async fn a_conflicting_request_blocks_the_drain() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let crypto = Arc::new(Crypto::from_master_key(&[61; 32]).unwrap());
+    let crypto = Arc::new(Crypto::from_master_key(&[60; 32]).unwrap());
     let creator_id: Uuid = sqlx::query_scalar(
         "INSERT INTO creators (creator_lookup_hash, credential_envelope)
          VALUES ($1, $2) RETURNING id",
@@ -2099,123 +1877,20 @@ async fn multi_attempt_drain_counts_invoices_and_cancels_each_live_proposal_once
     .fetch_one(database.pool())
     .await
     .unwrap();
-
-    let (cancel_invoice, first_proposed) = insert_invoice(
-        &database,
-        &crypto,
-        creator_id,
-        0,
-        0,
-        PaymentRequestLifecycleState::Proposed,
-    )
-    .await;
-    let second_proposed = insert_attempt(
-        &database,
-        cancel_invoice,
-        1,
-        PaymentRequestLifecycleState::Proposed,
-    )
-    .await;
-    insert_attempt(
-        &database,
-        cancel_invoice,
-        2,
-        PaymentRequestLifecycleState::Rejected,
-    )
-    .await;
-
-    let (accepted_invoice, _) = insert_invoice(
-        &database,
-        &crypto,
-        creator_id,
-        3,
-        0,
-        PaymentRequestLifecycleState::Proposed,
-    )
-    .await;
-    insert_attempt(
-        &database,
-        accepted_invoice,
-        4,
-        PaymentRequestLifecycleState::ProofSubmitted,
-    )
-    .await;
+    let conflict = PaymentRequestLifecycleState::InvalidConflict;
+    insert_invoice(&database, &crypto, creator_id, 0, 0, conflict).await;
 
     let store = PaymentDrainStore::new(database.pool(), crypto);
-    let first = store.create(&lock_resource()).await.unwrap();
-    assert_eq!(first.accepted_count(), 1);
-    assert_eq!(first.terminal_count(), 0);
-    assert_eq!(first.cancellation_enqueued_count(), 3);
-    assert!(!first.completed());
-
-    let cancellations: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT invoice_id, sdk_payment_request_id
-         FROM payment_drain_cancellations ORDER BY sdk_payment_request_id",
+    let drain = store.create(&lock_resource(), true).await;
+    assert_eq!(drain, Err(PersistenceError::Conflict));
+    let durable_rows: (i64, i64) = sqlx::query_as(
+        "SELECT
+           (SELECT COUNT(*) FROM payment_drains),
+           (SELECT COUNT(*) FROM payment_drain_items)",
     )
-    .fetch_all(database.pool())
+    .fetch_one(database.pool())
     .await
     .unwrap();
-    assert_eq!(cancellations.len(), 3);
-    assert!(cancellations.contains(&(cancel_invoice, first_proposed)));
-    assert!(cancellations.contains(&(cancel_invoice, second_proposed)));
-    assert!(
-        cancellations
-            .iter()
-            .any(|(invoice_id, _)| *invoice_id == accepted_invoice)
-    );
-
-    let replay = store.create(&lock_resource()).await.unwrap();
-    assert!(replay.replayed());
-    assert_eq!(replay.drain_id(), first.drain_id());
-    assert_eq!(replay.cancellation_enqueued_count(), 3);
-    let outbox_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM outbox")
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-    // Two original proposal intents plus three cancellation attempts. The first
-    // invoice's ambiguous SDK attempts intentionally share one outbox intent.
-    assert_eq!(outbox_count, 5);
-
+    assert_eq!(durable_rows, (0, 0));
     database.cleanup().await;
-}
-
-#[tokio::test]
-async fn unsupported_canonical_states_fail_drain_classification_closed() {
-    for (state, expected) in [
-        (
-            PaymentRequestLifecycleState::RecoveryRequired,
-            PersistenceError::Unavailable,
-        ),
-        (
-            PaymentRequestLifecycleState::InvalidConflict,
-            PersistenceError::Conflict,
-        ),
-    ] {
-        let database = TestDatabase::create().await;
-        run_migrations(database.pool()).await.unwrap();
-        let crypto = Arc::new(Crypto::from_master_key(&[state.as_str().len() as u8; 32]).unwrap());
-        let creator_id: Uuid = sqlx::query_scalar(
-            "INSERT INTO creators (creator_lookup_hash, credential_envelope)
-             VALUES ($1, $2) RETURNING id",
-        )
-        .bind(crypto.lookup_hash(CREATOR.as_bytes()).as_bytes().as_slice())
-        .bind(b"encrypted-creator".as_slice())
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-        insert_invoice(&database, &crypto, creator_id, 0, 0, state).await;
-
-        let store = PaymentDrainStore::new(database.pool(), crypto);
-        assert_eq!(store.create(&lock_resource()).await, Err(expected));
-        let durable_rows: (i64, i64) = sqlx::query_as(
-            "SELECT
-               (SELECT COUNT(*) FROM payment_drains),
-               (SELECT COUNT(*) FROM payment_drain_items)",
-        )
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-        assert_eq!(durable_rows, (0, 0));
-        database.cleanup().await;
-    }
 }

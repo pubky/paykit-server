@@ -17,11 +17,7 @@ use paykit_server::{
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
 };
-use pubky_dispatch_client::{
-    app::AppError,
-    store::{StoreError, StoreHandle, WriteBatch, client_namespace},
-    transport::BoxFuture,
-};
+use pubky_dispatch_client::{app::AppError, store::StoreError, transport::BoxFuture};
 use sellers::{SellerWallet, WAIT, World, run};
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -426,17 +422,7 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
         world.connect(&mut seller).await;
         let feeds = &world.setups.feeds;
         let (id, _) = world.apps().await[0].clone();
-        let app = feeds.host().apps().load(id).await.unwrap();
-        let (paykit, store) = Box::pin(feeds.host().open(&app)).await.unwrap();
-        drop(paykit);
-        let mut other_version = WriteBatch::new();
-        let namespace = client_namespace(&app.keys.app_id_bytes());
-        other_version
-            .put(&namespace, "meta", br#"{"v":4294967295,"d":{}}"#.to_vec())
-            .unwrap();
-        let store = StoreHandle::blocking(store);
-        store.commit(other_version).await.unwrap();
-        drop(store);
+        world.write_other_version(id).await;
 
         let refused = feeds.read(&seller.creator).await;
         assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));

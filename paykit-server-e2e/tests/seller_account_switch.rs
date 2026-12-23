@@ -1039,7 +1039,7 @@ fn an_order_of_locks_follows_the_same_rule() {
         let status = invoices.lookup(&creator, &bundle).await.unwrap().unwrap();
         assert_eq!(status.request_state().as_str(), "canceled");
         let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
-        assert!(drains.create(&drained).await.unwrap().completed());
+        assert!(drains.create(&drained, true).await.unwrap().completed());
         world.database.cleanup().await;
     });
 }
@@ -1084,7 +1084,7 @@ fn locks_hears_at_once_that_sent_requests_are_canceled() {
         world.connect_again(&mut seller).await;
         for (lock, bundle, _) in &sent {
             assert_eq!(told(bundle).await, "canceled");
-            let drain = drains.create(lock).await.unwrap();
+            let drain = drains.create(lock, true).await.unwrap();
             assert_eq!(drain.cancellation_enqueued_count(), 0);
             assert!(drain.completed());
         }

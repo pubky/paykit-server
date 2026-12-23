@@ -9,7 +9,7 @@ use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
-        locks::{BundleId, CreatorPubky, PubkyLockResource},
+        locks::{BundleId, CreatorPubky},
         payment_request_lifecycle::{
             PaymentRequestLifecycleProjection, PaymentRequestLifecycleState,
             PersistedPaymentRequestLifecycle, aggregate_lifecycle,
@@ -217,51 +217,6 @@ impl PaymentRequestLifecycleStore {
         Ok(())
     }
 
-    pub async fn required_receive_targets_for_lock(
-        &self,
-        creator_id: Uuid,
-        lock_resource: &PubkyLockResource,
-    ) -> Result<Vec<RequiredReceiveTarget>, PersistenceError> {
-        let lock_hash = self
-            .crypto
-            .lookup_hash(lock_resource.to_string().as_bytes());
-        let rows = sqlx::query_as::<_, RequiredReceiveTargetRow>(
-            "SELECT DISTINCT ON (invoice.id)
-                    proposal.id, creator.creator_lookup_hash, proposal.intent_envelope
-             FROM invoices AS invoice
-             JOIN creators AS creator ON creator.id = invoice.creator_id
-             JOIN lock_payment_generations AS generation
-               ON generation.creator_id = invoice.creator_id
-              AND generation.lock_resource_lookup_hash = invoice.lock_resource_lookup_hash
-              AND generation.current_generation = invoice.lock_resource_generation
-             JOIN outbox AS proposal
-               ON proposal.invoice_id = invoice.id
-              AND proposal.intent_kind = 'payment_request_proposal'
-             WHERE invoice.creator_id = $1
-               AND invoice.lock_resource_lookup_hash = $2
-               AND (
-                   (proposal.status <> 'permanently_failed' AND NOT EXISTS (
-                       SELECT 1 FROM payment_request_lifecycles AS lifecycle
-                       WHERE lifecycle.invoice_id = invoice.id
-                   ))
-                   OR EXISTS (
-                       SELECT 1 FROM payment_request_lifecycles AS lifecycle
-                       WHERE lifecycle.invoice_id = invoice.id
-                         AND lifecycle.request_state NOT IN (
-                             'proposal_expired', 'rejected', 'canceled'
-                         )
-                   )
-               )
-             ORDER BY invoice.id, proposal.created_at, proposal.id",
-        )
-        .bind(creator_id)
-        .bind(lock_hash.as_bytes().as_slice())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        self.decode_required_receive_targets(rows)
-    }
-
     pub async fn required_receive_targets_for_bundle(
         &self,
         creator_id: Uuid,
@@ -300,49 +255,6 @@ impl PaymentRequestLifecycleStore {
         .bind(creator_id)
         .bind(bundle_hash.as_bytes().as_slice())
         .fetch_all(&self.pool)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        self.decode_required_receive_targets(rows)
-    }
-
-    pub(crate) async fn required_receive_targets_for_lock_in_transaction(
-        &self,
-        transaction: &mut Transaction<'_, Postgres>,
-        creator_id: Uuid,
-        lock_hash: &LookupHash,
-    ) -> Result<Vec<RequiredReceiveTarget>, PersistenceError> {
-        let rows = sqlx::query_as::<_, RequiredReceiveTargetRow>(
-            "SELECT DISTINCT ON (invoice.id)
-                    proposal.id, creator.creator_lookup_hash, proposal.intent_envelope
-             FROM invoices AS invoice
-             JOIN creators AS creator ON creator.id = invoice.creator_id
-             JOIN lock_payment_generations AS generation
-               ON generation.creator_id = invoice.creator_id
-              AND generation.lock_resource_lookup_hash = invoice.lock_resource_lookup_hash
-              AND generation.current_generation = invoice.lock_resource_generation
-             JOIN outbox AS proposal
-               ON proposal.invoice_id = invoice.id
-              AND proposal.intent_kind = 'payment_request_proposal'
-             WHERE invoice.creator_id = $1
-               AND invoice.lock_resource_lookup_hash = $2
-               AND (
-                   (proposal.status <> 'permanently_failed' AND NOT EXISTS (
-                       SELECT 1 FROM payment_request_lifecycles AS lifecycle
-                       WHERE lifecycle.invoice_id = invoice.id
-                   ))
-                   OR EXISTS (
-                       SELECT 1 FROM payment_request_lifecycles AS lifecycle
-                       WHERE lifecycle.invoice_id = invoice.id
-                         AND lifecycle.request_state NOT IN (
-                             'proposal_expired', 'rejected', 'canceled'
-                         )
-                   )
-               )
-             ORDER BY invoice.id, proposal.created_at, proposal.id",
-        )
-        .bind(creator_id)
-        .bind(lock_hash.as_bytes().as_slice())
-        .fetch_all(&mut **transaction)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
         self.decode_required_receive_targets(rows)

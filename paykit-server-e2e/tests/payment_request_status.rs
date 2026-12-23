@@ -1,3 +1,6 @@
+//! What Locks hears about the request and the payment of an invoice, also of one that went out
+//! through Paykit v0.1.
+
 use std::sync::Arc;
 
 use paykit_server::{
@@ -8,7 +11,9 @@ use paykit_server::{
     crypto::Crypto,
     domain::{
         locks::{parse_bundle_id, parse_creator},
-        payment_request_lifecycle::PaymentRequestLifecycleState,
+        payment_request_lifecycle::PaymentRequestLifecycleState::{
+            Accepted, Canceled, InvalidConflict, ProposalExpired, Proposed, Rejected,
+        },
     },
     persistence::{InvoiceStore, run_migrations},
 };
@@ -20,7 +25,7 @@ const CREATOR: &str = "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
 
 #[tokio::test]
-async fn per_bundle_status_joins_canonical_lifecycle_and_payment_facts() {
+async fn locks_hears_what_became_of_a_request() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let crypto = Arc::new(Crypto::from_master_key(&[31; 32]).unwrap());
@@ -70,314 +75,82 @@ async fn per_bundle_status_joins_canonical_lifecycle_and_payment_facts() {
 
     let store = InvoiceStore::new(database.pool(), crypto.clone());
     assert!(store.invoice_exists(&creator, &bundle).await.unwrap());
-    let missing_lifecycle = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle).await;
-    assert_eq!(
-        missing_lifecycle,
-        Err(paykit_server::application::payment_request_status::PaymentRequestStatusError::Unavailable)
-    );
-
-    sqlx::query(
-        "INSERT INTO payment_request_lifecycles (
-             invoice_id, sdk_payment_request_id, request_state, state_event_id,
-             last_stream_item_id, last_outbound_message_id, last_event_at
-         ) VALUES ($1, $2, 'accepted', $3, 1, 1, $4)",
-    )
-    .bind(invoice_id)
-    .bind(Uuid::new_v4().to_string())
-    .bind(Uuid::new_v4().to_string())
-    .bind(created_at)
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let status = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        status.request_state(),
-        PaymentRequestLifecycleState::Accepted
-    );
-    assert_eq!(status.payment_state(), PaymentState::Confirmed);
-    assert_eq!(status.invoice_created_at(), created_at);
-    assert_eq!(status.payment_deadline(), deadline);
-    assert_eq!(status.bitcoin().unwrap().confirmations, 3);
-    assert!(status.bitcoin().unwrap().amount_matched);
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-
-    let tied_at = created_at + time::Duration::seconds(1);
-    for (state, payment_request_id) in [
-        ("canceled", "ffffffff-ffff-ffff-ffff-ffffffffffff"),
-        ("rejected", "00000000-0000-0000-0000-000000000001"),
+    let confirmed = Some(PersistedPaymentStatus::Confirmed {
+        confirmations: 3,
+        amount_matched: true,
+    });
+    for (states, expected) in [
+        // The request is still on its way.
+        (&[][..], Proposed),
+        (&["proposed"], Proposed),
+        (&["accepted"], Accepted),
+        (&["proof_submitted"], Accepted),
+        // Several attempts of the server to send it.
+        (&["accepted", "canceled", "rejected"], Accepted),
+        (&["accepted", "recovery_required"], Accepted),
+        (&["accepted", "invalid_conflict"], InvalidConflict),
+        (&["canceled", "rejected"], Rejected),
+        (&["canceled"], Canceled),
+        // Nobody ends a purchase because a creator has to connect again, or before its payment
+        // deadline.
+        (&["recovery_required"], Proposed),
+        (&["proposal_expired"], Proposed),
     ] {
-        sqlx::query(
-            "INSERT INTO payment_request_lifecycles (
-                 invoice_id, sdk_payment_request_id, request_state, state_event_id,
-                 last_stream_item_id, last_outbound_message_id, last_event_at
-             ) VALUES ($1, $2, $3, $4, 2, 2, $5)",
-        )
-        .bind(invoice_id)
-        .bind(payment_request_id)
-        .bind(state)
-        .bind(Uuid::new_v4().to_string())
-        .bind(tied_at)
-        .execute(database.pool())
-        .await
-        .unwrap();
+        sqlx::query("DELETE FROM payment_request_lifecycles")
+            .execute(database.pool())
+            .await
+            .unwrap();
+        for state in states {
+            sqlx::query(
+                "INSERT INTO payment_request_lifecycles (
+                     invoice_id, sdk_payment_request_id, request_state, state_event_id,
+                     last_stream_item_id, last_outbound_message_id, last_event_at
+                 ) VALUES ($1, $2, $3, $2, 1, 1, $4)",
+            )
+            .bind(invoice_id)
+            .bind(Uuid::new_v4().to_string())
+            .bind(state)
+            .bind(created_at)
+            .execute(database.pool())
+            .await
+            .unwrap();
+        }
+        let status = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status.request_state(), expected, "{states:?}");
+        assert_eq!(status.payment_state(), PaymentState::Confirmed);
+        assert_eq!(status.invoice_created_at(), created_at);
+        assert_eq!(status.payment_deadline(), deadline);
+        assert_eq!(status.bitcoin().unwrap().confirmations, 3);
+        assert!(status.bitcoin().unwrap().amount_matched);
+        let payment = store.payment_status(&creator, &bundle).await.unwrap();
+        assert_eq!(payment, confirmed);
     }
-    assert_confirmed_payment(&store, &creator, &bundle).await;
 
-    for state in ["recovery_required", "invalid_conflict"] {
-        sqlx::query(
-            "INSERT INTO payment_request_lifecycles (
-                 invoice_id, sdk_payment_request_id, request_state, state_event_id,
-                 last_stream_item_id, last_outbound_message_id, last_event_at
-             ) VALUES ($1, $2, $3, $4, 3, 3, $5)",
-        )
-        .bind(invoice_id)
-        .bind(Uuid::new_v4().to_string())
-        .bind(state)
-        .bind(Uuid::new_v4().to_string())
-        .bind(tied_at + time::Duration::seconds(1))
-        .execute(database.pool())
-        .await
-        .unwrap();
-    }
-    let conflicted = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        conflicted.request_state(),
-        PaymentRequestLifecycleState::InvalidConflict,
-        "invalid conflict outranks every attempt and fails closed at the application boundary"
-    );
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-    sqlx::query(
-        "DELETE FROM payment_request_lifecycles
-         WHERE invoice_id = $1 AND request_state = 'invalid_conflict'",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    let recovering = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        recovering.request_state(),
-        PaymentRequestLifecycleState::RecoveryRequired,
-        "recovery remains an availability overlay for application projection"
-    );
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-    sqlx::query(
-        "DELETE FROM payment_request_lifecycles
-         WHERE invoice_id = $1 AND request_state = 'recovery_required'",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "DELETE FROM payment_request_lifecycles
-         WHERE invoice_id = $1 AND request_state = 'accepted'",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    let tied = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(tied.request_state(), PaymentRequestLifecycleState::Rejected);
-    assert_eq!(tied.bitcoin().unwrap().confirmations, 3);
-    assert!(tied.bitcoin().unwrap().amount_matched);
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-
+    // The payment deadline has passed.
     sqlx::query(
         "UPDATE invoices
-         SET payment_status = 'undetected', confirmation_count = 0, amount_matched = FALSE
-         WHERE id = $1",
+         SET invoice_created_at = invoice_created_at - INTERVAL '10 years',
+             proposal_expires_at = proposal_expires_at - INTERVAL '10 years',
+             payment_deadline = payment_deadline - INTERVAL '10 years',
+             payment_expired_at = payment_deadline - INTERVAL '10 years'",
     )
-    .bind(invoice_id)
     .execute(database.pool())
     .await
     .unwrap();
-    let rejected_undetected = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        rejected_undetected.request_state(),
-        PaymentRequestLifecycleState::Rejected
-    );
-    assert_eq!(
-        rejected_undetected.payment_state(),
-        PaymentState::Undetected
-    );
-    assert!(rejected_undetected.bitcoin().is_none());
-    assert!(rejected_undetected.usdt_arbitrum().is_none());
-    assert_eq!(
-        store.payment_status(&creator, &bundle).await.unwrap(),
-        Some(PersistedPaymentStatus::Undetected)
-    );
-
-    sqlx::query(
-        "UPDATE invoices
-         SET payment_status = 'confirmed', confirmation_count = 3, amount_matched = TRUE
-         WHERE id = $1",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "DELETE FROM payment_request_lifecycles
-         WHERE invoice_id = $1 AND request_state = 'rejected'",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    let canceled = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        canceled.request_state(),
-        PaymentRequestLifecycleState::Canceled
-    );
-    assert_eq!(canceled.payment_state(), PaymentState::Confirmed);
-    assert_eq!(canceled.bitcoin().unwrap().confirmations, 3);
-    assert!(canceled.bitcoin().unwrap().amount_matched);
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-
-    sqlx::query(
-        "INSERT INTO payment_request_lifecycles (
-             invoice_id, sdk_payment_request_id, request_state, state_event_id,
-             last_stream_item_id, last_outbound_message_id, last_event_at
-         ) VALUES ($1, $2, 'rejected', $3, 2, 2, $4)",
-    )
-    .bind(invoice_id)
-    .bind("00000000-0000-0000-0000-000000000001")
-    .bind(Uuid::new_v4().to_string())
-    .bind(tied_at)
-    .execute(database.pool())
-    .await
-    .unwrap();
-
-    let corrupt_lifecycle = sqlx::query(
-        "UPDATE payment_request_lifecycles SET request_state = 'unexpected' WHERE invoice_id = $1",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await;
-    assert!(corrupt_lifecycle.is_err());
-
-    sqlx::query("UPDATE invoices SET payment_expired_at = payment_deadline WHERE id = $1")
-        .bind(invoice_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
     let expired = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(expired.request_state(), ProposalExpired);
     assert_eq!(expired.payment_state(), PaymentState::Expired);
     assert_eq!(expired.bitcoin().unwrap().confirmations, 3);
-    assert!(expired.bitcoin().unwrap().amount_matched);
-    assert_eq!(
-        expired.request_state(),
-        PaymentRequestLifecycleState::Rejected
-    );
-    assert_confirmed_payment(&store, &creator, &bundle).await;
 
-    sqlx::query("DELETE FROM payment_request_lifecycles WHERE invoice_id = $1")
-        .bind(invoice_id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO payment_request_lifecycles (
-             invoice_id, sdk_payment_request_id, request_state, state_event_id,
-             last_stream_item_id, last_outbound_message_id, last_event_at
-         ) VALUES ($1, $2, 'accepted', $3, 3, 3, $4)",
-    )
-    .bind(invoice_id)
-    .bind(Uuid::new_v4().to_string())
-    .bind(Uuid::new_v4().to_string())
-    .bind(tied_at + time::Duration::seconds(1))
-    .execute(database.pool())
-    .await
-    .unwrap();
-    let accepted_expired = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        accepted_expired.request_state(),
-        PaymentRequestLifecycleState::Accepted
-    );
-    assert_eq!(accepted_expired.payment_state(), PaymentState::Expired);
-    assert_eq!(accepted_expired.bitcoin().unwrap().confirmations, 3);
-    assert!(accepted_expired.bitcoin().unwrap().amount_matched);
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-
-    sqlx::query(
-        "UPDATE payment_request_lifecycles
-         SET request_state = 'proposal_expired', last_stream_item_id = 4
-         WHERE invoice_id = $1",
-    )
-    .bind(invoice_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-    let proposal_expired = PaymentRequestStatusOperations::lookup(&store, &creator, &bundle)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        proposal_expired.request_state(),
-        PaymentRequestLifecycleState::ProposalExpired
-    );
-    assert_eq!(proposal_expired.payment_state(), PaymentState::Expired);
-    assert_eq!(proposal_expired.bitcoin().unwrap().confirmations, 3);
-    assert!(proposal_expired.bitcoin().unwrap().amount_matched);
-    assert_confirmed_payment(&store, &creator, &bundle).await;
-
-    let absent = PaymentRequestStatusOperations::lookup(
-        &store,
-        &creator,
-        &parse_bundle_id("000G40R40M30E209185GR38E2W").unwrap(),
-    )
-    .await
-    .unwrap();
-    assert!(absent.is_none());
-    assert!(
-        !store
-            .invoice_exists(
-                &creator,
-                &parse_bundle_id("000G40R40M30E209185GR38E2W").unwrap(),
-            )
-            .await
-            .unwrap()
-    );
-
+    let other = parse_bundle_id("000G40R40M30E209185GR38E2W").unwrap();
+    let absent = PaymentRequestStatusOperations::lookup(&store, &creator, &other).await;
+    assert!(absent.unwrap().is_none());
+    assert!(!store.invoice_exists(&creator, &other).await.unwrap());
     database.cleanup().await;
-}
-
-async fn assert_confirmed_payment(
-    store: &InvoiceStore,
-    creator: &paykit_server::domain::locks::CreatorPubky,
-    bundle: &paykit_server::domain::locks::BundleId,
-) {
-    assert_eq!(
-        store.payment_status(creator, bundle).await.unwrap(),
-        Some(PersistedPaymentStatus::Confirmed {
-            confirmations: 3,
-            amount_matched: true,
-        })
-    );
 }

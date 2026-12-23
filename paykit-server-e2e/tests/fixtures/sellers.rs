@@ -39,15 +39,18 @@ use paykit_server_e2e::{
     postgres::TestDatabase,
 };
 use pubky_dispatch_client::{
-    app::Protocol as _,
+    app::{HomeserverReader, Protocol as _},
     approval::ApprovalLink,
     clock::{Clock, TestClock},
-    store::MemoryStore,
+    store::{MemoryStore, StoreHandle, WriteBatch, client_namespace},
     testing::TestIdentity,
     transport::BoxFuture,
 };
 use pubky_dispatch_core::{
-    records::{AppCert, AppCertBody, Approval, ApprovalClaim, IdentityDoc},
+    records::{
+        AppCert, AppCertBody, AppRecord, AppRecordBody, Approval, ApprovalClaim, IdentityDoc,
+        app_record_path,
+    },
     scopes::Permission,
 };
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
@@ -89,7 +92,12 @@ impl World {
             .build()
             .unwrap();
         let setups = SellerSetups {
-            feeds: Arc::new(SellerFeeds::new(host(database.pool(), &crypto, &dispatch))),
+            feeds: Arc::new(SellerFeeds::new(host(
+                database.pool(),
+                &crypto,
+                &dispatch,
+                Arc::clone(dispatch.files()) as _,
+            ))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -117,7 +125,13 @@ impl World {
 
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
-        host(pool, &self.crypto, &self.dispatch)
+        let files = Arc::clone(self.dispatch.files()) as _;
+        host(pool, &self.crypto, &self.dispatch, files)
+    }
+
+    /// The server's side that reads everybody's public files from here.
+    pub fn host_reading(&self, files: Arc<dyn HomeserverReader>) -> SellerAppHost {
+        host(self.database.pool(), &self.crypto, &self.dispatch, files)
     }
 
     /// The configuration of a whole server that trusts [`SHOP_KEY`].
@@ -190,6 +204,22 @@ signed_burst = 5000
             reader: parse_reader(&format!("pubky{}", identity.key().id())).unwrap(),
             app,
         }
+    }
+
+    /// Somebody whose only app may not pay, as its public record says.
+    pub async fn requester(&self, name: &str) -> ReaderPubky {
+        let (identity, _, mut signer) = self.signer(name).await;
+        let rights = AppScopes::new().request().build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
+        let cert = app.app().cert();
+        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
+        let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
+        let record = AppRecord::sign(&keys, record).unwrap();
+        let file = serde_json::to_vec(record.signed()).unwrap();
+        let path = app_record_path(&cert.app_id());
+        self.dispatch.files().put(cert.identity(), &path, file);
+        parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
     }
 
     /// Paykit in the seller's own Bitkit, which reads payments as the server does.
@@ -432,6 +462,21 @@ signed_burst = 5000
         Box::pin(host.open(&app)).await.unwrap().0
     }
 
+    /// Leaves the app's state as another version of the server would, which this one can't read.
+    pub async fn write_other_version(&self, id: Uuid) {
+        let host = self.setups.feeds.host();
+        let app = host.apps().load(id).await.unwrap();
+        let (paykit, store) = Box::pin(host.open(&app)).await.unwrap();
+        drop(paykit);
+        let mut other_version = WriteBatch::new();
+        let namespace = client_namespace(&app.keys.app_id_bytes());
+        other_version
+            .put(&namespace, "meta", br#"{"v":4294967295,"d":{}}"#.to_vec())
+            .unwrap();
+        let store = StoreHandle::blocking(store);
+        store.commit(other_version).await.unwrap();
+    }
+
     /// Moves a seller's address counter, as orders do.
     pub async fn set_next_address(&self, next: i64) {
         sqlx::query("UPDATE creators SET next_child_index = $1")
@@ -609,14 +654,19 @@ impl Protocol for Chat {
     }
 }
 
-fn host(pool: &PgPool, crypto: &Arc<Crypto>, dispatch: &DispatchWorld) -> SellerAppHost {
+fn host(
+    pool: &PgPool,
+    crypto: &Arc<Crypto>,
+    dispatch: &DispatchWorld,
+    homeserver: Arc<dyn HomeserverReader>,
+) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
         pool,
         Arc::clone(crypto),
         SellerAppEnv {
             transport: dispatch.transport(),
-            homeserver: Arc::clone(dispatch.files()) as _,
+            homeserver,
             rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,

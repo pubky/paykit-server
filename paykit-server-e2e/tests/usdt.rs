@@ -208,7 +208,7 @@ struct Payload {
     index: usize,
 }
 impl InvoicePayloadFactory for Payload {
-    fn for_child_index(&self, _index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(&self, _index: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
         invoice_payload(self.index, None)
     }
 }
@@ -217,7 +217,7 @@ struct QuotedPayload {
     index: usize,
 }
 impl InvoicePayloadFactory for QuotedPayload {
-    fn for_child_index(&self, index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(&self, index: i64, _: &str) -> Result<InvoicePayloads, PersistenceError> {
         invoice_payload(self.index, Some(format!("quoted-btc-{index}")))
     }
 }
@@ -1600,7 +1600,7 @@ async fn a_v22_usdt_payment_marker_is_recomputed_before_a_drain_reads_it() {
         }
         let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
         let lock = parse_addressed_lock_resource(LOCK).unwrap();
-        let drain = drains.create(&lock).await.unwrap();
+        let drain = drains.create(&lock, true).await.unwrap();
         assert_eq!(drain.accepted_count(), 1, "{label}");
         // Replay reads the payment marker: a paid invoice is terminal and
         // completes the drain, a stale one stays an open accepted request.
@@ -1701,7 +1701,7 @@ async fn a_retained_pre_upgrade_drain_reopens_and_then_completes() {
         .unwrap();
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
     let lock = parse_addressed_lock_resource(LOCK).unwrap();
-    let drain = drains.create(&lock).await.unwrap();
+    let drain = drains.create(&lock, true).await.unwrap();
     let replay = drains.exact_replay(&lock).await.unwrap().unwrap();
     assert!(replay.completed());
     assert_eq!(replay.terminal_count(), 1);
@@ -1958,7 +1958,7 @@ async fn timely_usdt_payment_remains_verifiable_after_drain_cleanup() {
     sqlx::query("INSERT INTO payment_request_lifecycles (invoice_id,sdk_payment_request_id,request_state,last_event_at,last_stream_item_id,proposal_recorded_at) VALUES ($1,$2,'proof_submitted',NOW(),1,NOW())")
         .bind(invoice.invoice_id()).bind(record(0).payment_request_id).execute(database.pool()).await.unwrap();
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let active = drains.create(&lock).await.unwrap();
+    let active = drains.create(&lock, true).await.unwrap();
     assert_eq!(active.accepted_count(), 1);
     assert!(!active.completed());
 
