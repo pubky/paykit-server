@@ -69,16 +69,12 @@ pub struct ClaimBitcoinAccount {
 
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 pub enum ClaimError {
-    #[error("invalid companion auth request")]
-    InvalidAuthRequest,
     #[error("invalid companion payload")]
     InvalidPayload,
     #[error("invalid companion envelope")]
     InvalidEnvelope,
     #[error("companion authentication failed")]
     AuthenticationFailed,
-    #[error("setup dependencies temporarily unavailable")]
-    TransientUnavailable,
 }
 
 /// The relay channel that Bitkit posts to, derived from the list as the link has it.
