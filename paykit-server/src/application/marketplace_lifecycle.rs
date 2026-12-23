@@ -1,6 +1,6 @@
 //! Signed Marketplace activation, void and cancellation lifecycle commands.
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use uuid::Uuid;
@@ -13,6 +13,7 @@ use crate::{
         MarketplaceResolutionOutcome, MarketplaceResolutionResult, MarketplaceVoidResult,
         PersistenceError,
     },
+    seller_orders::SellerOrders,
 };
 
 pub struct ActivateMarketplaceRequest {
@@ -120,38 +121,46 @@ impl MarketplaceLifecyclePersistence for MarketplacePreparationStore {
 
 pub struct MarketplaceLifecycleService {
     store: Arc<dyn MarketplaceLifecyclePersistence>,
-    proposal_acceptance_window: Duration,
+    orders: Option<Arc<SellerOrders>>,
 }
 
 impl MarketplaceLifecycleService {
-    pub fn new(
-        store: Arc<dyn MarketplaceLifecyclePersistence>,
-        proposal_acceptance_window: Duration,
-    ) -> Self {
+    pub fn new(store: Arc<dyn MarketplaceLifecyclePersistence>) -> Self {
         Self {
             store,
-            proposal_acceptance_window,
+            orders: None,
         }
+    }
+
+    /// Sends the request of an order right after its activation, and withdraws it right after a
+    /// cancellation, not at the sender's next look.
+    pub fn with_orders(mut self, orders: Arc<SellerOrders>) -> Self {
+        self.orders = Some(orders);
+        self
     }
 
     pub async fn activate(
         &self,
         request: ActivateMarketplaceRequest,
     ) -> Result<MarketplaceActivationResult, MarketplaceLifecycleError> {
-        if request.amount == 0 || self.proposal_acceptance_window.is_zero() {
+        if request.amount == 0 {
             return Err(MarketplaceLifecycleError::InvalidRequest);
         }
-        self.store
+        let activated = self
+            .store
             .activate(MarketplaceActivationInput {
                 creator: &request.creator,
                 invoice_id: request.invoice_id,
                 amount: request.amount,
                 asset: request.asset,
-                proposal_acceptance_window: self.proposal_acceptance_window,
             })
             .await
             .map_err(map_store)?
-            .ok_or(MarketplaceLifecycleError::NotFound)
+            .ok_or(MarketplaceLifecycleError::NotFound)?;
+        if let Some(orders) = &self.orders {
+            orders.new_order(&request.creator);
+        }
+        Ok(activated)
     }
 
     pub async fn void(
@@ -169,11 +178,16 @@ impl MarketplaceLifecycleService {
         &self,
         request: CancelMarketplaceRequest,
     ) -> Result<MarketplaceCancelResult, MarketplaceLifecycleError> {
-        self.store
+        let canceled = self
+            .store
             .cancel(&request.creator, request.invoice_id)
             .await
             .map_err(map_store)?
-            .ok_or(MarketplaceLifecycleError::NotFound)
+            .ok_or(MarketplaceLifecycleError::NotFound)?;
+        if let Some(orders) = &self.orders {
+            orders.new_order(&request.creator);
+        }
+        Ok(canceled)
     }
 
     pub async fn resolve(

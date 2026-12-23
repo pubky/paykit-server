@@ -233,6 +233,7 @@ async fn rig_seller_btc() -> Rig {
 #[tokio::test]
 async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
     let rig = rig(BOTH_RAILS, true).await;
+    let mut own_references = Vec::new();
     for (operation, asset, amount, accepted) in [
         ("dual", "USD", "500", vec!["BTC", "USDT"]),
         ("btc-only", "BTC", "50000", vec!["BTC"]),
@@ -244,8 +245,10 @@ async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
             .prepare_with_reference(&reference, operation, amount, asset, &accepted, 1_800)
             .await;
         assert_eq!(status, StatusCode::OK, "{operation}");
-        let (status, _) = rig.activate(&invoice_id(&prepared), amount, asset).await;
+        let invoice = invoice_id(&prepared);
+        let (status, _) = rig.activate(&invoice, amount, asset).await;
         assert_eq!(status, StatusCode::OK, "{operation}");
+        own_references.push(crypto().shop_payment_reference(invoice.parse().unwrap()));
     }
     let outbox = OutboxStore::new(rig.database.pool(), crypto());
     let claims = outbox
@@ -254,15 +257,21 @@ async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
         .unwrap();
     assert_eq!(claims.len(), 4);
     let mut seen = Vec::new();
+    let mut references = Vec::new();
     for claim in &claims {
         let intent = outbox.delivery_intent(claim).unwrap();
         let terms = intent.terms().unwrap();
+        references.push(terms.payment_reference.clone());
         let mut endpoints: Vec<_> = terms.payment_endpoints.keys().cloned().collect();
         endpoints.sort();
         let mut rates: Vec<_> = terms.rates.iter().map(|rate| rate.asset.clone()).collect();
         rates.sort();
         seen.push((terms.asset.clone(), endpoints, rates));
     }
+    // Each request has a reference of its own, which isn't the Shop's.
+    references.sort();
+    own_references.sort();
+    assert_eq!(references, own_references);
     seen.sort();
     assert_eq!(
         seen,
@@ -499,8 +508,7 @@ async fn usdt_only_request_activates_without_a_bitcoin_address_and_is_never_watc
 }
 
 #[tokio::test]
-async fn one_thousand_eight_hundred_second_window_gives_fifteen_minute_accept_by_and_thirty_minute_deadline()
- {
+async fn a_buyer_can_start_to_pay_until_a_minute_before_the_deadline() {
     let rig = rig(BOTH_RAILS, true).await;
     let (_, prepared) = rig
         .prepare("window", "500", "USD", &["BTC", "USDT"], 1_800)
@@ -527,9 +535,9 @@ async fn one_thousand_eight_hundred_second_window_gives_fifteen_minute_accept_by
         .terms()
         .unwrap()
         .clone();
-    let accept_by =
+    let start_by =
         OffsetDateTime::parse(terms.proposal_expires_at.as_deref().unwrap(), &Rfc3339).unwrap();
-    assert_eq!(accept_by - activated_at, time::Duration::minutes(15));
+    assert_eq!(start_by, deadline - time::Duration::minutes(1));
     assert_eq!(
         OffsetDateTime::parse(terms.payment_deadline.as_deref().unwrap(), &Rfc3339).unwrap(),
         deadline

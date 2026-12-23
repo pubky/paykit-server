@@ -5,8 +5,7 @@ use paykit_sdk::{OutboundPrivateMessageStatus, PaykitIdentitySecretKey};
 use paykit_server::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreatorReceivingProvider, ReaderAuthorization,
-            RegistryDiscoveryError, SessionValidationError, SessionValidator,
+            CreatorReceivingProvider, ReaderAuthorization, SessionValidationError, SessionValidator,
         },
         marketplace_preparation::{
             PrepareMarketplaceError, PrepareMarketplaceRequest, PrepareMarketplaceService,
@@ -85,8 +84,6 @@ impl SessionValidator for ReadySession {
     }
 }
 
-struct ReadyRegistry;
-
 struct MarketplaceReconciliationAdapter {
     sent: bool,
 }
@@ -139,41 +136,6 @@ impl Adapter for MarketplaceReconciliationAdapter {
                 paykit_server::workers::outbox::RetryableHandoffCause::Transport,
             ))
         }
-    }
-}
-
-#[async_trait]
-impl AppRegistryDiscovery for ReadyRegistry {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        let mut registry = paykit_lib::PaykitAppRegistry::new(Some(
-            paykit_lib::derive_paykit_noise_public_key(&[8; 32]),
-        ));
-        registry
-            .register_app(
-                paykit_lib::PaykitAppId::new("bitkit").unwrap(),
-                paykit_lib::PaykitApp::new(
-                    "Bitkit",
-                    paykit_lib::PaykitAppCapabilities {
-                        private_payments: false,
-                        payment_requests: true,
-                        receipts: false,
-                        outgoing_payments: true,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        Ok(Some(registry))
-    }
-
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
     }
 }
 
@@ -240,6 +202,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
@@ -261,8 +224,9 @@ impl MarketplacePreparationPayloadFactory for GenerationPayloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
-        Payloads.for_child_index(child_index)
+        Payloads.for_child_index(child_index, "")
     }
 }
 
@@ -270,6 +234,7 @@ impl MarketplacePreparationPayloadFactory for DescribedPayloads {
     fn for_child_index(
         &self,
         child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference_and_note(
@@ -315,7 +280,7 @@ async fn preparation_service(database: &TestDatabase) -> PrepareMarketplaceServi
         Arc::new(CreatorStore::new(database.pool(), crypto()));
     PrepareMarketplaceService::new(
         Arc::new(ReadySession),
-        Arc::new(ReadyRegistry),
+        Arc::new(common::marketplace_rig::ReadyBuyer),
         credentials,
         store,
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -347,7 +312,7 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
     assert_eq!(
         service
             .prepare(application_request(
-                "🛒".repeat(83),
+                "🛒".repeat(84),
                 "marketplace-payment:deadline-overflow:attempt-1",
             ))
             .await,
@@ -370,7 +335,7 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
 
     let prepared = service
         .prepare(application_request(
-            "🛒".repeat(82),
+            "🛒".repeat(83),
             "marketplace-payment:deadline-fit:attempt-1",
         ))
         .await
@@ -386,7 +351,6 @@ async fn final_frame_capacity_is_checked_before_preparation_persists() {
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_nanos(999_999_999),
         })
         .await
         .unwrap();
@@ -524,7 +488,6 @@ async fn rotation_voids_old_preparation_and_new_operation_uses_current_generatio
                 invoice_id: old.invoice_id(),
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
@@ -576,7 +539,6 @@ async fn rotation_preserves_accepted_marketplace_owner_and_durably_cancels_propo
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(60 * 60),
         })
         .await
         .unwrap()
@@ -694,7 +656,6 @@ async fn legacy_marketplace_rotation_receives_before_classifying_stale_proposed_
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(60 * 60),
         })
         .await
         .unwrap()
@@ -836,7 +797,6 @@ async fn legacy_marketplace_rotation_rejects_unauthenticated_generation_backfill
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(60 * 60),
         })
         .await
         .unwrap()
@@ -902,11 +862,13 @@ async fn marketplace_post_deadline_reconciliation_remains_deliverable_without_de
     let creator = creator();
     let reader = reader();
     let prepared = preparations
-        .prepare(input(
+        .prepare(input_with_ttl_and_window(
             &creator,
             &reader,
             "marketplace-payment:reconciliation:attempt-1",
             b"marketplace-reconciliation",
+            60,
+            2,
         ))
         .await
         .unwrap();
@@ -916,7 +878,6 @@ async fn marketplace_post_deadline_reconciliation_remains_deliverable_without_de
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(1),
         })
         .await
         .unwrap()
@@ -1367,7 +1328,6 @@ async fn activation_and_prepare_replay_share_creator_before_preparation_lock_ord
                     invoice_id: prepared_id,
                     amount: 100,
                     asset: CriterionAsset::Btc,
-                    proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
                 })
                 .await
         }
@@ -1526,7 +1486,6 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
                     invoice_id,
                     amount: 100,
                     asset: CriterionAsset::Btc,
-                    proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
                 })
                 .await
         }
@@ -1597,7 +1556,6 @@ async fn activate_starts_db_window_once_and_void_competes_on_the_preparation_row
                 invoice_id: prepared_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await
             .unwrap()
@@ -1679,7 +1637,6 @@ async fn an_order_needs_a_reference_of_its_own() {
                 invoice_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(60),
             })
             .await;
         activated.map(|activated| activated.unwrap().replayed())
@@ -1744,7 +1701,6 @@ async fn settlement_address_collision_is_integrity_failure_and_rolls_back_activa
             invoice_id: first.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap();
@@ -1755,7 +1711,6 @@ async fn settlement_address_collision_is_integrity_failure_and_rolls_back_activa
                 invoice_id: second.invoice_id(),
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::Persistence(
@@ -1819,7 +1774,6 @@ async fn activation_rejects_wrong_total_expiry_and_prepared_resolution_without_p
                 invoice_id: wrong_total.invoice_id(),
                 amount: 101,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::TotalMismatch)
@@ -1843,7 +1797,6 @@ async fn activation_rejects_wrong_total_expiry_and_prepared_resolution_without_p
                 invoice_id: expired.invoice_id(),
                 amount: 101,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::PrepareExpired)
@@ -1874,7 +1827,6 @@ async fn activation_rejects_wrong_total_expiry_and_prepared_resolution_without_p
                 invoice_id: resolved.invoice_id(),
                 amount: 101,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
@@ -1935,7 +1887,6 @@ async fn resolution_annotates_prepared_active_and_voided_without_changing_lifecy
             invoice_id: active.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -2252,7 +2203,6 @@ async fn prepared_resolution_and_activation_serialize_without_unresolved_publica
                     invoice_id: prepared_id,
                     amount: 100,
                     asset: CriterionAsset::Btc,
-                    proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
                 })
                 .await
         }
@@ -2331,7 +2281,6 @@ async fn sub_microsecond_deadline_is_stored_as_postgresql_keeps_it() {
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -2363,7 +2312,6 @@ async fn shortest_payment_window_still_has_a_usable_proposal_interval() {
             invoice_id: prepared.invoice_id(),
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -2395,63 +2343,6 @@ async fn shortest_payment_window_still_has_a_usable_proposal_interval() {
     assert_eq!(
         activated.payment_deadline() - activated.activated_at(),
         time::Duration::seconds(1)
-    );
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn configured_subsecond_policy_wins_below_half_payment_window() {
-    let database = TestDatabase::create().await;
-    let store = store(&database).await;
-    let creator = creator();
-    let reader = reader();
-    let prepared = store
-        .prepare(input_with_ttl_and_window(
-            &creator,
-            &reader,
-            "marketplace-payment:subsecond-policy:attempt-1",
-            b"subsecond-policy",
-            60,
-            5,
-        ))
-        .await
-        .unwrap();
-
-    let activated = store
-        .activate(MarketplaceActivationInput {
-            creator: &creator,
-            invoice_id: prepared.invoice_id(),
-            amount: 100,
-            asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_millis(750),
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    let outbox = OutboxStore::new(database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 1, std::time::Duration::from_secs(30))
-        .await
-        .unwrap();
-    let intent = outbox.delivery_intent(&claims[0]).unwrap();
-    let proposal_expires_at = OffsetDateTime::parse(
-        intent
-            .terms()
-            .unwrap()
-            .proposal_expires_at
-            .as_deref()
-            .unwrap(),
-        &Rfc3339,
-    )
-    .unwrap();
-
-    assert_eq!(
-        proposal_expires_at - activated.activated_at(),
-        time::Duration::milliseconds(750)
-    );
-    assert_eq!(
-        activated.payment_deadline() - activated.activated_at(),
-        time::Duration::seconds(5)
     );
     database.cleanup().await;
 }
@@ -2507,7 +2398,6 @@ async fn authenticated_invalid_stored_intent_is_corrupt_not_caller_input() {
                 invoice_id: prepared.invoice_id(),
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: std::time::Duration::from_secs(30 * 60),
             })
             .await,
         Err(MarketplaceLifecyclePersistenceError::Persistence(

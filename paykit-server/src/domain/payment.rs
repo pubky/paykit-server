@@ -1,12 +1,23 @@
 //! Bitcoin outpoint and payment-observation domain values.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use bitcoin::OutPoint;
 use thiserror::Error;
 use uuid::Uuid;
 
 use super::invoice::CriterionAmount;
+
+/// How long a payment can take from its start until the server first sees it. An order counts as
+/// paid by that moment, so a payment started later than this before the deadline would come too
+/// late: the buyer's money would be gone without an order.
+const SEEN_WITHIN: Duration = Duration::from_secs(60);
+
+/// How long a buyer can start to pay an order that has this long to be paid. An order with less
+/// than two minutes keeps half of them.
+pub fn time_to_start(window: Duration) -> Duration {
+    window - SEEN_WITHIN.min(window / 2)
+}
 
 /// A Bitcoin transaction output identity used by direct observation.
 #[derive(Clone, PartialEq, Eq, Hash)]

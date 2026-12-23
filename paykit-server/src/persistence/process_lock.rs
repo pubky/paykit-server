@@ -59,7 +59,8 @@ impl ProcessLockTiming {
 pub enum ProcessLockLoss {
     /// Another session took the lock or fenced this process's ownership generation.
     HeldElsewhere,
-    /// PostgreSQL stayed unreachable for the whole reacquire window.
+    /// The lock couldn't be retaken in the whole reacquire window: PostgreSQL stayed unreachable
+    /// or didn't end this process's last lock session.
     Unreachable,
 }
 
@@ -120,6 +121,21 @@ pub struct ProcessLock {
 impl ProcessLock {
     /// Takes the lock without waiting, returning `None` while another session holds it.
     pub async fn try_acquire(options: &PgConnectOptions) -> Result<Option<Self>, sqlx::Error> {
+        match Self::try_lock(options).await? {
+            (connection, true) => Ok(Some(Self {
+                connection: Some(connection),
+                options: options.clone(),
+                claimed: None,
+            })),
+            (connection, false) => {
+                connection.close().await?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Opens a session and returns whether it has taken the lock.
+    async fn try_lock(options: &PgConnectOptions) -> Result<(PgConnection, bool), sqlx::Error> {
         let mut connection = PgConnection::connect_with(
             &options
                 .clone()
@@ -138,20 +154,11 @@ impl ProcessLock {
         )
         .execute(&mut connection)
         .await?;
-        let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+        let acquired = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(PROCESS_ADVISORY_LOCK_KEY)
             .fetch_one(&mut connection)
             .await?;
-        if acquired {
-            Ok(Some(Self {
-                connection: Some(connection),
-                options: options.clone(),
-                claimed: None,
-            }))
-        } else {
-            connection.close().await?;
-            Ok(None)
-        }
+        Ok((connection, acquired))
     }
 
     /// Blocks in PostgreSQL until the process advisory lock is granted.
@@ -281,10 +288,11 @@ impl ProcessLock {
                         "database process lock session ended during ownership claim; retaking the lock"
                     );
                     let deadline = tokio::time::Instant::now() + timing.reacquire_within;
+                    let mut loss = ProcessLockLoss::Unreachable;
                     loop {
                         let now = tokio::time::Instant::now();
                         if now >= deadline {
-                            return Err(ProcessLockLoss::Unreachable);
+                            return Err(loss);
                         }
                         let attempt_timeout = timing
                             .check_interval
@@ -299,12 +307,14 @@ impl ProcessLock {
                                 self.connection = retaken.connection;
                                 break;
                             }
-                            Ok(Ok(None)) => return Err(ProcessLockLoss::HeldElsewhere),
-                            Ok(Err(_)) | Err(_) => {}
+                            // Until PostgreSQL has ended the claim that took too long, it can be
+                            // our own last session. The row doesn't tell before the claim.
+                            Ok(Ok(None)) => loss = ProcessLockLoss::HeldElsewhere,
+                            Ok(Err(_)) | Err(_) => loss = ProcessLockLoss::Unreachable,
                         }
                         let now = tokio::time::Instant::now();
                         if now >= deadline {
-                            return Err(ProcessLockLoss::Unreachable);
+                            return Err(loss);
                         }
                         tokio::time::sleep(
                             timing
@@ -667,17 +677,32 @@ impl ProcessLock {
         }
     }
 
+    /// Retakes the lock on a new session, returning `None` once another process has taken or
+    /// fenced the ownership. An error is worth another try.
     async fn try_reacquire_owned(
         options: &PgConnectOptions,
         ownership: &ProcessOwnership,
     ) -> Result<Option<ProcessLock>, sqlx::Error> {
-        let Some(mut retaken) = Self::try_acquire(options).await? else {
-            return Ok(None);
+        let (mut connection, acquired) = Self::try_lock(options).await?;
+        if !acquired {
+            // PostgreSQL ends a session only after its last query, so after a renewal that took
+            // too long our own last session still has the lock. Another process that gets it
+            // fences this one before anything else.
+            let owned = still_owned_on(&mut connection, ownership).await?;
+            let _ = connection.close().await;
+            return if owned {
+                Err(sqlx::Error::PoolTimedOut)
+            } else {
+                Ok(None)
+            };
+        }
+        let renewed = renew_ownership_on(&mut connection, ownership).await?;
+        let retaken = Self {
+            connection: Some(connection),
+            options: options.clone(),
+            claimed: None,
         };
-        let Some(connection) = retaken.connection.as_mut() else {
-            return Ok(None);
-        };
-        if renew_ownership_on(connection, ownership).await? {
+        if renewed {
             Ok(Some(retaken))
         } else {
             let _ = retaken.release().await;
@@ -949,6 +974,24 @@ async fn renew_ownership_on(
     .fetch_optional(connection)
     .await?;
     Ok(renewed.is_some())
+}
+
+/// Whether no other process has taken or fenced the ownership. Unlike a renewal, this never waits
+/// for the row.
+async fn still_owned_on(
+    connection: &mut PgConnection,
+    ownership: &ProcessOwnership,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+             SELECT 1 FROM process_ownership \
+             WHERE id = 1 AND owner_id = $1 AND generation = $2 AND NOT fenced \
+         )",
+    )
+    .bind(ownership.owner_id)
+    .bind(ownership.generation)
+    .fetch_one(connection)
+    .await
 }
 
 async fn release_ownership_on(

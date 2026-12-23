@@ -138,10 +138,7 @@ fn map_error(error: PrepareMarketplaceError) -> ApiError {
         PrepareMarketplaceError::Conflict => ApiError::OperationConflict,
         PrepareMarketplaceError::CreatorSessionInvalid => ApiError::CreatorSessionInvalid,
         PrepareMarketplaceError::CreatorSessionUnavailable => ApiError::CreatorSessionUnavailable,
-        PrepareMarketplaceError::ReaderSetupPending => ApiError::ReaderSetupPending,
-        PrepareMarketplaceError::ReaderNotPayable => ApiError::ReaderNotPayable,
-        PrepareMarketplaceError::ReaderRegistryUnavailable => ApiError::ReaderRegistryUnavailable,
-        PrepareMarketplaceError::ReaderRegistryMalformed => ApiError::ReaderRegistryMalformed,
+        PrepareMarketplaceError::BuyerWalletRequired => ApiError::BuyerWalletRequired,
         PrepareMarketplaceError::SellerSetupPending(MissingSellerRails::Bitcoin) => {
             ApiError::SellerSetupPending
         }

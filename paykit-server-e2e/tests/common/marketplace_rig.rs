@@ -29,8 +29,7 @@ use paykit_server::{
         },
         invoice_pricing::ExchangeRates,
         marketplace_lifecycle::MarketplaceLifecycleService,
-        marketplace_preparation::PrepareMarketplaceService,
-        marketplace_receipt::MarketplaceReceiptService,
+        marketplace_preparation::{BuyerWalletUnknown, BuyerWallets, PrepareMarketplaceService},
         marketplace_status::MarketplaceStatusService,
     },
     bitcoin::{ObservationTarget, ObservedOutput},
@@ -41,7 +40,6 @@ use paykit_server::{
         auth::{SignedServiceAuth, signature_preimage},
         marketplace_lifecycle::marketplace_lifecycle_router,
         marketplace_preparation::marketplace_preparation_router,
-        marketplace_receipt::marketplace_receipt_router,
         marketplace_status::marketplace_status_router,
     },
     persistence::{CreatorCredentials, CreatorStore, MarketplacePreparationStore, run_migrations},
@@ -59,7 +57,6 @@ pub const PREPARE: &str = "/marketplace/payment-requests/prepare";
 pub const ACTIVATE: &str = "/marketplace/payment-requests/activate";
 pub const CANCEL: &str = "/marketplace/payment-requests/cancel";
 pub const STATUS: &str = "/marketplace/payment-requests/status";
-pub const RECEIPT: &str = "/marketplace/payment-requests/receipt";
 pub const VOLATILE: [(&str, &str); 4] = [
     ("invoice_id", "4c6e66c7-8a8b-4d54-b97b-340cedb3e1d0"),
     ("prepare_expires_at", "2026-10-23T09:15:00Z"),
@@ -144,6 +141,15 @@ impl AppRegistryDiscovery for ReadyRegistry {
         _reader: &ReaderPubky,
     ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
         Ok(ReaderAuthorization::Verified)
+    }
+}
+
+pub struct ReadyBuyer;
+
+#[async_trait]
+impl BuyerWallets for ReadyBuyer {
+    async fn has_wallet(&self, _buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
+        Ok(true)
     }
 }
 
@@ -270,7 +276,7 @@ pub async fn rig_for(
     let credentials: Arc<dyn CreatorReceivingProvider> = Arc::new(creators);
     let mut preparation = PrepareMarketplaceService::new(
         Arc::new(ReadySession),
-        Arc::new(ReadyRegistry),
+        Arc::new(ReadyBuyer),
         credentials,
         store.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -285,17 +291,12 @@ pub async fn rig_for(
         preparation = preparation.with_request_deadline(request_deadline);
     }
     let preparation = Arc::new(preparation);
-    let lifecycle = Arc::new(MarketplaceLifecycleService::new(
-        store.clone(),
-        Duration::from_secs(30 * 60),
-    ));
+    let lifecycle = Arc::new(MarketplaceLifecycleService::new(store.clone()));
     let status = Arc::new(MarketplaceStatusService::new(store.clone()));
-    let receipt = Arc::new(MarketplaceReceiptService::new(store.clone()));
     let key = SigningKey::from_bytes(&[11; 32]);
     let router = marketplace_preparation_router(preparation)
         .merge(marketplace_lifecycle_router(lifecycle))
         .merge(marketplace_status_router(status))
-        .merge(marketplace_receipt_router(receipt))
         .layer(Extension(signed_auth(&key)));
     Rig {
         database,

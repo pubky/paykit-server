@@ -1,4 +1,4 @@
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid};
@@ -70,6 +70,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         _child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
@@ -194,7 +195,6 @@ async fn status_scopes_owner_and_projects_publication_and_resolution() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -301,7 +301,6 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -605,7 +604,6 @@ async fn malformed_active_relations_fail_closed() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap();
@@ -643,7 +641,6 @@ async fn lifecycle_states_project_and_exception_states_fail_closed() {
                 invoice_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(30 * 60),
             })
             .await
             .unwrap()
@@ -686,7 +683,6 @@ async fn lifecycle_states_project_and_exception_states_fail_closed() {
                 invoice_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(30 * 60),
             })
             .await
             .unwrap();
@@ -755,7 +751,6 @@ async fn deadline_expiry_underpayment_and_late_match_are_projected() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -896,7 +891,6 @@ async fn observation_waits_for_creator_before_locking_preparation() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -958,7 +952,6 @@ async fn observation_evidence_rejects_direct_rewrite_and_delete() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()

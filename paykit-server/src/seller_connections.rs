@@ -1,4 +1,4 @@
-//! The setup addresses and the readiness check on the sellers' Paykit v0.2 apps.
+//! The setup addresses, the readiness check and new Shop orders on the sellers' Paykit v0.2 apps.
 
 use std::{any::Any, sync::Arc, time::Duration};
 
@@ -9,11 +9,13 @@ use crate::{
         create_invoice::{
             CreatorReceivingProvider, ReceivingDetails, SessionValidationError, SessionValidator,
         },
+        marketplace_preparation::PrepareMarketplaceService,
         setup_status::SetupStatusService,
     },
+    config::{BitcoinNetwork, PaykitConfig},
     domain::locks::CreatorPubky,
-    persistence::{PersistenceError, SellerAppStage},
-    seller_feeds::SellerFeeds,
+    persistence::{MarketplacePreparationStore, PersistenceError, SellerAppStage},
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
     setup::{Completion, ReconnectScope, SetupAttempt, SetupCompleter, StartedSetup},
     setup_diagnostics::{SetupFailureClass, SetupOutcome, SetupStage, emit_setup_stage},
@@ -158,6 +160,46 @@ pub fn seller_status(feeds: Arc<SellerFeeds>) -> SetupStatusService {
     SetupStatusService::new(Arc::clone(&sellers) as _).with_receiving(sellers, false)
 }
 
+/// `POST /marketplace/payment-requests/prepare` for sellers on Paykit v0.2, in Bitcoin.
+pub fn seller_preparation(
+    feeds: Arc<SellerFeeds>,
+    orders: Arc<MarketplacePreparationStore>,
+    paykit: &PaykitConfig,
+    network: BitcoinNetwork,
+) -> PrepareMarketplaceService {
+    let buyers = Arc::new(feeds.host().clone());
+    let sellers = Arc::new(KnownSellers(Arc::clone(&feeds)));
+    PrepareMarketplaceService::new(
+        Arc::new(SellingSellers(feeds)),
+        buyers,
+        sellers,
+        orders,
+        paykit.app_id.clone(),
+        network,
+        paykit.payment_window,
+        paykit.marketplace_prepare_ttl,
+    )
+    .with_conversion_payment_window(paykit.conversion_payment_window)
+}
+
+/// Whether a new order can go to a seller. Their feed is read first, because it shows whether
+/// they have removed the app, or whether it can't send anything for now.
+struct SellingSellers(Arc<SellerFeeds>);
+
+#[async_trait]
+impl SessionValidator for SellingSellers {
+    async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
+        KnownSellers(Arc::clone(&self.0)).validate(creator).await?;
+        match self.0.read(creator).await {
+            Ok((true, _)) => Ok(()),
+            Err(SellerFeedError::ReconnectRequired) => {
+                Err(SessionValidationError::ReconnectRequired)
+            }
+            Ok((false, _)) | Err(_) => Err(SessionValidationError::Unavailable),
+        }
+    }
+}
+
 #[async_trait]
 impl SessionValidator for KnownSellers {
     async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
@@ -181,13 +223,7 @@ impl CreatorReceivingProvider for KnownSellers {
         &self,
         creator: &CreatorPubky,
     ) -> Result<ReceivingDetails, PersistenceError> {
-        let seller = self.0.host().apps().seller(creator).await?;
-        let seller = seller.ok_or(PersistenceError::InvalidInput)?;
-        Ok(ReceivingDetails {
-            bitcoin: seller.bitcoin_account,
-            usdt: seller.usdt_address,
-            // The status only asks which details there are.
-            bitcoin_account_generation: 0,
-        })
+        let receiving = self.0.host().apps().receiving(creator).await?;
+        receiving.ok_or(PersistenceError::InvalidInput)
     }
 }

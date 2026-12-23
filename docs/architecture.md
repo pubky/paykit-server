@@ -5,6 +5,32 @@ Locks invoice workflows and direct Bitcoin/USDT observation, but delegates Payki
 state, Encrypted Links, App Registry updates, and private message delivery to the
 published Paykit SDK. Domain terminology follows the dependency's `THESAURUS.md`.
 
+The server is moving from Paykit v0.1 to v0.2. Sellers connect with v0.2 and Marketplace
+orders run on it, as the next section says. The sections after it describe v0.1, which Locks
+invoices still use.
+
+## Sellers on Paykit v0.2
+
+Each seller has one Paykit app of their own on their Dispatch, held by the server. The
+seller approves it once in Bitkit, together with a watch-only Bitcoin account. The app may
+sell under one label, chosen at the first setup and never changed, and has only the two other
+rights that Paykit requires for selling. See [the setup page](../README.md#setup-iframe).
+
+PostgreSQL holds the app's keys and state, encrypted and bound to the seller. One task at a
+time works with a seller's app. An app is `approved` until it has joined the seller's
+Dispatch, then `ready`, and `ended` once the seller has removed it. The older v0.1 workers
+leave a seller with an app alone.
+
+An activated Marketplace order goes out right away. The server saves that it is sending the
+order before it hands the request to Paykit. After a crash in between, it looks in the
+seller's app for a request with the order's payment reference, and sends one only if there is
+none. The reference is a keyed hash of
+the invoice ID, so it tells the buyer nothing and no two orders share one. A buyer who hasn't
+allowed the seller yet keeps the order waiting.
+
+One seller's trouble, such as an unreachable Dispatch, delays only that seller's orders. It
+shows in `POST /setup/status` and on the orders, not in `GET /health/ready`.
+
 ## Authority and setup
 
 Bitkit grants Pubky access to `/pub/paykit/:rw` and delegates a generation-bound
@@ -128,7 +154,7 @@ Larger histories skip new evidence, but still refresh up to eight owned, nonfina
 Within the proof-count bound, each pass checks at most eight distinct receipt events, rotating through larger candidate sets. Changed proof sets for retained contexts are eligible immediately; discovery of unchanged sets in cooldown skips signature recovery. Multiple account attestations for one event share a receipt read. A scan containing unmatched or unavailable evidence retains its retry delay even when other receipts are present; a truncated discovery batch cannot be marked fully observed.
 
 Retry scheduling retains at most 1,024 request contexts and does not create database observations for missing transfers. Active retry delays are never evicted: new contexts wait when every slot is cooling down. Partially scanned contexts revisited within five minutes keep their cursor until a full proof sweep completes; inactive cursors may be reclaimed and restart on their next visit. The request currently being scanned keeps its slot. One additional deferred context is remembered in circular key order and reserves the next eligible slot so later requests can progress in a stable reconciliation order. Unused reservations expire after 15 seconds.
-No spending, refunds, receipt issuance, or horizontal replicas are supported.
+No spending, refunds, or horizontal replicas are supported. Receipts are sent only for Marketplace orders of sellers on Paykit v0.2.
 
 ### Buyer contacts
 
@@ -153,42 +179,6 @@ claims before they can modify shared contacts. These are two durable writes: a
 crash after the contact write but before database completion leaves a retryable
 attempt, not a completed one. Profile data stays in
 encrypted shared state; the queue reuses the encrypted invoice and keyed lookups.
-
-### Seller Receipts
-
-The server never issues Receipts. The seller's wallet shares the Creator's
-SDK state, sees the server's Marketplace Payment Requests as payee, and may issue
-a Receipt when it receives the money, with the txid or payment hash in its
-Receipt Metadata. With `paykit.marketplace_seller_receipts = true` (off by
-default) a worker reads those Receipts so the Marketplace can treat one as the
-seller's own attestation that the order is paid.
-
-It accepts a Receipt for an open Marketplace request (active, not resolved,
-proposed, and with no Receipt stored) only when all hold: its Payment Request ID
-is the request's, which is the proposal outbox row ID the SDK handoff used, not
-the invoice ID; its counterparty is the request's reader; and its App is not
-`paykit-server`; and the wallet has stored the Encrypted Receipt at its Receipt
-Location, so the buyer can fetch the same Receipt. It lists the identity's issued Receipts without decrypting them
-and decrypts only matches, at most four per read, so the seller's other Receipts
-are never opened or stored. It does not compare amounts: the stored Receipt
-reports what the wallet said. The first accepted Receipt per request is stored
-encrypted and append-only; a different one later is logged and dropped. The store
-locks the request's row, as resolution and voiding do, and stores only while the
-request is still open, so a request resolved first gets no Receipt and a Receipt
-stored first stays after resolution. Attribution
-by App ID assumes the identity's Apps write their own App ID honestly: the shared
-state does not authenticate which App wrote a record.
-
-Each read is one SDK call that lists the Receipts, plus one call per match, all
-holding the Creator mutation lock. Every one takes the shared-state write lock
-that Bitkit also needs. The worker reads only Creators with an open request
-awaiting its Receipt, at most once per Creator per pass, no sooner than 30
-seconds or ten times its last read's duration after that read began, with at
-most the outbox batch size of reads at once. A busy or concurrently updated
-state is retried on a later pass. Like Allowance intake it runs outside the
-abortable workers: during clean shutdown a read already started is awaited, and
-on process-lock loss it is bounded by the 5-second lock-loss drain limit. A request that is never resolved keeps its Creator eligible, at that
-spacing.
 
 Upgrade policy and operational limits are in the [README](../README.md);
 validation commands are in [CONTRIBUTING](../CONTRIBUTING.md).

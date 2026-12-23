@@ -2,6 +2,9 @@
 
 `Dockerfile.local` packages Paykit Server for the Locks Compose stack. It is local/demo packaging, not a production image.
 
+The demo's helper approves the setup of Paykit v0.1. The server's setup now needs v0.2, so the
+demo can't connect a Creator until Locks invoices have moved to v0.2 too.
+
 Invoices carry their immutable Bitcoin destination in the Payment Request terms.
 `paykit-reader-demo` resolves the received request by ID through the SDK with no
 Payment List version. It does not wait for an endpoint publication or use a later

@@ -180,6 +180,10 @@ impl SellerSetups {
         let Some(received) = received else {
             return Ok(false);
         };
+        // The relay keeps the answers for the next call.
+        if !self.feeds.owns_database() {
+            return Err(SellerSetupError::Unavailable);
+        }
         setup.approved_by = Some(received.approved.creator.clone());
         self.feeds.host().apps().accept(&received.approved).await?;
         setup.recorded = Some(received.issued_at);

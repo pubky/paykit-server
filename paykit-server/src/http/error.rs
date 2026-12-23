@@ -38,6 +38,7 @@ pub enum ApiError {
     ReaderNotPayable,
     ReaderRegistryUnavailable,
     ReaderRegistryMalformed,
+    BuyerWalletRequired,
     SellerSetupPending,
     SellerUsdtSetupPending,
     SellerBitcoinAndUsdtSetupPending,
@@ -219,6 +220,11 @@ impl ApiError {
                 "reader_registry_malformed",
                 "reader registry is malformed",
             ),
+            Self::BuyerWalletRequired => (
+                StatusCode::CONFLICT,
+                "buyer_wallet_required",
+                "buyer has no wallet that takes Paykit requests",
+            ),
             Self::SellerSetupPending => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "seller_setup_pending",
@@ -291,8 +297,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reader_registry_errors_have_closed_status_body_and_retry_contract() {
+    async fn buyer_errors_have_closed_status_body_and_retry_contract() {
         let cases = [
+            (
+                ApiError::BuyerWalletRequired,
+                StatusCode::CONFLICT,
+                "buyer_wallet_required",
+                "buyer has no wallet that takes Paykit requests",
+                None,
+            ),
             (
                 ApiError::ReaderSetupPending,
                 StatusCode::SERVICE_UNAVAILABLE,

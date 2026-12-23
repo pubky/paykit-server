@@ -723,8 +723,8 @@ impl SellerRequests {
 }
 
 /// Notes a change of an order's payments. If the order is paid now, and its buyer has neither
-/// declined it nor sent a proof, the payment stands for their acceptance. They have an hour for
-/// the proof before the request is closed.
+/// declined it nor sent a proof, the payment stands for their acceptance, and the request is
+/// closed, so that nobody pays it again. If their app did pay, its proof still counts after that.
 ///
 /// If no payment is left that pays the order, and its request isn't closed yet, the buyer can pay
 /// or decline it again. It stays accepted.
@@ -749,7 +749,7 @@ pub(super) async fn note_payment(
          )
          UPDATE outbox
          SET paid_unproven_at = NOW(), owed = 'closing',
-             next_attempt_at = NOW() + INTERVAL '1 hour', failure_count = 0, updated_at = NOW()
+             next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
          FROM accepted WHERE outbox.id = accepted.id"
     );
     let undo = format!(

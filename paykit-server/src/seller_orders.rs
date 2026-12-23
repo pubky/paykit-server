@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
+    bitcoin_proof::is_bitcoin,
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, parse_reader},
@@ -80,7 +81,7 @@ impl SellerOrders {
         &self.feeds
     }
 
-    /// Sends the seller's new order now instead of at the next look.
+    /// Sends the seller's new order, or withdraws a canceled one, now instead of at the next look.
     pub fn new_order(&self, creator: &CreatorPubky) {
         self.served()
             .get(creator)
@@ -459,16 +460,21 @@ fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), Persis
         (false, false) => return Err(PersistenceError::CorruptOrMissing),
     };
     let endpoints = terms.payment_endpoints.iter().map(|(identifier, payload)| {
-        Ok((
-            PaymentEndpointIdentifier::new(identifier)?,
-            PaymentEndpointPayload::new(payload)?,
-        ))
+        let identifier = PaymentEndpointIdentifier::new(identifier).map_err(corrupt)?;
+        // An order keeps every address in an object. A buyer's app takes a Bitcoin address alone.
+        let payload = if is_bitcoin(&identifier) {
+            record.bitcoin_address()?
+        } else {
+            payload
+        };
+        let payload = PaymentEndpointPayload::new(payload).map_err(corrupt)?;
+        Ok((identifier, payload))
     });
-    let endpoints = endpoints.collect::<Result<BTreeMap<_, _>, paykit_lib_v02::Error>>();
+    let endpoints = endpoints.collect::<Result<BTreeMap<_, _>, PersistenceError>>()?;
     let mut draft = RequestDraft::new(
         amount,
         PaymentReference::new(&terms.payment_reference).map_err(corrupt)?,
-        RequestDestination::Endpoints(endpoints.map_err(corrupt)?),
+        RequestDestination::Endpoints(endpoints),
     );
     draft.conversion = rates.map(Conversion::Fixed);
     draft.proposal_expires_at_ms = milliseconds(terms.proposal_expires_at.as_deref())?;
@@ -536,7 +542,7 @@ mod tests {
     use pubky_dispatch_client::{app::Refusal as ClientRefusal, store::StoreError};
 
     use super::*;
-    use crate::application::marketplace_terms::tests::intent;
+    use crate::application::marketplace_terms::tests::{BTC_ADDRESS, intent};
 
     const BITCOIN: &str = "btc-bitcoin-p2wpkh";
     const USDT: &str = "usdt-arbitrum-address";
@@ -636,11 +642,11 @@ mod tests {
                 .iter()
                 .map(|(identifier, payload)| (identifier.as_str(), payload.as_str()));
             let offered = &offered.terms().unwrap().payment_endpoints;
-            assert!(
-                named.eq(offered
-                    .iter()
-                    .map(|(id, payload)| (id.as_str(), payload.as_str())))
-            );
+            assert!(named.eq(offered.iter().map(|(id, payload)| {
+                // The address alone, although the order keeps it in an object.
+                let is_bitcoin = id == BITCOIN;
+                (id.as_str(), if is_bitcoin { BTC_ADDRESS } else { payload })
+            })));
             assert_eq!(offered.len(), endpoints.len());
         }
     }

@@ -281,9 +281,9 @@ impl OutboxStore {
     }
 
     /// Reports durable systemic delivery failures without treating individual
-    /// Reader progress or retained terminal history as a global outage. What this
-    /// sender doesn't claim, because the seller has a Paykit v0.2 app, says nothing
-    /// about its deliveries.
+    /// Reader progress or retained terminal history as a global outage. The trouble of a Creator
+    /// with a Paykit v0.2 app shows on their orders, so what failed before they moved doesn't
+    /// count.
     pub async fn delivery_available(&self) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(
             "SELECT NOT EXISTS ( \
@@ -295,9 +295,9 @@ impl OutboxStore {
                      'payment_request_proposal', \
                      'payment_request_cancellation', 'reconciliation' \
                    ) \
-                   AND NOT (o.status IN ('retryable', 'leased') AND EXISTS ( \
+                   AND NOT EXISTS ( \
                        SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = o.creator_id \
-                   )) \
+                   ) \
                    AND NOT (o.intent_kind = 'payment_request_cancellation' AND ( \
                        EXISTS ( \
                            SELECT 1 FROM invoices invoice \
@@ -572,7 +572,8 @@ impl OutboxStore {
             .await
     }
 
-    /// Claims due handoffs for selected Creators, or all Creators on a periodic scan.
+    /// Claims due handoffs for selected Creators, or all Creators on a periodic scan. Creators
+    /// with a Paykit v0.2 app are left out.
     pub async fn claim_reconciliation_for_creators(
         &self,
         owner: Uuid,
@@ -586,6 +587,8 @@ impl OutboxStore {
                  SELECT id FROM outbox \
                  WHERE status = 'handed_off' \
                    AND ($4::UUID[] IS NULL OR creator_id = ANY($4)) \
+                   AND NOT EXISTS \
+                       (SELECT 1 FROM seller_apps WHERE seller_apps.creator_id = outbox.creator_id) \
                    AND sdk_outbound_message_id IS NOT NULL \
                    AND next_attempt_at <= clock_timestamp() \
                    AND (claim_token IS NULL OR lease_expires_at <= clock_timestamp()) \

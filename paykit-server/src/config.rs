@@ -5,7 +5,7 @@ use ed25519_dalek::VerifyingKey;
 use paykit_lib::PaykitAppId;
 use pubky::{ClientId, PublicKey};
 use rustls_pki_types::ServerName;
-use serde::Deserialize;
+use serde::{Deserialize, de::IgnoredAny};
 use sqlx::postgres::PgConnectOptions;
 use thiserror::Error;
 use url::Url;
@@ -98,7 +98,6 @@ impl Config {
                 client_id: client_id.clone(),
                 app_id: app_id.clone(),
                 network: PaykitNetwork::parse(&raw.paykit.network)?,
-                proposal_acceptance_window: raw.paykit.proposal_acceptance_window,
                 payment_window: raw.paykit.payment_window,
                 conversion_payment_window: raw.paykit.conversion_payment_window,
                 marketplace_prepare_ttl: raw.paykit.marketplace_prepare_ttl,
@@ -232,12 +231,10 @@ impl Config {
         }
         if self.paykit.conversion_payment_window.as_secs() < 2
             || self.paykit.conversion_payment_window.subsec_nanos() != 0
-            || self.paykit.proposal_acceptance_window.is_zero()
-            || self.paykit.proposal_acceptance_window.subsec_nanos() != 0
+            || self.paykit.payment_window.as_secs() < 2
             || self.paykit.payment_window.subsec_nanos() != 0
             || self.paykit.marketplace_prepare_ttl.is_zero()
             || self.paykit.marketplace_prepare_ttl.subsec_nanos() != 0
-            || self.paykit.proposal_acceptance_window >= self.paykit.payment_window
         {
             return Err(ConfigError::InvalidInvoiceWindows);
         }
@@ -532,7 +529,6 @@ pub struct PaykitConfig {
     pub client_id: ClientId,
     pub app_id: PaykitAppId,
     pub network: PaykitNetwork,
-    pub proposal_acceptance_window: Duration,
     pub payment_window: Duration,
     pub conversion_payment_window: Duration,
     pub marketplace_prepare_ttl: Duration,
@@ -540,9 +536,7 @@ pub struct PaykitConfig {
     /// send. Off by default. Each read is one SDK call whose work is bounded
     /// by a per-link record cap.
     pub allowance_intake: bool,
-    /// Whether the server reads the Receipts the seller's wallet issues for
-    /// Marketplace requests from the Creator's shared SDK state. Off by
-    /// default. Reads take the shared-state lock the wallet also needs.
+    /// Has no effect any more. A config file that still sets it starts the server, which logs that.
     pub marketplace_seller_receipts: bool,
 }
 
@@ -766,7 +760,7 @@ pub enum ConfigError {
     #[error("paykit.receiver_path_priority must not contain duplicates")]
     DuplicateReceiverPathPriority,
     #[error(
-        "paykit windows must use whole seconds; acceptance and Marketplace prepare TTL must be positive, acceptance must be shorter than payment, and conversion must be at least two seconds"
+        "paykit windows must use whole seconds; Marketplace prepare TTL must be positive, and payment and conversion must be at least two seconds"
     )]
     InvalidInvoiceWindows,
     #[error("{0} must be greater than zero")]
@@ -915,15 +909,13 @@ struct RawPaykitConfig {
     client_id: Option<String>,
     app_id: String,
     network: String,
-    #[serde(
-        default = "default_proposal_acceptance_window",
-        with = "humantime_serde"
-    )]
-    proposal_acceptance_window: Duration,
+    /// Has no effect any more. A config file that still sets it starts the server.
+    #[serde(default, rename = "proposal_acceptance_window")]
+    _proposal_acceptance_window: IgnoredAny,
     #[serde(default = "default_payment_window", with = "humantime_serde")]
     payment_window: Duration,
     #[serde(
-        default = "default_proposal_acceptance_window",
+        default = "default_conversion_payment_window",
         with = "humantime_serde"
     )]
     conversion_payment_window: Duration,
@@ -935,7 +927,7 @@ struct RawPaykitConfig {
     marketplace_seller_receipts: bool,
 }
 
-const fn default_proposal_acceptance_window() -> Duration {
+const fn default_conversion_payment_window() -> Duration {
     Duration::from_secs(60 * 60)
 }
 

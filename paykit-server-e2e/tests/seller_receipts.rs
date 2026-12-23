@@ -54,14 +54,12 @@ fn a_proof_gets_a_receipt_once_the_order_is_paid() {
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["proof first", "together"]);
 
-        // The payment is in a block long before the proof.
+        // The payment is in a block before the proof, which comes before the server closes the
+        // request.
         shop_order(&world, creator, &buyer, "block first", HOUR).await;
         orders.send(creator).await.unwrap();
         let payment = Payment(3, &[("block first", AMOUNT)]);
         payment.seen(&world, Some(3), now()).await;
-        feeds.read(creator).await.unwrap();
-        orders.give(creator).await.unwrap();
-        assert_eq!(receipted(&mut buyer).await, ["proof first", "together"]);
         pay(&world, &mut buyer, "block first").await;
         feeds.read(creator).await.unwrap();
         orders.give(creator).await.unwrap();
@@ -232,6 +230,30 @@ fn an_older_answer_does_not_replace_a_proof() {
 }
 
 #[test]
+fn a_transaction_counts_once_however_a_proof_spells_it() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let mut proof = proof("order");
+        proof.insert("txid".to_owned(), json!("AB".repeat(32)));
+        world.rail.set_next_proof(proof);
+        buyer.pay().await;
+        // The chain spells the same transaction in lower case.
+        let payment = Payment(0xab, &[("order", AMOUNT)]);
+        for confirmations in [0, 1, 2] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            world.setups.feeds.read(creator).await.unwrap();
+            orders.give(creator).await.unwrap();
+        }
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_receipt_that_did_not_get_through_goes_out_again() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
@@ -371,7 +393,7 @@ fn a_proof_that_does_not_fit_its_order_gets_no_receipt() {
         let script = misspelled["script"].as_str().unwrap().to_uppercase();
         misspelled.insert("script".to_owned(), json!(script));
         let mut by_transaction = proof("by transaction");
-        by_transaction.insert("vout".to_owned(), json!(0));
+        by_transaction.insert("type".to_owned(), json!("bitcoin-onchain-txid"));
 
         let mut ids = Vec::new();
         for (transaction, reference, proof) in [

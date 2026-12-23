@@ -171,11 +171,6 @@ impl Crypto {
         self.domain_separated_lookup_hash(b"paykit-server:usdt-transfer", identity)
     }
 
-    /// Produces a keyed lookup hash scoped exclusively to seller Receipt IDs.
-    pub fn seller_receipt_lookup_hash(&self, receipt_id: &[u8]) -> LookupHash {
-        self.domain_separated_lookup_hash(b"paykit-server:seller-receipt:v1", receipt_id)
-    }
-
     /// The payment reference of a Shop order: 32 hex characters.
     ///
     /// The buyer sees a payment reference, and some payment methods copy it into the payment,
@@ -248,8 +243,6 @@ pub enum EnvelopeType {
     MarketplacePreparation,
     /// Encrypted Bitcoin settlement record for an activated Marketplace preparation.
     MarketplaceSettlementPaymentRecord,
-    /// The Receipt the seller's wallet issued for a Marketplace request.
-    MarketplaceSellerReceipt,
     /// What opening a seller's app takes and, until it has joined, its approval.
     SellerApp,
     /// A key of the state the Paykit SDK keeps for a seller's app.
@@ -274,7 +267,6 @@ impl EnvelopeType {
             Self::PaymentDrain => b"payment-drain",
             Self::MarketplacePreparation => b"marketplace-preparation",
             Self::MarketplaceSettlementPaymentRecord => b"marketplace-settlement-payment-record",
-            Self::MarketplaceSellerReceipt => b"marketplace-seller-receipt",
             Self::SellerApp => b"seller-app",
             Self::SellerAppStateKey => b"seller-app-state-key",
             Self::SellerAppStateValue => b"seller-app-state-value",
@@ -426,18 +418,6 @@ impl EnvelopeContext {
     ) -> Self {
         Self::new(
             EnvelopeType::MarketplaceSettlementPaymentRecord,
-            creator_lookup_hash,
-            preparation_id,
-        )
-    }
-
-    /// Creates the binding context for the seller Receipt of one Marketplace preparation.
-    pub fn marketplace_seller_receipt(
-        creator_lookup_hash: LookupHash,
-        preparation_id: Uuid,
-    ) -> Self {
-        Self::new(
-            EnvelopeType::MarketplaceSellerReceipt,
             creator_lookup_hash,
             preparation_id,
         )

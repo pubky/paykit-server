@@ -3,12 +3,10 @@
 mod allowances;
 mod buyer_contacts;
 mod payment_status;
-mod seller_receipts;
 
 pub use allowances::{
     ALLOWANCE_INTAKE_COOLDOWN, ALLOWANCE_INTAKE_PASS_DEADLINE, AllowanceIntake, IntakeTurns,
 };
-pub use seller_receipts::{SELLER_RECEIPT_READ_INTERVAL, SellerReceiptReads};
 
 use std::{
     collections::HashMap,
@@ -799,7 +797,6 @@ impl PaykitAdapter {
             client_id: ClientId::new(PAYKIT_CLIENT_ID).expect("test client ID must be valid"),
             app_id: PaykitAppId::new(PAYKIT_APP_ID).expect("test App ID must be valid"),
             network: PaykitNetwork::Testnet,
-            proposal_acceptance_window: Duration::from_secs(60),
             payment_window: Duration::from_secs(60),
             conversion_payment_window: Duration::from_secs(60),
             marketplace_prepare_ttl: Duration::from_secs(60),

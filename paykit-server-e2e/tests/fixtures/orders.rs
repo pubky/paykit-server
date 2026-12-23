@@ -7,7 +7,7 @@ use axum::{Extension, http::StatusCode};
 use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::Hash};
 use ed25519_dalek::SigningKey;
 use paykit_lib::{ConversionRate, PaymentConversion, PaymentRequestTerms};
-use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestView};
+use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestDestination, RequestView};
 use paykit_server::{
     application::{
         marketplace_lifecycle::MarketplaceLifecycleService,
@@ -46,7 +46,7 @@ use crate::{
     sellers::{Buyer, SellerWallet, World},
 };
 
-pub const BITCOIN: &str = "btc-bitcoin-p2wpkh";
+pub const BITCOIN: &str = "btc-regtest-p2wpkh";
 pub const HOUR: Duration = Duration::from_secs(60 * 60);
 pub const AMOUNT: u64 = 100;
 
@@ -57,6 +57,7 @@ impl MarketplacePreparationPayloadFactory for Order<'_> {
     fn for_child_index(
         &self,
         index: i64,
+        _: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         InvoicePayloadFactory::for_child_index(self, index).map(|order| {
             MarketplacePreparationPayloads {
@@ -82,7 +83,11 @@ impl InvoicePayloadFactory for Order<'_> {
 struct RepeatedOrder<'a>(&'a ReaderPubky, &'a str, &'a str);
 
 impl MarketplacePreparationPayloadFactory for RepeatedOrder<'_> {
-    fn for_child_index(&self, _: i64) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _: i64,
+        _: &str,
+    ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
                 self.0,
@@ -97,7 +102,11 @@ impl MarketplacePreparationPayloadFactory for RepeatedOrder<'_> {
 struct UsdtOrder<'a>(&'a ReaderPubky, &'a str);
 
 impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
-    fn for_child_index(&self, _: i64) -> Result<MarketplacePreparationPayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _: i64,
+        _: &str,
+    ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         let usdt = UsdtAddress::try_from(USDT_ADDRESS.to_owned()).unwrap();
         let bitcoin = serde_json::json!({"value": address(self.1)});
         let endpoints = [(BITCOIN, bitcoin), (USDT_ENDPOINT, usdt.endpoint())];
@@ -154,7 +163,10 @@ pub async fn prepared_order(
     reference: &str,
 ) -> Uuid {
     let order = Order(&buyer.reader, reference);
-    prepare(world, creator, buyer, reference, reference, SATS, &order).await
+    prepare(
+        world, creator, buyer, reference, reference, SATS, HOUR, &order,
+    )
+    .await
 }
 
 /// Activates a Shop order with the reference of an earlier one, as from before every order had to
@@ -167,7 +179,7 @@ pub async fn repeated_order(
     name: &str,
 ) -> Uuid {
     let order = RepeatedOrder(&buyer.reader, reference, name);
-    let id = prepare(world, creator, buyer, reference, name, SATS, &order).await;
+    let id = prepare(world, creator, buyer, reference, name, SATS, HOUR, &order).await;
     let reference = world
         .crypto
         .payment_request_proposal_lookup_hash(reference.as_bytes());
@@ -179,7 +191,7 @@ pub async fn repeated_order(
     .fetch_all(world.database.pool())
     .await
     .unwrap();
-    activate(world, creator, id, SATS, HOUR).await;
+    activate(world, creator, id, SATS).await;
     sqlx::query("UPDATE outbox SET proposal_lookup_hash = $1 WHERE id = ANY($2)")
         .bind(reference.as_bytes().as_slice())
         .bind(earlier)
@@ -189,7 +201,7 @@ pub async fn repeated_order(
     id
 }
 
-/// Activates a Shop order that can be accepted for `window`.
+/// Activates a Shop order that has `window` to be paid.
 pub async fn shop_order(
     world: &World,
     creator: &CreatorPubky,
@@ -197,8 +209,12 @@ pub async fn shop_order(
     reference: &str,
     window: Duration,
 ) -> Uuid {
-    let id = prepared_order(world, creator, buyer, reference).await;
-    activate(world, creator, id, SATS, window).await
+    let order = Order(&buyer.reader, reference);
+    let id = prepare(
+        world, creator, buyer, reference, reference, SATS, window, &order,
+    )
+    .await;
+    activate(world, creator, id, SATS).await
 }
 
 /// Activates a Shop order over 5 USDT, which [`AMOUNT`] sats pay as well.
@@ -209,10 +225,14 @@ pub async fn usdt_order(
     reference: &str,
 ) -> Uuid {
     let order = UsdtOrder(&buyer.reader, reference);
-    let id = prepare(world, creator, buyer, reference, reference, DOLLARS, &order).await;
-    activate(world, creator, id, DOLLARS, HOUR).await
+    let id = prepare(
+        world, creator, buyer, reference, reference, DOLLARS, HOUR, &order,
+    )
+    .await;
+    activate(world, creator, id, DOLLARS).await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     world: &World,
     creator: &CreatorPubky,
@@ -220,6 +240,7 @@ async fn prepare(
     reference: &str,
     operation_id: &str,
     (amount, asset): Price,
+    window: Duration,
     payloads: &dyn MarketplacePreparationPayloadFactory,
 ) -> Uuid {
     let prepared = shop(world)
@@ -231,7 +252,7 @@ async fn prepare(
             request_binding: operation_id.as_bytes(),
             amount,
             asset,
-            payment_window_seconds: 60 * 60,
+            payment_window_seconds: window.as_secs(),
             prepare_ttl_seconds: 60,
             prepare_deadline: common::deadline_after(60),
             payloads,
@@ -246,7 +267,6 @@ async fn activate(
     creator: &CreatorPubky,
     invoice_id: Uuid,
     (amount, asset): Price,
-    window: Duration,
 ) -> Uuid {
     let activated = shop(world)
         .activate(MarketplaceActivationInput {
@@ -254,7 +274,6 @@ async fn activate(
             invoice_id,
             amount,
             asset,
-            proposal_acceptance_window: window,
         })
         .await
         .unwrap();
@@ -270,7 +289,7 @@ pub async fn ask(
 ) -> (StatusCode, Value) {
     let key = SigningKey::from_bytes(&[11; 32]);
     let store = Arc::new(shop(world));
-    let lifecycle = MarketplaceLifecycleService::new(Arc::clone(&store) as _, HOUR);
+    let lifecycle = MarketplaceLifecycleService::new(Arc::clone(&store) as _);
     let router = marketplace_lifecycle_router(Arc::new(lifecycle))
         .merge(marketplace_status_router(Arc::new(
             MarketplaceStatusService::new(store),
@@ -398,6 +417,21 @@ pub async fn pass_payment_deadlines(world: &World) {
     .unwrap();
 }
 
+/// Makes it this time in the buyers' apps. For the server, whose clock can't be set, the deadline
+/// of every Shop order comes nearer instead.
+pub async fn make_it(world: &World, time: OffsetDateTime) {
+    sqlx::query(
+        "UPDATE marketplace_payment_preparations
+         SET payment_deadline = payment_deadline - MAKE_INTERVAL(secs => $1)",
+    )
+    .bind((time - now()).as_seconds_f64())
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+    let ms = u64::try_from(time.unix_timestamp_nanos() / 1_000_000).unwrap();
+    world.dispatch.advance_ms(ms - world.dispatch.now_ms());
+}
+
 /// Lets the time pass in which a buyer can accept a request.
 pub async fn pass_proposal_expiry(world: &World) {
     sqlx::query(
@@ -421,9 +455,45 @@ pub fn address(reference: &str) -> String {
 
 /// A buyer's proof that they paid the order with this reference.
 pub fn proof(reference: &str) -> Map<String, Value> {
-    let script = script(reference).to_hex_string();
+    proof_of(&script(reference))
+}
+
+fn proof_of(script: &ScriptBuf) -> Map<String, Value> {
+    let script = script.to_hex_string();
     let proof = serde_json::json!({"type": "bitcoin-onchain-script", "script": script});
     proof.as_object().unwrap().clone()
+}
+
+/// The script of the address that a buyer's app reads from an endpoint: the payload is the
+/// address alone, of the network and the type that the identifier names. `None` if the app can't
+/// pay there.
+pub fn payable_script(endpoint: &str, payload: &str) -> Option<ScriptBuf> {
+    let (network, address_type) = endpoint.strip_prefix("btc-")?.split_once('-')?;
+    let network = match network {
+        "bitcoin" => Network::Bitcoin,
+        "testnet" => Network::Testnet,
+        "signet" => Network::Signet,
+        "regtest" => Network::Regtest,
+        _ => return None,
+    };
+    let address = payload.parse::<Address<_>>().ok()?;
+    let address = address.require_network(network).ok()?;
+    (address.address_type()?.to_string() == address_type).then(|| address.script_pubkey())
+}
+
+/// The buyer's app is about to pay this request by Bitcoin: its proof will name the address that
+/// the request names. Returns that address.
+pub fn prove_payment_of(world: &World, request: &RequestView) -> String {
+    let RequestDestination::Endpoints(endpoints) = &request.destination else {
+        panic!("a request without endpoints");
+    };
+    let mut payable = endpoints
+        .iter()
+        .filter_map(|(endpoint, payload)| payable_script(endpoint.as_str(), payload.as_str()));
+    let script = payable.next().expect("an address that an app can pay");
+    world.rail.set_next_proof(proof_of(&script));
+    let address = Address::from_script(&script, Network::Regtest);
+    address.unwrap().to_string()
 }
 
 /// A transaction that pays the orders with these references this many sats each.
@@ -470,10 +540,11 @@ pub fn now() -> OffsetDateTime {
     OffsetDateTime::now_utc()
 }
 
-/// The buyer pays their only open request in their app, which then proves the payment of the
-/// order with this reference.
+/// The buyer pays their only open request in their app and proves it. It is the one of the order
+/// with this reference.
 pub async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
-    world.rail.set_next_proof(proof(reference));
+    let paid = prove_payment_of(world, &buyer.open_request().await);
+    assert_eq!(paid, address(reference));
     buyer.pay().await;
 }
 

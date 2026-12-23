@@ -36,11 +36,10 @@ log_authorization_url = false
 # Cargo example. Required exactly as shown; missing or other values are rejected.
 client_id = "app.paykit.server"
 app_id = "paykit-server"
-# New proposals must be accepted before this window closes. Payment must then
-# complete before payment_window, measured from same invoice creation instant.
-proposal_acceptance_window = "1h"
+# How long an invoice can be paid, from its creation. A payment has to be started a
+# minute earlier.
 payment_window = "24h"
-# BTC conversion quotes expire sooner. Acceptance is capped at half this window.
+# BTC conversion quotes expire sooner.
 conversion_payment_window = "1h"
 # Unpublished Marketplace preparations may activate only within this DB-clock TTL.
 marketplace_prepare_ttl = "15m"
@@ -48,12 +47,6 @@ marketplace_prepare_ttl = "15m"
 # on where readers send Allowances. Each read is one SDK call bounded by the
 # per-link record cap, run under the Creator mutation lock.
 allowance_intake = false
-# Read the Receipts the seller's wallet issues for Marketplace requests, so
-# POST /marketplace/payment-requests/receipt can report them. Off by default.
-# Reads take the Creator's shared-state lock, which Bitkit also needs: at most
-# one per Creator every 30 seconds, only while a Marketplace request is open
-# without a stored seller Receipt.
-marketplace_seller_receipts = false
 # "testnet" targets the pinned Pubky client's fixed localhost testnet ports.
 # Run the Pubky static testnet; this is not a hosted public network.
 network = "testnet"

@@ -261,15 +261,11 @@ impl RealSetupCompleter {
         self
     }
 
-    pub(crate) fn with_runtime(mut self, runtime: Arc<crate::runtime::Runtime>) -> Self {
-        self.runtime = Some(runtime);
-        self
-    }
-
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
-    pub fn with_runtime_for_test(self, runtime: Arc<crate::runtime::Runtime>) -> Self {
-        self.with_runtime(runtime)
+    pub fn with_runtime_for_test(mut self, runtime: Arc<crate::runtime::Runtime>) -> Self {
+        self.runtime = Some(runtime);
+        self
     }
 
     #[cfg(feature = "test-utils")]

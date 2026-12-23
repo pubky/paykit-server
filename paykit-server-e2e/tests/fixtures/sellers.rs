@@ -13,11 +13,11 @@ use http_relay::HttpRelay;
 use paykit_lib_v02::signer::PaykitProtocol;
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
-    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, RequestStatus, RequestView, Timer,
-    rail::FakeRail,
+    AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, RequestStatus,
+    RequestView, Timer, rail::FakeRail,
 };
 use paykit_server::{
-    config::BitcoinNetwork,
+    config::{BitcoinNetwork, Config, ConfigEnvironment},
     crypto::Crypto,
     domain::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
@@ -55,6 +55,9 @@ use uuid::Uuid;
 
 /// Long enough for a local relay to answer with what is there.
 pub const WAIT: Duration = Duration::from_secs(5);
+
+/// The key that the Shop's server signs its requests with.
+pub const SHOP_KEY: [u8; 32] = [11; 32];
 
 pub struct World {
     pub database: TestDatabase,
@@ -109,6 +112,55 @@ impl World {
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
         host(pool, &self.crypto, &self.dispatch)
+    }
+
+    /// The configuration of a whole server that trusts [`SHOP_KEY`].
+    pub fn config(&self) -> Config {
+        self.config_for(&SHOP_KEY)
+    }
+
+    /// The configuration of a whole server that trusts this signing key. Nothing listens at its
+    /// Electrum address.
+    pub fn config_for(&self, shop: &[u8; 32]) -> Config {
+        let shop = pubky::Keypair::from_secret(shop).public_key();
+        let relay = &self.setups.relay;
+        let source = format!(
+            r#"
+[http]
+listen_addr = "127.0.0.1:0"
+
+[signed_services]
+trusted_public_keys = ["{shop}"]
+
+[setup]
+allowed_origins = ["https://shop.example"]
+auth_relay = "{relay}"
+
+[paykit]
+client_id = "app.paykit.server"
+app_id = "paykit-server"
+network = "testnet"
+
+[bitcoin]
+network = "regtest"
+
+[electrum]
+endpoint = "tcp://127.0.0.1:1"
+poll_interval = "1s"
+
+[outbox]
+poll_interval = "1s"
+
+[rate_limits]
+signed_requests_per_second = 1000
+signed_burst = 5000
+"#
+        );
+        let environment = ConfigEnvironment {
+            database_url: Some(self.database.database_url().to_owned()),
+            master_key: Some("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE".to_owned()),
+        };
+        Config::from_toml_and_environment(&source, environment).unwrap()
     }
 
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
@@ -409,21 +461,26 @@ impl Buyer {
         self.app.requests().await.unwrap()
     }
 
+    /// The only request that is still open.
+    pub async fn open_request(&mut self) -> RequestView {
+        let mut open = self.requests().await;
+        open.retain(|request| request.status == RequestStatus::Open);
+        assert_eq!(open.len(), 1);
+        open.remove(0)
+    }
+
     /// Pays the only request that is still open.
     pub async fn pay(&mut self) {
-        let open = self.requests().await;
-        let mut open = open
-            .iter()
-            .filter(|request| request.status == RequestStatus::Open);
-        let (Some(request), None) = (open.next(), open.next()) else {
-            panic!("one open request");
-        };
-        let paid = Box::pin(
-            self.app
-                .pay_request(&request.request, PayOptions::default()),
-        )
-        .await;
-        assert!(matches!(paid.outcome, Ok(PayOutcome::Paid { .. })));
+        let request = self.open_request().await;
+        let paid = self.try_pay(&request).await;
+        assert!(matches!(paid, Ok(PayOutcome::Paid { .. })), "{paid:?}");
+    }
+
+    pub async fn try_pay(&mut self, request: &RequestView) -> Result<PayOutcome, PaykitError> {
+        let options = PayOptions::default();
+        Box::pin(self.app.pay_request(&request.request, options))
+            .await
+            .outcome
     }
 }
 
