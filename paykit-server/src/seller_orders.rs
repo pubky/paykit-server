@@ -277,16 +277,27 @@ impl SellerOrders {
                 owed.retain(|request| closes || request.owed != Owed::Closing);
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
+                let mut waiting = Vec::new();
                 for request in owed {
                     let hash = Some(request.request_hash);
                     let given = match sales.iter().find(|sale| sale.request_hash == hash) {
                         Some(sale) => give(paykit, sale, &request).await,
-                        None => Ok(false),
+                        None => Err(SellerAppError::Unfinished),
                     };
                     match given {
-                        Ok(true) => requests.given(&request).await?,
+                        Ok(None) => requests.given(&request).await?,
+                        Ok(Some(message)) if request.tried => waiting.push((request, message)),
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
+                        Ok(Some(_)) | Err(_) => requests.give_later(&request).await?,
+                    }
+                }
+                // This sends whatever waits in the app, also a request that is to be canceled. So
+                // it comes only after all of them have been.
+                for (request, message) in waiting {
+                    match sent_again(paykit, &message).await {
+                        Ok(true) => requests.given(&request).await?,
+                        Err(error) if error.ends_use() => return Err(error),
                         Ok(false) | Err(_) => requests.give_later(&request).await?,
                     }
                 }
@@ -389,24 +400,21 @@ fn can_go_later(error: &PaykitError) -> bool {
     )
 }
 
-/// Gives a buyer what they are owed; `false` if it still has to be tried again. It is in the
-/// app's own records before it goes out, so a repeat gives nothing twice.
+/// Gives a buyer what they are owed, and returns the message if it still waits in the app. It is
+/// in the app's own records before it goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
     sale: &PayeeActivity,
     request: &OwedRequest,
-) -> Result<bool, SellerAppError> {
-    if request.tried {
-        // What didn't get through the last time still waits in the app.
-        Box::pin(paykit.flush()).await?;
-    }
+) -> Result<Option<String>, SellerAppError> {
     let message = match request.owed {
         Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
             Ok(Some(receipt)) => receipt,
             // A request takes only one proof, so one that doesn't fit the order ends it.
-            Ok(None) => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
+            Ok(None) if is_refused(&activity(paykit, &sale.record).await?) => return Ok(None),
+            Ok(None) => return Err(SellerAppError::Unfinished),
             // The block came too late for a receipt, although the order is paid.
-            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
+            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(None),
             Err(error) => return Err(error.into()),
         },
         Owed::Cancellation | Owed::Closing => {
@@ -423,8 +431,21 @@ async fn give(
         }
     };
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
+    Ok(waits(paykit, &message).await?.then_some(message))
+}
+
+/// Sends what waits in the app, and returns whether this message is among what went out.
+async fn sent_again(paykit: &mut Paykit, message: &str) -> Result<bool, SellerAppError> {
+    if waits(paykit, message).await? {
+        Box::pin(paykit.flush()).await?;
+    }
+    Ok(!waits(paykit, message).await?)
+}
+
+/// Whether this message still waits in the app.
+async fn waits(paykit: &Paykit, message: &str) -> Result<bool, SellerAppError> {
     let queued = paykit.app().queued_messages(PAYKIT).await?;
-    Ok(!queued.iter().any(|queued| queued.msg_id == message))
+    Ok(queued.iter().any(|queued| queued.msg_id == message))
 }
 
 /// The buyer and the request of an order.

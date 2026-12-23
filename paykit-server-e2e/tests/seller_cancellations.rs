@@ -192,6 +192,44 @@ fn a_canceled_request_that_never_arrived_does_not_arrive_later() {
 }
 
 #[test]
+fn a_request_does_not_arrive_while_its_cancellation_is_tried_again() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let delivered = shop_order(&world, creator, &buyer, "delivered", HOUR).await;
+        let waiting = shop_order(&world, creator, &stranger, "waiting", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, delivered, "delivered", Some("proposed")).await;
+        assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
+
+        // The app keeps the first cancellation, and takes no other one before it is through.
+        for id in [delivered, waiting] {
+            cancel(&world, creator, id).await;
+            world.dispatch.unreachable("POST", "/ops");
+        }
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        for id in [delivered, waiting] {
+            assert!(owed(&world, id).await.is_some());
+        }
+
+        // Now the waiting request could arrive.
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        for id in [delivered, waiting] {
+            assert_eq!(owed(&world, id).await, None);
+        }
+        assert!(shown(&mut stranger).await.is_empty());
+        let canceled = ("delivered".to_owned(), RequestStatus::Cancelled);
+        assert_eq!(shown(&mut buyer).await, [canceled]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_buyer_learns_that_their_order_was_canceled() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
