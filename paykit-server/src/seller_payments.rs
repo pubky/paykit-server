@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use paykit_lib_v02::{
-    bodies::Body,
+    bodies::{Body, PaymentProof},
     records::{ActivityRecord, StoredMessage},
 };
 use paykit_sdk_v02::{
@@ -50,36 +50,45 @@ impl SellerPayments {
 /// but neither does it by a proof that the server can't check yet, or while its own records
 /// aren't complete.
 pub(crate) fn is_refused(record: &ActivityRecord) -> bool {
-    let request = record.request.as_ref().map(StoredMessage::body);
-    let proof = record.proof.as_ref().map(StoredMessage::body);
-    let (Some(Body::PaymentRequest(request)), Some(Body::PaymentProof(proof))) = (request, proof)
-    else {
+    let (Some(request), Some(proof)) = (&record.request, &record.proof) else {
         return false;
     };
-    let RequestDestination::Endpoints(offered) = &request.destination else {
+    let Some((proof, payload)) = paid_as_asked(request, proof) else {
         return true;
     };
     let endpoint = &proof.payment_endpoint_identifier;
-    match offered.get(endpoint) {
-        Some(payload) if is_bitcoin(endpoint) => !fits(endpoint, payload, &proof.proof),
-        Some(_) => is_usdt(endpoint) && usdt_transfer(record).is_none(),
-        None => true,
+    if is_bitcoin(endpoint) {
+        !fits(endpoint, payload, &proof.proof)
+    } else {
+        is_usdt(endpoint) && usdt_transfer(record).is_none()
     }
 }
 
-/// The USDT transfer that the proof in the record of a request names. `None` if the buyer didn't
-/// sign the proof for this seller, or the request doesn't offer USDT.
-pub(crate) fn usdt_transfer(record: &ActivityRecord) -> Option<SignedTransfer> {
-    let (request, message) = (record.request.as_ref()?, record.proof.as_ref()?);
-    let (Body::PaymentRequest(asked), Body::PaymentProof(proof)) = (request.body(), message.body())
+/// A proof of a payment to an address that the request names, with that address. Paykit takes no
+/// other: not one to another app of the seller, or by a list of endpoints, which the server never
+/// sends.
+fn paid_as_asked<'a>(
+    request: &'a StoredMessage,
+    proof: &'a StoredMessage,
+) -> Option<(&'a PaymentProof, &'a PaymentEndpointPayload)> {
+    let (Body::PaymentRequest(asked), Body::PaymentProof(paid)) = (request.body(), proof.body())
     else {
         return None;
     };
-    let endpoint = &proof.payment_endpoint_identifier;
-    if !matches!(&asked.destination, RequestDestination::Endpoints(offered) if offered.contains_key(endpoint))
-    {
+    let RequestDestination::Endpoints(offered) = &asked.destination else {
         return None;
-    }
+    };
+    let payload = offered.get(&paid.payment_endpoint_identifier)?;
+    let to_the_server = paid.payment_app_id == request.message().from.app_id;
+    (to_the_server && paid.list_version.is_none()).then_some((paid, payload))
+}
+
+/// The USDT transfer that the proof in the record of a request names. `None` if the buyer didn't
+/// sign the proof for this seller, or it isn't for what the request asks for.
+pub(crate) fn usdt_transfer(record: &ActivityRecord) -> Option<SignedTransfer> {
+    let (request, message) = (record.request.as_ref()?, record.proof.as_ref()?);
+    let (proof, _) = paid_as_asked(request, message)?;
+    let endpoint = &proof.payment_endpoint_identifier;
     signed_by(endpoint, &proof.proof, &message.sender(), &request.sender())
 }
 

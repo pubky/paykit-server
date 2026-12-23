@@ -6,11 +6,12 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    HOUR, ask, market, now, owed, pass_pause, pay_with, receipted, receipts, restarted, shop,
-    usdt_order, wait_for,
+    HOUR, ask, market, now, owed, pass_pause, pay_with, receipted, receipts, report_changed,
+    restarted, shop, usdt_order, wait_for,
 };
+use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::{
-    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    Asset, Decimal, ListVersion, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     RequestDestination, rail::RailError,
 };
 use paykit_server::{
@@ -504,6 +505,37 @@ fn one_transfer_pays_one_order() {
             let expected = [StatusCode::OK, StatusCode::CONFLICT][usize::from(is_paid)];
             assert_eq!(cancel(&world, creator, id).await, expected);
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit credits no payment to another app of the seller, or by a list of endpoints. The server
+/// sends no such list.
+#[test]
+fn a_proof_that_paykit_never_credits_does_not_hold_up_its_order() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let account = Account::new(1);
+        let list = ListVersion::new(1, 1).unwrap();
+        for (reference, app, list) in [
+            ("to another app", [9; 16], None),
+            ("by a list", seller.app(), Some(list)),
+        ] {
+            let id = offer(&world, &orders, &seller, &buyer, reference).await;
+            let sent = transfer(&arbitrum, &mut buyer, reference, &account, PRICE, now()).await;
+            let (payer, payee) = (buyer.app.identity(), seller.identity.public());
+            let paid = (USDT_ENDPOINT, account.proof(&payer, &payee, sent));
+            let change = |proof: &mut PaymentProof| {
+                (proof.payment_app_id, proof.list_version) = (app, list);
+            };
+            report_changed(&seller, &mut buyer, reference, paid, change).await;
+            settle(&world, &orders, &arbitrum, creator).await;
+            wait_for(&world, id, "delivered", Some("proof_submitted")).await;
+            assert_eq!(seen(&world, creator, id).await, nothing(), "{reference}");
+            assert_eq!(cancel(&world, creator, id).await, StatusCode::OK);
+        }
+        assert!(receipted(&mut buyer).await.is_empty());
         world.database.cleanup().await;
     });
 }

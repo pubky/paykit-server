@@ -4,9 +4,11 @@
 use std::{sync::Arc, time::Duration};
 
 use orders::{
-    AMOUNT, HOUR, Payment, assert_order, lock, locks_order, market, now, order, owed, pass_pause,
-    pass_payment_deadlines, pay, proof, receipted, receipts, restarted, shop_order, shop_status,
+    AMOUNT, BITCOIN, HOUR, Payment, assert_order, lock, locks_order, market, now, order, owed,
+    pass_pause, pass_payment_deadlines, pay, proof, receipted, receipts, report_changed, restarted,
+    shop_order, shop_status,
 };
+use paykit_lib_v02::bodies::PaymentProof;
 use paykit_server::seller_orders::SellerOrders;
 use sellers::run;
 use serde_json::json;
@@ -387,6 +389,28 @@ fn a_proof_that_does_not_fit_its_order_gets_no_receipt() {
         assert_eq!(owed(&world, other).await.as_deref(), Some("receipt"));
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["other"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit gives a receipt only for a payment to the app that sent the request.
+#[test]
+fn a_proof_of_a_payment_to_another_app_gets_no_receipt() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let paid = (BITCOIN, proof("order"));
+        let to_another = |proof: &mut PaymentProof| proof.payment_app_id = [9; 16];
+        report_changed(&seller, &mut buyer, "order", paid, to_another).await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None, "it isn't tried again");
+        assert!(receipted(&mut buyer).await.is_empty());
         world.database.cleanup().await;
     });
 }
