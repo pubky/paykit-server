@@ -15,7 +15,7 @@ use paykit_server::{
         locks::{CreatorPubky, parse_bundle_id},
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
-    persistence::{InvoiceStore, PaymentDrainStore},
+    persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore},
     seller_orders::SellerOrders,
     seller_setup::SellerSetupError,
 };
@@ -668,6 +668,14 @@ fn an_order_of_locks_follows_the_same_rule() {
         give(&world, &orders, &creator).await;
         assert_eq!(shown(&mut buyer, "open").await, RequestStatus::Cancelled);
         assert_eq!(shown(&mut buyer, "seen").await, RequestStatus::Open);
+        // A later payment doesn't count, as for an order of the Shop.
+        let late = Payment(2, &[("open", AMOUNT)]);
+        late.seen(&world, Some(1), now()).await;
+        let addresses = BitcoinOrders::new(world.database.pool(), Arc::clone(&world.crypto));
+        let (payer, payee) = (buyer.app.identity(), seller.identity.public());
+        let address = orders::address("open");
+        let found = addresses.at_address(&address, &payer, &payee).await;
+        assert_eq!(found.unwrap(), Some(BitcoinOrder::Unpaid));
 
         let invoices = InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto));
         let bundle = parse_bundle_id(UNSENT).unwrap();
