@@ -272,19 +272,22 @@ impl SellerAppHost {
     }
 
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
+    ///
+    /// Only this opens a stored app. After the database was put back to an earlier copy, the first
+    /// opening restores the app: a load would take what the app did later for another one's work.
     pub async fn open(
         &self,
         app: &SellerApp,
     ) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
         let (env, store) = self.app_env(app).await?;
-        let paykit = Paykit::load(
-            env,
-            config(app)?,
-            app.keys.app_id_bytes(),
-            Arc::clone(&self.env.rail),
-            Arc::clone(&self.env.timer),
-        );
-        Ok((paykit.await?, store))
+        let (config, id) = (config(app)?, app.keys.app_id_bytes());
+        let (rail, timer) = (Arc::clone(&self.env.rail), Arc::clone(&self.env.timer));
+        let paykit = if app.restore_due {
+            Box::pin(Paykit::restore_from_store(env, config, id, rail, timer)).await
+        } else {
+            Box::pin(Paykit::load(env, config, id, rail, timer)).await
+        };
+        Ok((paykit?, store))
     }
 
     async fn join(&self, app: &SellerApp) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {

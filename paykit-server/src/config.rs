@@ -9,6 +9,7 @@ use rustls_pki_types::ServerName;
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 /// Stable Pubky grant client ID owned by this Paykit Server application.
@@ -25,6 +26,11 @@ pub const MAX_TRUSTED_PROXY_HOPS: u8 = 8;
 /// in USDT after the move from Paykit v0.1: at least as many as there are. An open Locks invoice of
 /// a seller with a USDT address is one, also when its buyer means to pay in Bitcoin.
 pub const OPEN_USDT_ORDERS: &str = "PAYKIT_OPEN_USDT_ORDERS";
+
+/// The environment variable with which the operator says that the database was put back to an
+/// earlier copy: a time between that and the first start with it. Each seller is restored once for
+/// it, however often the server starts.
+pub const DATABASE_RESTORED_AT: &str = "PAYKIT_DATABASE_RESTORED_AT";
 
 #[derive(Debug)]
 pub struct Config {
@@ -43,6 +49,8 @@ pub struct Config {
     pub unused_keys: Vec<String>,
     /// The value of [`OPEN_USDT_ORDERS`], if the operator has set it.
     pub open_usdt_orders: Option<String>,
+    /// The time in [`DATABASE_RESTORED_AT`], if the operator has set it.
+    pub database_restored_at: Option<OffsetDateTime>,
     database_url: DatabaseUrl,
     master_key: MasterKey,
     deployment_invariants: DeploymentInvariants,
@@ -131,6 +139,7 @@ impl Config {
             shutdown: ShutdownConfig::from(raw.shutdown),
             unused_keys,
             open_usdt_orders: None,
+            database_restored_at: None,
             database_url,
             master_key,
             deployment_invariants: DeploymentInvariants {
@@ -145,6 +154,14 @@ impl Config {
 
     pub fn master_key(&self) -> &MasterKey {
         &self.master_key
+    }
+
+    /// Takes the value of [`DATABASE_RESTORED_AT`].
+    pub fn set_database_restored_at(&mut self, value: &str) -> Result<(), ConfigError> {
+        let at = OffsetDateTime::parse(value, &Rfc3339);
+        let at = at.ok().filter(|at| *at <= OffsetDateTime::now_utc());
+        self.database_restored_at = Some(at.ok_or(ConfigError::InvalidDatabaseRestoredAt)?);
+        Ok(())
     }
 
     pub(crate) fn database_options(&self) -> &PgConnectOptions {
@@ -691,6 +708,11 @@ pub enum ConfigError {
     Toml,
     #[error("[locks] trusted_public_key was replaced by [signed_services] trusted_public_keys")]
     LegacyLocksTrustedPublicKey,
+    #[error(
+        "{DATABASE_RESTORED_AT} must be a time in the past, such as 2027-01-31T18:00:00Z. Nothing \
+         was changed"
+    )]
+    InvalidDatabaseRestoredAt,
     #[error("PAYKIT_DATABASE_URL is required")]
     MissingDatabaseUrl,
     #[error("PAYKIT_MASTER_KEY is required")]

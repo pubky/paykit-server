@@ -232,7 +232,11 @@ impl Server {
                 SellerAppHost::new(&pool, crypto.clone(), env)
             }
         };
-        let seller_feeds = Arc::new(SellerFeeds::new(sellers).with_runtime(runtime.clone()));
+        let network = config.deployment_invariants().bitcoin_network.clone();
+        let seller_feeds = SellerFeeds::new(sellers)
+            .with_runtime(runtime.clone())
+            .with_chain(Arc::clone(&electrum), network);
+        let seller_feeds = Arc::new(seller_feeds);
         let seller_orders = Arc::new(SellerOrders::new(seller_feeds.clone()));
         let invoices = InvoiceStore::new(&pool, crypto.clone());
         let payment_drains = PaymentDrainStore::new(&pool, crypto.clone());

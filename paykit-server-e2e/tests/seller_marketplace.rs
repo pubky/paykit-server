@@ -12,6 +12,7 @@ use paykit_server::{
     application::create_invoice::derive_bip84_p2wpkh_address,
     config::{BitcoinNetwork, UsdtConfig},
     domain::{locks::CreatorPubky, receiving::USDT_ENDPOINT},
+    startup::initialize_database,
 };
 use paykit_server_e2e::bitkit::approve_setup_link;
 use pubky_dispatch_core::records::IDENTITY_PATH;
@@ -868,6 +869,62 @@ fn an_open_order_is_still_paid_in_usdt_when_new_ones_no_longer_offer_it() {
         report_transfer(&world, &mut buyer, &seller, &reference, &account, transfer).await;
         let paid = json!({"payment_state": "confirmed", "paid_asset": "USDT"});
         shop.wait_for(&seller, open, paid, SOON).await;
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Orders, a copy of the database, more orders, a payment, and the copy is put back.
+#[test]
+fn a_server_goes_on_with_an_earlier_copy_of_its_database() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let mut other = world.buyer("other").await;
+        other.allow(&seller).await;
+        let shop = Shop::start(&world).await;
+        let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
+        let kept = shop.order(&seller, &buyer, "order-1").await;
+        shop.wait_for(&seller, &kept, sent.clone(), SOON).await;
+        let reader = other.reader.to_string();
+        let (_, prepared) = shop.prepare(&seller, &reader, "order-2").await;
+        let prepared = prepared["invoice_id"].as_str().unwrap();
+        let chain = shop.stop().await;
+        world.back_up().await;
+
+        let shop = Shop::start_on(&world, chain).await;
+        shop.activate(&seller, prepared, TERMS).await;
+        let lost = shop.order(&seller, &other, "order-3").await;
+        for invoice in [prepared, &lost] {
+            shop.wait_for(&seller, invoice, sent.clone(), SOON).await;
+        }
+        let chain = shop.stop().await;
+        let address = pay_request(&world, &mut buyer).await;
+        chain.pay(&address, PRICE);
+        // An order that nothing else tells of was paid too.
+        chain.pay(&self::address(&seller, 3 + 19), PRICE);
+
+        world.put_back().await;
+        let mut config = world.config();
+        let restored_at = now().format(&Rfc3339).unwrap();
+        config.set_database_restored_at(&restored_at).unwrap();
+        for _ in 0..2 {
+            initialize_database(&config).await.unwrap();
+        }
+        let shop = Shop::start_on(&world, chain).await;
+        let paid = json!({"request_state": "proof_submitted", "paid_asset": "BTC"});
+        shop.wait_for(&seller, &kept, paid, SOON).await;
+        assert_eq!(shop.status(&seller, prepared).await["state"], "voided");
+        let (status, _) = shop.activate(&seller, prepared, TERMS).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, _) = shop.about(STATUS, &seller, &lost).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(other.requests().await.len(), 2);
+
+        let new = shop.order(&seller, &buyer, "order-4").await;
+        shop.wait_for(&seller, &new, sent, SOON).await;
+        let address = pay_request(&world, &mut buyer).await;
+        assert_eq!(address, self::address(&seller, 3 + 20 + 20));
+        assert_eq!(receipted(&mut buyer).await.len(), 1);
         shop.stop().await;
         world.database.cleanup().await;
     });
