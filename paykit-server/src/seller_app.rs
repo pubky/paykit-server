@@ -194,8 +194,8 @@ impl SellerAppHost {
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
         let read = read(&mut paykit).await;
-        // To an app that is out of date, what a later opening did can look like an intruder's
-        // work.
+        // To an app that is out of date, what a later opening did can look like trouble that only
+        // the seller can end.
         if !store.is_writer().await? {
             return Err(in_use());
         }

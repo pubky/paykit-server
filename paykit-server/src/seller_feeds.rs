@@ -202,8 +202,8 @@ impl SellerFeeds {
         let result = work(&mut app).await;
         match &result {
             Err(error) if error.is_store_failure() => {}
-            // To an app that is out of date, what a later opening did can look like an
-            // intruder's work.
+            // To an app that is out of date, what a later opening did can look like trouble that
+            // only the seller can end.
             Err(error) if error.needs_reconnect() => {
                 // Nobody opens an app that has ended, so the answers it knows come first.
                 let requests = self.host.requests();

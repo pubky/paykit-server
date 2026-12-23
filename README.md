@@ -56,7 +56,7 @@ payment-method tolerance, as paying the request
 Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
 The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
-`paykit-sdk-v02` (`v0.2.0-rc6`). Setup, Marketplace orders and Locks invoices run on v0.2:
+`paykit-sdk-v02` (`v0.2.0-rc7`). Setup, Marketplace orders and Locks invoices run on v0.2:
 each seller or Creator has an app of their own on their Dispatch, and new orders and invoices
 need one who connected that way. The helpers of the
 [local Locks demo image](#local-locks-demo-image) still speak v0.1 and don't work with this
