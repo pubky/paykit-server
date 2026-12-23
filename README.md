@@ -371,8 +371,8 @@ separate type because a `paykit-setup-callback` without `error` means setup
 completed. The page on screen may go on with a link for a Creator that the server
 knows. If the server can't make one, the page posts the callback with an error.
 
-The link asks the Creator for two things at once, and Bitkit signs both answers over the
-secret of exactly this link:
+The link asks the Creator for two things at once, and both answers count for exactly this
+link:
 
 - **A Dispatch approval.** It makes the server one of the Creator's apps, which may sell under
   one label: send and cancel payment requests, receive the answers and send receipts. Paykit
@@ -381,7 +381,9 @@ secret of exactly this link:
   their Dispatch (`paykit_contacts`). The server can't change those lists or pay, and never
   receives the Creator's identity key or Bitcoin spending keys.
 - **The watch-only Bitcoin account** (`x-bitkit-claim=watch-only-account-v1`), a BIP84
-  account xpub for `bitcoin.network`. Orders get their addresses from it. See the
+  account xpub for `bitcoin.network`. Orders get their addresses from it. Bitkit signs it as
+  one of the Creator's apps, also when another app, such as Pubky Ring, approves the server.
+  The Creator has to have approved Bitkit before. See the
   [companion contract](docs/bitkit-companion-claim.md) for exact wire bytes.
 
 A link can be approved for five minutes. If it was approved in an app that can't share an
