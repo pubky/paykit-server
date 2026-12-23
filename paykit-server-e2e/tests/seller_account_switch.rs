@@ -733,6 +733,38 @@ fn a_switch_waits_until_what_became_of_a_request_is_recorded() {
 }
 
 #[test]
+fn a_switch_does_not_wait_for_a_request_whose_payment_has_been_seen() {
+    run(async |world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [order] = offer(&world, &orders, &creator, &buyer, ["order"]).await;
+        forget_sending(&world, &[order]).await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        let pool = world.database.pool();
+        sqlx::query("ALTER TABLE outbox ADD CONSTRAINT trouble CHECK (request_hash IS NULL)")
+            .execute(pool)
+            .await
+            .unwrap();
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        assert_order(&world, order, "sending", None).await;
+
+        sqlx::query("ALTER TABLE outbox DROP CONSTRAINT trouble")
+            .execute(pool)
+            .await
+            .unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, order, "delivered", Some("proposed")).await;
+        payment.seen(&world, Some(1), now()).await;
+        let status = shop_status(&world, &creator, order).await;
+        assert_eq!(status, ["accepted", "confirmed"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_payment_that_is_recorded_first_keeps_its_order() {
     run(async |world| {
         let (mut seller, buyer, orders) = market(&world).await;

@@ -514,7 +514,8 @@ impl SellerRequests {
     /// One whose payment has been seen or proven stays, and is watched to its end. So does one that
     /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record,
     /// and one of which the app can never tell whether it went out: its buyer may have it, and can't
-    /// be told. [`PersistenceError::Unavailable`] while the app can still tell more of one of them.
+    /// be told. [`PersistenceError::Unavailable`] while the app can still tell more of one of them
+    /// that isn't paid.
     ///
     /// Those that stay and that the seller has left are outdated from here on: if it turns out that
     /// the buyer doesn't have one, [`Self::end_outdated`] ends it.
@@ -587,7 +588,7 @@ impl SellerRequests {
             if !(left && !accepted || new_app && !unsent && !paid) {
                 continue;
             }
-            if unclear && !complete {
+            if unclear && !paid && !complete {
                 return Err(PersistenceError::Unavailable);
             }
             if !(unclear || paid) {
