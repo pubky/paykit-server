@@ -336,6 +336,24 @@ fn accepts_supported_paykit_network_and_rejects_retired_url_keys() {
     assert!(Config::from_toml_and_environment(&retired, environment()).is_err());
 }
 
+/// The server reads no more of any public file, so a larger limit would have no effect.
+#[test]
+fn a_lock_resource_can_have_at_most_512_kib() {
+    let with_limit = |bytes: u64| {
+        let source = format!(
+            "{}\n[limits]\nlock_resource_bytes = {bytes}\n",
+            valid_toml()
+        );
+        Config::from_toml_and_environment(&source, environment())
+    };
+    let config = with_limit(512 * 1024).unwrap();
+    assert_eq!(config.limits.lock_resource_bytes, 512 * 1024);
+    assert_eq!(
+        with_limit(512 * 1024 + 1).unwrap_err(),
+        ConfigError::ValueTooLarge("limits.lock_resource_bytes")
+    );
+}
+
 #[test]
 fn trusted_proxy_hops_defaults_to_zero_and_rejects_values_above_the_maximum() {
     let with_hops = |hops: &str| {
