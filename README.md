@@ -146,7 +146,9 @@ Exact replay is local and returns the persisted `invoice_created_at`, separate
 `proposal_expires_at`, and exact accepted `deadline`. That expiry lies right before
 the deadline, because the proof of a payment that began in time can come until then; the
 request itself lets the reader start to pay until a minute before the deadline. A
-changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. A
+changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. If
+the Creator changes the account or USDT address while an invoice is created on either route, the
+answer is `503 dependency_unavailable`, and the next try names the new one. A
 successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
 won the database order are included; later new creates return `409`. The drain withdraws

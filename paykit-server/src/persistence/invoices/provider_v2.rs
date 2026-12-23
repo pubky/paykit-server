@@ -300,7 +300,8 @@ impl InvoiceStore {
             .expected_bitcoin_account_generation()
             .is_some_and(|expected| expected != creator.bitcoin_account_generation)
         {
-            return Err(PersistenceError::Conflict);
+            // Locks ends a purchase for good after a conflict, and only has to ask again.
+            return Err(PersistenceError::Unavailable);
         }
 
         sqlx::query(
