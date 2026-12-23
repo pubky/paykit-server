@@ -372,10 +372,17 @@ fn an_older_approval_does_not_take_the_place_of_a_newer_one() {
     });
 }
 
-/// The seller has approved the new app, but shares an account only with the next link.
+/// The seller has approved the new app, but shares an account only with the next link: the one
+/// they had, or another.
 #[test]
 fn a_new_app_without_an_account_cancels_nothing_until_it_has_one() {
-    run(async |world| {
+    for next in [0, 1] {
+        end_with_a_new_app(next);
+    }
+}
+
+fn end_with_a_new_app(next: u32) {
+    run(async move |world| {
         let (mut seller, mut buyer, orders) = market(&world).await;
         let creator = seller.creator.clone();
         let [open] = offer(&world, &orders, &creator, &buyer, ["open"]).await;
@@ -401,7 +408,7 @@ fn a_new_app_without_an_account_cancels_nothing_until_it_has_one() {
         assert_eq!(world.stored(&creator).await, before);
         assert!(!is_canceled(&world, open).await);
 
-        seller.account = account(1);
+        seller.account = account(next);
         world.connect_again(&mut seller).await;
         assert_eq!(seller.app(), tried);
         world.assert_one_working_app().await;

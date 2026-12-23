@@ -1051,6 +1051,20 @@ fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
             .unwrap()
             .unwrap();
         assert_ne!(world.assert_one_working_app().await, app);
+
+        // The same with a new app that waits for an account.
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        let tried = seller.app();
+        world.dispatch.advance_ms(TWO_YEARS_MS);
+        world.begin(Some(&seller.creator)).await;
+        seller.remove(tried).await;
+        world.connect_again(&mut seller).await;
+        assert_ne!(seller.app(), tried);
+        world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
 }
