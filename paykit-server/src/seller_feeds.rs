@@ -13,7 +13,7 @@ use paykit_sdk_v02::{
     PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination,
 };
 use pubky_dispatch_client::{
-    app::{AppError, FeedWait, WaitPace},
+    app::{FeedWait, WaitPace},
     transport::BoxFuture,
 };
 use thiserror::Error;
@@ -200,9 +200,9 @@ impl SellerFeeds {
     {
         let mut app = Box::pin(self.open(creator, seat)).await?;
         let result = work(&mut app).await;
+        self.note_readable(creator, &result);
         match &result {
-            // The store takes nothing more from an app whose last write is in doubt.
-            Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+            Err(error) if error.closes_store() => {}
             // To an app that is out of date, what a later opening did can look like an
             // intruder's work.
             Err(error) if error.needs_reconnect() => {

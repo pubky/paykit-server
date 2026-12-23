@@ -63,14 +63,20 @@ pub enum SellerAppError {
 impl SellerAppError {
     /// Whether the app can't go on before the seller connects again.
     pub(crate) fn needs_reconnect(&self) -> bool {
-        let Self::Paykit(error) = self else {
-            return matches!(self, Self::Removed);
-        };
         // An expired certificate, or an app that has left its seller or stopped on an alarm.
-        has_expired(error)
+    /// What went wrong in the app, also with a batch that it keeps to send it again.
+    fn in_app(&self) -> Option<&AppError> {
+        match self {
+            Self::Paykit(PaykitError::Client(error)) => Some(error.unkept()),
+            _ => None,
+        }
+    }
+
+        matches!(self, Self::Removed)
+            || matches!(self, Self::Paykit(error) if has_expired(error))
             || matches!(
-                error,
-                PaykitError::Client(
+                self.in_app(),
+                Some(
                     AppError::Alarm(_)
                         | AppError::Refused(Refusal::Gone | Refusal::Left | Refusal::Stopped)
                 )
@@ -80,8 +86,12 @@ impl SellerAppError {
 
     /// Whether nothing more can be done with the app as it is open.
     pub(crate) fn ends_use(&self) -> bool {
-        self.needs_reconnect()
-            || matches!(self, Self::Paykit(PaykitError::Client(AppError::Store(_))))
+        self.needs_reconnect() || self.closes_store()
+    }
+
+    /// Whether the app's store has failed. It takes nothing more if its last write is in doubt.
+    pub(crate) fn closes_store(&self) -> bool {
+        matches!(self.in_app(), Some(AppError::Store(_)))
     }
 
     /// Whether the same call can go well later, without anybody doing something.
@@ -96,10 +106,7 @@ impl SellerAppError {
 
     /// Whether this version can't read the state that another one stored.
     pub(crate) fn is_unreadable(&self) -> bool {
-        matches!(
-            self,
-            Self::Paykit(PaykitError::Client(AppError::Store(StoreError::Corrupt)))
-        )
+        matches!(self.in_app(), Some(AppError::Store(StoreError::Corrupt)))
     }
 }
 
