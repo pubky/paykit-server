@@ -428,6 +428,12 @@ fn a_proof_from_before_the_server_knew_its_request_is_kept() {
             .execute(world.database.pool())
             .await
             .unwrap();
+        assert_eq!(seen(&world, creator, id).await, nothing());
+        let (_, status) = ask(&world, creator, id, "status").await;
+        assert!(
+            status["request_state"].is_null(),
+            "the buyer can have declined it"
+        );
         settle(&world, &orders, &arbitrum, creator).await;
         assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
         assert_eq!(receipted(&mut buyer).await, ["order"]);
