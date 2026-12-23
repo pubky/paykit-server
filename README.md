@@ -138,10 +138,9 @@ Denomination and settlement rail are distinct. BTC-denominated requests offer
 the approved derived Bitcoin endpoint. USDT-denominated requests require the
 Creator's approved direct USDT0/Arbitrum One address and may also offer the
 approved Bitcoin endpoint with the existing fixed conversion quote. Partial
-payments on separate rails never combine. Direct USDT qualifies only from an
-authenticated request-bound ERC-20 transfer proof with exact amount, timely
-observation, verified Arbitrum inclusion, and existing reorg/finality handling;
-a transaction hash alone is not proof.
+payments on separate rails never combine. Direct USDT qualifies only once Paykit has
+credited the transfer that the Reader's signed proof names, see
+[Direct USDT0 invoices](#direct-usdt0-invoices); a transaction hash alone is not proof.
 Exact replay is local and returns the persisted `invoice_created_at`, separate
 `proposal_expires_at`, and exact accepted `deadline`. That expiry lies right before
 the deadline, because the proof of a payment that began in time can come until then; the
@@ -161,7 +160,8 @@ this provider-v2 tombstone while preserving the existing v1 generation boundary.
 `bundle_id`. It returns the persisted denomination and request/payment state.
 BTC keeps the bounded latest factual sample plus immutable first
 threshold-satisfying evidence. USDT adds independent `bitcoin` and
-`usdt_arbitrum` rail evidence from the canonical payment-status projection.
+`usdt_arbitrum` rail evidence from the canonical payment-status projection, both `null`
+while the request is `proposed`.
 Threshold zero still requires a detected amount-matched output. Evidence observed exactly at the
 deadline is timely; later replacement, disappearance, reorg, or confirmation
 decrease may change `current_sample` but never rewrites first evidence. A payment that came in
@@ -806,6 +806,13 @@ that came in time is in a block, with or without a proof. Until the payment dead
 without either stays `proposed`, because a payment that began in time can still show up. What the
 Reader declined or the Creator's side withdrew stays `rejected` or `canceled`.
 
+In USDT, an invoice is paid once Paykit has credited the transfer to it. Until then
+`usdt_arbitrum` shows `confirmations: 0`, and `payment_state` is `detected`. A transfer that is
+too late, or that Paykit can't credit to this invoice, has `paid_on_time: false`: it may have paid
+for something else. The payment doesn't become `expired` while a transfer in time waits for its
+credit, or while the server can't find the transfer that a proof names. That can take up to a day
+after the deadline, and a drain waits as long.
+
 `payment_state: confirmed` means a payment is included in a block, not that it
 meets Locks' settlement policy. Locks must check the request lifecycle, then
 choose a qualifying observation (`amount_matched` and `paid_on_time`) and apply
@@ -1006,25 +1013,29 @@ Either full, timely payment can satisfy the invoice. Partial payments are not
 combined across assets. Reconciliation on one chain cannot erase a qualifying
 payment on the other; reorgs recompute the result from both observations.
 
-The existing SDK receive loop reconciles `erc20-transfer-eip712` proofs. The
-server verifies the request-bound sender signature, successful canonical receipt,
-exact token, recipient and receipt-relative Transfer event. A single transfer must
-cover the full amount; split payments are not aggregated. Underpayments and late
-payments remain received funds but do not satisfy the invoice. Payment time comes
-from the canonical block timestamp (second precision), within the invoice window.
-An RPC outage leaves the last observation intact and returns unavailable when a
-fresh status is required. Non-final observations are rechecked for reorgs; finalized
-observations stop polling. Chain identity, head and finality reads share a five-second
-snapshot across payments. Receipts and their canonical blocks are verified afresh;
-a receipt newer than the cached head immediately refreshes the snapshot. Background
-checks of detected transfers run at most once per minute, with the last successful
-check stored across restarts. New or missing transfers retain the normal receive-loop
-cadence. Explicit checkout status checks bypass this background delay. The chain/hash/receipt-index identity is durably unique
-across invoices, including restarts. Confirmations are Arbitrum L2 block counts;
-Locks must choose an asset-appropriate acceptance policy, not assume Bitcoin timing.
+All invoices and orders of a Creator share one USDT address, so only the Reader's
+`erc20-transfer-eip712` proof says which transfer paid which invoice. The account that made the
+transfer signs it for this Reader and this Creator. The server reads the proof from the Creator's
+Dispatch feed and checks the signature, the successful canonical receipt, the exact token, the
+recipient and the receipt-relative Transfer event. A transfer that covers the full amount and
+whose block came within the invoice window pays the invoice as soon as Paykit has credited it.
+Paykit credits each transfer once, for all apps of the Creator, so one transfer pays one invoice
+or one order. Split payments are not aggregated. Underpayments and late payments remain received
+funds but do not satisfy the invoice.
 
-No public transaction-hash submission API is added. Proofs must arrive through the
-SDK's authenticated request flow. Address sharing is not proof of a purchase.
+A transfer that can't be looked up is tried again after 10 seconds, and then less and less often.
+One that is found is looked at every minute until its block is final, for at most seven days after
+the deadline, because a reorg can still take it back. Chain identity, head and finality reads share
+a five-second snapshot across payments; receipts and their canonical blocks are read afresh.
+Confirmations are Arbitrum L2 block counts; Locks must choose an asset-appropriate acceptance
+policy, not assume Bitcoin timing.
+
+A proof can also arrive after the deadline, for example if the Reader's Bitkit was offline. The
+server waits for it for one more day, and the Reader gets their receipt. Locks has ended the
+purchase by then.
+
+No public transaction-hash submission API is added. Proofs must arrive through
+Paykit's authenticated request flow. Address sharing is not proof of a purchase.
 The Locks creator/payment UI must offer the denominations and receiving-option
 readiness check before an end-to-end Locks checkout can be enabled.
 
