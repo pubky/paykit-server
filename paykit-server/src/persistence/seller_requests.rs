@@ -589,7 +589,8 @@ impl SellerRequests {
              WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
             &format!(
                 "UPDATE outbox
-                 SET status = 'permanently_failed', error_class = '{EXPIRED}', updated_at = NOW()
+                 SET status = 'permanently_failed', error_class = '{EXPIRED}',
+                     maybe_sent = maybe_sent OR status = 'leased', updated_at = NOW()
                  FROM seller_apps
                  WHERE seller_apps.creator_id = outbox.creator_id
                    AND (({UNSENT} AND seller_apps.stage = 'ended')

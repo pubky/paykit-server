@@ -2,9 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
+use axum::http::StatusCode;
 use common::marketplace_rig::Batch;
 use orders::{
-    HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
+    HOUR, address, ask, assert_order, lock, locks_order, market, pass_payment_deadlines,
     pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
@@ -739,6 +740,22 @@ fn an_order_that_the_older_sender_may_have_sent_ends_at_its_payment_deadline() {
         end_lease(&world, left.begun).await;
         requests.expire().await.unwrap();
         assert_order(&world, left.begun, "permanently_failed", None).await;
+
+        // None of them can be withdrawn.
+        for id in [
+            left.failed,
+            left.stopped,
+            left.released,
+            left.failed_twice,
+            left.resumed,
+            left.begun,
+        ] {
+            let (status, answer) = ask(&world, &seller.creator, id, "cancel").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "invoice_active");
+        }
+        let (status, _) = ask(&world, &seller.creator, left.unsent, "cancel").await;
+        assert_eq!(status, StatusCode::OK);
         world.database.cleanup().await;
     });
 }
