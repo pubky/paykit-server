@@ -276,8 +276,8 @@ transfer up on the chain, and the order is paid once Paykit has credited it: the
 apps, such as their Bitkit, take payments to the same address, and Paykit credits each transfer
 only once. `usdt_arbitrum` is `null` until the server has found the transfer, and again after a
 reorg removes it. Otherwise it carries `tx_hash`, `observed_amount` (base-unit string),
-`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, and `not_credited` in the last
-case:
+`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, `not_credited` in the last
+case, and `payment_address` in the last two:
 
 | The transfer | `confirmations` | `amount_matched` and `paid_on_time` | `paid_asset` |
 | --- | --- | --- | --- |
@@ -292,11 +292,17 @@ small, and otherwise one of:
 - `late`: its block came after the payment deadline.
 - `request_ended`: the order was canceled or declined before the credit.
 - `seller_disconnected`: the seller removed the app that could credit it.
-- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out for about
-  45 minutes. An order that isn't paid otherwise can still be canceled then.
+- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out in nine
+  tries, which take about 45 minutes. A try counts only if the seller's Dispatch answered, so an
+  outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
+  then.
 
-A transfer from more than two hours before the activation isn't shown, because it paid something
-else. The time of the block counts, not the time of the credit, so a payment in time stays
+`payment_address` is the account that the money came from, `0x` and 40 lower-case hex digits, for a
+refund. It is left out as long as the credit is pending, and if the transfer has paid something
+else.
+
+A transfer from more than two hours before the buyer's request isn't shown, because it paid
+something else. The time of the block counts, not the time of the credit, so a payment in time stays
 `detected` after the deadline until Paykit has credited it. The buyer's proof can also come after
 the deadline: the server reads the seller's feed often for one more day, and then once a day. It
 looks at a transfer until its block is final, for at most seven days after the payment deadline.
@@ -321,7 +327,7 @@ activation, so the caller must keep observing the live invoice, or that the requ
 cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg if the
-buyer has their Receipt; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
+buyer has their Receipt, or as long as they may have one for a USDT transfer; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
 terms and requires operator attention; `reference_in_use` means another activated invoice
 of the Creator already has this `reference`, so the caller voids this one and prepares one
 with a `reference` of its own. Exact activation and void replay still return their
@@ -390,7 +396,7 @@ separate type because a `paykit-setup-callback` without `error` means setup
 completed. The page on screen may go on with a link for a Creator that the server
 knows. If the server can't make one, the page posts the callback with an error.
 
-The link asks the Creator for two things at once, and both answers count for exactly this
+The link asks the Creator for these things at once, and each answer counts for exactly this
 link:
 
 - **A Dispatch approval.** It makes the server one of the Creator's apps, which may sell under

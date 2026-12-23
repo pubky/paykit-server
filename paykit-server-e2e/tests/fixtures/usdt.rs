@@ -7,11 +7,24 @@ use alloy_primitives::{Address, B256, U256, hex, keccak256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use axum::{Json, Router, extract::State, routing::post};
 use bitcoin::secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
-use paykit_sdk_v02::{RequestDestination, RequestView};
-use paykit_server::{
-    domain::{locks::CreatorPubky, receiving::USDT_TOKEN},
-    usdt::ArbitrumVerifier,
+use paykit_sdk_v02::{
+    AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    RequestDestination, RequestView,
+    rail::{
+        EndpointSelection, PaymentEndpointCandidate, ProofCheck, Rail, RailDeclaration, RailError,
+        RailOutcome, RailPayment, SettlementAnswer, Transfer as RailTransfer,
+    },
 };
+use paykit_server::{
+    domain::{
+        locks::CreatorPubky,
+        receiving::{USDT_TOKEN, UsdtAddress},
+    },
+    seller_payments::SellerPayments,
+    usdt::ArbitrumVerifier,
+    usdt_proof::signed_by,
+};
+use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::enc::pubky_id;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -55,7 +68,7 @@ impl Account {
         Self(SecretKey::from_slice(&[number; 32]).unwrap())
     }
 
-    fn address(&self) -> Address {
+    pub fn address(&self) -> Address {
         let public = PublicKey::from_secret_key(&Secp256k1::new(), &self.0);
         Address::from_slice(&keccak256(&public.serialize_uncompressed()[1..])[12..])
     }
@@ -190,6 +203,88 @@ impl Arbitrum {
     pub fn finalize(&self) {
         let mut chain = self.chain.lock().unwrap();
         chain["finalized_block"] = format!("0x{:x}", head(&chain)).into();
+    }
+}
+
+/// How the seller's own Bitkit takes payments in USDT: as the server does, but it asks the chain
+/// itself.
+pub struct BitkitRail {
+    payments: SellerPayments,
+    chain: ArbitrumVerifier,
+}
+
+impl BitkitRail {
+    pub fn new(world: &World, arbitrum: &Arbitrum) -> Self {
+        Self {
+            payments: SellerPayments::new(world.database.pool(), Arc::clone(&world.crypto)),
+            chain: arbitrum.verifier(),
+        }
+    }
+}
+
+impl Rail for BitkitRail {
+    fn declaration(&self) -> RailDeclaration {
+        self.payments.declaration()
+    }
+
+    fn select_endpoints(
+        &self,
+        candidates: &[PaymentEndpointCandidate],
+        amount: Option<&PaymentAmount>,
+    ) -> Result<EndpointSelection, RailError> {
+        self.payments.select_endpoints(candidates, amount)
+    }
+
+    fn endpoint_identifiers(&self) -> Vec<PaymentEndpointIdentifier> {
+        self.payments.endpoint_identifiers()
+    }
+
+    fn transfer(
+        &self,
+        endpoint: &PaymentEndpointIdentifier,
+        payload: &PaymentEndpointPayload,
+        amount: &PaymentAmount,
+    ) -> RailTransfer {
+        self.payments.transfer(endpoint, payload, amount)
+    }
+
+    fn fraction_digits(&self, endpoint: &PaymentEndpointIdentifier) -> Option<u32> {
+        self.payments.fraction_digits(endpoint)
+    }
+
+    fn pay(&self, payment: RailPayment) -> BoxFuture<'_, Result<RailOutcome, RailError>> {
+        self.payments.pay(payment)
+    }
+
+    fn payment(&self, id: AttemptId) -> BoxFuture<'_, Result<Option<RailOutcome>, RailError>> {
+        self.payments.payment(id)
+    }
+
+    fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
+        Box::pin(async move {
+            let (payer, payee) = (&check.payer, &check.payee);
+            let signed = signed_by(&check.endpoint_id, &check.proof, payer, payee).unwrap();
+            let address = check.payload.unwrap().as_str().to_owned();
+            let address = UsdtAddress::try_from(address).unwrap();
+            let sent = self.chain.verify_signed(&address, &signed).await.unwrap();
+            Ok(sent.map(|sent| u64::try_from(sent.timestamp.unix_timestamp()).unwrap() * 1000))
+        })
+    }
+
+    fn settlement_id(
+        &self,
+        endpoint: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> Option<Vec<u8>> {
+        self.payments.settlement_id(endpoint, proof)
+    }
+
+    fn settlement_answer(
+        &self,
+        endpoint: &PaymentEndpointIdentifier,
+        proof: &Map<String, Value>,
+    ) -> SettlementAnswer {
+        self.payments.settlement_answer(endpoint, proof)
     }
 }
 

@@ -172,7 +172,7 @@ fn pubky_app_learns_whether_the_server_holds_a_creator() {
 
 #[test]
 fn pubky_app_reconnects_a_creator_that_the_server_holds() {
-    run(async |world| {
+    run(async |mut world| {
         let routes = routes(&world);
         let mut seller = world.seller("seller", 0).await;
         let reconnect = pubky_app_reconnect(&seller.creator);
@@ -198,8 +198,13 @@ fn pubky_app_reconnects_a_creator_that_the_server_holds() {
         assert_ne!(world.certificate(app).await, first);
         assert_eq!(world.stored(&seller.creator).await, before);
 
-        let (status, _) = send(&routes, Method::GET, &format!("{reconnect}&asset=USDT")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
+        for usdt in [false, true] {
+            world.setups.usdt = usdt;
+            let routes = self::routes(&world);
+            let for_usdt = format!("{reconnect}&asset=USDT");
+            let (status, _) = send(&routes, Method::GET, &for_usdt).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{usdt}");
+        }
         world.database.cleanup().await;
     });
 }

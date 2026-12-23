@@ -22,6 +22,7 @@ use uuid::Uuid;
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     bitcoin_proof::is_bitcoin,
+    dispatch_answers::observe,
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, parse_reader},
@@ -256,46 +257,54 @@ impl SellerOrders {
         if owed.is_empty() {
             return Ok(());
         }
-        let closes = owed.iter().any(|request| request.owed == Owed::Closing);
-        if closes {
-            // The proof may have come in the meantime.
-            self.feeds.read(creator).await?;
-        }
+        let read_first =
+            |request: &OwedRequest| request.owed == Owed::Closing || request.uncredited;
+        let read = if owed.iter().any(read_first) {
+            // The proof may have come in the meantime. For a USDT transfer this shows how an earlier
+            // try ended, and without its Dispatch, Paykit can't tell whether the transfer has paid for
+            // something else.
+            let (finished, _) = self.feeds.read(creator).await?;
+            Some(finished)
+        } else {
+            None
+        };
         for _ in owed.chunks(MESSAGES_PER_FLUSH) {
-            self.give_some(creator, closes).await?;
+            self.give_some(creator, read).await?;
         }
         Ok(())
     }
 
+    /// `read` says whether the feed was read just before, and if so, whether to its end. What
+    /// needed that and has become due only after it waits for the next time.
     async fn give_some(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-        closes: bool,
+        read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
         let given = self.feeds.with(creator, move |paykit| {
             Box::pin(async move {
                 let mut owed = requests.owed(&seller).await?;
-                owed.retain(|request| closes || request.owed != Owed::Closing);
+                owed.retain(|request| match request.owed {
+                    Owed::Closing => read.is_some(),
+                    _ => read == Some(true) || !request.uncredited,
+                });
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
-                        if request.last_try {
-                            requests.given(&request).await?;
-                        } else {
-                            requests.give_later(&request).await?;
-                        }
+                        requests.refused(&request).await?;
                         continue;
                     };
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
                     match give(paykit, &requests, &seller, sale, &request).await {
-                        Ok(true) => requests.given(&request).await?,
+                        Ok(Given::Done) => requests.given(&request).await?,
+                        Ok(Given::Refused) => requests.refused(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
-                        Ok(false) | Err(_) => requests.give_later(&request).await?,
+                        Ok(Given::Later) | Err(_) => requests.give_later(&request).await?,
                     }
                 }
                 Ok(())
@@ -344,6 +353,7 @@ async fn send_order(
                 proposal_expires_at: expires_at,
                 delivery: (&sent.delivery).into(),
                 answer: None,
+                transfer: None,
             };
             Ok(requests.sent(creator, attempt, &request).await?)
         }
@@ -397,42 +407,63 @@ fn can_go_later(error: &PaykitError) -> bool {
     )
 }
 
-/// Gives a buyer what they are owed; `false` if it still has to be tried again. It is in the
-/// app's own records before it goes out, so a repeat gives nothing twice.
+/// How a try to give a buyer what they are owed has ended.
+enum Given {
+    /// They have it, or never get it.
+    Done,
+    Later,
+    /// Paykit doesn't credit the payment now, although it could ask the seller's Dispatch.
+    Refused,
+}
+
+/// Gives a buyer what they are owed. It is in the app's own records before it goes out, so a
+/// repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     sale: &PayeeActivity,
     request: &OwedRequest,
-) -> Result<bool, SellerAppError> {
+) -> Result<Given, SellerAppError> {
     let message = match request.owed {
         Owed::Receipt => {
             // One that Paykit has already stands, also if the chain takes the payment back.
             let given = activity(paykit, &sale.record).await?.receipt;
-            let receipt = match given {
-                Some(receipt) => Ok(Some(receipt.message().msg_id.clone())),
-                None => Box::pin(paykit.confirm_payment(&sale.record)).await,
+            let (receipt, all_answered) = match given {
+                Some(receipt) => (Ok(Some(receipt.message().msg_id.clone())), true),
+                None if request.uncredited && !requests.start_credit(request).await? => {
+                    return Ok(Given::Later);
+                }
+                None => observe(Box::pin(paykit.confirm_payment(&sale.record))).await,
             };
             match receipt {
                 Ok(Some(receipt)) => {
-                    // After a failure here, the next try gets the same receipt.
-                    requests.credited(request).await?;
+                    // After a failure here, the next try gets the same receipt. In Bitcoin the
+                    // payment itself made the order paid.
+                    if request.uncredited {
+                        requests.credited(request).await?;
+                    }
                     receipt
                 }
                 // A request takes only one proof, so one that doesn't fit the order ends it.
                 Ok(None) => {
-                    return Ok(request.last_try
-                        || is_refused(&activity(paykit, &sale.record).await?)
-                        || credited_elsewhere(paykit, &sale.record).await?);
+                    let never = is_refused(&activity(paykit, &sale.record).await?)
+                        || credited_elsewhere(paykit, &sale.record).await?;
+                    return Ok(match never {
+                        true => Given::Done,
+                        false if all_answered => Given::Refused,
+                        false => Given::Later,
+                    });
                 }
                 // The block came too late for a receipt, although an order in Bitcoin is paid.
-                Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
+                Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => {
+                    return Ok(Given::Done);
+                }
                 // Whether the transfer has paid for something already can stay unclear.
                 Err(PaykitError::Refused(refusal))
-                    if request.last_try && is_for_the_seller(&refusal) =>
+                    if all_answered && is_for_the_seller(&refusal) =>
                 {
-                    return Ok(true);
+                    return Ok(Given::Refused);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -443,7 +474,11 @@ async fn give(
         send_waiting(paykit, requests, creator).await?;
     }
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
-    Ok(!waits(paykit, &message).await?)
+    Ok(if waits(paykit, &message).await? {
+        Given::Later
+    } else {
+        Given::Done
+    })
 }
 
 /// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns

@@ -40,6 +40,14 @@ fn asked(setup: &SellerSetup) -> String {
     claim.1.into_owned()
 }
 
+/// The only seller's record as it is stored, which is different each time it is written.
+async fn envelope(world: &World) -> Vec<u8> {
+    sqlx::query_scalar("SELECT credential_envelope FROM creators")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
 fn usdt_address(bytes: &[u8; 20]) -> UsdtAddress {
     let address = alloy_primitives::Address::from(bytes);
     address.to_string().try_into().unwrap()
@@ -306,6 +314,38 @@ fn a_seller_who_removed_the_app_gets_a_new_one_with_the_same_label() {
         assert_ne!(world.app_id(second).await, removed);
         assert_eq!(world.stored(&seller.creator).await, before);
         assert_eq!(world.next_address().await, 5);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_removed_the_app_can_add_the_usdt_address_but_not_change_it() {
+    run(async |mut world| {
+        world.setups.usdt = true;
+        let mut seller = world.seller("seller", 0).await;
+        let creator = seller.creator.clone();
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        let shared = Some(usdt_address(&[0x22; 20]));
+        for (answer, connects, stored) in [
+            (None, true, None),
+            (Some(&[0x22; 20]), true, shared.clone()),
+            (Some(&[0x33; 20]), false, shared),
+        ] {
+            let held = world.stored(&creator).await.is_some();
+            let mut setup = world.begin(held.then_some(&creator)).await;
+            let url = setup.url();
+            world.answer_in(&bitkit, &mut seller, url, answer).await;
+            let expected = match connects {
+                true => Ok(Some(creator.clone())),
+                false => Err(SellerSetupError::OtherBinding),
+            };
+            assert_eq!(world.setups.complete(&mut setup, WAIT).await, expected);
+            assert_eq!(world.stored(&creator).await.unwrap().usdt_address, stored);
+            if connects {
+                let app = world.assert_one_working_app().await;
+                seller.remove(world.app_id(app).await).await;
+            }
+        }
         world.database.cleanup().await;
     });
 }
@@ -663,7 +703,7 @@ fn bitkit_shares_the_account_with_its_own_key() {
 
 #[test]
 fn bitkit_shares_the_account_after_another_app_approved_the_shop() {
-    run(async |world| {
+    run(async |mut world| {
         let mut seller = world.seller("seller", 0).await;
         let bitkit = world.sellers_bitkit(&mut seller).await;
         let mut setup = world.begin(None).await;
@@ -671,7 +711,8 @@ fn bitkit_shares_the_account_after_another_app_approved_the_shop() {
         assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
         assert_eq!(world.stored(&seller.creator).await, None);
 
-        // The link didn't ask for the USDT address, so the server keeps nothing of it.
+        // This link didn't ask for the USDT address, so the server keeps nothing of it.
+        world.setups.usdt = true;
         let usdt = Some(&[0x22; 20]);
         let message = signed_account(bitkit.app(), setup.url(), &seller.account, usdt).unwrap();
         post_message(&world.http, setup.url(), &message)
@@ -715,7 +756,12 @@ fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
             usdt_address: Some(usdt_address(&[0x22; 20])),
             ..without
         };
-        for shared in [Some(&[0x22; 20]), None, Some(&[0x22; 20])] {
+        for (shared, is_new) in [
+            (Some(&[0x22; 20]), true),
+            (None, false),
+            (Some(&[0x22; 20]), false),
+        ] {
+            let before = envelope(&world).await;
             let mut setup = world.begin(Some(&creator)).await;
             world
                 .answer_in(&bitkit, &mut seller, setup.url(), shared)
@@ -723,6 +769,8 @@ fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
             let connected = world.setups.complete(&mut setup, WAIT).await;
             assert_eq!(connected, Ok(Some(creator.clone())));
             assert_eq!(world.stored(&creator).await.as_ref(), Some(&with));
+            // Nothing is written if nothing is new.
+            assert_eq!(envelope(&world).await != before, is_new);
             assert_eq!(world.assert_one_working_app().await, app);
         }
 

@@ -230,6 +230,8 @@ impl SellerApps {
         if stored && account_due {
             return Ok(());
         }
+        // What replaces something waits with the app, and a stored app's seller has their label.
+        let is_new = !stored || !switches && (account != next_account || usdt != next_usdt);
         let hash = self
             .crypto
             .lookup_hash(approved.creator.to_string().as_bytes());
@@ -258,13 +260,15 @@ impl SellerApps {
             "INSERT INTO creators (id, creator_lookup_hash, credential_envelope)
              VALUES ($1, $2, $3)"
         };
-        sqlx::query(statement)
-            .bind(creator_id)
-            .bind(hash.as_bytes().as_slice())
-            .bind(seller)
-            .execute(&mut *tx)
-            .await
-            .map_err(conflict)?;
+        if is_new {
+            sqlx::query(statement)
+                .bind(creator_id)
+                .bind(hash.as_bytes().as_slice())
+                .bind(seller)
+                .execute(&mut *tx)
+                .await
+                .map_err(conflict)?;
+        }
         if stored {
             // This also forgets the details of an earlier approval that never came to its end.
             sqlx::query(

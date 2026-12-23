@@ -19,7 +19,7 @@ use paykit_server::{
 };
 use paykit_server_e2e::bitkit::{post_message, signed_account};
 use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
-use usdt::{Account, Arbitrum, PRICE, account_of, look, request_of, seen};
+use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
 use uuid::Uuid;
 
 mod common;
@@ -755,6 +755,38 @@ fn another_usdt_address_ends_the_open_orders_that_name_the_old_one() {
             &[(bitcoin, "canceled"), (dollars, "canceled")],
         )
         .await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer hasn't heard of the switch yet. The Shop learns whom to pay back.
+#[test]
+fn a_usdt_payment_that_crosses_the_switch_can_be_paid_back() {
+    run(async |mut world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let arbitrum = Arbitrum::start().await;
+        pay_with(&world, USDT_ENDPOINT);
+        world.setups.usdt = true;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        connect_in(&world, &bitkit, &mut seller, Some([0x22; 20])).await;
+        let id = usdt_only_order(&world, &creator, &buyer, "order").await;
+        orders.send(&creator).await.unwrap();
+        let request = request_of(&mut buyer, "order").await;
+        connect_in(&world, &bitkit, &mut seller, Some([0x33; 20])).await;
+
+        let payer = Account::new(1);
+        let transfer = arbitrum.transfer(&payer, account_of(&request), PRICE, now());
+        report_transfer(&world, &mut buyer, &seller, "order", &payer, transfer).await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        give(&world, &orders, &creator).await;
+        assert_states(&world, &creator, &[(id, "canceled")]).await;
+        assert!(!seen(&world, &creator, id).await.paid);
+        assert!(receipted(&mut buyer).await.is_empty());
+        let (_, status) = ask(&world, &creator, id, "status").await;
+        let sender = format!("{:#x}", payer.address());
+        assert_eq!(status["usdt_arbitrum"]["payment_address"], sender);
         world.database.cleanup().await;
     });
 }

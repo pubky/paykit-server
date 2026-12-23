@@ -70,21 +70,21 @@ pub struct VerifiedTransfer {
     pub(crate) sender: [u8; 20],
 }
 
-/// How long before its order the block with a payment can be dated: its clock isn't the server's.
+/// How long before its request the block with a payment can be dated: its clock isn't the server's.
 /// Paykit is told the same, for all of the seller's apps.
 pub const EARLY_BLOCK: time::Duration = time::Duration::hours(2);
 
 /// What an order asks of the transfer that pays it.
 pub struct OrderTerms {
     pub amount: u64,
-    pub opened_at: OffsetDateTime,
+    pub requested_at: OffsetDateTime,
     pub deadline: OffsetDateTime,
 }
 
 /// What a transfer to the address of an order means for the order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fit {
-    /// It is more than [`EARLY_BLOCK`] older than the order, so it paid something else. All orders
+    /// It is more than [`EARLY_BLOCK`] older than the request, so it paid something else. All orders
     /// of a seller share one address, which also takes ordinary transfers.
     Older,
     /// Too small or too late to pay the order.
@@ -94,10 +94,9 @@ pub enum Fit {
 }
 
 impl VerifiedTransfer {
-    /// The one place that decides whether a transfer can pay an order. The chain gives the time in
-    /// whole seconds.
+    /// The one place that decides whether a transfer can pay an order.
     pub fn fit(&self, order: &OrderTerms) -> Fit {
-        if self.timestamp.unix_timestamp() < (order.opened_at - EARLY_BLOCK).unix_timestamp() {
+        if self.timestamp < order.requested_at - EARLY_BLOCK {
             Fit::Older
         } else if self.amount == 0 || self.amount < order.amount || self.timestamp > order.deadline
         {
@@ -114,6 +113,14 @@ impl VerifiedTransfer {
 pub struct SignedTransfer {
     pub(crate) identity: String,
     pub(crate) sender: [u8; 20],
+}
+
+/// What a buyer's proof says about a request.
+#[derive(Clone, Debug)]
+pub struct ProvenTransfer {
+    pub(crate) signed: SignedTransfer,
+    /// When the seller's app made the request. Paykit goes by this time too.
+    pub(crate) requested_at: OffsetDateTime,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -852,28 +859,28 @@ mod tests {
         }
     }
 
-    /// The chain gives the time in whole seconds, so the parts of a second don't count.
+    /// The parts of a second count, as for Paykit, although the chain gives none.
     #[test]
-    fn a_transfer_can_be_two_hours_older_than_the_order_and_not_newer_than_its_deadline() {
-        let opened_at = OffsetDateTime::from_unix_timestamp(1_797_854_400).unwrap();
+    fn a_transfer_can_be_two_hours_older_than_the_request_and_not_newer_than_its_deadline() {
+        let requested_at = OffsetDateTime::from_unix_timestamp(1_797_854_400).unwrap();
         let order = OrderTerms {
             amount: 5,
-            opened_at: opened_at + time::Duration::milliseconds(999),
-            deadline: opened_at + time::Duration::hours(1),
+            requested_at: requested_at + time::Duration::milliseconds(999),
+            deadline: requested_at + time::Duration::hours(1),
         };
         let fit = |amount, seconds| {
             let transfer = VerifiedTransfer {
                 identity: String::new(),
                 amount,
-                timestamp: opened_at + time::Duration::seconds(seconds),
+                timestamp: requested_at + time::Duration::seconds(seconds),
                 confirmations: 1,
                 finalized: false,
                 sender: [0; 20],
             };
             transfer.fit(&order)
         };
-        assert_eq!(fit(5, -7_201), Fit::Older);
-        assert_eq!(fit(5, -7_200), Fit::Pays);
+        assert_eq!(fit(5, -7_200), Fit::Older);
+        assert_eq!(fit(5, -7_199), Fit::Pays);
         assert_eq!(fit(5, 3_600), Fit::Pays);
         assert_eq!(fit(5, 3_601), Fit::Fails);
         assert_eq!(fit(4, 0), Fit::Fails);
