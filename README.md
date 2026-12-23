@@ -295,11 +295,30 @@ small, and otherwise one of:
 - `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out in nine
   tries, which take about 45 minutes. A try counts only if the seller's Dispatch answered, so an
   outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
-  then.
+  then, and the reason stays. An order that is canceled after the seller removed the app in the
+  middle of a try gets it too.
 
-`payment_address` is the account that the money came from, `0x` and 40 lower-case hex digits, for a
-refund. It is left out as long as the credit is pending, and if the transfer has paid something
-else.
+`payment_address` is the account that the transfer came from as the chain shows it, `0x` and 40
+lower-case hex digits. It is there to help with a refund, only for orders on Paykit v0.2, and left
+out in any doubt:
+
+- while the transfer can still be credited to an order here that the buyer reported it for, also
+  after the seller has removed the app, because a new one would go on with it;
+- if the transfer has paid another order here, or Paykit couldn't rule out that it paid something
+  else, also after a cancellation;
+- on all orders but one, if the buyer reported the transfer for several: they show the same
+  `tx_hash`, and only the first one that the server found the transfer for has the address, once
+  the transfer is final on the others.
+
+The server returns nothing by itself, and it doesn't know everything: a transfer that is late or
+too small here, or came for an order that has ended, can have paid something that the seller sold
+with their Bitkit. So before a refund the seller checks in their wallet that it paid nothing else.
+Refund a transfer only once it is `finalized`, and each `tx_hash` at most once: a transfer that was
+too late for one order can still pay a later one, and the address moves there.
+
+Paykit doesn't know about refunds, so a refunded transfer can still be credited to another order of
+the same buyer that it fits, also a later one. Record each `tx_hash` you refund, and don't deliver an
+order that shows one of them.
 
 A transfer from more than two hours before the buyer's request isn't shown, because it paid
 something else. The time of the block counts, not the time of the credit, so a payment in time stays
