@@ -29,11 +29,12 @@ pub enum StartupError {
     #[error("postgres migration failed")]
     Migration,
     /// The move from Paykit v0.1 ends open orders for buyers who pay in USDT, and the operator
-    /// hasn't confirmed their exact number. Nothing has changed.
+    /// hasn't confirmed so many. Nothing has changed.
     #[error(
         "{open} open orders can no longer be paid in USDT after this upgrade{}. Nothing was changed. \
-         Wait until they have ended, or set {OPEN_USDT_ORDERS}={open}",
-        .confirmed.map(|confirmed| format!(", not {confirmed}")).unwrap_or_default()
+         Open Locks invoices of a seller with a USDT address count too, also when their buyer means \
+         to pay in Bitcoin. Wait until they have ended, or set {OPEN_USDT_ORDERS} to at least {open}",
+        .confirmed.map(|confirmed| format!(", and only {confirmed} are confirmed")).unwrap_or_default()
     )]
     OpenUsdtOrders { open: u64, confirmed: Option<u64> },
     /// Deployment invariants could not be recorded or validated.

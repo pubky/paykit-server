@@ -20,8 +20,9 @@ pub const PAYKIT_APP_ID: &str = "paykit-server";
 /// value is a misconfiguration that would key per-IP policy by client-supplied entries.
 pub const MAX_TRUSTED_PROXY_HOPS: u8 = 8;
 
-/// The environment variable with which the operator confirms how many open orders can no longer be
-/// paid in USDT after the move from Paykit v0.1.
+/// The environment variable with which the operator confirms that open orders can no longer be paid
+/// in USDT after the move from Paykit v0.1: at least as many as there are. An open Locks invoice of
+/// a seller with a USDT address is one, also when its buyer means to pay in Bitcoin.
 pub const OPEN_USDT_ORDERS: &str = "PAYKIT_OPEN_USDT_ORDERS";
 
 #[derive(Debug)]

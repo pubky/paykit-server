@@ -586,10 +586,11 @@ So let the USDT orders end first, and do the rest in this order:
 4. **Start the new version** with the same database, master key and config file.
    If there are still open USDT orders, it stops with their number and has changed nothing:
    `4 open orders can no longer be paid in USDT after this upgrade`. Then either start the old
-   version again and wait, or start the new one with `PAYKIT_OPEN_USDT_ORDERS=4`, exactly the number
-   it named, to let them go. A USDT payment for one of them then shows only in the Creator's wallet.
-   To know the number in advance, start the new version on a copy of the database without
-   network access.
+   version again and wait, or let them go: start the new one with `PAYKIT_OPEN_USDT_ORDERS` set to at
+   least this number. Every open Locks invoice of a Creator with a USDT address counts, also when its
+   Reader means to pay in Bitcoin, which stays possible. A USDT payment for one of these orders then
+   shows only in the Creator's wallet. To know the number in advance, start the new version on a
+   copy of the database without network access.
 5. **Check** that `GET /health/ready` answers `200`, and that signed `POST /setup/status` without an
    asset says `reconnect_required` for a Creator you know. Remove `PAYKIT_OPEN_USDT_ORDERS`: it has
    no effect any more.

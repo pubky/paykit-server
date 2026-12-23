@@ -25,7 +25,7 @@ pub enum MigrationError {
     /// Something stored can't be read, for instance because the master key is another one.
     #[error("persisted state is missing or corrupt")]
     Unreadable,
-    /// The operator hasn't confirmed how many open orders can no longer be paid in USDT.
+    /// More open orders can no longer be paid in USDT than the operator has confirmed.
     #[error("{open} open orders can no longer be paid in USDT")]
     OpenUsdtOrders { open: u64, confirmed: Option<u64> },
 }
@@ -88,7 +88,7 @@ impl MigrationLock {
         paykit_v01::convert_sellers(&mut tx, crypto).await?;
         let open = paykit_v01::open_usdt_orders(&mut tx, crypto).await?;
         let confirmed = confirmed.and_then(|number| number.trim().parse().ok());
-        if confirmed.unwrap_or(0) != open {
+        if open > confirmed.unwrap_or(0) {
             return Err(MigrationError::OpenUsdtOrders { open, confirmed });
         }
         tx.commit().await.map_err(Into::into)
@@ -132,8 +132,8 @@ async fn migrate_to(version: i64, database: &mut PgConnection) -> Result<(), Mig
     migrator.run_direct(database).await
 }
 
-/// Brings a database of any earlier server to the current schema. `confirmed` is the number of open
-/// orders for USDT that the operator lets go when it leaves Paykit v0.1.
+/// Brings a database of any earlier server to the current schema. `confirmed` is how many open
+/// orders for USDT the operator lets go at most when it leaves Paykit v0.1.
 pub async fn migrate(
     pool: &PgPool,
     crypto: &Crypto,
