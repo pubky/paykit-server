@@ -447,6 +447,18 @@ fn the_status_names_the_account_that_paid_the_order() {
             report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
             settle(&world, &orders, &arbitrum, creator).await;
             assert_eq!(paid_from(id).await, sender, "{reference}");
+            // It has paid for something on Paykit v0.1.
+            let earlier = sqlx::query(
+                "INSERT INTO usdt_observations
+                     (id, marketplace_preparation_id, transfer_lookup_hash, observation_envelope,
+                      confirmations, present, finalized)
+                 SELECT GEN_RANDOM_UUID(), $1, transfer_lookup_hash, '', 1, TRUE, TRUE
+                 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+                 WHERE marketplace_preparation_id = $2",
+            );
+            let earlier = earlier.bind(paid).bind(id).execute(world.database.pool());
+            assert_eq!(earlier.await.unwrap().rows_affected(), 1);
+            assert_eq!(paid_from(id).await, None, "{reference}");
         }
 
         // Paykit can't rule out that this one has paid for something else, and knows of nothing.
