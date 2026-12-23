@@ -20,7 +20,6 @@ use uuid::Uuid;
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     bitcoin_proof::is_bitcoin,
-    dispatch_answers::observe,
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, parse_reader},
@@ -466,17 +465,16 @@ enum Receipt {
 /// Makes the receipt for the proof of an order, unless there is one. For a USDT transfer that is
 /// Paykit's credit.
 async fn receipt(paykit: &mut Paykit, sale: &PayeeActivity) -> Result<Receipt, SellerAppError> {
-    let (receipt, all_answered) = observe(Box::pin(paykit.confirm_payment(&sale.record))).await;
-    let ended = match receipt {
+    let ended = match Box::pin(paykit.confirm_payment(&sale.record)).await {
         Ok(Some(message)) => return Ok(Receipt::Issued(message)),
         // The block came too late for a receipt, although an order in Bitcoin is paid.
         Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => Given::Done,
-        Ok(None) if all_answered => Given::Refused,
+        Ok(None) => Given::Refused,
         // Whether the transfer has paid for something already can stay unclear.
-        Err(PaykitError::Refused(refusal)) if all_answered && is_for_the_seller(&refusal) => {
-            Given::Refused
+        Err(PaykitError::Refused(refusal)) if is_for_the_seller(&refusal) => Given::Refused,
+        Err(PaykitError::Rail(_) | PaykitError::Refused(Refusal::DispatchUnavailable(_))) => {
+            Given::Later
         }
-        Ok(None) | Err(PaykitError::Rail(_)) => Given::Later,
         Err(error) => return Err(error.into()),
     };
     // Paykit confirms no payment that was undone, but a receipt from before stays.
