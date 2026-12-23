@@ -407,6 +407,41 @@ fn a_proof_that_comes_after_the_deadline_is_read_at_once() {
     });
 }
 
+/// The server sees a transfer only by the buyer's proof. So the request has arrived, whatever the
+/// server knew of its message, and isn't sent again while the transfer still has to count.
+#[test]
+fn an_order_with_a_proof_is_not_asked_for_again() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        for before in ["sent", "waiting_for_buyer"] {
+            let id = offer(&world, &orders, &seller, &buyer, before).await;
+            sqlx::query("UPDATE outbox SET status = $2 WHERE marketplace_preparation_id = $1")
+                .bind(id)
+                .bind(before)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+            let requests = world.setups.feeds.host().requests();
+            assert_eq!(requests.undelivered(creator).await.unwrap().len(), 1);
+            pay(&world, &arbitrum, &mut buyer, &seller, before).await;
+            world.setups.feeds.read(creator).await.unwrap();
+            wait_for(&world, id, "delivered", Some("proof_submitted")).await;
+            assert!(!seen(&world, creator, id).await.paid);
+            assert!(requests.unsent(creator).await.unwrap().is_empty());
+            assert!(requests.undelivered(creator).await.unwrap().is_empty());
+            assert!(
+                requests
+                    .ended_undelivered(creator)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// The server stopped before it saved that the request went out, and learns that only after it has
 /// read the proof.
 #[test]
