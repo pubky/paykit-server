@@ -192,8 +192,8 @@ pub struct OwedRequest {
     pub tried: bool,
 }
 
-/// The stored form of an [`OwedRequest`]. The hash and what is owed are missing until it's known
-/// whether the request went out.
+/// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
+/// went out, and what is owed also until the order is canceled or paid.
 type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, i32);
 
 impl OwedRequest {
@@ -627,8 +627,9 @@ impl SellerRequests {
     }
 
     /// The requests of the seller's canceled and paid orders that may still wait in the app. `None`
-    /// stands for one that may have gone out, which has to be found out first. One that nobody can
-    /// pay any more doesn't count.
+    /// stands for one that can't be canceled yet: it may have gone out, which has to be found out
+    /// first, or its payment has been seen but is in no block, and may still be undone. One that
+    /// nobody can pay any more doesn't count.
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
@@ -642,12 +643,10 @@ impl SellerRequests {
              JOIN creators ON creators.id = outbox.creator_id
              WHERE creators.creator_lookup_hash = $1
                AND (outbox.status IN ('sent', 'waiting_for_buyer')
-                        AND outbox.owed IN ('cancellation', 'closing')
-                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR EXISTS (
-                        SELECT 1 FROM paid_orders
-                        WHERE order_id = COALESCE(outbox.marketplace_preparation_id,
-                                                  outbox.invoice_id)
-                    )))"
+                        AND (outbox.owed IN ('cancellation', 'closing')
+                             OR outbox.id IN (SELECT id FROM open_requests)
+                                 AND outbox.paid_unproven_at IS NULL AND {PAYMENT_SEEN})
+                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN}))"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)

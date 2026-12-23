@@ -300,14 +300,19 @@ fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
     run(async |world| {
         let (seller, mut buyer, _) = market(&world).await;
         let creator = &seller.creator;
-        for (ended, next) in [("canceled", "after canceled"), ("paid", "after paid")] {
+        for (transaction, ended, next, confirmations) in [
+            (0, "canceled", "after canceled", None),
+            (1, "paid", "after paid", Some(1)),
+            (2, "seen", "after seen", Some(0)),
+        ] {
             let id = shop_order(&world, creator, &buyer, ended, HOUR).await;
             crash_while_sending(&world, creator, id).await;
-            if ended == "canceled" {
-                cancel(&world, creator, id).await;
+            let paid = [(ended, AMOUNT)];
+            let payment = Payment(transaction, &paid);
+            if confirmations.is_some() {
+                payment.seen(&world, confirmations, now()).await;
             } else {
-                let payment = Payment(1, &[(ended, AMOUNT)]);
-                payment.seen(&world, Some(1), now()).await;
+                cancel(&world, creator, id).await;
             }
 
             // Another order's request waits, and the server doesn't know yet about the first one.
@@ -326,12 +331,16 @@ fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
             assert_order(&world, id, "sending", None).await;
 
             orders.feeds().read(creator).await.unwrap();
+            if confirmations.is_some() {
+                payment.seen(&world, Some(1), now()).await;
+            }
             let undelivered = requests.undelivered(creator).await.unwrap();
             orders.send_again(creator, undelivered).await.unwrap();
             assert_order(&world, next, "delivered", Some("proposed")).await;
         }
         let shown = buyer.requests().await;
-        assert_eq!(references(&shown), ["after canceled", "after paid"]);
+        let expected = ["after canceled", "after paid", "after seen"];
+        assert_eq!(references(&shown), expected);
         world.database.cleanup().await;
     });
 }

@@ -440,6 +440,11 @@ async fn cancel(
 /// Sends everything that waits in the app. The request of an order that has been canceled or paid
 /// may be among it, and must not arrive any more. So all of those are canceled first, and as long
 /// as one of them can't be, nothing is sent.
+///
+/// That includes an order whose payment is in no block yet: its buyer would pay twice, but the
+/// payment can still be replaced, and a cancellation is final. So a payment with a very low fee
+/// holds up everything else that waits in this seller's app, until it is in a block, is gone, or
+/// its order's payment deadline has passed. What is new still goes out, each message on its own.
 async fn send_waiting(
     paykit: &mut Paykit,
     requests: &SellerRequests,
