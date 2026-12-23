@@ -39,16 +39,16 @@ const EXPIRED: &str = "proposal_expired";
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
 /// deadlines work.
 const OPEN_REQUESTS: &str = "open_orders AS (
-    SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
-           outbox.canceled_at, outbox.paid_unproven_at, preparation.reader_lookup_hash AS buyer
+    SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.canceled_at,
+           preparation.reader_lookup_hash AS buyer
     FROM marketplace_payment_preparations preparation
     JOIN outbox ON outbox.marketplace_preparation_id = preparation.id
     WHERE preparation.payment_deadline > NOW()
       AND outbox.intent_kind = 'payment_request_proposal'
       AND outbox.status <> 'permanently_failed'
     UNION ALL
-    SELECT outbox.id, outbox.creator_id, outbox.status, outbox.message_id, outbox.request_hash,
-           outbox.canceled_at, outbox.paid_unproven_at, invoice.reader_lookup_hash
+    SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.canceled_at,
+           invoice.reader_lookup_hash
     FROM invoices invoice JOIN outbox ON outbox.invoice_id = invoice.id
     WHERE invoice.payment_deadline > NOW()
       AND outbox.intent_kind = 'payment_request_proposal'
@@ -337,20 +337,22 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// The seller's requests that still have to arrive and be paid.
+    /// The seller's requests that still have to arrive and be paid. One whose payment has been
+    /// seen waits, as in [`Self::unsent`].
     pub async fn undelivered(
         &self,
         creator: &CreatorPubky,
     ) -> Result<Vec<UndeliveredRequest>, PersistenceError> {
         let rows: Vec<(Uuid, String, bool, Vec<u8>, OffsetDateTime, OffsetDateTime)> =
             sqlx::query_as(&format!(
-                "WITH {OPEN_REQUESTS}
-                 SELECT open_requests.id, message_id, open_requests.status = 'waiting_for_buyer',
+                "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
+                 SELECT outbox.id, outbox.message_id, outbox.status = 'waiting_for_buyer',
                         buyer, sent_at, CLOCK_TIMESTAMP()
-                 FROM open_requests JOIN creators ON creators.id = creator_id
+                 FROM open_requests JOIN outbox ON outbox.id = open_requests.id
+                 JOIN creators ON creators.id = outbox.creator_id
                  WHERE creators.creator_lookup_hash = $1
-                   AND open_requests.status IN ('sent', 'waiting_for_buyer')
-                   AND paid_unproven_at IS NULL
+                   AND outbox.status IN ('sent', 'waiting_for_buyer')
+                   AND outbox.paid_unproven_at IS NULL AND NOT {PAYMENT_SEEN}
                  ORDER BY sent_at"
             ))
             .bind(self.hash(creator).as_bytes().as_slice())

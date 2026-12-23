@@ -388,8 +388,10 @@ fn a_paid_request_that_never_arrived_is_not_sent_any_more() {
         let requests = world.setups.feeds.host().requests();
         assert_eq!(requests.undelivered(creator).await.unwrap().len(), 1);
         let payment = Payment(1, &[("order", AMOUNT)]);
-        payment.seen(&world, Some(1), now()).await;
-        assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        for confirmations in [0, 1] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        }
 
         stranger.allow(&seller).await;
         world.dispatch.advance_ms(60_000);
