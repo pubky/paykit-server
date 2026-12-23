@@ -20,3 +20,8 @@ CREATE TABLE usdt_proofs (
 CREATE INDEX usdt_proofs_transfer_index ON usdt_proofs (transfer_lookup_hash);
 CREATE INDEX usdt_proofs_next_check_index ON usdt_proofs (next_check_at)
     WHERE next_check_at IS NOT NULL;
+
+-- How long the buyer's proof is waited for, for an order that can be paid in USDT.
+ALTER TABLE outbox ADD COLUMN usdt_proof_until TIMESTAMPTZ;
+CREATE INDEX outbox_usdt_proof_index ON outbox (usdt_proof_until)
+    WHERE usdt_proof_until IS NOT NULL;

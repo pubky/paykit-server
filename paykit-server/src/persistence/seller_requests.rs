@@ -61,6 +61,17 @@ const OPEN_REQUESTS: &str = "open_orders AS (
       AND open_orders.canceled_at IS NULL
 )";
 
+/// The requests that a buyer can have paid in USDT, also after the deadline: only their proof tells
+/// of that, and it can come later than the payment.
+const AWAITED_PROOFS: &str = "awaited_proofs AS (
+    SELECT outbox.creator_id FROM outbox
+    JOIN payment_request_lifecycles lifecycle
+      ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+    WHERE outbox.usdt_proof_until > NOW()
+      AND outbox.canceled_at IS NULL AND outbox.paid_unproven_at IS NULL
+      AND lifecycle.request_state NOT IN ('rejected', 'canceled', 'proof_submitted')
+)";
+
 /// The requests whose buyer is owed something that the server can send now, next to
 /// [`PAID_ORDERS`]. For a USDT transfer the receipt comes first: it is Paykit's credit, which
 /// makes the order paid.
@@ -686,13 +697,16 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Whether the buyer of one of the seller's orders can still answer or pay, or is owed
-    /// something, or it is unclear whether they have the request.
+    /// Whether the buyer of one of the seller's orders can still answer or pay, or send the proof
+    /// of a payment, or is owed something, or it is unclear whether they have the request.
     pub async fn has_work(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {AWAITED_PROOFS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT EXISTS (
                  SELECT 1 FROM open_requests JOIN creators ON creators.id = creator_id
+                 WHERE creators.creator_lookup_hash = $1
+             ) OR EXISTS (
+                 SELECT 1 FROM awaited_proofs JOIN creators ON creators.id = creator_id
                  WHERE creators.creator_lookup_hash = $1
              ) OR EXISTS (
                  SELECT 1 FROM owed_requests JOIN creators ON creators.id = creator_id
@@ -711,10 +725,11 @@ impl SellerRequests {
     /// The apps of the sellers for whom [`Self::has_work`] holds.
     pub async fn apps_with_work(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}, {OWED_REQUESTS}
+            "WITH {OPEN_REQUESTS}, {AWAITED_PROOFS}, {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT id FROM seller_apps
              WHERE stage = 'ready'
                AND (creator_id IN (SELECT creator_id FROM open_requests)
+                    OR creator_id IN (SELECT creator_id FROM awaited_proofs)
                     OR creator_id IN (SELECT creator_id FROM owed_requests)
                     OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNCLEAR}))"
         ))

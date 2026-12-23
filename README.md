@@ -295,9 +295,10 @@ small, and otherwise one of:
 
 A transfer from more than two hours before the activation isn't shown, because it paid something
 else. The time of the block counts, not the time of the credit, so a payment in time stays
-`detected` after the deadline until Paykit has credited it. The server looks at a transfer until
-its block is final, for at most seven days after the payment deadline. Partial transfers are never
-added up.
+`detected` after the deadline until Paykit has credited it. The buyer's proof can also come after
+the deadline: the server reads the seller's feed often for one more day, and then once a day. It
+looks at a transfer until its block is final, for at most seven days after the payment deadline.
+Partial transfers are never added up.
 
 `paid_asset` is `"BTC"` or `"USDT"` for the rail that has paid the order, the earlier one if both
 have (Bitcoin by first observation, USDT by the block time), else `null`. The two times come from different
@@ -332,7 +333,7 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
-A seller's feed is read often while they have open orders and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
+A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
 
 ### Setup iframe
 

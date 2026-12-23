@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use orders::{
     HOUR, ask, market, now, owed, pay_with, receipted, receipts, restarted, shop, usdt_order,
+    wait_for,
 };
 use paykit_sdk_v02::{PaymentEndpointIdentifier, RequestDestination};
 use paykit_server::{
@@ -21,6 +22,7 @@ use paykit_server::{
 use sellers::{Buyer, SellerWallet, World, read_all, run};
 use serde_json::Value;
 use time::OffsetDateTime;
+use tokio::task::JoinSet;
 use usdt::{
     Account, Arbitrum, PRICE, Seen, SeenTransfer, Transfer, account_of, look, payable_account,
     report, report_transfer, request_of, seen,
@@ -311,6 +313,52 @@ fn a_transfer_from_up_to_two_hours_before_the_order_pays_it() {
             assert_eq!(seen(&world, creator, id).await, expected);
         }
         assert_eq!(receipted(&mut buyer).await, ["shortly before"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer's app can have been offline, or have waited for the block to be final.
+#[test]
+fn a_proof_that_comes_after_the_deadline_is_read_at_once() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let account = Account::new(1);
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        let paid_at = now();
+        let sent = transfer(&arbitrum, &mut buyer, "order", &account, PRICE, paid_at).await;
+        end_payment(&world).await;
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                report_transfer(&world, &mut buyer, &seller, "order", &account, sent).await;
+                wait_for(&world, id, "delivered", Some("proof_submitted")).await;
+            } => {}
+        }
+        served.shutdown().await;
+        look(&world, &arbitrum).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
+
+        // Without a proof, this ends after a day.
+        let requests = world.setups.feeds.host().requests();
+        assert!(!requests.has_work(creator).await.unwrap());
+        let unpaid = offer(&world, &orders, &seller, &buyer, "unpaid").await;
+        end_payment(&world).await;
+        assert!(requests.has_work(creator).await.unwrap());
+        assert_eq!(requests.apps_with_work().await.unwrap().len(), 1);
+        assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        sqlx::query(
+            "UPDATE outbox SET usdt_proof_until = usdt_proof_until - INTERVAL '1 day 1 hour'
+             WHERE marketplace_preparation_id = $1",
+        )
+        .bind(unpaid)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        assert!(!requests.has_work(creator).await.unwrap());
+        assert!(requests.apps_with_work().await.unwrap().is_empty());
         world.database.cleanup().await;
     });
 }

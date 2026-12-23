@@ -33,6 +33,10 @@ use crate::{
 
 const OPERATION_BINDING_UNIQUE_CONSTRAINT: &str = "marketplace_preparation_operation_binding_key";
 
+/// How long after an order's deadline the seller's feed is still read often for the proof of a
+/// USDT payment. A later one is found by the daily read.
+const LATE_USDT_PROOF: Duration = Duration::days(1);
+
 /// Opaque inputs for one atomic Marketplace preparation.
 pub struct MarketplacePreparationInput<'a> {
     pub creator: &'a CreatorPubky,
@@ -1371,17 +1375,21 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(classify_settlement_insert_error)?;
+        let proof_until = payment_record
+            .has_usdt()
+            .then(|| payment_deadline + LATE_USDT_PROOF);
         let inserted = sqlx::query(
             "INSERT INTO outbox
              (id, creator_id, marketplace_preparation_id, intent_envelope, intent_kind,
-              status, proposal_lookup_hash)
-             SELECT $1, creator_id, id, $2, 'payment_request_proposal', 'queued', $3
+              status, proposal_lookup_hash, usdt_proof_until)
+             SELECT $1, creator_id, id, $2, 'payment_request_proposal', 'queued', $3, $5
              FROM marketplace_payment_preparations WHERE id = $4",
         )
         .bind(outbox_id)
         .bind(intent_envelope.as_bytes())
         .bind(proposal_lookup_hash.as_bytes().as_slice())
         .bind(row.id)
+        .bind(proof_until)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
