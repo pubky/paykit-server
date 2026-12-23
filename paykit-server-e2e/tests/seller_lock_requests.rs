@@ -12,8 +12,9 @@ use paykit_server::{
     application::payment_request_status::PaymentRequestStatusOperations,
     domain::locks::{CreatorPubky, PubkyLockResource, parse_bundle_id},
     persistence::{PaymentDrainSnapshot, PaymentDrainStore},
+    seller_setup::SellerSetupError,
 };
-use sellers::{Buyer, World, run};
+use sellers::{Buyer, WAIT, World, account, run};
 
 mod common;
 #[path = "fixtures/orders.rs"]
@@ -190,10 +191,16 @@ fn a_payment_counts_once_the_app_that_was_sending_has_ended() {
         assert_eq!(told(&world, &creator, FIRST).await, "accepted");
 
         // Locks has heard that, so a new app doesn't take it back until it has read.
-        world.connect_again(&mut seller).await;
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        let waits = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(waits, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.apps().await[0].1, "approved");
         assert_eq!(order(&world, id).await.0, "sending");
         assert_eq!(told(&world, &creator, FIRST).await, "accepted");
-        world.setups.feeds.read(&creator).await.unwrap();
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
         orders.send(&creator).await.unwrap();
         assert_eq!(order(&world, id).await.0, "queued");
         assert_eq!(told(&world, &creator, FIRST).await, "accepted");
@@ -562,6 +569,82 @@ fn a_drain_waits_for_the_payments_that_have_begun() {
                 .seen(&world, Some(1), now())
                 .await;
             assert_eq!(told(&world, creator, bundle).await, "accepted");
+        }
+        assert_eq!(progress(&drain(&world, &lock).await), (0, 2, true));
+        world.database.cleanup().await;
+    });
+}
+
+/// Of one lock that the creator gives up before they change the account, and one after that.
+#[test]
+fn a_drain_waits_for_what_readers_pay_to_the_account_from_before() {
+    run(async |world| {
+        let (mut seller, reader, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [before, after] = ['G', '0'].map(|last| lock(&creator, last));
+        for (lock, bundle) in [
+            (&before, FIRST),
+            (&before, SECOND),
+            (&after, THIRD),
+            (&after, FOURTH),
+        ] {
+            locks_order_v2(&world, &creator, &reader, lock, bundle, 2).await;
+        }
+        orders.send(&creator).await.unwrap();
+        let payment = Payment(1, &[(FIRST, AMOUNT), (THIRD, AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        assert_eq!(progress(&drain(&world, &before).await), (1, 1, false));
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        for bundle in [SECOND, FOURTH] {
+            let ended = ("canceled", "undetected", false);
+            assert_eq!(told_v2(&world, &creator, bundle).await, ended);
+        }
+        for (confirmations, state, ended) in [
+            (0, ("proposed", "undetected", false), (1, 1, false)),
+            (1, ("accepted", "confirmed", false), (1, 1, false)),
+            (2, ("accepted", "confirmed", true), (0, 2, true)),
+        ] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            for (lock, bundle) in [(&before, FIRST), (&after, THIRD)] {
+                assert_eq!(told_v2(&world, &creator, bundle).await, state);
+                assert_eq!(progress(&drain(&world, lock).await), ended);
+            }
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The reader who has the request may still pay it, and the other one never gets theirs.
+#[test]
+fn a_drain_ends_if_payments_to_the_account_from_before_are_undone() {
+    run(async |world| {
+        let (mut seller, mut reader, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let lock = lock(&creator, 'G');
+        locks_order_v2(&world, &creator, &reader, &lock, FIRST, 1).await;
+        orders.send(&creator).await.unwrap();
+        locks_order_v2(&world, &creator, &reader, &lock, SECOND, 1).await;
+        let payment = Payment(1, &[(FIRST, AMOUNT), (SECOND, AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 0, false));
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        payment.seen(&world, None, now()).await;
+        orders.send(&creator).await.unwrap();
+        for (bundle, state) in [(FIRST, "proposed"), (SECOND, "canceled")] {
+            let open = (state, "undetected", false);
+            assert_eq!(told_v2(&world, &creator, bundle).await, open);
+        }
+        assert_eq!(reader.requests().await.len(), 1);
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 0, false));
+        pass_deadlines(&world).await;
+        assert_eq!(watched(&world).await, 0);
+        for (bundle, state) in [(FIRST, "proposal_expired"), (SECOND, "canceled")] {
+            let over = (state, "expired", false);
+            assert_eq!(told_v2(&world, &creator, bundle).await, over);
         }
         assert_eq!(progress(&drain(&world, &lock).await), (0, 2, true));
         world.database.cleanup().await;

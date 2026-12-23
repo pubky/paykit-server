@@ -347,10 +347,7 @@ struct DerivedInvoicePayloads<'a> {
 }
 impl InvoicePayloadFactory for DerivedInvoicePayloads<'_> {
     fn expected_bitcoin_account_generation(&self) -> Option<i64> {
-        self.receiving
-            .bitcoin
-            .as_ref()
-            .map(|_| self.receiving.bitcoin_account_generation)
+        Some(self.receiving.bitcoin_account_generation)
     }
 
     fn for_child_index(

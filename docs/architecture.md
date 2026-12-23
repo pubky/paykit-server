@@ -21,6 +21,22 @@ time works with a seller's app. An app is `approved` until it has joined the sel
 Dispatch, then `ready`, and `ended` once the seller has removed it. The older v0.1 workers
 leave a seller with an app alone.
 
+A new app that a seller approves after they removed the last one is stored before their account is
+there, and stays `ended` until it is. Their wallet lists the app from the approval on and takes no
+second one under the same label, so if the setup comes to nothing, the next one renews this app.
+
+A seller who connects again can bring another Bitcoin account or USDT address. The approval stores
+it next to the app, and it takes effect when the app has the approved certificate and has read its
+feed: only then does the server know what the buyers have answered and which unclear requests went
+out. An approval that is older than the last one is refused. One transaction replaces
+the seller's details, moves the address counter to that account, voids the prepared orders and
+withdraws the open requests that name the old one. It takes the locks under which orders are
+activated and payments recorded, so each order either ends or keeps its payment. A request that
+stays for its payment, or because it may have gone out, is marked. If the buyer doesn't have it,
+it never goes out, and ends once no payment stands. The canceled requests are then given to the
+buyers like any other cancellation. A seller who gets a new app after removing the old one goes
+through the same transaction, which withdraws the old app's unpaid requests.
+
 An activated Marketplace order or a new Locks invoice goes out right away. The server saves that
 it is sending the order before it hands the request to Paykit. After a crash in between, it looks
 in the seller's app for a request with the order's payment reference, and sends one only if there
@@ -48,8 +64,8 @@ account is reconciled, generation-fenced, and rotated while historical accepted 
 remain monitored. When USDT is enabled, setup and reconnect also request an optional
 Arbitrum receiving address; a reconnect with `asset=USDT` requests that address
 without account material. The server never receives Bitcoin spending keys or the Pubky
-identity secret. A previously omitted USDT address may be added, but an approved USDT
-address cannot change through reauthorization.
+identity secret. A reconnect can add a USDT address or bring another one; if it shares none, the
+one from before stays.
 
 The companion claim is bound to the AUTH identity, secret, and exact permission
 list. Before delegation or private app publication, the identity owner uses

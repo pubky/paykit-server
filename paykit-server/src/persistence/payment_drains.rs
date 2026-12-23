@@ -474,7 +474,7 @@ impl PaymentDrainStore {
 
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash FROM creators
-             WHERE creator_lookup_hash = $1 FOR UPDATE",
+             WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *transaction)

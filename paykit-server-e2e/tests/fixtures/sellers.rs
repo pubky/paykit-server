@@ -10,7 +10,7 @@ use bitcoin::{
     secp256k1::Secp256k1,
 };
 use http_relay::HttpRelay;
-use paykit_lib_v02::signer::PaykitProtocol;
+use paykit_lib_v02::{Label, signer::PaykitProtocol};
 use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus,
@@ -238,6 +238,15 @@ signed_burst = 5000
         let path = app_record_path(&cert.app_id());
         self.dispatch.files().put(cert.identity(), &path, file);
         parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
+    }
+
+    /// Another shop's server that sells for the seller, under a label of its own.
+    pub async fn other_shop(&self, seller: &mut SellerWallet) -> Paykit {
+        let label = Label::parse("other-shop").unwrap();
+        let rights = AppScopes::new().request_label(&label).build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        self.wallet_app(&seller.identity, &mut seller.signer, rights, rail)
+            .await
     }
 
     async fn wallet_app(

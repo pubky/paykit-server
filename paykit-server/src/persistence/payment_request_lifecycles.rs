@@ -174,7 +174,7 @@ impl PaymentRequestLifecycleStore {
     ) -> Result<(), PersistenceError> {
         let (creator_lookup_hash, generation): (Vec<u8>, i64) = sqlx::query_as(
             "SELECT creator_lookup_hash, bitcoin_account_generation
-             FROM creators WHERE id = $1 FOR UPDATE",
+             FROM creators WHERE id = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_id)
         .fetch_optional(&mut **transaction)

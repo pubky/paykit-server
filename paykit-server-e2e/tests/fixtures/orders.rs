@@ -35,7 +35,7 @@ use paykit_server::{
     seller_orders::SellerOrders,
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
-use pubky_dispatch_client::app::OutgoingMessage;
+use pubky_dispatch_client::app::{OpBatch, OutgoingMessage};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -100,8 +100,12 @@ impl MarketplacePreparationPayloadFactory for RepeatedOrder<'_> {
     }
 }
 
-/// The same order over 5 USDT, which can be paid with 100 sats too.
-struct UsdtOrder<'a>(&'a ReaderPubky, &'a str);
+/// The same order over 5 USDT, which can be paid with 100 sats too, or in USDT alone.
+struct UsdtOrder<'a> {
+    buyer: &'a ReaderPubky,
+    reference: &'a str,
+    bitcoin: bool,
+}
 
 impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
     fn for_child_index(
@@ -110,25 +114,30 @@ impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
         _: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         let usdt = UsdtAddress::try_from(USDT_ADDRESS.to_owned()).unwrap();
-        let bitcoin = serde_json::json!({"value": address(self.1)});
-        let endpoints = [(BITCOIN, bitcoin), (USDT_ENDPOINT, usdt.endpoint())];
-        let endpoints = endpoints.map(|(identifier, payload)| {
-            (
-                paykit_lib::PaymentEndpointIdentifier::new(identifier).unwrap(),
-                paykit_lib::PaymentEndpointPayload::new(payload.to_string()),
-            )
-        });
+        let bitcoin = serde_json::json!({"value": address(self.reference)});
+        let bitcoin = self.bitcoin.then_some((BITCOIN, bitcoin));
+        let endpoints = bitcoin
+            .into_iter()
+            .chain([(USDT_ENDPOINT, usdt.endpoint())]);
+        let endpoints: Vec<_> = endpoints
+            .map(|(identifier, payload)| {
+                (
+                    paykit_lib::PaymentEndpointIdentifier::new(identifier).unwrap(),
+                    paykit_lib::PaymentEndpointPayload::new(payload.to_string()),
+                )
+            })
+            .collect();
         let terms = PaymentRequestTerms::builder(
             paykit_lib::PaymentAmount::new("5.000000", "usdt").unwrap(),
-            paykit_lib::PaymentReference::new(self.1).unwrap(),
+            paykit_lib::PaymentReference::new(self.reference).unwrap(),
             endpoints
                 .iter()
                 .map(|(identifier, _)| identifier.clone())
                 .collect(),
         )
         .required_app_id(Some(common::app_id()))
-        .payment_endpoints(Some(endpoints.into()))
-        .conversion(Some(PaymentConversion::Fixed {
+        .payment_endpoints(Some(endpoints.into_iter().collect()))
+        .conversion(self.bitcoin.then(|| PaymentConversion::Fixed {
             rates: vec![ConversionRate {
                 asset: "btc".into(),
                 value: "0.0000002".into(),
@@ -136,7 +145,7 @@ impl MarketplacePreparationPayloadFactory for UsdtOrder<'_> {
         }))
         .build()
         .unwrap();
-        let buyer = self.0.to_string();
+        let buyer = self.buyer.to_string();
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: DeliveryIntentV1::payment_request(
                 buyer,
@@ -237,7 +246,31 @@ pub async fn usdt_order(
     buyer: &Buyer,
     reference: &str,
 ) -> Uuid {
-    let order = UsdtOrder(&buyer.reader, reference);
+    order_in_usdt(world, creator, buyer, reference, true).await
+}
+
+/// Activates a Shop order over 5 USDT that can't be paid in Bitcoin.
+pub async fn usdt_only_order(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    reference: &str,
+) -> Uuid {
+    order_in_usdt(world, creator, buyer, reference, false).await
+}
+
+async fn order_in_usdt(
+    world: &World,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+    reference: &str,
+    bitcoin: bool,
+) -> Uuid {
+    let order = UsdtOrder {
+        buyer: &buyer.reader,
+        reference,
+        bitcoin,
+    };
     let id = prepare(
         world, creator, buyer, reference, reference, DOLLARS, HOUR, &order,
     )
@@ -355,7 +388,11 @@ pub async fn locks_usdt_order(
     lock: &PubkyLockResource,
     reference: &str,
 ) -> Uuid {
-    let order = UsdtOrder(&buyer.reader, reference);
+    let order = UsdtOrder {
+        buyer: &buyer.reader,
+        reference,
+        bitcoin: true,
+    };
     locks_invoice(world, creator, buyer, lock, reference, &order).await
 }
 
@@ -405,7 +442,11 @@ pub async fn locks_usdt_order_v2(
     lock: &PubkyLockResource,
     reference: &str,
 ) -> Uuid {
-    let order = UsdtOrder(&buyer.reader, reference);
+    let order = UsdtOrder {
+        buyer: &buyer.reader,
+        reference,
+        bitcoin: true,
+    };
     locks_invoice_v2(world, creator, buyer, lock, reference, 1, &order).await
 }
 
@@ -719,4 +760,45 @@ pub async fn pass_pause(world: &World) {
         .execute(world.database.pool())
         .await
         .unwrap();
+}
+
+/// The app can't open its record of the seller's only request any more, and doesn't list it.
+pub async fn damage_record(world: &World, creator: &CreatorPubky) {
+    world.setups.feeds.close_idle(Duration::ZERO);
+    let damaged = world.setups.feeds.with(creator, |paykit| {
+        Box::pin(async move {
+            Box::pin(paykit.receive(None)).await?;
+            let sale = paykit.payee_activity().await?.remove(0);
+            let app = paykit.app_mut();
+            let unknown = Some(br#"{"v":99}"#.as_slice());
+            let write = app.held_record_op(&sale.record, unknown, Vec::new());
+            let write = write.await?;
+            app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
+                .await?;
+            assert_eq!(paykit.payee_activity().await?.len(), 0);
+            Ok(())
+        })
+    });
+    damaged.await.unwrap();
+}
+
+/// Waits until this many of the server's statements wait for a lock.
+pub async fn waiting(world: &World, statements: i64) {
+    let wait = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            if waiting >= statements {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
+    waited.expect("they wait");
 }

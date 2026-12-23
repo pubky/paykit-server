@@ -285,7 +285,7 @@ struct ProviderPayloadFactory<'a> {
 
 impl InvoicePayloadFactory for ProviderPayloadFactory<'_> {
     fn expected_bitcoin_account_generation(&self) -> Option<i64> {
-        self.bitcoin.as_ref().map(|_| self.generation)
+        Some(self.generation)
     }
 
     fn maximum_payment_seconds(&self) -> Option<u64> {

@@ -226,7 +226,7 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash, next_child_index, bitcoin_account_generation
-             FROM creators WHERE creator_lookup_hash = $1 FOR UPDATE",
+             FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
@@ -300,7 +300,8 @@ impl InvoiceStore {
             .expected_bitcoin_account_generation()
             .is_some_and(|expected| expected != creator.bitcoin_account_generation)
         {
-            return Err(PersistenceError::Conflict);
+            // Locks ends a purchase for good after a conflict, and only has to ask again.
+            return Err(PersistenceError::Unavailable);
         }
 
         sqlx::query(

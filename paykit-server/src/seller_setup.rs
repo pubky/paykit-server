@@ -4,7 +4,8 @@
 //! seller's apps, which may sell under one label and nothing else. The claim says where the
 //! seller's money goes: a watch-only account and, if the seller agrees, their USDT address. A
 //! reconnect asks for both again and renews the same app, so its open requests can still be
-//! paid.
+//! paid. If it brings another account or USDT address, new orders use that one, and the requests
+//! that name the one before are canceled, unless their buyer has accepted or paid them.
 //!
 //! Both answers count for exactly this link. The seller's key signs the approval, whichever app
 //! holds it, and Bitkit signs what it shares with the key of its own app, which the approval's
@@ -71,7 +72,7 @@ pub enum SellerSetupError {
     OtherRights,
     #[error("the seller's account is invalid")]
     InvalidAccount,
-    #[error("the seller is connected with another account, USDT address or label")]
+    #[error("the seller is connected under another label")]
     OtherBinding,
     #[error("the seller has to remove the earlier connection first")]
     StillConnected,
@@ -110,7 +111,8 @@ impl SellerSetups {
     /// Makes a link for one seller, new or known, or for whoever approves it.
     ///
     /// A known seller renews their app. After they removed it, they get a new one under the
-    /// same label, which can still answer for the requests of the old one.
+    /// same label, which can still answer for the requests of the old one. If they approved that
+    /// one already and the setup came to nothing, the next link asks for the same app again.
     pub async fn begin(
         &self,
         creator: Option<&CreatorPubky>,
@@ -142,12 +144,13 @@ impl SellerSetups {
     /// there yet. `wait` bounds the wait for each.
     ///
     /// A seller may approve in an app that can't share an account. The link then stays open,
-    /// and nothing is stored, until Bitkit shares the account or the link expires.
+    /// and nothing changes, until Bitkit shares the account or the link expires.
     ///
     /// Once the approval is recorded, a failure ends only this call: the next one goes on
-    /// from there, unless the app is over. If no call follows, a new app joins at
-    /// [`SellerFeeds::resume`], and a renewed one takes its certificate at its next read. One
-    /// that needed the renewal to go on stays as it was, and the seller connects again.
+    /// from there, unless the app is over or the seller has approved another link since. If no
+    /// call follows, a new app joins at [`SellerFeeds::resume`], and a renewed one takes its
+    /// certificate at its next read. One that needed the renewal to go on stays as it was, and
+    /// the seller connects again.
     pub async fn complete(
         &self,
         setup: &mut SellerSetup,
@@ -159,8 +162,13 @@ impl SellerSetups {
         if setup.recorded.is_none() && !self.record(setup, wait).await? {
             return Ok(None);
         }
+        let newest = self.feeds.host().apps().load(setup.app).await?;
+        // The seller has approved another link since, and the app goes on with what that says.
+        if setup.recorded != Some(newest.certified_at) {
+            return Err(SellerSetupError::AlreadyUsed);
+        }
         let connected = self.feeds.connect(setup.app).await;
-        let issued_at = connected.map_err(|error| match error {
+        connected.map_err(|error| match error {
             // The seller removed the app after approving it.
             SellerFeedError::App(SellerAppError::Removed) => SellerSetupError::AlreadyUsed,
             // The approval doesn't help the app, which the seller still has.
@@ -169,10 +177,6 @@ impl SellerSetups {
             }
             _ => SellerSetupError::Unavailable,
         })?;
-        // The app can read its feed to the end before a renewal is in it.
-        if Some(issued_at) < setup.recorded {
-            return Err(SellerSetupError::Unavailable);
-        }
         setup.connected = true;
         Ok(setup.approved_by.clone())
     }
@@ -200,7 +204,7 @@ impl SellerSetups {
         }
         setup.approved_by = Some(received.approved.creator.clone());
         self.feeds.host().apps().accept(&received.approved).await?;
-        setup.recorded = Some(received.issued_at);
+        setup.recorded = Some(received.approved.certified_at);
         setup
             .acknowledge(&self.http, self.companion.as_ref(), received)
             .await;
@@ -218,7 +222,7 @@ pub struct SellerSetup {
     ended: Option<[u8; 16]>,
     /// Who approved the link, once the answers have passed their checks.
     approved_by: Option<CreatorPubky>,
-    /// When the certificate of the recorded approval was issued.
+    /// When the recorded approval was given; `None` until then.
     recorded: Option<u64>,
     connected: bool,
     url: Zeroizing<String>,
@@ -235,7 +239,6 @@ pub struct SellerSetup {
 /// recorded.
 struct ReceivedApproval {
     approved: ApprovedApp,
-    issued_at: u64,
     receipt: Receipt,
 }
 
@@ -344,23 +347,33 @@ impl SellerSetup {
         };
         let now_ms = setups.feeds.host().now_ms();
         let (creator, join, approved) = self.check_approval(&delivery.claim, now_ms)?;
+        let mut accepted = ApprovedApp {
+            id: self.app,
+            earlier: self.earlier,
+            creator,
+            label: self.label.to_string(),
+            bitcoin_account: None,
+            usdt_address: None,
+            join,
+            certified_at: approved.cert.issued_at(),
+        };
+        // A new app in the place of one that the seller has removed.
+        if self.ended.is_some() {
+            if !setups.feeds.owns_database() {
+                return Err(SellerSetupError::Unavailable);
+            }
+            setups.feeds.host().apps().accept(&accepted).await?;
+        }
         let received = setups.companion.receive(&self.account, wait).await;
         let Some(body) = received.map_err(unavailable)? else {
             return Ok(None);
         };
         let (bitcoin_account, usdt_address) =
             self.check_account(&body, &approved.identity, setups, now_ms)?;
+        accepted.bitcoin_account = Some(bitcoin_account);
+        accepted.usdt_address = usdt_address;
         Ok(Some(ReceivedApproval {
-            approved: ApprovedApp {
-                id: self.app,
-                earlier: self.earlier,
-                creator,
-                label: self.label.to_string(),
-                bitcoin_account,
-                usdt_address,
-                join,
-            },
-            issued_at: approved.cert.issued_at(),
+            approved: accepted,
             receipt: delivery.receipt,
         }))
     }

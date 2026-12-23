@@ -492,7 +492,7 @@ impl CreatorStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         let row = sqlx::query_as::<_, CreatorGenerationRow>(
             "SELECT id, creator_lookup_hash, credential_envelope, bitcoin_account_generation
-             FROM creators WHERE creator_lookup_hash = $1 FOR UPDATE",
+             FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)

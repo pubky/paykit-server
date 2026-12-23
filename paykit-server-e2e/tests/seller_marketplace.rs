@@ -6,7 +6,7 @@ use std::{sync::Arc, time::Duration};
 use alloy_primitives::Address;
 use axum::http::StatusCode;
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
-use orders::{make_it, market, now, pay_request, pay_with, receipted};
+use orders::{make_it, market, now, pay_request, pay_with, receipted, waiting};
 use paykit_sdk_v02::{PaykitError, Refusal, RequestStatus};
 use paykit_server::{
     application::create_invoice::derive_bip84_p2wpkh_address,
@@ -553,6 +553,56 @@ fn a_seller_who_removed_the_app_gets_no_new_orders_until_they_reconnect() {
     });
 }
 
+/// Bitkit offers a new account to a shop that it doesn't know any more.
+#[test]
+fn a_seller_who_removed_the_app_can_come_back_with_another_account() {
+    run(async |world| {
+        pay_with(&world, "btc-regtest-p2wpkh");
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        let open = shop.order(&seller, &buyer, "order-1").await;
+        shop.wait_for(&seller, &open, sent.clone(), SOON).await;
+        let paid = shop.order(&seller, &buyer, "order-2").await;
+        shop.wait_for(&seller, &paid, sent.clone(), SOON).await;
+        seller.remove(seller.app()).await;
+        // The payment to the earlier account counts, also if it comes after that.
+        shop.chain.pay(&address(&seller, 1), PRICE);
+        let confirmed = json!({"payment_state": "confirmed", "paid_asset": "BTC"});
+        shop.wait_for(&seller, &paid, confirmed.clone(), SOON).await;
+
+        seller.account = sellers::account(1);
+        shop.set_up(&world, &mut seller).await;
+        let ready = json!(["ready", "ready"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, ready);
+        let status = shop.status(&seller, &open).await;
+        assert_eq!(status["request_state"], "canceled");
+        shop.wait_for(&seller, &paid, confirmed, SOON).await;
+
+        let next = shop.order(&seller, &buyer, "order-3").await;
+        shop.wait_for(&seller, &next, sent, SOON).await;
+        let ended = async {
+            loop {
+                let requests = buyer.requests().await;
+                let status = requests.iter().map(|request| &request.status);
+                if status
+                    .filter(|status| **status == RequestStatus::Open)
+                    .count()
+                    == 1
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let ended = tokio::time::timeout(SOON, ended).await;
+        ended.expect("the buyer can still pay an earlier request");
+        assert_eq!(pay_request(&world, &mut buyer).await, address(&seller, 0));
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
     run(async |world| {
@@ -661,6 +711,24 @@ fn a_seller_sells_orders_in_usdt() {
         let (status, answer) = shop.about(CANCEL, &seller, invoice).await;
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(answer["error"]["code"], error("payment_detected"));
+
+        // An order that is being prepared while the seller changes the address doesn't name the
+        // one before.
+        let mut change = world.database.pool().begin().await.unwrap();
+        sqlx::query(
+            "UPDATE creators SET bitcoin_account_generation = bitcoin_account_generation + 1",
+        )
+        .execute(&mut *change)
+        .await
+        .unwrap();
+        let ((status, answer), ()) = tokio::join!(
+            shop.prepare_as(&seller, &reader, "order-3", "bind-3", in_usdt),
+            async {
+                waiting(&world, 1).await;
+                change.commit().await.unwrap();
+            }
+        );
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
         shop.stop().await;
         world.database.cleanup().await;
     });
