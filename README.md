@@ -164,7 +164,9 @@ threshold-satisfying evidence. USDT adds independent `bitcoin` and
 `usdt_arbitrum` rail evidence from the canonical payment-status projection.
 Threshold zero still requires a detected amount-matched output. Evidence observed exactly at the
 deadline is timely; later replacement, disappearance, reorg, or confirmation
-decrease may change `current_sample` but never rewrites first evidence. The
+decrease may change `current_sample` but never rewrites first evidence. A payment that came in
+time but is in no block at the deadline is watched until it is in one or gone, and the invoice
+isn't `expired` before. The
 status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
 
 Marketplace prepare and activate carry one request for every asset the buyer may pay

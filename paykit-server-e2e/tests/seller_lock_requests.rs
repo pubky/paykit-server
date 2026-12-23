@@ -4,14 +4,14 @@
 use std::sync::Arc;
 
 use orders::{
-    AMOUNT, Payment, assert_order, lock, locks_order, market, now, order, owed,
-    pass_proposal_expiry, pay,
+    AMOUNT, Payment, assert_order, invoices, lock, locks_order, locks_order_v2, market, now, order,
+    owed, pass_proposal_expiry, pay,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::payment_request_status::PaymentRequestStatusOperations,
     domain::locks::{CreatorPubky, PubkyLockResource, parse_bundle_id},
-    persistence::{InvoiceStore, PaymentDrainSnapshot, PaymentDrainStore},
+    persistence::{PaymentDrainSnapshot, PaymentDrainStore},
 };
 use sellers::{Buyer, World, run};
 
@@ -26,15 +26,23 @@ const SECOND: &str = "000G40R40M30E209185GR38E20";
 const THIRD: &str = "000G40R40M30E209185GR38E24";
 const FOURTH: &str = "000G40R40M30E209185GR38E28";
 
-fn invoices(world: &World) -> InvoiceStore {
-    InvoiceStore::new(world.database.pool(), Arc::clone(&world.crypto))
-}
-
 /// The state of an invoice's request, as Locks hears it.
 async fn told(world: &World, creator: &CreatorPubky, bundle: &str) -> &'static str {
     let bundle = parse_bundle_id(bundle).unwrap();
     let summary = invoices(world).lookup(creator, &bundle).await.unwrap();
     summary.unwrap().request_state().as_str()
+}
+
+/// As [`told`], for an invoice whose deadline Locks sets, and with the state of its payment.
+async fn told_v2(
+    world: &World,
+    creator: &CreatorPubky,
+    bundle: &str,
+) -> (&'static str, &'static str) {
+    let bundle = parse_bundle_id(bundle).unwrap();
+    let status = invoices(world).provider_v2_status(creator, &bundle).await;
+    let status = status.unwrap().unwrap();
+    (status.request_state.as_str(), status.payment_state)
 }
 
 /// How many invoices the server asks the chain about.
@@ -49,7 +57,12 @@ async fn watched(world: &World) -> usize {
 /// Lets two days pass for every invoice, more than any of them has to be paid.
 async fn pass_deadlines(world: &World) {
     sqlx::query(
-        "UPDATE invoices
+        "WITH of_locks AS (
+             UPDATE invoice_provider_v2
+             SET proposal_expires_at = proposal_expires_at - INTERVAL '2 days',
+                 deadline = deadline - INTERVAL '2 days'
+         )
+         UPDATE invoices
          SET invoice_created_at = invoice_created_at - INTERVAL '2 days',
              proposal_expires_at = proposal_expires_at - INTERVAL '2 days',
              payment_deadline = payment_deadline - INTERVAL '2 days',
@@ -344,6 +357,51 @@ fn a_drain_waits_for_a_request_that_is_on_its_way() {
             assert_eq!(told(&world, &creator, bundle).await, "proposal_expired");
             assert_eq!(progress(&drain(&world, lock).await), (0, 1, true));
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// The deadline ends the watch only for those without a payment.
+#[test]
+fn a_payment_that_came_in_time_is_watched_until_it_is_in_a_block() {
+    run(async |world| {
+        let (seller, reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        for bundle in [FIRST, SECOND, THIRD] {
+            locks_order_v2(&world, creator, &reader, &lock, bundle).await;
+        }
+        orders.send(creator).await.unwrap();
+        let paid = Payment(2, &[(FIRST, AMOUNT)]);
+        let dropped = Payment(3, &[(SECOND, AMOUNT)]);
+        for payment in [&paid, &dropped] {
+            payment.seen(&world, Some(0), now()).await;
+        }
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 1, false));
+        pass_deadlines(&world).await;
+        assert_eq!(watched(&world).await, 2);
+        // Neither too small nor too late a payment takes the place of the one in time.
+        for (transaction, sats) in [(4, AMOUNT - 1), (5, AMOUNT)] {
+            let another = Payment(transaction, &[(FIRST, sats)]);
+            another.seen(&world, Some(1), now()).await;
+        }
+        assert_eq!(watched(&world).await, 2);
+        for bundle in [FIRST, SECOND] {
+            let told = told_v2(&world, creator, bundle).await;
+            assert_eq!(told, ("proposed", "undetected"));
+        }
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 1, false));
+
+        paid.seen(&world, Some(1), now()).await;
+        dropped.seen(&world, None, now()).await;
+        assert_eq!(watched(&world).await, 0);
+        for (bundle, expected) in [
+            (FIRST, ("accepted", "confirmed")),
+            (SECOND, ("proposal_expired", "expired")),
+        ] {
+            assert_eq!(told_v2(&world, creator, bundle).await, expected);
+        }
+        assert_eq!(progress(&drain(&world, &lock).await), (0, 3, true));
         world.database.cleanup().await;
     });
 }
