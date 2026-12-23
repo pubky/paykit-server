@@ -27,7 +27,7 @@ use crate::{
     },
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
-    seller_lookup::{answer, look_up},
+    seller_lookup::{Outcome, answer, look_up},
     seller_payments::usdt_transfer,
     usdt::ProvenTransfer,
     usdt_proof::is_usdt,
@@ -559,11 +559,8 @@ async fn record_news(
         Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    // The request of an order can still wait, or be in a record that the app can't open and
-    // doesn't list. Another one could look like it until then.
-    let complete =
-        all_sent && !unclear.is_empty() && app.paykit.payee_activity_left_out().await? == 0;
-    let decided = if complete {
+    // The request of an order can still wait. Another one could look like it until then.
+    let decided = if all_sent && !unclear.is_empty() {
         look_up(&mut app.paykit, unclear, &mut activity).await
     } else {
         Ok((Vec::new(), true))
@@ -573,10 +570,11 @@ async fn record_news(
         return Ok(false);
     }
     let mut recorded_all = true;
-    for (order, request) in decided.iter().flat_map(|(orders, _)| orders) {
-        let recorded = match request {
-            Some(request) => requests.sent(creator, order.attempt, request).await,
-            None => requests.not_sent(order.attempt, true).await,
+    for (order, outcome) in decided.iter().flat_map(|(orders, _)| orders) {
+        let recorded = match outcome {
+            Outcome::Sent(request) => requests.sent(creator, order.attempt, request).await,
+            Outcome::NotSent => requests.not_sent(order.attempt, true).await,
+            Outcome::Unknown => requests.unknown(order.attempt).await,
         };
         // Trouble with one order holds up neither the others nor the answers.
         if recorded.is_err() {

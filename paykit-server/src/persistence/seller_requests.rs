@@ -46,6 +46,15 @@ const EXPIRED: &str = "proposal_expired";
 const UNCLEAR: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND outbox.status = 'sending'";
 
+/// The error of a request of which the seller's app can't tell whether it went out, although it
+/// has read everything. No other one is ever on a request that may have gone out.
+const UNKNOWN: &str = "request_unknown";
+
+/// Which rows of `outbox` are [`UNCLEAR`] requests of which the seller's app may still tell what
+/// became of them.
+const UNDECIDED: &str = "outbox.intent_kind = 'payment_request_proposal'
+    AND outbox.status = 'sending' AND outbox.error_class IS NULL";
+
 /// How a row of `outbox` changes when its request is withdrawn. One that hasn't gone out never
 /// does, and the buyer is told of one that has.
 pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
@@ -446,7 +455,7 @@ impl SellerRequests {
         lock_orders(&mut tx, &[order]).await?;
         let sent = sqlx::query(
             "UPDATE outbox
-             SET status = $2, message_id = $3, request_hash = $4,
+             SET status = $2, message_id = $3, request_hash = $4, error_class = NULL,
                  owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
                  updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $5",
@@ -496,11 +505,27 @@ impl SellerRequests {
             "UPDATE outbox
              SET status = CASE WHEN ($2 OR outdated) AND canceled_at IS NULL THEN 'queued'
                                ELSE 'permanently_failed' END,
-                 updated_at = NOW()
+                 error_class = NULL, updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
         .bind(attempt.order)
         .bind(again)
+        .bind(attempt.token)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// Records that the seller's app can't tell whether an order's request went out. It never goes
+    /// out again, and a payment counts without an answer from here on.
+    pub async fn unknown(&self, attempt: Attempt) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE outbox SET error_class = $2
+             WHERE id = $1 AND status = 'sending' AND claim_token = $3 AND error_class IS NULL",
+        )
+        .bind(attempt.order)
+        .bind(UNKNOWN)
         .bind(attempt.token)
         .execute(&self.pool)
         .await
@@ -1154,7 +1179,7 @@ impl SellerRequests {
                  WHERE creators.creator_lookup_hash = $1
              ) OR EXISTS (
                  SELECT 1 FROM outbox JOIN creators ON creators.id = outbox.creator_id
-                 WHERE creators.creator_lookup_hash = $1 AND {UNCLEAR}
+                 WHERE creators.creator_lookup_hash = $1 AND {UNDECIDED}
              )"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -1172,7 +1197,7 @@ impl SellerRequests {
                AND (creator_id IN (SELECT creator_id FROM open_requests)
                     OR creator_id IN (SELECT creator_id FROM awaited_proofs)
                     OR creator_id IN (SELECT creator_id FROM owed_requests)
-                    OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNCLEAR}))"
+                    OR creator_id IN (SELECT outbox.creator_id FROM outbox WHERE {UNDECIDED}))"
         ))
         .fetch_all(&self.pool)
         .await

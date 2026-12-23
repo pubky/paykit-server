@@ -59,7 +59,7 @@ use crate::{
 /// open until the payment deadline, because a payment that began in time may still show up. What
 /// the buyer declined, or what was canceled, stays so. They may have declined a request of which
 /// the server doesn't know yet whether it went out, so that is found out first, as long as the app
-/// that was sending it goes on. Once that has ended, the payment counts.
+/// that was sending it can tell. Once it can't, the payment counts.
 pub(super) const REQUEST_STATE: &str = "(
     SELECT CASE
         WHEN request.state = 'invalid_conflict' THEN 'invalid_conflict'
@@ -74,8 +74,10 @@ pub(super) const REQUEST_STATE: &str = "(
         WHEN request.state IN ('accepted', 'proof_submitted', 'active_recurring')
           OR EXISTS (SELECT 1 FROM paid_orders WHERE order_id = invoices.id) AND NOT EXISTS (
               SELECT 1 FROM outbox JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
-              WHERE outbox.invoice_id = invoices.id AND outbox.status = 'sending'
-                AND seller_apps.stage <> 'ended' AND seller_apps.created_at <= outbox.updated_at
+              WHERE outbox.invoice_id = invoices.id
+                AND outbox.intent_kind = 'payment_request_proposal'
+                AND outbox.status = 'sending' AND outbox.error_class IS NULL
+                AND seller_apps.stage = 'ready' AND seller_apps.created_at <= outbox.updated_at
           ) THEN 'accepted'
         WHEN EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id) THEN 'proposed'
         WHEN invoices.payment_deadline <= NOW() OR EXISTS (
