@@ -364,10 +364,12 @@ impl SellerApps {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let seller = self.creator_row(&mut tx, &app.creator, true).await?;
         let seller = seller.ok_or(PersistenceError::CorruptOrMissing)?;
-        // Not from `app`, because the seller can have approved again since it was loaded.
+        // Not from `app`, because the seller can have approved again since it was loaded. An approval
+        // waits for the lock above. The app's own row is locked last, because whoever records what
+        // the app has done with an order waits for it with that order locked.
         let stored: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
             "SELECT next_credential_envelope, stage = 'approved' FROM seller_apps
-             WHERE id = $1 AND writer = $2 FOR UPDATE",
+             WHERE id = $1 AND writer = $2",
         )
         .bind(app.id)
         .bind(store.writer())
@@ -391,17 +393,21 @@ impl SellerApps {
         SellerRequests::new(&self.pool, Arc::clone(&self.crypto))
             .withdraw(&mut tx, &app.creator, seller.id, &reconnection)
             .await?;
-        sqlx::query(
+        let connected = sqlx::query(
             "UPDATE seller_apps
              SET stage = CASE WHEN account_due THEN stage ELSE 'ready' END,
                  app_envelope = $2, next_credential_envelope = NULL
-             WHERE id = $1",
+             WHERE id = $1 AND writer = $3",
         )
         .bind(app.id)
         .bind(envelope)
+        .bind(store.writer())
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
+        if connected.rows_affected() == 0 {
+            return Ok(false);
+        }
         tx.commit().await.map_err(unavailable)?;
         Ok(true)
     }
