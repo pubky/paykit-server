@@ -280,14 +280,18 @@ impl SellerOrders {
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
+                    let Some(sale) = sale(&sales, &request.request_hash) else {
+                        if request.last_try {
+                            requests.given(&request).await?;
+                        } else {
+                            requests.give_later(&request).await?;
+                        }
+                        continue;
+                    };
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
-                    let given = match sale(&sales, &request.request_hash) {
-                        Some(sale) => give(paykit, &requests, &seller, sale, &request).await,
-                        None => Ok(request.last_try),
-                    };
-                    match given {
+                    match give(paykit, &requests, &seller, sale, &request).await {
                         Ok(true) => requests.given(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
@@ -464,6 +468,11 @@ async fn cancel(
 /// Sends everything that waits in the app. The request of an order that has been canceled or paid
 /// may be among it, and must not arrive any more. So all of those are canceled first, and as long
 /// as one of them can't be, nothing is sent.
+///
+/// That includes an order whose payment is in no block yet: its buyer would pay twice, but the
+/// payment can still be replaced, and a cancellation is final. So a payment with a very low fee
+/// holds up everything else that waits in this seller's app, until it is in a block, is gone, or
+/// its order's payment deadline has passed. What is new still goes out, each message on its own.
 async fn send_waiting(
     paykit: &mut Paykit,
     requests: &SellerRequests,
@@ -474,10 +483,11 @@ async fn send_waiting(
         let sales = paykit.payee_activity().await?;
         for request in ended {
             let mut request = request.ok_or(SellerAppError::Unfinished)?;
-            if request.owed == Owed::Closing && !requests.close(&mut request).await? {
-                continue;
-            }
             let sale = sale(&sales, &request.request_hash).ok_or(SellerAppError::Unfinished)?;
+            // Its payment may have left its block, or a proof has come.
+            if request.owed == Owed::Closing && !requests.close(&mut request).await? {
+                return Err(SellerAppError::Unfinished);
+            }
             cancel(paykit, sale, request.canceled).await?;
         }
     }

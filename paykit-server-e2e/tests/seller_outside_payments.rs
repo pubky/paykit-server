@@ -618,6 +618,59 @@ fn a_closing_that_has_begun_ends_also_when_the_payment_was_undone() {
     });
 }
 
+/// What waits in the app goes out together. As long as the payment can still be replaced, its
+/// request can't be taken back, so nothing goes out.
+#[test]
+fn a_request_whose_payment_has_been_seen_does_not_arrive_with_another() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+
+        // Now the paid request could arrive.
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        // A new request goes out alone.
+        assert!(stranger.requests().await.is_empty());
+        let requests = world.setups.feeds.host().requests();
+        let send_again = async || {
+            let undelivered = requests.undelivered(creator).await.unwrap();
+            orders.send_again(creator, undelivered).await
+        };
+        let sent = send_again().await;
+        assert!(stranger.requests().await.is_empty());
+        assert!(sent.is_err());
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        assert_owed(&world, paid, None).await;
+
+        // A block ends that.
+        payment.seen(&world, Some(1), now()).await;
+        send_again().await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, paid, None).await;
+
+        // The closed request holds up nothing.
+        let last = shop_order(&world, creator, &buyer, "last", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, last, "sent", Some("proposed")).await;
+        send_again().await.unwrap();
+        assert_order(&world, last, "delivered", Some("proposed")).await;
+        assert!(stranger.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
 /// What waits in the app goes out together, so a paid request is taken back before that.
 #[test]
 fn a_request_taken_back_for_another_order_does_not_open_again() {
@@ -651,6 +704,47 @@ fn a_request_taken_back_for_another_order_does_not_open_again() {
         stranger.allow(&seller).await;
         world.dispatch.advance_ms(60_000);
         assert!(stranger.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// A block can be undone and the payment come into another one, or never.
+#[test]
+fn a_request_whose_payment_left_its_block_is_not_taken_back() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        for confirmations in [1, 0] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            assert_owed(&world, paid, Some("closing")).await;
+        }
+
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        let sent = orders.send_again(creator, undelivered).await;
+        assert_owed(&world, paid, Some("closing")).await;
+        assert!(stranger.requests().await.is_empty());
+        assert!(sent.is_err());
+
+        // Without the payment the order has to be paid again, so both requests go out.
+        payment.seen(&world, None, now()).await;
+        assert_owed(&world, paid, None).await;
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        assert_eq!(undelivered.len(), 2);
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert_eq!(shown(&mut stranger, "paid").await, RequestStatus::Open);
         world.database.cleanup().await;
     });
 }
