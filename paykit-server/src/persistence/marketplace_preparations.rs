@@ -1508,14 +1508,17 @@ impl MarketplacePreparationStore {
         .await
         .map_err(|_| PersistenceError::Unavailable)?
         .ok_or(PersistenceError::CorruptOrMissing)?;
-        let (status, requested, canceled_at, detected, receipted): (
+        let (status, requested, older, canceled_at, detected, receipted): (
             String,
+            bool,
             bool,
             Option<OffsetDateTime>,
             bool,
             bool,
         ) = sqlx::query_as(
-            "SELECT outbox.status, outbox.request_hash IS NOT NULL, outbox.canceled_at,
+            "SELECT outbox.status, outbox.request_hash IS NOT NULL,
+                    outbox.maybe_sent OR outbox.sdk_payment_request_id IS NOT NULL,
+                    outbox.canceled_at,
                     EXISTS (
                         SELECT 1 FROM bitcoin_observations observation
                         JOIN marketplace_timely_amount_matched_outpoints timely
@@ -1560,8 +1563,8 @@ impl MarketplacePreparationStore {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
-        if !requested && !unsent {
-            // A request that went out through Paykit v0.1 can't be withdrawn.
+        if !requested && (older || !unsent) {
+            // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
         let canceled_at = sqlx::query_scalar(
@@ -2104,11 +2107,7 @@ impl MarketplacePreparationStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
-        if input.present && confirmations > 0 {
-            super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
-        } else if !input.present {
-            super::seller_requests::forget_payment(tx, settlement.preparation_id).await?;
-        }
+        super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
         let projected_confirmations = if !input.present {
             0
         } else if amount_matched {
@@ -2235,7 +2234,8 @@ impl MarketplacePreparationStore {
         // A payment stands for the buyer's acceptance if their app has sent none. That is so while
         // the request still has to go out, and when it went out through Paykit v0.1, where nobody
         // reads the buyer's answers any more once the seller has a Paykit v0.2 app. A buyer whose
-        // request may have gone out can have declined it, so that has to be found out first.
+        // request may have gone out can have declined it, so that has to be found out first, as
+        // long as the app that was sending it goes on. Once that has ended, the payment counts.
         let row = sqlx::query_as::<_, MarketplaceStatusRow>(&format!(
             "WITH {PAID_ORDERS}
              SELECT preparation.id, creators.creator_lookup_hash,
@@ -2262,8 +2262,11 @@ impl MarketplacePreparationStore {
                           AND canceled_at IS NOT NULL
                     ) THEN 'canceled'
                     WHEN EXISTS (
-                        SELECT 1 FROM outbox WHERE marketplace_preparation_id = preparation.id
-                          AND status = 'sending'
+                        SELECT 1 FROM outbox
+                        JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
+                        WHERE marketplace_preparation_id = preparation.id
+                          AND outbox.status = 'sending' AND seller_apps.stage <> 'ended'
+                          AND seller_apps.created_at <= outbox.updated_at
                     ) THEN NULL
                     WHEN COALESCE(lifecycle.request_state, 'proposed')
                              IN ('proposed', 'proposal_expired')

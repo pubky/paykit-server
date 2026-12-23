@@ -277,7 +277,10 @@ impl SellerOrders {
                 owed.retain(|request| closes || request.owed != Owed::Closing);
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
-                for request in owed {
+                for mut request in owed {
+                    if request.owed == Owed::Closing && !requests.close(&mut request).await? {
+                        continue;
+                    }
                     let given = match sale(&sales, &request.request_hash) {
                         Some(sale) => give(paykit, &requests, &seller, sale, &request).await,
                         None => Ok(false),
@@ -406,7 +409,7 @@ async fn give(
             Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
             Err(error) => return Err(error.into()),
         },
-        owed => cancel(paykit, sale, owed).await?,
+        Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
     if request.tried && waits(paykit, &message).await? {
         send_waiting(paykit, requests, creator).await?;
@@ -415,13 +418,14 @@ async fn give(
     Ok(!waits(paykit, &message).await?)
 }
 
-/// Cancels the request of an order, and returns the message that says so.
+/// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns
+/// the message that says so.
 async fn cancel(
     paykit: &mut Paykit,
     sale: &PayeeActivity,
-    owed: Owed,
+    canceled: bool,
 ) -> Result<String, SellerAppError> {
-    let reason = (owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
+    let reason = (!canceled).then(|| PAID_OUTSIDE.to_owned());
     match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
         Ok(message) => Ok(message),
         Err(PaykitError::Refused(Refusal::Cancelled)) => {
@@ -445,9 +449,12 @@ async fn send_waiting(
     if !ended.is_empty() {
         let sales = paykit.payee_activity().await?;
         for request in ended {
-            let (request, owed) = request.ok_or(SellerAppError::Unfinished)?;
-            let sale = sale(&sales, &request).ok_or(SellerAppError::Unfinished)?;
-            cancel(paykit, sale, owed).await?;
+            let mut request = request.ok_or(SellerAppError::Unfinished)?;
+            if request.owed == Owed::Closing && !requests.close(&mut request).await? {
+                continue;
+            }
+            let sale = sale(&sales, &request.request_hash).ok_or(SellerAppError::Unfinished)?;
+            cancel(paykit, sale, request.canceled).await?;
         }
     }
     Ok(Box::pin(paykit.flush()).await?)

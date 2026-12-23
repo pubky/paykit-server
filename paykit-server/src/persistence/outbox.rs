@@ -332,7 +332,7 @@ impl OutboxStore {
 
     /// Claims eligible Payment Request intents under a fresh lease fence.
     /// [`crate::seller_orders`] sends those of sellers with a Paykit v0.2 app, also the ones
-    /// begun here once their lease has ended.
+    /// that failed here before they could go out.
     pub async fn claim(
         &self,
         owner: Uuid,
@@ -436,6 +436,7 @@ impl OutboxStore {
                  claim_token = gen_random_uuid(), \
                  lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 second'), \
                  attempt_count = o.attempt_count + 1, \
+                 maybe_sent = o.maybe_sent OR o.status = 'leased', \
                  updated_at = clock_timestamp() \
              FROM candidates \
              WHERE o.id = candidates.id \
@@ -905,6 +906,7 @@ impl OutboxStore {
         let changed = sqlx::query(
             "UPDATE outbox \
              SET status = $1, error_class = $2, \
+                 maybe_sent = maybe_sent OR COALESCE($2 = 'payment_request_proposal', FALSE), \
                  failure_count = CASE WHEN $2 = 'link_pending' THEN 0 \
                      WHEN $1 = 'retryable' THEN LEAST(failure_count::BIGINT + 1, 2147483647)::INTEGER \
                      ELSE failure_count END, \
