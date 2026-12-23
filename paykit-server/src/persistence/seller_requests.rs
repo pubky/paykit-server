@@ -495,10 +495,12 @@ impl SellerRequests {
     /// Records what the buyers have answered, by the hash of each request. A request with an
     /// answer has arrived, whatever is known of its message, but the seller's own cancellation
     /// is none, nor is that of a request that couldn't arrive any more. From a proof on, its
-    /// buyer is owed a receipt. An order that has been declined or canceled stays so, and a
-    /// payment for it gets no receipt. One that was paid without a proof can't be declined or
-    /// canceled any more, also not by the server's own [`Owed::Closing`]: an answer and a payment
-    /// that come at once are recorded one after the other, by the lock on the order's row.
+    /// buyer is owed a receipt, and nothing replaces the proof: a server that has lost the app to
+    /// another one can come with an older answer. An order that has been declined or canceled
+    /// stays so, and a payment for it gets no receipt. One that was paid without a proof can't be
+    /// declined or canceled any more, also not by the server's own [`Owed::Closing`]: an answer
+    /// and a payment that come at once are recorded one after the other, by the lock on the
+    /// order's row.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -535,7 +537,7 @@ impl SellerRequests {
                  SET request_state = answers.state, last_event_at = NOW(), updated_at = NOW()
                  FROM answers
                  WHERE lifecycle.sdk_payment_request_id = answers.request
-                   AND lifecycle.request_state NOT IN ('rejected', 'canceled')
+                   AND lifecycle.request_state NOT IN ('rejected', 'canceled', 'proof_submitted')
                  RETURNING answers.id, answers.state = 'proof_submitted' AS proven,
                            answers.state = 'canceled' AS canceled
              )
