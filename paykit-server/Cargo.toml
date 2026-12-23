@@ -61,5 +61,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
-http-relay = { version = "0.7", default-features = false, features = ["server"] }
 tower = { version = "0.5", features = ["util"] }

@@ -58,9 +58,7 @@ Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
 `paykit-sdk-v02` (`v0.2.0-rc5`). Setup, Marketplace orders and Locks invoices run on v0.2:
 each seller or Creator has an app of their own on their Dispatch, and new orders and invoices
-need one who connected that way. The helpers of the
-[local Locks demo image](#local-locks-demo-image) still speak v0.1 and don't work with this
-version.
+need one who connected that way.
 
 Shared-state recovery requires Homeserver `0.16.2` or newer with the required GCS
 behavior on every serving instance. Drain older writes and coordinate all
@@ -464,18 +462,6 @@ the app has the renewed approval and has read its feed to the end, all of this h
   app can't find in its records although they may have gone out, because no cancellation would
   reach their buyers. If it turns out that one of these never went out, it ends too.
 
-The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
-example is built and installed only by `Dockerfile.local`; it is not a normal
-package binary or production server surface. It accepts exactly one closed
-version-1 JSON object on stdin containing `auth_url`, `creator_secret`,
-`account_xpub`, `account_index`, and `key_generation`, invokes the canonical `paykit-sdk`
-companion-approval operation, and returns only a coarse result. It accepts no
-URL, secret, or xpub through argv or `postMessage` and never writes those values
-to output. It does not accept a Paykit Server URL or perform a helper-to-server
-exchange. See [`docs/local-locks-demo.md`](docs/local-locks-demo.md) for the
-local-only logging and trust boundary. The helper still approves the older way, so it
-can't connect a Creator to this version.
-
 The composed PostgreSQL tests cover two independent Creators across restart and
 ephemeral Pubky AUTH/shared-state integration. Separate external adapter tests
 remain opt-in; see [`docs/live-adapter-smoke.md`](docs/live-adapter-smoke.md).
@@ -741,15 +727,11 @@ Both commands must receive the same `PAYKIT_CONFIG`, `PAYKIT_DATABASE_URL`, and
 
 Startup fails before bind if configuration, secrets, PostgreSQL, migrations, authenticated persisted state, or immutable deployment values are invalid. Electrum need not be reachable at construction time; its worker reports degraded health and retries.
 
-### Local Locks demo image
+### Image for local Compose projects
 
-`Dockerfile.local` packages this repository for the Locks Compose stack. It
-accepts pinned public Git sources or deliberate local-worktree overrides through
-named BuildKit contexts, then produces an unprivileged local image containing
-the server, the existing reader-demo binary, and the local companion Cargo
-example installed as `paykit-companion-auth`.
-
-Build command, image contract, source-rewrite behavior, and generated config contract live in [`docs/local-locks-demo.md`](docs/local-locks-demo.md).
+`Dockerfile.local` builds the server alone, from the sources that `Cargo.lock` pins, as an
+unprivileged image that listens on port 3001. It needs no named build contexts, and ignores them if
+a project still passes some.
 
 ## Health, readiness, metrics, and shutdown
 

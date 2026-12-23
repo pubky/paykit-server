@@ -4191,7 +4191,6 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "hkdf 0.13.0",
  "hmac 0.13.0",
- "http-relay",
  "humantime-serde",
  "locks-core",
  "paykit-lib 0.1.1-rc9",
