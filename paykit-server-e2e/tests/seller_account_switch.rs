@@ -21,6 +21,7 @@ use paykit_server::{
 };
 use paykit_server_e2e::bitkit::{post_message, signed_account};
 use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
+use time::OffsetDateTime;
 use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
 use uuid::Uuid;
 
@@ -381,6 +382,13 @@ fn a_new_app_without_an_account_cancels_nothing_until_it_has_one() {
     }
 }
 
+async fn app_created_at(world: &World) -> OffsetDateTime {
+    sqlx::query_scalar("SELECT created_at FROM seller_apps")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
 fn end_with_a_new_app(next: u32) {
     run(async move |world| {
         let (mut seller, mut buyer, orders) = market(&world).await;
@@ -394,10 +402,12 @@ fn end_with_a_new_app(next: u32) {
         world.dispatch.advance_ms(1_000);
         let connected = world.setups.complete(&mut setup, SHORT).await;
         assert_eq!(connected, Ok(None));
+        let created_at = app_created_at(&world).await;
 
         // With the next link it joins, and still isn't in use.
         let tried = seller.app();
         world.begin(Some(&creator)).await;
+        assert_eq!(app_created_at(&world).await, created_at);
         let [(app, stage)] = &world.apps().await[..] else {
             panic!("one app");
         };
@@ -598,6 +608,33 @@ fn a_payment_that_is_recorded_first_keeps_its_order() {
         assert_eq!(connected, Ok(Some(creator.clone())));
         assert!(!is_canceled(&world, order).await);
         assert_states(&world, &creator, &[(order, "proposed")]).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Whoever records that takes the lock of the order first, and then the one of the app.
+#[test]
+fn the_switch_waits_while_a_receipt_is_recorded() {
+    run(async |world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [order] = offer(&world, &orders, &creator, &buyer, ["order"]).await;
+        seller.account = account(1);
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer(&mut seller, &setup).await;
+
+        let mut receipt = world.database.pool().begin().await.unwrap();
+        let row = "SELECT 1 FROM outbox WHERE marketplace_preparation_id = $1 FOR UPDATE";
+        let row = sqlx::query(row).bind(order);
+        row.execute(&mut *receipt).await.unwrap();
+        let (connected, ()) = tokio::join!(world.setups.complete(&mut setup, WAIT), async {
+            waiting(&world, 1).await;
+            let app = sqlx::query("SELECT 1 FROM seller_apps FOR UPDATE");
+            app.execute(&mut *receipt).await.unwrap();
+            receipt.commit().await.unwrap();
+        });
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        assert_states(&world, &creator, &[(order, "canceled")]).await;
         world.database.cleanup().await;
     });
 }

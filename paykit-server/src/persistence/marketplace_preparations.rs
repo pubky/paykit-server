@@ -912,7 +912,7 @@ impl MarketplacePreparationStore {
                     .to_vec()
             })
             .collect::<Vec<_>>();
-        sqlx::query(
+        let orders: Vec<Uuid> = sqlx::query_scalar(
             "SELECT settlement.preparation_id
              FROM marketplace_settlements settlement
              JOIN marketplace_payment_preparations preparation
@@ -927,6 +927,7 @@ impl MarketplacePreparationStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        super::seller_requests::lock_requests(&mut tx, &orders).await?;
         let observed_at = match observed_at {
             Some(observed_at) => observed_at,
             None => sqlx::query_scalar("SELECT clock_timestamp()")
@@ -1543,12 +1544,7 @@ impl MarketplacePreparationStore {
                              SELECT 1 FROM seller_apps
                              WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
                          ) FROM usdt_proofs WHERE outbox_id = outbox.id),
-                        outbox.owed IS NULL AND EXISTS (
-                            SELECT 1 FROM payment_request_lifecycles lifecycle
-                            WHERE lifecycle.sdk_payment_request_id
-                                  = ENCODE(outbox.request_hash, 'hex')
-                              AND lifecycle.request_state = 'proof_submitted'
-                        )
+                        outbox.receipted_at IS NOT NULL
                     )
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
@@ -1575,10 +1571,9 @@ impl MarketplacePreparationStore {
             )
             .await?
             .is_some_and(|(usdt, _)| usdt.paid_on_time);
-        // The buyer keeps a receipt, whatever becomes of the payment. It was the last thing that
-        // an order with a proof was owed. A USDT proof can also end without one, if Paykit has
-        // credited its transfer to something else. There may be one while Paykit is asked for the
-        // credit, and until the seller's app has shown how that ended.
+        // The buyer keeps a receipt, whatever becomes of the payment. For a USDT transfer there may
+        // be one while Paykit is asked for the credit, and until the seller's app has shown how that
+        // ended.
         if detected || paid_in_usdt || receipted {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }

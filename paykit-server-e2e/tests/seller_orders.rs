@@ -2,9 +2,10 @@
 
 use std::{sync::Arc, time::Duration};
 
+use axum::http::StatusCode;
 use common::marketplace_rig::Batch;
 use orders::{
-    HOUR, address, assert_order, lock, locks_order, market, pass_payment_deadlines,
+    HOUR, address, ask, assert_order, lock, locks_order, market, pass_payment_deadlines,
     pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
@@ -150,6 +151,29 @@ fn a_renewal_keeps_the_delivered_and_the_waiting_request() {
         for id in [delivered, waiting] {
             assert_order(&world, id, "delivered", Some("proof_submitted")).await;
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer's app can't reach that of the seller until it has taken its new certificate.
+#[test]
+fn a_refusal_right_after_a_renewal_arrives_with_the_next_try() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        world.dispatch.advance_ms(1_000);
+        let expiry = world.dispatch.now_ms() + 3_600_000;
+        seller.set_expiry(seller.app(), expiry).await;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+
+        buyer.requests().await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
         world.database.cleanup().await;
     });
 }
@@ -739,6 +763,22 @@ fn an_order_that_the_older_sender_may_have_sent_ends_at_its_payment_deadline() {
         end_lease(&world, left.begun).await;
         requests.expire().await.unwrap();
         assert_order(&world, left.begun, "permanently_failed", None).await;
+
+        // None of them can be withdrawn.
+        for id in [
+            left.failed,
+            left.stopped,
+            left.released,
+            left.failed_twice,
+            left.resumed,
+            left.begun,
+        ] {
+            let (status, answer) = ask(&world, &seller.creator, id, "cancel").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "invoice_active");
+        }
+        let (status, _) = ask(&world, &seller.creator, left.unsent, "cancel").await;
+        assert_eq!(status, StatusCode::OK);
         world.database.cleanup().await;
     });
 }

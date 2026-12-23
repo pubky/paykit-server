@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use paykit_lib_v02::{Rate, bodies::Conversion};
+use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
     Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
@@ -29,9 +29,9 @@ use crate::{
     },
     persistence::{
         InvoicePaymentRecordV1, Owed, OwedRequest, PersistenceError, RequestDelivery,
-        SellerRequests, SentRequest, UndeliveredRequest, identity_key,
+        SellerAppStore, SellerRequests, SentRequest, UndeliveredRequest, identity_key,
     },
-    seller_app::{PAYKIT, SellerAppError, activity},
+    seller_app::{self, PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_payments::is_refused,
     usdt_proof::is_usdt,
@@ -282,7 +282,7 @@ impl SellerOrders {
         read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
-        let given = self.feeds.with(creator, move |paykit| {
+        let given = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
                 let mut owed = requests.owed(&seller).await?;
                 owed.retain(|request| match request.owed {
@@ -299,8 +299,8 @@ impl SellerOrders {
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
-                    match give(paykit, &requests, &seller, sale, &request).await {
-                        Ok(Given::Done) => requests.given(&request).await?,
+                    match give(paykit, store, &requests, &seller, sale, &request).await {
+                        Ok(Given::Done) => {}
                         Ok(Given::Refused) => requests.refused(&request).await?,
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
@@ -409,17 +409,18 @@ fn can_go_later(error: &PaykitError) -> bool {
 
 /// How a try to give a buyer what they are owed has ended.
 enum Given {
-    /// They have it, or never get it.
+    /// They have it, or never get it. That is recorded.
     Done,
     Later,
     /// Paykit doesn't credit the payment now, although it could ask the seller's Dispatch.
     Refused,
 }
 
-/// Gives a buyer what they are owed. It is in the app's own records before it goes out, so a
-/// repeat gives nothing twice.
+/// Gives a buyer what they are owed, and records that. It is in the app's own records before it
+/// goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
+    store: &SellerAppStore,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     sale: &PayeeActivity,
@@ -428,44 +429,43 @@ async fn give(
     let message = match request.owed {
         Owed::Receipt => {
             // One that Paykit has already stands, also if the chain takes the payment back.
-            let given = activity(paykit, &sale.record).await?.receipt;
-            let (receipt, all_answered) = match given {
-                Some(receipt) => (Ok(Some(receipt.message().msg_id.clone())), true),
-                None if request.uncredited && !requests.start_credit(request).await? => {
-                    return Ok(Given::Later);
+            let known = activity(paykit, &sale.record).await?.receipt;
+            let issuing = match &known {
+                Some(_) if request.uncredited => true,
+                None if request.uncredited => requests.start_credit(request).await?,
+                _ => {
+                    let issuing = requests.issue_receipt(store, request).await?;
+                    issuing.ok_or_else(seller_app::in_use)?
                 }
-                None => observe(Box::pin(paykit.confirm_payment(&sale.record))).await,
+            };
+            if !issuing {
+                return Ok(Given::Later);
+            }
+            let receipt = match known {
+                Some(receipt) => Receipt::Issued(receipt.message().msg_id.clone()),
+                None => receipt(paykit, sale).await?,
             };
             match receipt {
-                Ok(Some(receipt)) => {
+                Receipt::Issued(message) => {
                     // After a failure here, the next try gets the same receipt. In Bitcoin the
                     // payment itself made the order paid.
                     if request.uncredited {
                         requests.credited(request).await?;
                     }
-                    receipt
+                    message
                 }
-                // A request takes only one proof, so one that doesn't fit the order ends it.
-                Ok(None) => {
-                    let never = is_refused(&activity(paykit, &sale.record).await?)
-                        || credited_elsewhere(paykit, &sale.record).await?;
-                    return Ok(match never {
-                        true => Given::Done,
-                        false if all_answered => Given::Refused,
-                        false => Given::Later,
-                    });
+                Receipt::Unclear => return Ok(Given::Later),
+                Receipt::None(given) => {
+                    let over = matches!(given, Given::Done);
+                    if request.uncredited {
+                        if over {
+                            requests.given(request).await?;
+                        }
+                    } else if !requests.no_receipt(store, request, over).await? {
+                        return Err(seller_app::in_use());
+                    }
+                    return Ok(given);
                 }
-                // The block came too late for a receipt, although an order in Bitcoin is paid.
-                Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => {
-                    return Ok(Given::Done);
-                }
-                // Whether the transfer has paid for something already can stay unclear.
-                Err(PaykitError::Refused(refusal))
-                    if all_answered && is_for_the_seller(&refusal) =>
-                {
-                    return Ok(Given::Refused);
-                }
-                Err(error) => return Err(error.into()),
             }
         }
         Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
@@ -474,11 +474,56 @@ async fn give(
         send_waiting(paykit, requests, creator).await?;
     }
     // A request that never reached the buyer is just given up, and its cancellation isn't sent.
-    Ok(if waits(paykit, &message).await? {
-        Given::Later
-    } else {
-        Given::Done
-    })
+    if waits(paykit, &message).await? {
+        return Ok(Given::Later);
+    }
+    requests.given(request).await?;
+    Ok(Given::Done)
+}
+
+/// Whether there is a receipt for a buyer's proof.
+enum Receipt {
+    /// This message is it.
+    Issued(String),
+    /// The app doesn't know yet whether its message counts.
+    Unclear,
+    /// There is none, and the try has ended like this.
+    None(Given),
+}
+
+/// Makes the receipt for the proof of an order, unless there is one. For a USDT transfer that is
+/// Paykit's credit.
+async fn receipt(paykit: &mut Paykit, sale: &PayeeActivity) -> Result<Receipt, SellerAppError> {
+    let (receipt, all_answered) = observe(Box::pin(paykit.confirm_payment(&sale.record))).await;
+    let ended = match receipt {
+        Ok(Some(message)) => return Ok(Receipt::Issued(message)),
+        // The block came too late for a receipt, although an order in Bitcoin is paid.
+        Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => Given::Done,
+        Ok(None) if all_answered => Given::Refused,
+        // Whether the transfer has paid for something already can stay unclear.
+        Err(PaykitError::Refused(refusal)) if all_answered && is_for_the_seller(&refusal) => {
+            Given::Refused
+        }
+        Ok(None) | Err(PaykitError::Rail(_)) => Given::Later,
+        Err(error) => return Err(error.into()),
+    };
+    // Paykit confirms no payment that was undone, but a receipt from before stays.
+    let record = activity(paykit, &sale.record).await?;
+    if let Some(receipt) = &record.receipt {
+        return Ok(Receipt::Issued(receipt.message().msg_id.clone()));
+    }
+    // The app's records don't show a receipt whose way out was cut off.
+    let queued = paykit.app().queued_messages(PAYKIT).await?;
+    if queued.iter().any(|queued| {
+        queued.kept_batch.is_some()
+            && queued.kind == Kind::PaymentReceipt.as_str()
+            && queued.to == sale.payer
+    }) {
+        return Ok(Receipt::Unclear);
+    }
+    // A request takes only one proof, so one that doesn't fit the order ends it.
+    let never = is_refused(&record) || credited_elsewhere(paykit, &sale.record).await?;
+    Ok(Receipt::None(if never { Given::Done } else { ended }))
 }
 
 /// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns

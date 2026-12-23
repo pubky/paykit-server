@@ -1184,7 +1184,7 @@ impl InvoiceStore {
                     .to_vec()
             })
             .collect::<Vec<_>>();
-        sqlx::query(
+        let orders: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM invoices
              WHERE bitcoin_address_lookup_hash = ANY($1::bytea[])
              ORDER BY id FOR UPDATE",
@@ -1193,6 +1193,7 @@ impl InvoiceStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        super::seller_requests::lock_requests(&mut tx, &orders).await?;
         let observed_at = match observed_at {
             Some(observed_at) => observed_at,
             None => sqlx::query_scalar("SELECT clock_timestamp()")

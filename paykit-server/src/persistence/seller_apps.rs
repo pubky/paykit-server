@@ -357,6 +357,9 @@ impl SellerApps {
     /// one replaces. [`SellerRequests::withdraw`] says which ones stay. All of this happens at once
     /// or not at all.
     ///
+    /// An app that had ended and is in use again counts as a new one from then on, because the
+    /// payments of the orders that it was sending have counted without it.
+    ///
     /// The app has the approved certificate and has read its feed to the end, and what it knows of
     /// the seller's requests is recorded. `unpaid` are those that it lists without a proof of
     /// payment. `complete` once it has sent everything and nothing went wrong with that record.
@@ -412,6 +415,8 @@ impl SellerApps {
         let connected = sqlx::query(
             "UPDATE seller_apps
              SET stage = CASE WHEN account_due THEN stage ELSE 'ready' END,
+                 created_at = CASE WHEN stage = 'ended' AND NOT account_due THEN NOW()
+                                   ELSE created_at END,
                  app_envelope = $2, next_credential_envelope = NULL
              WHERE id = $1 AND writer = $3",
         )

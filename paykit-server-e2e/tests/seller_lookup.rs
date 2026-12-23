@@ -644,6 +644,46 @@ fn a_payment_counts_once_the_app_that_was_sending_has_ended() {
     });
 }
 
+/// The Shop has heard of the payment while the app couldn't go on, and doesn't hear otherwise.
+#[test]
+fn a_payment_still_counts_once_the_app_that_was_sending_is_renewed() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let (app, _) = world.apps().await[0].clone();
+        let expiry = world.dispatch.now_ms() + 60_000;
+        seller.set_expiry(world.app_id(app).await, expiry).await;
+        orders.feeds().read(&creator).await.unwrap();
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        crash_before_saving(&world, &creator, id).await;
+        Payment(1, &[("order", AMOUNT)])
+            .seen(&world, Some(1), now())
+            .await;
+        let status = [Value::Null, "confirmed".into()];
+        assert_eq!(shop_status(&world, &creator, id).await, status);
+
+        world.dispatch.advance_ms(60_001);
+        restarted(&world).feeds().follow(&creator).await;
+        assert_eq!(world.apps().await, [(app, "ended".to_owned())]);
+        let status = ["accepted", "confirmed"];
+        assert_eq!(shop_status(&world, &creator, id).await, status);
+
+        world.connect_again(&mut seller).await;
+        assert_eq!(world.apps().await, [(app, "ready".to_owned())]);
+        // The renewed app has found the request.
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        assert_eq!(shop_status(&world, &creator, id).await, status);
+
+        let orders = restarted(&world);
+        orders.feeds().read(&creator).await.unwrap();
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        assert_eq!(shop_status(&world, &creator, id).await, status);
+        world.database.cleanup().await;
+    });
+}
+
 /// The Shop's next try is an order of its own, so neither takes the other's request for its own.
 #[test]
 fn a_new_try_after_a_cancellation_is_told_apart_from_the_first() {

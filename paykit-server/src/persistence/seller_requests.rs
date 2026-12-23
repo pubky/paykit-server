@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{
     PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, invoices::InvoicePaymentRecordV1,
-    usdt_orders::StoredProof,
+    seller_app_state::SellerAppStore, usdt_orders::StoredProof,
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -91,10 +91,11 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
 )";
 
 /// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a Bitcoin payment
-/// brings about is due only while that is in a block. For a USDT transfer the receipt comes first:
-/// it is Paykit's credit, which makes the order paid. Once Paykit has been asked for that, it is
-/// due, whatever becomes of the transfer. The `owed_requests` are those for which the server can send something now, because
-/// no earlier try failed a moment ago.
+/// brings about is due only while that is in a block, but a receipt that was issued always is. For
+/// a USDT transfer the receipt comes first: it is Paykit's credit, which makes the order paid. Once
+/// Paykit has been asked for that, it is due, whatever becomes of the transfer. The `owed_requests`
+/// are those for which the server can send something now, because no earlier try failed a moment
+/// ago.
 const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
@@ -105,7 +106,7 @@ const OWED_REQUESTS: &str = "due_requests AS (
           WHEN outbox.owed = 'cancellation' THEN TRUE
           WHEN outbox.owed = 'receipt' AND proof.outbox_id IS NOT NULL
               THEN proof.pays OR proof.crediting OR proof.credited
-          ELSE EXISTS (
+          ELSE outbox.receipted_at IS NOT NULL OR EXISTS (
               SELECT 1 FROM paid_orders
               WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
           )
@@ -676,19 +677,23 @@ impl SellerRequests {
     ///
     /// `transfers` are the USDT transfers that new proofs name. The chain is asked about them next,
     /// also for an order that has ended, so that the seller learns of the money.
+    ///
+    /// `false`: the payment of one that was declined or canceled can still be undone, and then that
+    /// has to be recorded after all.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
         transfers: &[([u8; 32], ProvenTransfer)],
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        self.record_answers(&mut *tx, creator, answers).await?;
+        let all_recorded = self.record_answers(&mut *tx, creator, answers).await?;
         for (request, transfer) in transfers {
             self.keep_transfer(&mut tx, creator, request, transfer)
                 .await?;
         }
-        tx.commit().await.map_err(unavailable)
+        tx.commit().await.map_err(unavailable)?;
+        Ok(all_recorded)
     }
 
     /// A request takes only one proof. One that isn't the server's is passed over, and so is one of
@@ -736,14 +741,16 @@ impl SellerRequests {
         database: impl PgExecutor<'_>,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<bool, PersistenceError> {
         let (requests, states): (Vec<_>, Vec<_>) = answers
             .iter()
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
             .unzip();
-        sqlx::query(
+        sqlx::query_scalar(
             "WITH answers AS (
-                 SELECT outbox.id, answer.request, answer.state
+                 SELECT outbox.id, answer.request, answer.state, outbox.owed,
+                        outbox.paid_unproven_at IS NOT NULL
+                            AND answer.state <> 'proof_submitted' AS too_late
                  FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
                  JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
                  JOIN creators ON creators.id = outbox.creator_id
@@ -751,34 +758,34 @@ impl SellerRequests {
                    ON lifecycle.sdk_payment_request_id = answer.request
                  WHERE creators.creator_lookup_hash = $1
                    AND lifecycle.request_state <> answer.state
-                   AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
                  ORDER BY outbox.id
                  FOR UPDATE OF outbox
              ), answered AS (
                  UPDATE payment_request_lifecycles lifecycle
                  SET request_state = answers.state, last_event_at = NOW(), updated_at = NOW()
                  FROM answers
-                 WHERE lifecycle.sdk_payment_request_id = answers.request
+                 WHERE lifecycle.sdk_payment_request_id = answers.request AND NOT too_late
                    AND lifecycle.request_state NOT IN ('rejected', 'canceled', 'proof_submitted')
                  RETURNING answers.id, answers.state = 'proof_submitted' AS proven,
                            answers.state = 'canceled' AS canceled
+             ), recorded AS (
+                 UPDATE outbox
+                 SET status = CASE WHEN canceled AND (canceled_at IS NOT NULL
+                                                      OR status = 'permanently_failed')
+                                   THEN status ELSE 'delivered' END,
+                     owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
+                     next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
+                     failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
+                     updated_at = NOW()
+                 FROM answered WHERE outbox.id = answered.id
              )
-             UPDATE outbox
-             SET status = CASE WHEN canceled AND (canceled_at IS NOT NULL
-                                                  OR status = 'permanently_failed')
-                               THEN status ELSE 'delivered' END,
-                 owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
-                 next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
-                 failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
-                 updated_at = NOW()
-             FROM answered WHERE outbox.id = answered.id",
+             SELECT NOT EXISTS (SELECT 1 FROM answers WHERE too_late AND owed = 'closing')",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
         .bind(states)
-        .execute(database)
+        .fetch_one(database)
         .await
-        .map(|_| ())
         .map_err(unavailable)
     }
 
@@ -791,7 +798,8 @@ impl SellerRequests {
              WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
             &format!(
                 "UPDATE outbox
-                 SET status = 'permanently_failed', error_class = '{EXPIRED}', updated_at = NOW()
+                 SET status = 'permanently_failed', error_class = '{EXPIRED}',
+                     maybe_sent = maybe_sent OR status = 'leased', updated_at = NOW()
                  FROM seller_apps
                  WHERE seller_apps.creator_id = outbox.creator_id
                    AND (({UNSENT} AND seller_apps.stage = 'ended')
@@ -877,6 +885,52 @@ impl SellerRequests {
         .map_err(unavailable)?;
         request.owed = Owed::Cancellation;
         Ok(closing.rows_affected() == 1)
+    }
+
+    /// Records that the receipt for an order is being made. From here on its buyer may have it,
+    /// whatever becomes of the payment, so the order can't be canceled any more. `false`: the
+    /// payment is in no block any more, or no receipt is owed. `None`, and nothing recorded, if a
+    /// later opening than `store` has taken over the seller's app.
+    pub async fn issue_receipt(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<Option<bool>, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let issuing = sqlx::query(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             UPDATE outbox SET receipted_at = COALESCE(receipted_at, NOW()), updated_at = NOW()
+             WHERE id = $1 AND owed = 'receipt' AND id IN (SELECT id FROM due_requests)"
+        ))
+        .bind(request.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let issuing = issuing.rows_affected() == 1;
+        Ok(store.commit_changes(tx).await?.then_some(issuing))
+    }
+
+    /// Records that a buyer has no receipt after all, although [`Self::issue_receipt`] said so. If
+    /// it is `over`, they are owed none any more. `false`, and nothing recorded, if a later opening
+    /// than `store` has taken over the seller's app.
+    pub async fn no_receipt(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+        over: bool,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query(
+            "UPDATE outbox
+             SET receipted_at = NULL, owed = CASE WHEN NOT $2 THEN owed END, updated_at = NOW()
+             WHERE id = $1 AND owed = 'receipt'",
+        )
+        .bind(request.id)
+        .bind(over)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        store.commit_changes(tx).await
     }
 
     /// Records that Paykit is asked now to credit a USDT transfer to its order. From here on it may
@@ -1086,6 +1140,25 @@ impl SellerRequests {
     }
 }
 
+/// Locks the requests of orders whose payments are recorded together, in the order in which the
+/// buyers' answers lock them. Otherwise the two could wait for each other.
+pub(super) async fn lock_requests(
+    tx: &mut Transaction<'_, Postgres>,
+    orders: &[Uuid],
+) -> Result<(), PersistenceError> {
+    sqlx::query(
+        "SELECT 1 FROM outbox
+         WHERE (marketplace_preparation_id = ANY($1) OR invoice_id = ANY($1))
+           AND request_hash IS NOT NULL
+         ORDER BY id FOR UPDATE",
+    )
+    .bind(orders)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
+}
+
 /// Notes a change of an order's payments. If the order is paid now, and its buyer has neither
 /// declined it nor sent a proof, the payment stands for their acceptance, and the request is
 /// closed, so that nobody pays it again. If their app did pay, its proof still counts after that.
@@ -1100,6 +1173,7 @@ pub(super) async fn note_payment(
         "WITH {PAID_ORDERS}, paid AS (
              SELECT id, request_hash FROM outbox
              WHERE (marketplace_preparation_id = $1 OR invoice_id = $1)
+               AND request_hash IS NOT NULL
                AND canceled_at IS NULL AND paid_unproven_at IS NULL
                AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = $1)
              FOR UPDATE

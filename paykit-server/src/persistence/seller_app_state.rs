@@ -27,7 +27,7 @@ use pubky_dispatch_client::store::{
     AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreError, StoreOwner, Write, WriteBatch,
 };
 use sqlx::{
-    PgPool,
+    PgPool, Postgres, Transaction,
     postgres::{PgDatabaseError, PgSeverity},
 };
 use tokio::runtime::Handle;
@@ -174,6 +174,32 @@ impl SellerAppStore {
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
         Ok(writer == Some(true))
+    }
+
+    /// Commits `changes` to the seller's orders that rest on what the app has read; `false`, and
+    /// nothing changed, if a later opening has taken over the app.
+    ///
+    /// The app's row is locked last. An approval waits for it with the seller's row locked, and a
+    /// payment waits for that one with the requests locked.
+    pub(super) async fn commit_changes(
+        &self,
+        mut changes: Transaction<'_, Postgres>,
+    ) -> Result<bool, PersistenceError> {
+        let writer =
+            sqlx::query("SELECT 1 FROM seller_apps WHERE id = $1 AND writer = $2 FOR UPDATE")
+                .bind(self.seller_app_id)
+                .bind(self.writer)
+                .fetch_optional(&mut *changes)
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+        if writer.is_none() {
+            return Ok(false);
+        }
+        changes
+            .commit()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        Ok(true)
     }
 
     /// Records that the app can't go on; `false`, and nothing recorded, if a later opening has

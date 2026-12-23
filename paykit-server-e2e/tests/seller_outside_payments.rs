@@ -377,6 +377,83 @@ fn a_refusal_that_comes_along_with_the_payment_is_recorded_after_it() {
     });
 }
 
+/// The payments go by the addresses of the orders, and the answers by the orders.
+#[test]
+fn the_payments_and_the_refusals_of_two_orders_do_not_wait_for_each_other() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let pool = world.database.pool();
+        let mut made: Vec<(Uuid, Uuid, String)> = Vec::new();
+        let [first, last] = loop {
+            let reference = format!("order {}", made.len());
+            let id = shop_order(&world, creator, &buyer, &reference, HOUR).await;
+            let row =
+                sqlx::query_scalar("SELECT id FROM outbox WHERE marketplace_preparation_id = $1");
+            let row: Uuid = row.bind(id).fetch_one(pool).await.unwrap();
+            made.push((row, id, reference));
+            made.sort();
+            // The address of the first one comes last.
+            let pair = made.windows(2);
+            let mut pair = pair.filter(|pair| address(&pair[0].2) > address(&pair[1].2));
+            if let Some([first, last]) = pair.next() {
+                break [first.clone(), last.clone()];
+            }
+        };
+        orders.send(creator).await.unwrap();
+        for request in buyer.requests().await {
+            let request = request.request;
+            buyer.app.reject_request(&request, None).await.unwrap();
+        }
+
+        // Both wait for the first order, the answers before the payment.
+        let mut lock = pool.begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
+            .bind(first.0)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let paid = [(first.2.as_str(), AMOUNT), (last.2.as_str(), AMOUNT)];
+        let payment = Payment(1, &paid);
+        let (read, (), ()) = tokio::join!(
+            world.setups.feeds.read(creator),
+            async {
+                waiting(&world, 1).await;
+                payment.seen(&world, Some(1), now()).await;
+            },
+            async {
+                waiting(&world, 2).await;
+                lock.commit().await.unwrap();
+            }
+        );
+        read.unwrap();
+        for id in [first.1, last.1] {
+            assert_order(&world, id, "delivered", Some("rejected")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_does_not_wait_for_a_request_that_is_not_out_yet() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let id = shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        let mut lock = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM outbox WHERE marketplace_preparation_id = $1 FOR UPDATE")
+            .bind(id)
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        let seen = payment.seen(&world, Some(1), now());
+        let seen = tokio::time::timeout(Duration::from_secs(10), seen).await;
+        lock.commit().await.unwrap();
+        seen.expect("the payment is recorded");
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_proof_that_comes_after_the_closing_still_gets_its_receipt() {
     run(async |world| {
@@ -536,6 +613,27 @@ fn a_payment_that_was_undone_closes_nothing() {
         orders.give(creator).await.unwrap();
         assert_owed(&world, id, None).await;
         assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_refusal_that_came_after_the_payment_counts_once_that_was_undone() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+
+        payment.seen(&world, None, now()).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
         world.database.cleanup().await;
     });
 }
