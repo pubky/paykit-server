@@ -401,6 +401,22 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
+    /// Records that an app which still has to join never will, as when the seller has removed it.
+    /// They have to connect again. Nothing changes if they have approved it again since `app` was
+    /// loaded.
+    pub async fn never_joins(&self, app: &SellerApp) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE seller_apps SET stage = 'ended'
+             WHERE id = $1 AND stage = 'approved' AND certified_at = $2",
+        )
+        .bind(app.id)
+        .bind(i64::try_from(app.certified_at).map_err(corrupt)?)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
     pub async fn load(&self, id: Uuid) -> Result<SellerApp, PersistenceError> {
         let mut connection = self.pool.acquire().await.map_err(unavailable)?;
         self.load_row(&mut connection, id).await

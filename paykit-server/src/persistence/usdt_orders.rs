@@ -80,17 +80,25 @@ impl StoredProof {
             .map_err(|_| PersistenceError::CorruptOrMissing)
     }
 
+    /// `transfer` is the hash that the row has of the transfer.
     pub(super) fn open(
         crypto: &Crypto,
         creator: LookupHash,
         outbox_id: Uuid,
         envelope: Vec<u8>,
+        transfer: &[u8],
     ) -> Result<Self, PersistenceError> {
         let context = EnvelopeContext::usdt_proof(creator, outbox_id);
         let proof = crypto
             .decrypt(&context, &EncryptedEnvelope::from_bytes(envelope))
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        postcard::from_bytes(&proof).map_err(|_| PersistenceError::CorruptOrMissing)
+        let proof: Self =
+            postcard::from_bytes(&proof).map_err(|_| PersistenceError::CorruptOrMissing)?;
+        let named = crypto.usdt_transfer_lookup_hash(proof.signed.identity.as_bytes());
+        if named.as_bytes() != transfer {
+            return Err(PersistenceError::CorruptOrMissing);
+        }
+        Ok(proof)
     }
 }
 
@@ -121,7 +129,7 @@ impl UsdtOrders {
         seller: &[u8; 32],
     ) -> Result<Option<OffsetDateTime>, PersistenceError> {
         let transfer = signed.identity.as_bytes();
-        let transfer = self.crypto.usdt_transfer_lookup_hash(transfer);
+        let named = self.crypto.usdt_transfer_lookup_hash(transfer);
         let [buyer, seller] = [buyer, seller].map(|key| identity_lookup_hash(&self.crypto, key));
         let order: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope
@@ -135,7 +143,7 @@ impl UsdtOrders {
                AND COALESCE(invoice.reader_lookup_hash, preparation.reader_lookup_hash) = $2
                AND creators.creator_lookup_hash = $3",
         )
-        .bind(transfer.as_bytes().as_slice())
+        .bind(named.as_bytes().as_slice())
         .bind(buyer.as_bytes().as_slice())
         .bind(seller.as_bytes().as_slice())
         .fetch_optional(&self.pool)
@@ -144,7 +152,7 @@ impl UsdtOrders {
         let Some((order, envelope)) = order else {
             return Ok(None);
         };
-        let proof = StoredProof::open(&self.crypto, seller, order, envelope)?;
+        let proof = StoredProof::open(&self.crypto, seller, order, envelope, named.as_bytes())?;
         let transfer = proof.transfer.ok_or(PersistenceError::CorruptOrMissing)?;
         let holds = proof.signed == *signed && transfer.covers(payload, amount);
         Ok(holds.then_some(transfer.timestamp))

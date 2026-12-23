@@ -369,6 +369,8 @@ impl SellerSetup {
         let Some(body) = received.map_err(unavailable)? else {
             return Ok(None);
         };
+        // The wait can have taken a while.
+        let now_ms = setups.feeds.host().now_ms();
         let (bitcoin_account, usdt_address) =
             self.check_account(&body, &approved.identity, setups, now_ms)?;
         accepted.bitcoin_account = Some(bitcoin_account);

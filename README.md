@@ -262,10 +262,10 @@ address, so only the buyer's payment proof says which transfer paid which order.
 that made the transfer signs the proof for this buyer and this seller. The server looks the
 transfer up on the chain, and the order is paid once Paykit has credited it: the seller's other
 apps, such as their Bitkit, take payments to the same address, and Paykit credits each transfer
-only once. `usdt_arbitrum` is `null` until the server has found the transfer, and again after a
-reorg removes it. Otherwise it carries `tx_hash`, `observed_amount` (base-unit string),
-`confirmations`, `amount_matched`, `paid_on_time` and `finalized`, `not_credited` in the last
-case, and `payment_address` in the last two:
+only once. `usdt_arbitrum` is `null` until the server has found the transfer, again after a reorg
+removes it, and if the transfer belongs to something else, see below. Otherwise it carries `tx_hash`,
+`observed_amount` (base-unit string), `confirmations`, `amount_matched`, `paid_on_time` and
+`finalized`, `not_credited` in the last case, and `payment_address` in the last two:
 
 | The transfer | `confirmations` | `amount_matched` and `paid_on_time` | `paid_asset` |
 | --- | --- | --- | --- |
@@ -279,12 +279,23 @@ small, and otherwise one of:
 
 - `late`: its block came after the payment deadline.
 - `request_ended`: the order was canceled or declined before the credit.
-- `seller_disconnected`: the seller removed the app that could credit it.
-- `used_elsewhere`: Paykit has credited it to something else, or couldn't rule that out in nine
-  tries, which take about 45 minutes. A try counts only if the seller's Dispatch answered, so an
-  outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
-  then, and the reason stays. An order that is canceled after the seller removed the app in the
-  middle of a try gets it too.
+- `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
+  rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
+  A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
+  order that isn't paid otherwise can still be canceled then.
+
+A transfer that belongs to something else never pays the order, and nobody has to decide about it.
+The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
+That is so if:
+
+- Paykit has credited the transfer to something else, here or in another app of the seller;
+- another seller here with the same address has it;
+- the server saw it for an order or an invoice on Paykit v0.1;
+- the buyer reported it for several orders and it pays none of them: only the first one that the
+  server found it for shows it.
+
+A transfer that is shown can still turn out to belong to something else: one that was too late for
+one order can pay a later one, and then the first order shows `null`.
 
 `payment_address` is the account that the transfer came from as the chain shows it, `0x` and 40
 lower-case hex digits. It is there to help with a refund, only for orders on Paykit v0.2, and left
@@ -292,17 +303,13 @@ out in any doubt:
 
 - while the transfer can still be credited to an order here that the buyer reported it for, also
   after the seller has removed the app, because a new one would go on with it;
-- if the transfer has paid another order here, or Paykit couldn't rule out that it paid something
-  else, also after a cancellation;
-- on all orders but one, if the buyer reported the transfer for several: they show the same
-  `tx_hash`, and only the first one that the server found the transfer for has the address, once
-  the transfer is final on the others.
+- if Paykit couldn't rule out that it paid for something else, also after a cancellation.
 
 The server returns nothing by itself, and it doesn't know everything: a transfer that is late or
 too small here, or came for an order that has ended, can have paid something that the seller sold
 with their Bitkit. So before a refund the seller checks in their wallet that it paid nothing else.
 Refund a transfer only once it is `finalized`, and each `tx_hash` at most once: a transfer that was
-too late for one order can still pay a later one, and the address moves there.
+too late for one order can still pay a later one, which then shows it instead.
 
 Paykit doesn't know about refunds, so a refunded transfer can still be credited to another order of
 the same buyer that it fits, also a later one. Record each `tx_hash` you refund, and don't deliver an
@@ -345,10 +352,10 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
 - `setup_required`: the seller is unknown, or has to connect again and the question named an asset, or hasn't shared what was asked for. A seller adds a USDT address by connecting again.
-- `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app. Only a question without an asset gets this answer.
+- `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app or taking a right from it that it needs. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
-A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. `prepare` always reads the feed first.
+A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. The seller can also give the app its rights back in their wallet: the server looks for that every minute, so the status is `ready` again soon after. `prepare` always reads the feed first.
 
 ### Setup iframe
 

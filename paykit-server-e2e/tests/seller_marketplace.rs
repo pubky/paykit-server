@@ -489,30 +489,92 @@ fn a_seller_whose_app_cannot_send_gets_no_new_orders_until_it_can() {
         let (mut seller, buyer, _) = market(&world).await;
         let shop = Shop::start(&world).await;
         let reader = buyer.reader.to_string();
-        let refused = async |seller: &SellerWallet| {
-            let (status, answer) = shop.prepare(seller, &reader, "order-1").await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
-            assert_eq!(
-                answer["error"]["code"],
-                error("creator_session_unavailable")
-            );
-        };
         world.lose_account(&seller, true).await;
-        refused(&seller).await;
+        let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            error("creator_session_unavailable")
+        );
         world.lose_account(&seller, false).await;
 
-        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
-        let app = seller.app();
-        seller
-            .set_rights(app, vec![format!("paykit_request:{label}")])
-            .await;
-        refused(&seller).await;
+        take_rights(&world, &mut seller).await;
+        let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        assert_eq!(answer["error"]["code"], error("creator_session_invalid"));
 
         // The app goes on once the seller gives it back what it asked for.
         shop.set_up(&world, &mut seller).await;
         let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(world.next_address().await, 1);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller takes a right from the app that it needs. Returns the rights that it had.
+async fn take_rights(world: &World, seller: &mut SellerWallet) -> Vec<String> {
+    let app = seller.app();
+    let rights = seller.rights(app);
+    let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+    let less = vec![format!("paykit_request:{label}")];
+    assert_ne!(rights, less);
+    seller.set_rights(app, less).await;
+    rights
+}
+
+/// Nobody tells the server when a seller gives the app its rights back in their wallet. They have no
+/// open order, so the server doesn't follow their feed, and a shop that sees the status asks for no
+/// new one.
+#[test]
+fn a_seller_who_gives_the_app_its_rights_back_is_ready_again() {
+    run(async |world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let reader = buyer.reader.to_string();
+        let rights = take_rights(&world, &mut seller).await;
+        let refused = shop.prepare(&seller, &reader, "order-1").await;
+        assert_ne!(refused.0, StatusCode::OK, "{}", refused.1);
+        let gone = json!(["reconnect_required", "setup_required"]);
+        assert_eq!(shop.setup_status(&seller.creator).await, gone);
+
+        seller.set_rights(seller.app(), rights).await;
+        let ready = async {
+            while shop.setup_status(&seller.creator).await != json!(["ready", "ready"]) {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let ready = tokio::time::timeout(Duration::from_secs(90), ready).await;
+        ready.expect("the seller has to connect again");
+        let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// It doesn't wait for the server's next look at that seller.
+#[test]
+fn a_new_order_finds_out_that_the_app_has_its_rights_back() {
+    run(async |world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let reader = buyer.reader.to_string();
+        let prepare = async |seller: &SellerWallet| {
+            let (status, answer) = shop.prepare(seller, &reader, "order-1").await;
+            (status, answer["error"]["code"].clone())
+        };
+        let rights = take_rights(&world, &mut seller).await;
+        for _ in 0..2 {
+            let refused = (StatusCode::CONFLICT, error("creator_session_invalid"));
+            assert_eq!(prepare(&seller).await, refused);
+        }
+
+        seller.set_rights(seller.app(), rights).await;
+        // The app takes its new certificate with this read, and has read to the end with the next.
+        prepare(&seller).await;
+        assert_eq!(prepare(&seller).await, (StatusCode::OK, Value::Null));
         shop.stop().await;
         world.database.cleanup().await;
     });

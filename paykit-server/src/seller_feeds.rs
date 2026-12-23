@@ -13,7 +13,7 @@ use paykit_sdk_v02::{
     PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination,
 };
 use pubky_dispatch_client::{
-    app::{AppError, FeedWait, WaitPace},
+    app::{FeedWait, WaitPace},
     transport::BoxFuture,
 };
 use thiserror::Error;
@@ -27,7 +27,7 @@ use crate::{
     },
     runtime::{Runtime, TaskRegistry},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
-    seller_lookup::{answer, look_up},
+    seller_lookup::{Outcome, answer, look_up},
     seller_payments::usdt_transfer,
     usdt::ProvenTransfer,
     usdt_proof::is_usdt,
@@ -39,8 +39,8 @@ const WAIT_SECONDS: u32 = 25;
 const IDLE: Duration = Duration::from_secs(5 * 60);
 /// How often the server looks which apps it has to join, read or close.
 const UPKEEP: Duration = Duration::from_secs(60);
-/// How long one app may take to join before the next one's turn.
-const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long one app may take to join, or to be read once a day, before the next one's turn.
+const TURN: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Error)]
 pub enum SellerFeedError {
@@ -101,12 +101,21 @@ impl OpenApp {
 /// What the buyer of a request has answered.
 type Answer = ([u8; 32], PaymentRequestLifecycleState);
 
+/// Why a seller's app could do nothing the last time.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unusable {
+    /// This version can't read its state, however often it tries.
+    State,
+    /// Paykit refuses its certificate. The seller can give the app another one at any time.
+    Certificate,
+}
+
 pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
-    /// The sellers whose app didn't open the last time, because this version can't read its
-    /// state. It isn't stored, so an earlier version still serves them.
-    unreadable: StdMutex<HashSet<CreatorPubky>>,
+    /// The sellers whose app could do nothing the last time. It isn't stored, so another version
+    /// still serves them.
+    unusable: StdMutex<HashMap<CreatorPubky, Unusable>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -118,7 +127,7 @@ impl SellerFeeds {
         Self {
             host,
             seats: StdMutex::default(),
-            unreadable: StdMutex::default(),
+            unusable: StdMutex::default(),
             work: Arc::default(),
             runtime: None,
         }
@@ -200,9 +209,9 @@ impl SellerFeeds {
     {
         let mut app = Box::pin(self.open(creator, seat)).await?;
         let result = work(&mut app).await;
+        self.note_usable(creator, &result, Some(&app.paykit));
         match &result {
-            // The store takes nothing more from an app whose last write is in doubt.
-            Err(SellerAppError::Paykit(PaykitError::Client(AppError::Store(_)))) => {}
+            Err(error) if error.closes_store() => {}
             // To an app that is out of date, what a later opening did can look like an
             // intruder's work.
             Err(error) if error.needs_reconnect() => {
@@ -225,13 +234,21 @@ impl SellerFeeds {
     /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's own
     /// [`SellerFeedError::App`], also when the seller has to connect again.
     pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
-        let creator = self.host.apps().load(id).await?.creator;
+        let app = self.host.apps().load(id).await?;
+        let creator = app.creator.clone();
         self.on_seat(&creator, move |feeds, creator, seat| {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
-                feeds.note_readable(creator, &connected);
+                feeds.note_usable(creator, &connected, None);
+                // An app that is in use ends at its next use. Nobody uses one that never joined.
+                if let Err(error) = &connected
+                    && error.needs_reconnect()
+                    && !error.is_unreadable()
+                {
+                    feeds.host.apps().never_joins(&app).await?;
+                }
                 connected.map_err(SellerFeedError::App)
             })
         })
@@ -265,7 +282,7 @@ impl SellerFeeds {
     pub async fn resume(self: &Arc<Self>) -> Result<usize, SellerFeedError> {
         let mut waiting = 0;
         for id in self.host.apps().not_joined().await? {
-            let joined = tokio::time::timeout(JOIN_TIMEOUT, self.connect(id)).await;
+            let joined = tokio::time::timeout(TURN, self.connect(id)).await;
             waiting += usize::from(!matches!(joined, Ok(Ok(_))));
         }
         Ok(waiting)
@@ -307,14 +324,35 @@ impl SellerFeeds {
         creator: &CreatorPubky,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
+            Box::pin(feeds.read_app(creator, seat))
+        })
+        .await
+    }
+
+    async fn read_app(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+    ) -> Result<(bool, FeedWait), SellerFeedError> {
+        let (requests, seller) = (self.host.requests().clone(), creator.clone());
+        let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
+        let (finished, wait) = read.await?;
+        if finished {
+            self.host.apps().mark_read(creator).await?;
+        }
+        Ok((finished, wait))
+    }
+
+    /// Like [`Self::read`], but leaves the app open only if it was so before.
+    async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
-                let read = feeds.use_app(creator, seat, |app| read_news(app, requests, seller));
-                let (finished, wait) = read.await?;
-                if finished {
-                    feeds.host.apps().mark_read(creator).await?;
+                let was_open = seat.is_some();
+                let read = feeds.read_app(creator, seat).await;
+                if !was_open {
+                    *seat = None;
                 }
-                Ok((finished, wait))
+                read.map(|_| ())
             })
         })
         .await
@@ -377,58 +415,97 @@ impl SellerFeeds {
     /// Reads the feed of every seller whose last read is a day old. Between two orders nothing
     /// in it is urgent: the Dispatch keeps it, and the app only renews its keys and learns
     /// whether the seller has removed it.
+    ///
+    /// A seller whose certificate Paykit refuses is read each time. Nobody tells the server when
+    /// they give the app its rights back, and until it knows they get no orders.
     pub async fn read_quiet_sellers(self: &Arc<Self>) -> Result<(), SellerFeedError> {
+        let refused = self.refused();
+        for creator in &refused {
+            self.read_in_turn(creator).await;
+        }
         for id in self.host.apps().unread_for_a_day().await? {
-            // A seller whose app or Dispatch fails is due again at the next call, and holds up
-            // nobody else.
-            if let Ok(app) = self.host.apps().load(id).await {
-                let _ = self.read(&app.creator).await;
+            if let Ok(app) = self.host.apps().load(id).await
+                && !refused.contains(&app.creator)
+            {
+                self.read_in_turn(&app.creator).await;
             }
         }
-        let sellers = self.unreadable();
+        let sellers = self.unusable();
         if sellers > 0 {
             tracing::warn!(
-                event = "paykit_seller_state_unreadable",
+                event = "paykit_seller_apps_unusable",
                 sellers,
-                "This version can't read the stored state of these sellers, who have to connect again"
+                "This version can't use the state or the certificate of these sellers' apps, and they \
+                 have to connect again"
             );
         }
         Ok(())
     }
 
-    /// How many sellers have to connect again because this version can't read their state. The
-    /// daily read finds them all.
-    pub fn unreadable(&self) -> usize {
-        lock(&self.unreadable).len()
+    /// A seller whose app or Dispatch fails or takes too long is due again at the next call, and
+    /// holds up nobody else.
+    async fn read_in_turn(self: &Arc<Self>, creator: &CreatorPubky) {
+        let _ = tokio::time::timeout(TURN, self.read_quiet(creator)).await;
     }
 
-    /// Whether the seller is one of [`Self::unreadable`].
-    pub fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unreadable).contains(creator)
+    /// The sellers whose certificate Paykit refused the last time.
+    fn refused(&self) -> HashSet<CreatorPubky> {
+        let unusable = lock(&self.unusable);
+        let refused = unusable
+            .iter()
+            .filter(|(_, why)| **why == Unusable::Certificate);
+        refused.map(|(creator, _)| creator.clone()).collect()
     }
 
-    fn note_readable<T>(&self, creator: &CreatorPubky, opened: &Result<T, SellerAppError>) {
-        match opened {
-            Ok(_) => {
-                lock(&self.unreadable).remove(creator);
+    /// How many sellers have to connect again because this version can't use the state or the
+    /// certificate of their app. The daily read finds them all.
+    pub fn unusable(&self) -> usize {
+        lock(&self.unusable).len()
+    }
+
+    /// Whether the seller is one of [`Self::unusable`].
+    pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
+        lock(&self.unusable).contains_key(creator)
+    }
+
+    /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. With a
+    /// certificate that Paykit refuses, `app` does nothing until the seller renews it.
+    fn note_usable<T>(
+        &self,
+        creator: &CreatorPubky,
+        result: &Result<T, SellerAppError>,
+        app: Option<&Paykit>,
+    ) {
+        let why = if app.is_some_and(|app| app.certificate_refused().is_some()) {
+            Unusable::Certificate
+        } else if matches!(result, Err(error) if error.is_unreadable()) {
+            Unusable::State
+        } else {
+            if result.is_ok() {
+                lock(&self.unusable).remove(creator);
             }
-            Err(error) if error.is_unreadable() => {
-                lock(&self.unreadable).insert(creator.clone());
-            }
-            Err(_) => {}
-        }
+            return;
+        };
+        lock(&self.unusable).insert(creator.clone(), why);
     }
 
     /// Closes every app that nobody has used for `idle`, and forgets the seats without one.
     pub fn close_idle(&self, idle: Duration) {
-        lock(&self.seats).retain(|_, seat| match Arc::get_mut(seat) {
-            Some(seat) => {
-                let open = seat.get_mut();
-                open.as_ref()
-                    .is_some_and(|open| open.used_at.elapsed() < idle)
+        // They are dropped after the lock, because the others wait for it.
+        let mut closed = Vec::new();
+        lock(&self.seats).retain(|_, seat| {
+            let Some(seat) = Arc::get_mut(seat) else {
+                // Somebody uses it or waits for it.
+                return true;
+            };
+            let open = seat.get_mut();
+            let used = open
+                .as_ref()
+                .is_some_and(|open| open.used_at.elapsed() < idle);
+            if !used {
+                closed.extend(open.take());
             }
-            // Somebody uses it or waits for it.
-            None => true,
+            used
         });
     }
 
@@ -483,7 +560,8 @@ impl SellerFeeds {
         }
         let app = self.host.apps().load(id).await?;
         let opened = Box::pin(self.host.open(&app)).await;
-        self.note_readable(creator, &opened);
+        let app = opened.as_ref().ok().map(|(paykit, _)| paykit);
+        self.note_usable(creator, &opened, app);
         let (paykit, store) = opened?;
         Ok(OpenApp::new(id, paykit, store))
     }
@@ -538,11 +616,8 @@ async fn record_news(
         Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    // The request of an order can still wait, or be in a record that the app can't open and
-    // doesn't list. Another one could look like it until then.
-    let complete =
-        all_sent && !unclear.is_empty() && app.paykit.payee_activity_left_out().await? == 0;
-    let decided = if complete {
+    // The request of an order can still wait. Another one could look like it until then.
+    let decided = if all_sent && !unclear.is_empty() {
         look_up(&mut app.paykit, unclear, &mut activity).await
     } else {
         Ok((Vec::new(), true))
@@ -552,10 +627,11 @@ async fn record_news(
         return Ok(false);
     }
     let mut recorded_all = true;
-    for (order, request) in decided.iter().flat_map(|(orders, _)| orders) {
-        let recorded = match request {
-            Some(request) => requests.sent(creator, order.attempt, request).await,
-            None => requests.not_sent(order.attempt, true).await,
+    for (order, outcome) in decided.iter().flat_map(|(orders, _)| orders) {
+        let recorded = match outcome {
+            Outcome::Sent(request) => requests.sent(creator, order.attempt, request).await,
+            Outcome::NotSent => requests.not_sent(order.attempt, true).await,
+            Outcome::Unknown => requests.unknown(order.attempt).await,
         };
         // Trouble with one order holds up neither the others nor the answers.
         if recorded.is_err() {

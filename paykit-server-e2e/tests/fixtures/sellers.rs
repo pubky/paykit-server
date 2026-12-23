@@ -534,6 +534,13 @@ impl SellerWallet {
         app.app_id
     }
 
+    /// The rights that this app has now.
+    pub fn rights(&self, app_id: [u8; 16]) -> Vec<String> {
+        let mut apps = self.signer.apps().unwrap().into_iter();
+        let app = apps.find(|app| app.app_id == app_id).unwrap();
+        app.cert.unwrap().scopes().to_vec()
+    }
+
     /// Removes a shop's app from the seller's apps.
     pub async fn remove(&mut self, app_id: [u8; 16]) {
         let confirmed = UserConfirmed::shown_and_confirmed();

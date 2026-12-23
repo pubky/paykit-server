@@ -7,6 +7,9 @@
 //!
 //! Another app of the seller can have used the same reference, and so can an order from before
 //! each had to have its own. An order takes a request only if no other one could be meant.
+//!
+//! The app doesn't list a record that it can't open, and only counts it. That can be of any order
+//! whose request it doesn't show. Nobody can tell then whether the request went out.
 
 use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, PaymentReference, Refusal};
 use time::OffsetDateTime;
@@ -18,17 +21,26 @@ use crate::{
     seller_payments::usdt_transfer,
 };
 
-/// Decides for each of the `unclear` orders what became of its request: the request that went
-/// out, or `None` if nothing did. An order that this can't tell of yet is left out, and the next
-/// read decides. Also returns `false` if that is for trouble that can pass.
+/// What the seller's app knows of the request of an order.
+pub(crate) enum Outcome {
+    /// It went out.
+    Sent(SentRequest),
+    NotSent,
+    /// The app can't tell, and that doesn't pass by itself.
+    Unknown,
+}
+
+/// Finds out for each of the `unclear` orders what became of its request. One for which trouble
+/// that can pass prevents that is left out, and the next read decides. Also returns `false` then.
 ///
-/// `sales` are the requests in the app's records. The app must have read its feed to the end, have
-/// nothing left to send again and be able to open every record.
+/// `sales` are the requests in the app's records. The app must have read its feed to the end and
+/// have nothing left to send again.
 pub(crate) async fn look_up(
     paykit: &mut Paykit,
     unclear: Vec<UnclearRequest>,
     sales: &mut [PayeeActivity],
-) -> Result<(Vec<(UnclearRequest, Option<SentRequest>)>, bool), SellerAppError> {
+) -> Result<(Vec<(UnclearRequest, Outcome)>, bool), SellerAppError> {
+    let lists_all = paykit.payee_activity_left_out().await? == 0;
     let mut decided = Vec::new();
     let mut looked_up_all = true;
     for order in &unclear {
@@ -37,25 +49,40 @@ pub(crate) async fn look_up(
         };
         let alone = unclear.iter().filter(like_it).count() == 1;
         let mut found = sales.iter_mut().filter(|sale| may_be_of(sale, order));
-        match (found.next(), found.next()) {
+        let outcome = match (found.next(), found.next()) {
             (Some(sale), None) if alone => match recorded(paykit, order, sale).await {
-                Ok(request) => decided.push((order.clone(), Some(request))),
+                Ok(request) => Outcome::Sent(request),
                 Err(error) if error.ends_use() => return Err(error),
                 // Trouble with one order doesn't hold up the others.
                 Err(error) => {
-                    looked_up_all &= !error.is_wait();
                     tracing::warn!(
                         event = "paykit_unclear_request_lookup_failed",
                         "The request of an order can't be looked up in the seller's app"
                     );
+                    if error.is_wait() {
+                        looked_up_all = false;
+                        continue;
+                    }
+                    Outcome::Unknown
                 }
             },
-            (Some(_), _) => tracing::warn!(
-                event = "paykit_unclear_request_ambiguous",
-                "A request in a seller's app could be the one of an order, or belong to another"
-            ),
-            (None, _) => decided.push((order.clone(), None)),
-        }
+            (Some(_), _) => {
+                tracing::warn!(
+                    event = "paykit_unclear_request_ambiguous",
+                    "A request in a seller's app could be the one of an order, or belong to another"
+                );
+                Outcome::Unknown
+            }
+            (None, _) if lists_all => Outcome::NotSent,
+            (None, _) => {
+                tracing::warn!(
+                    event = "paykit_unclear_request_unreadable",
+                    "A seller's app can't open a record that could be of an order's request"
+                );
+                Outcome::Unknown
+            }
+        };
+        decided.push((order.clone(), outcome));
     }
     Ok((decided, looked_up_all))
 }

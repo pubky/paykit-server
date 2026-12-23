@@ -297,7 +297,7 @@ impl SellerOrders {
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
-                        requests.refused(&request).await?;
+                        in_time(requests.refused(store, &request).await?)?;
                         continue;
                     };
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
@@ -305,10 +305,14 @@ impl SellerOrders {
                     }
                     match give(paykit, store, &requests, &seller, sale, &request).await {
                         Ok(Given::Done) => {}
-                        Ok(Given::Refused) => requests.refused(&request).await?,
+                        Ok(Given::Refused) => {
+                            in_time(requests.refused(store, &request).await?)?;
+                        }
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
-                        Ok(Given::Later) | Err(_) => requests.give_later(&request).await?,
+                        Ok(Given::Later) | Err(_) => {
+                            in_time(requests.give_later(store, &request).await?)?;
+                        }
                     }
                 }
                 Ok(())
@@ -411,6 +415,15 @@ fn can_go_later(error: &PaykitError) -> bool {
     )
 }
 
+/// Ends the use of an app that a later opening has taken over, so that nothing was `recorded`.
+fn in_time(recorded: bool) -> Result<(), SellerAppError> {
+    if recorded {
+        Ok(())
+    } else {
+        Err(seller_app::in_use())
+    }
+}
+
 /// How a try to give a buyer what they are owed has ended.
 enum Given {
     /// They have it, or never get it. That is recorded.
@@ -459,14 +472,17 @@ async fn give(
                     message
                 }
                 Receipt::Unclear => return Ok(Given::Later),
-                Receipt::None(given) => {
+                Receipt::None { given, elsewhere } => {
                     let over = matches!(given, Given::Done);
                     if request.uncredited {
+                        if elsewhere {
+                            requests.credited_elsewhere(request).await?;
+                        }
                         if over {
                             requests.given(request).await?;
                         }
-                    } else if !requests.no_receipt(store, request, over).await? {
-                        return Err(seller_app::in_use());
+                    } else {
+                        in_time(requests.no_receipt(store, request, over).await?)?;
                     }
                     return Ok(given);
                 }
@@ -491,8 +507,9 @@ enum Receipt {
     Issued(String),
     /// The app doesn't know yet whether its message counts.
     Unclear,
-    /// There is none, and the try has ended like this.
-    None(Given),
+    /// There is none, and the try has ended as `given`. `elsewhere`: the seller already has the
+    /// payment for something else.
+    None { given: Given, elsewhere: bool },
 }
 
 /// Makes the receipt for the proof of an order, unless there is one. For a USDT transfer that is
@@ -526,8 +543,10 @@ async fn receipt(paykit: &mut Paykit, sale: &PayeeActivity) -> Result<Receipt, S
         return Ok(Receipt::Unclear);
     }
     // A request takes only one proof, so one that doesn't fit the order ends it.
-    let never = is_refused(&record) || credited_elsewhere(paykit, &sale.record).await?;
-    Ok(Receipt::None(if never { Given::Done } else { ended }))
+    let elsewhere = credited_elsewhere(paykit, &sale.record).await?;
+    let never = elsewhere || is_refused(&record);
+    let given = if never { Given::Done } else { ended };
+    Ok(Receipt::None { given, elsewhere })
 }
 
 /// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns
