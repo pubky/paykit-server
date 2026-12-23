@@ -20,10 +20,9 @@ trusted_proxy_hops = 0
 # Configure exact HTTP(S) origins, or use ["*"] alone to accept any valid
 # HTTP(S) parent. Even with "*", CSP and postMessage use the caller's concrete origin.
 allowed_origins = ["https://app.example.invalid"]
-# Keep false outside the controlled local Locks demo. When true, each setup flow
-# writes its bearer-secret authorization URL to one log event. The operator owns
-# log access and retention. The Locks-generated local config is the sole planned
-# true setting.
+# Keep false outside a local test setup. When true, each setup flow writes its
+# bearer-secret authorization URL to one log event. The operator owns log access
+# and retention.
 log_authorization_url = false
 # Optional Pubky AUTH relay inbox written into setup QR codes. Bitkit posts the
 # approval to whichever relay the QR names. Omit to use the paykit.network
@@ -32,8 +31,7 @@ log_authorization_url = false
 # auth_relay = "https://relay.example.invalid/inbox"
 
 [paykit]
-# Stable grant owner checked by Paykit Server and by the local-demo companion
-# Cargo example. Required exactly as shown; missing or other values are rejected.
+# Required exactly as shown; missing or other values are rejected.
 client_id = "app.paykit.server"
 app_id = "paykit-server"
 # How long an invoice can be paid, from its creation. A payment has to be started a
