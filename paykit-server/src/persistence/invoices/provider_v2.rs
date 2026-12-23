@@ -588,7 +588,7 @@ impl InvoiceStore {
             "USDT" => ProviderV2Asset::Usdt,
             _ => return Err(PersistenceError::CorruptOrMissing),
         };
-        let rail_status = if asset == ProviderV2Asset::Usdt {
+        let rail_status = if asset == ProviderV2Asset::Usdt && !open {
             let mut status_tx = self
                 .pool
                 .begin()

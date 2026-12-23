@@ -421,3 +421,26 @@ fn a_transfer_for_a_withdrawn_request_opens_no_lock() {
         world.database.cleanup().await;
     });
 }
+
+/// Locks ends a purchase for good if it hears of a payment before the request is accepted.
+#[test]
+fn an_open_request_shows_no_payment() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        shop.ask_v2(&world, FIRST).await;
+        let payment = Payment(1, &[(FIRST, AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        let bundle = parse_bundle_id(FIRST).unwrap();
+        let status = async || {
+            let creator = &shop.creator.creator;
+            let status = invoices(&world).provider_v2_status(creator, &bundle).await;
+            let status = status.unwrap().unwrap();
+            let state = (status.request_state.as_str(), status.payment_state);
+            (state, status.bitcoin.is_some())
+        };
+        assert_eq!(status().await, (("proposed", "undetected"), false));
+        payment.seen(&world, Some(1), now()).await;
+        assert_eq!(status().await, (("accepted", "confirmed"), true));
+        world.database.cleanup().await;
+    });
+}
