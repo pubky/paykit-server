@@ -840,7 +840,12 @@ async fn start_queued_replacement_server(
 async fn first_session_failure_revokes_http_admission_before_reacquisition() {
     let database = TestDatabase::create().await;
     let proxy = ToggleProxy::start(database.database_url()).await;
-    let server = start_server_holding_the_lock(config_with_url(&proxy.database_url)).await;
+    let timing = ProcessLockTiming {
+        check_interval: HEALTHY_CHECK_INTERVAL,
+        ..SERVER_LOCK_TIMING
+    };
+    let config = config_with_url(&proxy.database_url);
+    let server = start_server_holding_the_lock_with_timing(config, timing).await;
 
     assert_eq!(
         creator_held_status(server.address, TRUSTED_KEY).await,
