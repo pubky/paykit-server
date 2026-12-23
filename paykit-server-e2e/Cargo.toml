@@ -43,6 +43,7 @@ paykit-lib.workspace = true
 paykit-lib-v02 = { workspace = true, features = ["signer"] }
 paykit-sdk-v02 = { workspace = true, features = ["test-support"] }
 pubky.workspace = true
+pubky-dispatch.workspace = true
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
 pubky-dispatch-harness.workspace = true
 pubky-testnet.workspace = true

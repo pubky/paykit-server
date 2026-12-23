@@ -46,7 +46,7 @@ Before submitting changes, read [`CONTRIBUTING.md`](CONTRIBUTING.md). Report sec
 
 The [architecture contract](docs/architecture.md) describes who owns which state and how payments
 find their order. Rust dependencies pin
-`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc5` release tag in `Cargo.toml`, as
+`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc7` release tag in `Cargo.toml`, as
 `paykit-sdk-v02` and `paykit-lib-v02`. `paykit-lib` `v0.1.1-rc9` is there for the types in which
 orders are stored. Paykit release candidates are published as Git tags, not on crates.io. Direct
 `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.

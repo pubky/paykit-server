@@ -284,9 +284,9 @@ impl SellerRequests {
         }
     }
 
-    /// The seller's orders whose request still has to go out, oldest first. An order that is
-    /// paid already waits, as long as its payment stands. One that is outdated never goes out, see
-    /// [`Self::end_outdated`].
+    /// The seller's orders whose request can go out now, oldest first. An order that is paid
+    /// already waits, as long as its payment stands, and so does one whose last tries failed. One
+    /// that is outdated never goes out, see [`Self::end_outdated`].
     pub async fn unsent(&self, creator: &CreatorPubky) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(&format!(
             "WITH {PAID_ORDERS}
@@ -294,6 +294,7 @@ impl SellerRequests {
              JOIN creators ON creators.id = outbox.creator_id
              WHERE creators.creator_lookup_hash = $1 AND {UNSENT} AND NOT outbox.outdated
                AND NOT {PAYMENT_SEEN}
+               AND outbox.next_attempt_at <= NOW()
              ORDER BY outbox.created_at, outbox.id"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
@@ -360,8 +361,8 @@ impl SellerRequests {
         let token = Uuid::new_v4();
         sqlx::query(
             "UPDATE outbox
-             SET status = $2, claim_token = $3, next_attempt_at = NOW(), failure_count = 0,
-                 error_class = $4, updated_at = NOW()
+             SET status = $2, claim_token = $3, next_attempt_at = NOW(), error_class = $4,
+                 updated_at = NOW()
              WHERE id = $1",
         )
         .bind(id)
@@ -446,7 +447,7 @@ impl SellerRequests {
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4, error_class = NULL,
                  owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
-                 updated_at = NOW()
+                 failure_count = 0, updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $5",
         )
         .bind(attempt.order)
@@ -487,14 +488,20 @@ impl SellerRequests {
     }
 
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
-    /// has been canceled. One that names an account or address that the seller has left waits for
-    /// [`Self::end_outdated`].
+    /// has been canceled. The first new try can follow at once, and later ones wait ten seconds,
+    /// thirty, and then a minute each. One that names an account or address that the seller has
+    /// left waits for [`Self::end_outdated`].
     pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(
             "UPDATE outbox
              SET status = CASE WHEN ($2 OR outdated) AND canceled_at IS NULL THEN 'queued'
                                ELSE 'permanently_failed' END,
-                 error_class = NULL, updated_at = NOW()
+                 error_class = NULL,
+                 next_attempt_at = NOW() + LEAST(
+                     INTERVAL '10 seconds' * (POWER(2, LEAST(failure_count, 10)) - 1),
+                     INTERVAL '1 minute'
+                 ),
+                 failure_count = failure_count + 1, updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
         .bind(attempt.order)

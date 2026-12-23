@@ -768,7 +768,7 @@ pub async fn damage_record(world: &World, creator: &CreatorPubky) {
     let damaged = world.setups.feeds.with(creator, |paykit| {
         Box::pin(async move {
             Box::pin(paykit.receive(None)).await?;
-            let sale = paykit.payee_activity().await?.remove(0);
+            let sale = paykit.payee_activity().await?.entries.remove(0);
             let app = paykit.app_mut();
             let unknown = Some(br#"{"v":99}"#.as_slice());
             let write = app.held_record_op(&sale.record, unknown, Vec::new());
