@@ -37,7 +37,7 @@ use paykit_server_e2e::{
     postgres::TestDatabase,
 };
 use pubky_dispatch_client::{
-    app::Protocol as _,
+    app::{HomeserverReader, Protocol as _},
     approval::ApprovalLink,
     clock::{Clock, TestClock},
     store::MemoryStore,
@@ -88,7 +88,12 @@ impl World {
             .build()
             .unwrap();
         let setups = SellerSetups {
-            feeds: Arc::new(SellerFeeds::new(host(database.pool(), &crypto, &dispatch))),
+            feeds: Arc::new(SellerFeeds::new(host(
+                database.pool(),
+                &crypto,
+                &dispatch,
+                Arc::clone(dispatch.files()) as _,
+            ))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -115,7 +120,13 @@ impl World {
 
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
-        host(pool, &self.crypto, &self.dispatch)
+        let files = Arc::clone(self.dispatch.files()) as _;
+        host(pool, &self.crypto, &self.dispatch, files)
+    }
+
+    /// The server's side that reads everybody's public files from here.
+    pub fn host_reading(&self, files: Arc<dyn HomeserverReader>) -> SellerAppHost {
+        host(self.database.pool(), &self.crypto, &self.dispatch, files)
     }
 
     /// The configuration of a whole server that trusts [`SHOP_KEY`].
@@ -563,14 +574,19 @@ impl Protocol for Chat {
     }
 }
 
-fn host(pool: &PgPool, crypto: &Arc<Crypto>, dispatch: &DispatchWorld) -> SellerAppHost {
+fn host(
+    pool: &PgPool,
+    crypto: &Arc<Crypto>,
+    dispatch: &DispatchWorld,
+    homeserver: Arc<dyn HomeserverReader>,
+) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
         pool,
         Arc::clone(crypto),
         SellerAppEnv {
             transport: dispatch.transport(),
-            homeserver: Arc::clone(dispatch.files()) as _,
+            homeserver,
             rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,

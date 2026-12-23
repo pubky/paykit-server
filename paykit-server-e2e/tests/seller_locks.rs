@@ -1,15 +1,20 @@
 //! The Locks server's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! creators' and readers' wallets, and the server's own workers.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, requested};
 use orders::{market, now, pay_request, references};
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
+    application::create_invoice::{ReaderWalletError, ReaderWallets},
     domain::locks::{ReaderPubky, parse_reader},
     persistence::identity_key,
+};
+use pubky_dispatch_client::{
+    app::HomeserverReader,
+    transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::Running as Locks;
@@ -154,6 +159,37 @@ fn a_reader_needs_a_wallet_that_pays() {
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
         assert_eq!(answer["error"]["code"], "reader_registry_malformed");
         locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Homeservers that fail for every file but the identities.
+struct NoRecords(Arc<dyn HomeserverReader>);
+
+impl HomeserverReader for NoRecords {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if path == IDENTITY_PATH {
+            return self.0.get(identity, path);
+        }
+        Box::pin(async { Err(TransportError::Timeout) })
+    }
+}
+
+#[test]
+fn nobody_knows_a_readers_wallet_while_their_homeserver_fails() {
+    run(async |world| {
+        let requester = world.requester("requester").await;
+        let reader = world.buyer("reader").await.reader;
+        let files = Arc::clone(world.dispatch.files());
+        let host = world.host_reading(Arc::new(NoRecords(files)));
+        for reader in [requester, reader] {
+            let wallet = host.wallet(&reader).await;
+            assert_eq!(wallet, Err(ReaderWalletError::Unavailable));
+        }
         world.database.cleanup().await;
     });
 }
