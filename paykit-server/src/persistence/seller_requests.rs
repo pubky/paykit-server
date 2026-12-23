@@ -14,9 +14,17 @@ use crate::{
 };
 
 /// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
-/// begun one before its seller moved over, and keeps it for as long as its lease runs.
+/// tried one before its seller moved over, and failed before it could send it.
 const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal'
-    AND (outbox.status IN ('queued', 'retryable')
+    AND (outbox.status = 'queued'
+         OR (outbox.status = 'retryable' AND outbox.error_class <> 'payment_request_proposal'))";
+
+/// Which rows of `outbox` are requests that the Paykit v0.1 sender may have sent before its seller
+/// moved over: it failed at the last step, or stopped without a word. An order gets one request in
+/// its life, so these never go out again.
+const MAYBE_SENT: &str = "outbox.intent_kind = 'payment_request_proposal'
+    AND ((outbox.status = 'retryable'
+          AND COALESCE(outbox.error_class, 'payment_request_proposal') = 'payment_request_proposal')
          OR (outbox.status = 'leased' AND outbox.lease_expires_at <= CLOCK_TIMESTAMP()))";
 
 /// Which rows of `outbox` belong to an order whose payment has been seen, next to
@@ -25,6 +33,10 @@ const PAYMENT_SEEN: &str = "EXISTS (
     SELECT 1 FROM timely_payments
     WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)
 )";
+
+/// The error of an order that ended before its request went out. It tells Locks that the order has
+/// expired.
+const EXPIRED: &str = "proposal_expired";
 
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the
 /// deadlines work.
@@ -218,21 +230,22 @@ impl SellerRequests {
             let expires_at = intent.proposal_expires_at().ok().flatten();
             open && expires_at.is_none_or(|expires_at| now < expires_at)
         });
-        let status = if intent.is_some() {
-            "sending"
+        let (status, error) = if intent.is_some() {
+            ("sending", None)
         } else {
-            "permanently_failed"
+            ("permanently_failed", Some(EXPIRED))
         };
         // What the older sender noted about its tries is over.
         sqlx::query(
             "UPDATE outbox
              SET status = $2, lease_owner = NULL, claim_token = NULL, lease_expires_at = NULL,
-                 next_attempt_at = NOW(), failure_count = 0, error_class = NULL,
+                 next_attempt_at = NOW(), failure_count = 0, error_class = $3,
                  updated_at = NOW()
              WHERE id = $1",
         )
         .bind(id)
         .bind(status)
+        .bind(error)
         .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
@@ -379,9 +392,10 @@ impl SellerRequests {
 
     /// Records what the buyers have answered, by the hash of each request. A request with an
     /// answer has arrived, whatever is known of its message, but the seller's own cancellation
-    /// is none. From a proof on, its buyer is owed a receipt. An order that has been declined or
-    /// canceled stays so, and a payment for it gets no receipt. One that was paid without a proof
-    /// can't be declined or canceled any more, also not by the server's own [`Owed::Closing`].
+    /// is none, nor is that of a request that couldn't arrive any more. From a proof on, its
+    /// buyer is owed a receipt. An order that has been declined or canceled stays so, and a
+    /// payment for it gets no receipt. One that was paid without a proof can't be declined or
+    /// canceled any more, also not by the server's own [`Owed::Closing`].
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
@@ -405,11 +419,11 @@ impl SellerRequests {
                    AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
                  RETURNING outbox.id, lifecycle.request_state = 'proof_submitted' AS proven,
                            lifecycle.request_state = 'canceled'
-                               AND outbox.canceled_at IS NOT NULL AS withdrawn
+                               AND (outbox.canceled_at IS NOT NULL
+                                    OR outbox.status = 'permanently_failed') AS withdrawn
              )
              UPDATE outbox
-             SET status = CASE WHEN status IN ('sent', 'waiting_for_buyer') AND NOT withdrawn
-                               THEN 'delivered' ELSE status END,
+             SET status = CASE WHEN withdrawn THEN status ELSE 'delivered' END,
                  owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
                  next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
                  failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
@@ -433,11 +447,12 @@ impl SellerRequests {
              SET request_state = 'proposal_expired', last_event_at = NOW(), updated_at = NOW()
              WHERE request_state = 'proposed' AND proposal_expires_at <= NOW()",
             &format!(
-                "UPDATE outbox SET status = 'permanently_failed', updated_at = NOW()
+                "UPDATE outbox
+                 SET status = 'permanently_failed', error_class = '{EXPIRED}', updated_at = NOW()
                  FROM seller_apps
                  WHERE seller_apps.creator_id = outbox.creator_id
-                   AND {UNSENT}
-                   AND (seller_apps.stage = 'ended' OR EXISTS (
+                   AND (({UNSENT} AND seller_apps.stage = 'ended')
+                        OR (({UNSENT} OR {MAYBE_SENT}) AND (EXISTS (
                             SELECT 1 FROM marketplace_payment_preparations preparation
                             WHERE preparation.id = outbox.marketplace_preparation_id
                               AND preparation.payment_deadline <= NOW()
@@ -445,7 +460,7 @@ impl SellerRequests {
                             SELECT 1 FROM invoices
                             WHERE invoices.id = outbox.invoice_id
                               AND invoices.payment_deadline <= NOW()
-                        ))"
+                        ))))"
             ),
         ] {
             sqlx::query(statement)
