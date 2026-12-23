@@ -521,11 +521,14 @@ impl SellerRequests {
     /// declined or canceled any more, also not by the server's own [`Owed::Closing`]: an answer
     /// and a payment that come at once are recorded one after the other, by the lock on the
     /// order's row.
+    ///
+    /// `false`: the payment of one that was declined or canceled can still be undone, and then that
+    /// has to be recorded after all.
     pub async fn answered(
         &self,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<bool, PersistenceError> {
         self.record_answers(&self.pool, creator, answers).await
     }
 
@@ -534,14 +537,16 @@ impl SellerRequests {
         database: impl PgExecutor<'_>,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<bool, PersistenceError> {
         let (requests, states): (Vec<_>, Vec<_>) = answers
             .iter()
             .map(|(request, state)| (alloy_primitives::hex::encode(request), state.as_str()))
             .unzip();
-        sqlx::query(
+        sqlx::query_scalar(
             "WITH answers AS (
-                 SELECT outbox.id, answer.request, answer.state
+                 SELECT outbox.id, answer.request, answer.state, outbox.owed,
+                        outbox.paid_unproven_at IS NOT NULL
+                            AND answer.state <> 'proof_submitted' AS too_late
                  FROM UNNEST($2::TEXT[], $3::TEXT[]) AS answer(request, state)
                  JOIN outbox ON outbox.request_hash = DECODE(answer.request, 'hex')
                  JOIN creators ON creators.id = outbox.creator_id
@@ -549,34 +554,34 @@ impl SellerRequests {
                    ON lifecycle.sdk_payment_request_id = answer.request
                  WHERE creators.creator_lookup_hash = $1
                    AND lifecycle.request_state <> answer.state
-                   AND (outbox.paid_unproven_at IS NULL OR answer.state = 'proof_submitted')
                  ORDER BY outbox.id
                  FOR UPDATE OF outbox
              ), answered AS (
                  UPDATE payment_request_lifecycles lifecycle
                  SET request_state = answers.state, last_event_at = NOW(), updated_at = NOW()
                  FROM answers
-                 WHERE lifecycle.sdk_payment_request_id = answers.request
+                 WHERE lifecycle.sdk_payment_request_id = answers.request AND NOT too_late
                    AND lifecycle.request_state NOT IN ('rejected', 'canceled', 'proof_submitted')
                  RETURNING answers.id, answers.state = 'proof_submitted' AS proven,
                            answers.state = 'canceled' AS canceled
+             ), recorded AS (
+                 UPDATE outbox
+                 SET status = CASE WHEN canceled AND (canceled_at IS NOT NULL
+                                                      OR status = 'permanently_failed')
+                                   THEN status ELSE 'delivered' END,
+                     owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
+                     next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
+                     failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
+                     updated_at = NOW()
+                 FROM answered WHERE outbox.id = answered.id
              )
-             UPDATE outbox
-             SET status = CASE WHEN canceled AND (canceled_at IS NOT NULL
-                                                  OR status = 'permanently_failed')
-                               THEN status ELSE 'delivered' END,
-                 owed = CASE WHEN proven AND canceled_at IS NULL THEN 'receipt' ELSE owed END,
-                 next_attempt_at = CASE WHEN proven THEN NOW() ELSE next_attempt_at END,
-                 failure_count = CASE WHEN proven THEN 0 ELSE failure_count END,
-                 updated_at = NOW()
-             FROM answered WHERE outbox.id = answered.id",
+             SELECT NOT EXISTS (SELECT 1 FROM answers WHERE too_late AND owed = 'closing')",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
         .bind(states)
-        .execute(database)
+        .fetch_one(database)
         .await
-        .map(|_| ())
         .map_err(unavailable)
     }
 

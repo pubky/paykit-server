@@ -504,8 +504,7 @@ async fn record_news(
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, answer(sale)?)))
         .collect();
-    if answers != app.recorded {
-        requests.answered(creator, &answers).await?;
+    if answers != app.recorded && requests.answered(creator, &answers).await? {
         app.recorded = answers;
     }
     decided.map(|_| ())

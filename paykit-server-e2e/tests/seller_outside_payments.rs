@@ -561,6 +561,27 @@ fn a_payment_that_was_undone_closes_nothing() {
 }
 
 #[test]
+fn a_refusal_that_came_after_the_payment_counts_once_that_was_undone() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        buyer.app.reject_request(&request, None).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+
+        payment.seen(&world, None, now()).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_payment_that_was_replaced_closes_nothing() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
