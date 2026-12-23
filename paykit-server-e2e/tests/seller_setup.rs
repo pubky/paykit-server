@@ -5,6 +5,7 @@ use std::{sync::Arc, time::Duration};
 use paykit_sdk_v02::JoinRequest;
 use paykit_server::{
     persistence::{ApprovedApp, PersistenceError, identity_key},
+    runtime::{PostgresDependency, Runtime},
     seller_feeds::SellerFeeds,
     seller_setup::{SellerSetup, SellerSetupError},
 };
@@ -16,6 +17,7 @@ use pubky_dispatch_core::{
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH},
 };
 use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
+use tokio::time::Instant;
 use uuid::Uuid;
 
 #[path = "fixtures/sellers.rs"]
@@ -764,6 +766,34 @@ fn a_second_call_goes_on_after_a_failure() {
             world.setups.complete(&mut setup, WAIT).await,
             Err(SellerSetupError::AlreadyUsed)
         );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_approval_waits_until_the_server_has_its_database_again() {
+    run(async |mut world| {
+        let postgres = PostgresDependency::new(world.database.pool().clone());
+        let runtime = Arc::new(Runtime::new(Arc::new(postgres), 1));
+        let feeds = SellerFeeds::new(world.host()).with_runtime_for_test(Arc::clone(&runtime));
+        world.setups.feeds = Arc::new(feeds);
+        let mut seller = world.seller("seller", 0).await;
+        let mut setup = world.begin(None).await;
+        world.answer(&mut seller, &setup).await;
+
+        runtime.suspend_admission();
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Err(SellerSetupError::Unavailable)
+        );
+        assert!(world.apps().await.is_empty());
+
+        runtime.grant_ownership_until(Instant::now() + Duration::from_secs(60));
+        assert_eq!(
+            world.setups.complete(&mut setup, WAIT).await,
+            Ok(Some(seller.creator.clone()))
+        );
+        world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
 }

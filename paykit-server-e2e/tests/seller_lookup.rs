@@ -21,6 +21,7 @@ use paykit_server::{
 };
 use pubky_dispatch_client::app::{KEPT_BATCH_ANSWER_MS, OpBatch};
 use sellers::{Buyer, World, run};
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{runtime::Runtime, task::JoinSet};
 use uuid::Uuid;
@@ -255,12 +256,23 @@ fn an_order_takes_over_what_became_of_its_request() {
         let [rejected, proven, elsewhere, canceled] = ids[..] else {
             unreachable!();
         };
-        let payment = Payment(1, &[("proven", AMOUNT), ("elsewhere", AMOUNT)]);
-        payment.seen(&world, Some(1), now()).await;
+        let paid = ["rejected", "proven", "elsewhere"].map(|reference| (reference, AMOUNT));
+        Payment(1, &paid).seen(&world, Some(1), now()).await;
+        for id in [rejected, proven, elsewhere] {
+            let status = shop_status(&world, creator, id).await;
+            assert_eq!(status, [Value::Null, "confirmed".into()]);
+        }
 
         let orders = restarted(&world);
         let requests = orders.feeds().host().requests();
         orders.feeds().read(creator).await.unwrap();
+        for (id, state) in [
+            (rejected, "rejected"),
+            (proven, "proof_submitted"),
+            (elsewhere, "accepted"),
+        ] {
+            assert_eq!(shop_status(&world, creator, id).await, [state, "confirmed"]);
+        }
         assert_order(&world, rejected, "delivered", Some("rejected")).await;
         assert_order(&world, proven, "delivered", Some("proof_submitted")).await;
         assert_order(&world, elsewhere, "delivered", Some("accepted")).await;
@@ -279,6 +291,47 @@ fn an_order_takes_over_what_became_of_its_request() {
             .find(|request| request.payment_reference == "canceled");
         assert_eq!(withdrawn.unwrap().status, RequestStatus::Cancelled);
         assert_eq!(shop_status(&world, creator, canceled).await[0], "canceled");
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        for (ended, next) in [("canceled", "after canceled"), ("paid", "after paid")] {
+            let id = shop_order(&world, creator, &buyer, ended, HOUR).await;
+            crash_while_sending(&world, creator, id).await;
+            if ended == "canceled" {
+                cancel(&world, creator, id).await;
+            } else {
+                let payment = Payment(1, &[(ended, AMOUNT)]);
+                payment.seen(&world, Some(1), now()).await;
+            }
+
+            // Another order's request waits, and the server doesn't know yet about the first one.
+            let orders = restarted(&world);
+            let next = shop_order(&world, creator, &buyer, next, HOUR).await;
+            world.dispatch.unreachable("POST", "/inbox");
+            orders.send(creator).await.unwrap();
+            assert_eq!(world.dispatch.faults_left(), 0);
+            assert_order(&world, next, "sent", Some("proposed")).await;
+            let requests = orders.feeds().host().requests();
+            let undelivered = requests.undelivered(creator).await.unwrap();
+            let sent = orders.send_again(creator, undelivered).await;
+            let shown = buyer.requests().await;
+            assert!(!references(&shown).contains(&ended));
+            assert!(sent.is_err());
+            assert_order(&world, id, "sending", None).await;
+
+            orders.feeds().read(creator).await.unwrap();
+            let undelivered = requests.undelivered(creator).await.unwrap();
+            orders.send_again(creator, undelivered).await.unwrap();
+            assert_order(&world, next, "delivered", Some("proposed")).await;
+        }
+        let shown = buyer.requests().await;
+        assert_eq!(references(&shown), ["after canceled", "after paid"]);
         world.database.cleanup().await;
     });
 }
@@ -439,6 +492,12 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
             assert_order(&world, id, "sending", None).await;
         }
         assert_eq!(references(&buyer.requests().await), ["order"]);
+
+        // The only request that the app shows is another one then.
+        world.setups.feeds.close_idle(Duration::ZERO);
+        ask_elsewhere(&world, creator, &buyer, "order").await;
+        restarted(&world).feeds().read(creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
         world.database.cleanup().await;
     });
 }
@@ -476,6 +535,54 @@ fn what_an_app_reports_is_acknowledged_by_the_next_good_read() {
         assert_eq!(kept(&orders, creator).await, 0);
         // The order goes by the app's records.
         assert_order(&world, id, "permanently_failed", Some("canceled")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// With the app that was sending, nobody may be left who finds out about the request.
+#[test]
+fn a_payment_counts_once_the_app_that_was_sending_has_ended() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let sent = shop_order(&world, &creator, &buyer, "sent", HOUR).await;
+        crash_before_saving(&world, &creator, sent).await;
+        assert_eq!(references(&buyer.requests().await), ["sent"]);
+        let unsent = shop_order(&world, &creator, &buyer, "unsent", HOUR).await;
+        crash_while_sending(&world, &creator, unsent).await;
+        let paid = ["sent", "unsent"].map(|reference| (reference, AMOUNT));
+        Payment(1, &paid).seen(&world, Some(1), now()).await;
+        let assert_state = async |state: Value| {
+            for id in [sent, unsent] {
+                let status = shop_status(&world, &creator, id).await;
+                assert_eq!(status, [state.clone(), "confirmed".into()]);
+            }
+        };
+        assert_state(Value::Null).await;
+
+        let (app, _) = world.apps().await[0].clone();
+        seller.remove(world.app_id(app).await).await;
+        restarted(&world).feeds().follow(&creator).await;
+        assert_eq!(world.apps().await, [(app, "ended".to_owned())]);
+        assert_state("accepted".into()).await;
+
+        // The Shop has heard that, so a new app doesn't take it back until it has read.
+        world.connect_again(&mut seller).await;
+        for id in [sent, unsent] {
+            assert_order(&world, id, "sending", None).await;
+        }
+        assert_state("accepted".into()).await;
+
+        // It finds one request, and doesn't ask for the other payment a second time.
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(&creator).await.unwrap();
+            orders.send(&creator).await.unwrap();
+            assert_order(&world, sent, "sent", Some("accepted")).await;
+            assert_order(&world, unsent, "queued", None).await;
+            assert_eq!(references(&buyer.requests().await), ["sent"]);
+            assert_state("accepted".into()).await;
+        }
         world.database.cleanup().await;
     });
 }
@@ -530,6 +637,28 @@ fn an_order_never_takes_the_request_of_another() {
     });
 }
 
+#[test]
+fn a_request_that_two_orders_could_have_sent_is_given_to_neither() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let first = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_before_saving(&world, creator, first).await;
+        let second = repeated_order(&world, creator, &buyer, "order", "second").await;
+        start_only(&world, creator).await;
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(creator).await.unwrap();
+            orders.send(creator).await.unwrap();
+            for order in [first, second] {
+                assert_order(&world, order, "sending", None).await;
+            }
+            assert_eq!(references(&buyer.requests().await), ["order"]);
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// Another app of the seller can have used the same reference.
 #[test]
 fn an_order_takes_no_request_that_may_not_be_its_own() {
@@ -559,6 +688,24 @@ fn an_order_takes_no_request_that_may_not_be_its_own() {
             references(&buyer.requests().await),
             ["order", "twice", "twice"]
         );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_takes_no_other_request_while_its_own_still_waits() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        ask_elsewhere(&world, creator, &buyer, "order").await;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_while_sending(&world, creator, id).await;
+        let orders = restarted(&world);
+        world.dispatch.unreachable("POST", "/ops");
+        orders.feeds().read(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, id, "sending", None).await;
+        assert_eq!(references(&buyer.requests().await), ["order"]);
         world.database.cleanup().await;
     });
 }
@@ -621,6 +768,43 @@ fn a_buyer_who_declined_before_a_crash_has_not_accepted_by_paying() {
             shop_status(&world, creator, id).await,
             ["rejected", "confirmed"]
         );
+        world.database.cleanup().await;
+    });
+}
+
+/// The answer of the buyer can be in the part of the feed that the app hasn't read.
+#[test]
+fn an_unfinished_read_tells_nothing_of_an_unclear_request() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "declined", HOUR).await;
+        crash_before_saving(&world, &creator, id).await;
+        reject(&mut buyer, "declined").await;
+        let payment = Payment(1, &[("declined", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+
+        // With only one of its rights, the app does nothing until the seller renews them.
+        let label = world.stored(&creator).await.unwrap().label.unwrap();
+        let rights = [
+            format!("paykit_request:{label}"),
+            "paykit_settlements".to_owned(),
+            "paykit_contacts".to_owned(),
+        ];
+        let orders = restarted(&world);
+        let app = seller.app();
+        seller.set_rights(app, rights[..1].to_vec()).await;
+        orders.feeds().read(&creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
+        assert_eq!(owed(&world, id).await, None);
+
+        world.dispatch.advance_ms(1_000);
+        seller.set_rights(app, rights.to_vec()).await;
+        // The first read with the new rights can fail.
+        orders.feeds().read(&creator).await.ok();
+        orders.feeds().read(&creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        assert_eq!(owed(&world, id).await, None);
         world.database.cleanup().await;
     });
 }

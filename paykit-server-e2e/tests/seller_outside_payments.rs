@@ -5,10 +5,10 @@ use std::time::Duration;
 
 use orders::{
     AMOUNT, HOUR, Payment, address, assert_order, lock, locks_order, market, now, owed, pass_pause,
-    pass_payment_deadlines, pass_proposal_expiry, pay, prove_payment_of, receipted, references,
-    restarted, shop_order, shop_status,
+    pass_payment_deadlines, pass_proposal_expiry, pay, proof, prove_payment_of, receipted,
+    references, restarted, shop_order, shop_status,
 };
-use paykit_sdk_v02::RequestStatus;
+use paykit_sdk_v02::{PayOutcome, RequestStatus, rail::Behaviour};
 use sellers::{Buyer, World, run};
 use uuid::Uuid;
 
@@ -27,12 +27,33 @@ async fn shown(buyer: &mut Buyer, reference: &str) -> RequestStatus {
     request.unwrap().status.clone()
 }
 
+/// Waits until this many of the server's statements wait for a lock.
+async fn waiting(world: &World, statements: i64) {
+    let wait = async {
+        loop {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock'",
+            )
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            if waiting >= statements {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(30), wait).await;
+    waited.expect("they wait");
+}
+
 async fn assert_owed(world: &World, id: Uuid, expected: Option<&str>) {
     assert_eq!(owed(world, id).await.as_deref(), expected);
 }
 
 #[test]
-fn an_order_paid_from_another_wallet_is_accepted_and_closed_an_hour_later() {
+fn an_order_paid_from_another_wallet_is_accepted_and_closed_right_away() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
         let creator = &seller.creator;
@@ -44,21 +65,20 @@ fn an_order_paid_from_another_wallet_is_accepted_and_closed_an_hour_later() {
         for id in [shop, locks] {
             assert_order(&world, id, "delivered", Some("proposed")).await;
         }
-        payment.seen(&world, Some(1), now()).await;
         orders.give(creator).await.unwrap();
-        for (id, reference) in [(shop, "shop"), (locks, "locks-1")] {
-            assert_order(&world, id, "delivered", Some("accepted")).await;
+        for reference in ["shop", "locks-1"] {
             assert_eq!(shown(&mut buyer, reference).await, RequestStatus::Open);
+        }
+        payment.seen(&world, Some(1), now()).await;
+        for id in [shop, locks] {
+            assert_order(&world, id, "delivered", Some("accepted")).await;
         }
         assert_eq!(
             shop_status(&world, creator, shop).await,
             ["accepted", "confirmed"]
         );
 
-        // Further blocks don't start the hour again, and the server may stop between closing a
-        // request and noting it.
-        pass_pause(&world).await;
-        payment.seen(&world, Some(2), now()).await;
+        // The server may stop between closing a request and noting it.
         let closed = world.setups.feeds.with(creator, |paykit| {
             Box::pin(async move {
                 let sale = paykit.payee_activity().await?[0].record;
@@ -155,7 +175,6 @@ fn an_order_that_is_paid_while_its_request_goes_out_is_closed() {
             sent.unwrap();
             assert_order(&world, id, "delivered", Some("accepted")).await;
             assert_owed(&world, id, Some("closing")).await;
-            pass_pause(&world).await;
             orders.give(creator).await.unwrap();
             assert_owed(&world, id, None).await;
             assert_eq!(shown(&mut buyer, reference).await, RequestStatus::Cancelled);
@@ -219,6 +238,84 @@ fn a_payment_that_does_not_pay_the_order_accepts_nothing() {
     });
 }
 
+/// Their requests went out through Paykit v0.1, where nobody reads the buyers' answers any more.
+#[test]
+fn orders_from_before_a_seller_moved_are_still_credited() {
+    run(async |world| {
+        let mut buyer = world.buyer("buyer").await;
+        let mut seller = world.seller("seller", 0).await;
+        world.add_v01_seller(&seller).await;
+        let creator = seller.creator.clone();
+        let mut ids = Vec::new();
+        for reference in ["proposed", "unread", "declined", "unpaid"] {
+            ids.push(shop_order(&world, &creator, &buyer, reference, HOUR).await);
+        }
+        let [proposed, unread, declined, unpaid] = ids.try_into().unwrap();
+        let locks = locks_order(&world, &creator, &buyer, &lock(&creator, 'G'), "locks-1").await;
+        let pool = world.database.pool();
+        sqlx::query(
+            "UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = '1',
+                 sdk_event_id = id::text, sdk_payment_request_id = id::text",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        for (id, state) in [
+            (proposed, "proposed"),
+            (declined, "rejected"),
+            (unpaid, "proposed"),
+        ] {
+            sqlx::query(
+                "INSERT INTO payment_request_lifecycles
+                     (marketplace_preparation_id, sdk_payment_request_id, request_state,
+                      last_event_at, last_stream_item_id)
+                 SELECT marketplace_preparation_id, sdk_payment_request_id, $2, NOW(), 1
+                 FROM outbox WHERE marketplace_preparation_id = $1",
+            )
+            .bind(id)
+            .bind(state)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        world.connect(&mut seller).await;
+        buyer.allow(&seller).await;
+        let orders = orders::orders(&world);
+
+        let status = async |id| shop_status(&world, &creator, id).await;
+        let paid = [
+            ("proposed", AMOUNT),
+            ("unread", AMOUNT),
+            ("declined", AMOUNT),
+        ];
+        let paid = [paid.as_slice(), &[("locks-1", AMOUNT)]].concat();
+        let payment = Payment(1, &paid);
+        payment.seen(&world, Some(0), now()).await;
+        assert_eq!(status(proposed).await, ["proposed", "detected"]);
+        // The first block comes after the payment window.
+        for (confirmations, later) in [(1, 2 * HOUR), (6, 3 * HOUR)] {
+            let seen_at = now() + later;
+            payment.seen(&world, Some(confirmations), seen_at).await;
+            orders.send(&creator).await.unwrap();
+            orders.give(&creator).await.unwrap();
+            for id in [proposed, unread] {
+                assert_eq!(status(id).await, ["accepted", "confirmed"]);
+            }
+            assert_eq!(status(declined).await, ["rejected", "confirmed"]);
+            assert_eq!(status(unpaid).await, ["proposed", "undetected"]);
+        }
+        let locks: (String, bool) =
+            sqlx::query_as("SELECT payment_status, amount_matched FROM invoices WHERE id = $1")
+                .bind(locks)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(locks, ("confirmed".to_owned(), true));
+        assert!(buyer.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_buyer_who_declined_first_has_not_accepted_by_paying() {
     run(async |world| {
@@ -259,10 +356,43 @@ fn a_buyer_who_paid_can_no_longer_decline() {
         payment.seen(&world, Some(1), now()).await;
         buyer.app.reject_request(&request, None).await.unwrap();
         world.setups.feeds.read(creator).await.unwrap();
-        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_order(&world, id, "delivered", Some("accepted")).await;
         assert_owed(&world, id, None).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_refusal_that_comes_along_with_the_payment_is_recorded_after_it() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        // Both wait until the state of the request can be written, the payment first.
+        let mut lock = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM payment_request_lifecycles FOR UPDATE")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        let ((), (), ()) = tokio::join!(
+            payment.seen(&world, Some(1), now()),
+            async {
+                waiting(&world, 1).await;
+                world.setups.feeds.read(creator).await.unwrap();
+            },
+            async {
+                waiting(&world, 2).await;
+                lock.commit().await.unwrap();
+            }
+        );
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        assert_owed(&world, id, Some("closing")).await;
         world.database.cleanup().await;
     });
 }
@@ -278,7 +408,6 @@ fn a_proof_that_comes_after_the_closing_still_gets_its_receipt() {
         let payment = Payment(1, &[("order", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
         pass_payment_deadlines(&world).await;
-        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_owed(&world, id, None).await;
 
@@ -289,8 +418,64 @@ fn a_proof_that_comes_after_the_closing_still_gets_its_receipt() {
         orders.give(creator).await.unwrap();
         assert_owed(&world, id, None).await;
         assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Paid);
         world.database.cleanup().await;
     });
+}
+
+/// The buyer's app begins to pay and hears nothing more. Then the request is closed, and the app
+/// reads that before it goes on with its payment.
+fn pay_across_the_closing(behaviour: Behaviour) {
+    run(async move |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let request = buyer.open_request().await;
+        prove_payment_of(&world, &request);
+        world.rail.next(behaviour);
+        let begun = buyer.try_pay(&request).await.unwrap();
+        let (PayOutcome::Pending { attempt_id, .. } | PayOutcome::Uncertain { attempt_id, .. }) =
+            begun
+        else {
+            panic!("{begun:?}");
+        };
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, id, None).await;
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        buyer.requests().await;
+
+        if behaviour == Behaviour::Hang {
+            let amount = request.amount.clone();
+            let rail = &world.rail;
+            rail.confirm_payment(&attempt_id, None, amount, proof("order"));
+        }
+        let resumed = buyer.app.resume_payments().await.unwrap();
+        assert!(
+            matches!(resumed[..], [PayOutcome::Paid { .. }]),
+            "{resumed:?}"
+        );
+        assert_eq!(world.rail.executions(&attempt_id), 1);
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, id, None).await;
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Paid);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_whose_app_was_closed_right_after_paying_still_gets_a_receipt() {
+    pay_across_the_closing(Behaviour::LoseAnswer);
+}
+
+#[test]
+fn a_payment_under_way_goes_on_after_the_closing() {
+    pay_across_the_closing(Behaviour::Hang);
 }
 
 /// The buyer pays their only request before their app reads anything new.
@@ -312,7 +497,6 @@ fn a_proof_that_waits_in_the_feed_is_read_before_the_closing() {
         let payment = Payment(1, &[("order", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
         assert_order(&world, id, "delivered", Some("accepted")).await;
-        pass_pause(&world).await;
         restarted(&world).give(creator).await.unwrap();
         assert_order(&world, id, "delivered", Some("proof_submitted")).await;
         assert_owed(&world, id, None).await;
@@ -333,12 +517,13 @@ fn a_paid_request_that_never_arrived_is_not_sent_any_more() {
         let requests = world.setups.feeds.host().requests();
         assert_eq!(requests.undelivered(creator).await.unwrap().len(), 1);
         let payment = Payment(1, &[("order", AMOUNT)]);
-        payment.seen(&world, Some(1), now()).await;
-        assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        for confirmations in [0, 1] {
+            payment.seen(&world, Some(confirmations), now()).await;
+            assert!(requests.undelivered(creator).await.unwrap().is_empty());
+        }
 
         stranger.allow(&seller).await;
         world.dispatch.advance_ms(60_000);
-        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_owed(&world, id, None).await;
         let requests = stranger.requests().await;
@@ -362,19 +547,110 @@ fn a_payment_that_was_undone_closes_nothing() {
         payment.seen(&world, Some(1), now()).await;
         assert_owed(&world, id, Some("closing")).await;
         payment.seen(&world, None, now()).await;
-        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_order(&world, id, "delivered", Some("accepted")).await;
         assert_owed(&world, id, None).await;
         assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Open);
-        // Once it is back, the buyer has another hour for their proof.
+        // Once it is back, the request is closed after all.
         payment.seen(&world, Some(1), now()).await;
         orders.give(creator).await.unwrap();
-        assert_owed(&world, id, Some("closing")).await;
+        assert_owed(&world, id, None).await;
+        assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_that_was_replaced_closes_nothing() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        for (transaction, reference, confirmations) in [(1, "unconfirmed", 0), (3, "confirmed", 1)]
+        {
+            let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
+            orders.send(creator).await.unwrap();
+            // Its block is undone first.
+            let payment = Payment(transaction, &[(reference, AMOUNT)]);
+            for confirmations in [1, 0] {
+                payment.seen(&world, Some(confirmations), now()).await;
+                assert_owed(&world, id, Some("closing")).await;
+            }
+            let less = Payment(transaction + 1, &[(reference, AMOUNT - 1)]);
+            less.seen(&world, Some(confirmations), now()).await;
+            assert_owed(&world, id, None).await;
+
+            let requests = buyer.requests().await;
+            let request = requests
+                .iter()
+                .find(|request| request.payment_reference == reference);
+            let request = request.unwrap().request;
+            buyer.app.reject_request(&request, None).await.unwrap();
+            world.setups.feeds.read(creator).await.unwrap();
+            assert_order(&world, id, "delivered", Some("rejected")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_closing_that_has_begun_ends_also_when_the_payment_was_undone() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        // The buyer's app will no longer pay the request, so the order can't open again.
+        payment.seen(&world, None, now()).await;
+        world.setups.feeds.close_idle(Duration::ZERO);
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("accepted")).await;
         pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_owed(&world, id, None).await;
         assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+/// What waits in the app goes out together, so a paid request is taken back before that.
+#[test]
+fn a_request_taken_back_for_another_order_does_not_open_again() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        assert_owed(&world, paid, Some("closing")).await;
+
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+
+        // The app never sends that request any more, so its order can't open again.
+        payment.seen(&world, None, now()).await;
+        assert_owed(&world, paid, Some("cancellation")).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, paid, None).await;
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("accepted")).await;
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        assert!(stranger.requests().await.is_empty());
         world.database.cleanup().await;
     });
 }
