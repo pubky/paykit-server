@@ -21,7 +21,7 @@ use crate::{
     },
     config::{Config, OutboxConfig, PaykitConfig, PaykitNetwork},
     crypto::Crypto,
-    domain::locks::PubkyLockResource,
+    domain::locks::{CreatorPubky, PubkyLockResource},
     http::{self, auth::SignedServiceAuth},
     paykit::{
         ALLOWANCE_INTAKE_COOLDOWN, ALLOWANCE_INTAKE_PASS_DEADLINE, AllowanceIntake,
@@ -31,8 +31,8 @@ use crate::{
     persistence::{
         CreatorStore, InvoiceStore, MarketplacePreparationStore, OutboxRetryClass, OutboxStore,
         PaymentDrainStore, PaymentRequestLifecycleStore, PersistenceError, ProcessLock,
-        ProcessLockLoss, ProcessLockState, ProcessLockTiming, ProcessOwnership, identity_key,
-        release_process_ownership,
+        ProcessLockLoss, ProcessLockState, ProcessLockTiming, ProcessOwnership, SellerAppStage,
+        identity_key, release_process_ownership,
     },
     runtime::{PostgresDependency, Runtime, operational_router},
     seller_app::{SellerAppEnv, SellerAppHost},
@@ -1752,12 +1752,7 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
         if let Some(replay) = self.lookup(lock_resource).await? {
             return Ok(replay);
         }
-        // A reader's answer can still be waiting in the creator's feed. Without a working app
-        // nobody can read it, and the lock goes all the same.
-        match self.orders.feeds().read(creator).await {
-            Ok(_) | Err(SellerFeedError::ReconnectRequired) => {}
-            Err(_) => return Err(PaymentDrainError::Unavailable),
-        }
+        self.read_answers(creator).await?;
         let drain = self.drains.create(lock_resource).await;
         let drain = drain.map_err(|error| match error {
             PersistenceError::Conflict => PaymentDrainError::Conflict,
@@ -1795,6 +1790,27 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
 }
 
 impl ProductionPaymentDrainOperations {
+    /// Reads the creator's feed to its end, because a reader's answer can still be waiting there.
+    /// An approved app joins first. Without a working app nobody can read it, and the lock goes
+    /// all the same.
+    async fn read_answers(&self, creator: &CreatorPubky) -> Result<(), PaymentDrainError> {
+        let feeds = self.orders.feeds();
+        let app = feeds.host().apps().app_of(creator).await;
+        let app = app.map_err(|_| PaymentDrainError::Unavailable)?;
+        if let Some((id, SellerAppStage::Approved)) = app {
+            match feeds.connect(id).await {
+                Ok(_) => {}
+                // It can't join any more.
+                Err(SellerFeedError::App(error)) if error.needs_reconnect() => {}
+                Err(_) => return Err(PaymentDrainError::Unavailable),
+            }
+        }
+        match feeds.read(creator).await {
+            Ok((true, _)) | Err(SellerFeedError::ReconnectRequired) => Ok(()),
+            Ok((false, _)) | Err(_) => Err(PaymentDrainError::Unavailable),
+        }
+    }
+
     fn summary(&self, snapshot: crate::persistence::PaymentDrainSnapshot) -> PaymentDrainSummary {
         let token = self.crypto.payment_drain_cleanup_token(snapshot.drain_id());
         PaymentDrainSummary::from_snapshot(

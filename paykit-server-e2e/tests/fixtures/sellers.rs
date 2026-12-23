@@ -52,7 +52,9 @@ use pubky_dispatch_core::{
     scopes::Permission,
 };
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
-use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
+use pubky_dispatch_signer::{
+    AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
+};
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
@@ -453,9 +455,11 @@ pub struct SellerWallet {
 }
 
 impl SellerWallet {
-    /// The only app that the seller has approved.
+    /// The only app that the seller has approved and not removed.
     pub fn app(&self) -> [u8; 16] {
-        let [app] = self.signer.apps().unwrap().try_into().unwrap();
+        let mut apps = self.signer.apps().unwrap();
+        apps.retain(|app| app.standing == AppStanding::Listed);
+        let [app] = apps.try_into().unwrap();
         app.app_id
     }
 

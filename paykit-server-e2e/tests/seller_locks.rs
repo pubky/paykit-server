@@ -11,6 +11,7 @@ use paykit_server::{
     application::create_invoice::{ReaderWalletError, ReaderWallets},
     domain::locks::{ReaderPubky, parse_reader},
     persistence::identity_key,
+    seller_setup::SellerSetupError,
 };
 use pubky_dispatch_client::{
     app::HomeserverReader,
@@ -18,7 +19,7 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::Running as Locks;
-use sellers::{SellerWallet, run};
+use sellers::{SellerWallet, WAIT, World, run};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -358,6 +359,79 @@ fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
         let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
         assert_eq!(status, StatusCode::OK, "{drain}");
         assert_eq!(drain["status"], "completed");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A reader's answer can be in what the creator's app hasn't read.
+#[test]
+fn a_lock_is_given_up_once_the_creators_feed_is_read_to_its_end() {
+    run(async |world| {
+        let (creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let asked = json!({"lock_resource": lock});
+        world.lose_account(&creator, true).await;
+        let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        world.lose_account(&creator, false).await;
+        let (status, drain) = locks.ask(DRAIN, asked).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The creator removes the app and approves another one, which can't reach the Dispatch to join.
+async fn approve_app_that_waits(world: &World, creator: &mut SellerWallet) {
+    creator.remove(creator.app()).await;
+    let mut setup = world.begin(Some(&creator.creator)).await;
+    world.answer(creator, &setup).await;
+    world.dispatch.unreachable("POST", "/ops");
+    assert_eq!(
+        world.setups.complete(&mut setup, WAIT).await,
+        Err(SellerSetupError::Unavailable)
+    );
+    assert_eq!(world.dispatch.faults_left(), 0);
+    assert_eq!(world.apps().await[0].1, "approved");
+}
+
+/// It reads the readers' answers that the removed app hasn't read.
+#[test]
+fn a_lock_is_given_up_once_the_creators_new_app_has_joined() {
+    run(async |world| {
+        let (mut creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        approve_app_that_waits(&world, &mut creator).await;
+        let asked = json!({"lock_resource": lock});
+        world.dispatch.unreachable("POST", "/ops");
+        let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let (status, drain) = locks.ask(DRAIN, asked).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        assert_eq!(world.apps().await[0].1, "ready");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_creator_can_give_up_a_lock_with_an_app_that_never_joins() {
+    run(async |world| {
+        let (mut creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        approve_app_that_waits(&world, &mut creator).await;
+        creator.remove(creator.app()).await;
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        assert_eq!(world.apps().await[0].1, "approved");
         locks.stop().await;
         world.database.cleanup().await;
     });
