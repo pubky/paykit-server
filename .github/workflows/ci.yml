@@ -76,13 +76,13 @@ jobs:
         run: cargo test --locked -p paykit-server --example paykit-companion-auth -- --test-threads=1
 
   postgres-e2e:
-    name: PostgreSQL E2E (${{ matrix.part }} of 4)
+    name: PostgreSQL E2E (${{ matrix.part }} of 5)
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4]
+        part: [1, 2, 3, 4, 5]
     services:
       postgres:
         image: postgres:16-bookworm
@@ -121,7 +121,7 @@ jobs:
           targets=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
             [.packages[] | select(.name == "paykit-server-e2e").targets[] | select(.test)
               | if .kind == ["lib"] then "--lib" else "--\(.kind[0])=\(.name)" end]
-            | sort | to_entries[] | select(.key % 4 + 1 == (env.PART | tonumber)) | .value')
+            | sort | to_entries[] | select(.key % 5 + 1 == (env.PART | tonumber)) | .value')
           cargo test --locked --no-fail-fast -p paykit-server-e2e $targets -- --test-threads=1
 
       - name: Print PostgreSQL logs after failure
