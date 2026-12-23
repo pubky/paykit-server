@@ -1,13 +1,10 @@
 //! The Locks server's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! creators' and readers' wallets, and the server's own workers.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use axum::http::StatusCode;
-use locks_core::lock_policy::{
-    AccessPolicy, CONTENT_LOCK_VERSION, ContentLock, Criterion, LockLogic, LockServerConfig,
-    VerifierType,
-};
+use locks::{BUNDLE, PRICE, invoice, publish_lock, requested};
 use orders::{market, now, pay_request, references};
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
@@ -16,11 +13,13 @@ use paykit_server::{
 };
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::Running as Locks;
-use sellers::{Buyer, SellerWallet, World, run};
+use sellers::{SellerWallet, run};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 mod common;
+#[path = "fixtures/locks.rs"]
+mod locks;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/running.rs"]
@@ -37,50 +36,7 @@ const REQUEST: &str = "/payment-requests/status";
 const DRAIN: &str = "/payment-request-drains";
 const DRAINED: &str = "/payment-request-drain-lookups";
 const CLEANUP: &str = "/payment-request-drain-cleanups";
-const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
-const PRICE: u64 = 50_000;
-/// Long enough for a few rounds of the server's workers.
-const SOON: Duration = Duration::from_secs(45);
-
-/// The creator publishes a lock that opens for [`PRICE`] sats. Returns its address.
-fn publish_lock(world: &World, creator: &SellerWallet) -> String {
-    let pubky = creator.creator.to_string();
-    let lock = ContentLock {
-        version: CONTENT_LOCK_VERSION,
-        creator: pubky.parse().unwrap(),
-        primary_resource: None,
-        secondary_resources: BTreeMap::new(),
-        criteria: vec![Criterion {
-            criterion_id: "payment".into(),
-            verifier_type: VerifierType::PaykitPayment,
-            params: json!({
-                "recipient_pubky": pubky,
-                "amount": PRICE.to_string(),
-                "asset": "BTC",
-                "payment_in": 24,
-            }),
-        }],
-        lock_logic: LockLogic::All {
-            criteria: vec!["payment".into()],
-        },
-        access_policy: AccessPolicy {
-            requested_credential_ttl_seconds: 900,
-        },
-        lock_server: LockServerConfig { override_: None },
-        created_at: OffsetDateTime::UNIX_EPOCH,
-    };
-    let path = lock.content_lock_path().unwrap().to_string();
-    let file = lock.canonical_json_bytes().unwrap();
-    world
-        .dispatch
-        .files()
-        .put(creator.identity.public(), &path, file);
-    format!("{pubky}{path}")
-}
-
-fn invoice(lock: &str, reader: &ReaderPubky) -> Value {
-    json!({"bundle_id": BUNDLE, "lock_resource": lock, "reader": reader.to_string()})
-}
+const OTHER_BUNDLE: &str = "000G40R40M30E209185GR38E2W";
 
 /// An invoice whose deadline Locks sets.
 fn invoice_v2(creator: &SellerWallet, lock: &str, reader: &ReaderPubky) -> Value {
@@ -95,47 +51,6 @@ fn invoice_v2(creator: &SellerWallet, lock: &str, reader: &ReaderPubky) -> Value
         "minimum_confirmations": 1,
     });
     invoice
-}
-
-impl Locks {
-    /// Asks about the invoice until the answer has these values.
-    async fn wait_for(&self, path: &str, creator: &SellerWallet, expected: Value) -> Value {
-        let creator = creator.creator.to_string();
-        let body = json!({"creator": creator, "bundle_id": BUNDLE});
-        self.wait_for_answer(path, body, expected).await
-    }
-
-    async fn wait_for_answer(&self, path: &str, body: Value, expected: Value) -> Value {
-        let expected = expected.as_object().unwrap();
-        let mut last = Value::Null;
-        let there = async {
-            loop {
-                let (status, answer) = self.ask(path, body.clone()).await;
-                last = json!([status.as_u16(), answer]);
-                let as_expected = |(field, value): (&String, &Value)| answer[field] == *value;
-                if status == StatusCode::OK && expected.iter().all(as_expected) {
-                    return answer;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        };
-        match tokio::time::timeout(SOON, there).await {
-            Ok(answer) => answer,
-            Err(_) => panic!("{last}, not {expected:?}"),
-        }
-    }
-}
-
-/// Waits for the request of an invoice in the reader's Bitkit.
-async fn requested(reader: &mut Buyer) {
-    let request = async {
-        while reader.requests().await.is_empty() {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    };
-    tokio::time::timeout(SOON, request)
-        .await
-        .expect("a request");
 }
 
 #[test]
@@ -175,9 +90,20 @@ fn a_reader_pays_an_invoice_whose_deadline_locks_sets() {
         let (status, created) = locks.ask(INVOICES_V2, asked.clone()).await;
         assert_eq!(status, StatusCode::OK, "{created}");
         assert_eq!(created["deadline"], asked["deadline"]);
+        let time =
+            |of: &str| OffsetDateTime::parse(created[of].as_str().unwrap(), &Rfc3339).unwrap();
+        let deadline = time("deadline");
+        // Locks waits until the deadline, and the reader has to start a minute before.
+        assert!(time("proposal_expires_at") > deadline - Duration::from_secs(1));
         assert_eq!(locks.ask(INVOICES_V2, asked).await, (status, created));
 
         requested(&mut reader).await;
+        let start_by = reader.open_request().await.proposal_expires_at_ms.unwrap();
+        let start_by = Duration::from_millis(start_by);
+        assert_eq!(
+            OffsetDateTime::UNIX_EPOCH + start_by,
+            deadline - Duration::from_secs(60)
+        );
         let address = pay_request(&world, &mut reader).await;
         locks.chain.pay(&address, PRICE);
         let paid = json!({"payment_state": "confirmed"});
@@ -397,6 +323,110 @@ fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
         assert_eq!(status, StatusCode::OK, "{drain}");
         assert_eq!(drain["status"], "completed");
         locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_purchase_and_a_drain_survive_a_restart() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let mut asked = invoice(&lock, &reader.reader);
+        let created = locks.ask(INVOICES, asked.clone()).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+
+        let locks = Locks::start_on(&world, locks.stop().await).await;
+        requested(&mut reader).await;
+        let address = pay_request(&world, &mut reader).await;
+        let accepted = json!({"request_state": "accepted"});
+        locks.wait_for(REQUEST, &creator, accepted).await;
+        let drained = json!({"lock_resource": lock});
+        let drain = locks.ask(DRAIN, drained.clone()).await;
+        assert_eq!(drain.1["accepted_count"], 1, "{}", drain.1);
+
+        let locks = Locks::start_on(&world, locks.stop().await).await;
+        assert_eq!(locks.ask(DRAIN, drained.clone()).await, drain);
+        assert_eq!(locks.ask(INVOICES, asked.clone()).await, created);
+        // Nobody else can buy.
+        asked["bundle_id"] = OTHER_BUNDLE.into();
+        let (status, answer) = locks.ask(INVOICES, asked).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+        locks.chain.pay(&address, PRICE);
+        let completed = json!({"status": "completed", "terminal_count": 1});
+        locks.wait_for_answer(DRAINED, drained, completed).await;
+        assert_eq!(reader.requests().await.len(), 1);
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_database_shows_nothing_of_a_purchase() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let (status, answer) = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        requested(&mut reader).await;
+        let address = pay_request(&world, &mut reader).await;
+        locks.chain.pay(&address, PRICE);
+        let paid = json!({"status": "confirmed", "amount_matched": true});
+        locks.wait_for(PAYMENT_STATUS, &creator, paid).await;
+        locks.stop().await;
+
+        let pool = world.database.pool();
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT table_name::text FROM information_schema.tables
+             WHERE table_schema = 'public' AND table_name NOT LIKE '\\_sqlx%'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let hex = |bytes: &[u8]| -> String {
+            let digits = bytes.iter().map(|byte| format!("{byte:02x}"));
+            digits.collect()
+        };
+        let mut hidden = vec![
+            hex(&identity_key(&creator.creator).unwrap()),
+            hex(&identity_key(&reader.reader).unwrap()),
+            // The transaction that paid.
+            "01".repeat(32),
+        ];
+        let reference = world
+            .crypto
+            .locks_payment_reference(&creator.creator, BUNDLE);
+        let creator = creator.creator.to_string();
+        for text in [
+            creator.trim_start_matches("pubky"),
+            reader.reader.to_string().trim_start_matches("pubky"),
+            lock.rsplit('/').next().unwrap(),
+            BUNDLE,
+            &reference,
+            &address,
+        ] {
+            hidden.extend([text.to_owned(), hex(text.as_bytes())]);
+        }
+        let mut stored = 0;
+        for table in tables {
+            let rows: Vec<(String, bool)> = sqlx::query_as(&format!(
+                "SELECT to_jsonb(entry)::text,
+                        jsonb_path_exists(to_jsonb(entry), '$.** ? (@ == {PRICE})')
+                 FROM {table} entry"
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            stored += rows.len();
+            for (row, shows_price) in rows {
+                assert!(!shows_price, "{table} shows the price");
+                let shown = hidden.iter().find(|text| row.contains(text.as_str()));
+                assert_eq!(shown, None, "{table}");
+            }
+        }
+        assert!(stored > 0);
         world.database.cleanup().await;
     });
 }

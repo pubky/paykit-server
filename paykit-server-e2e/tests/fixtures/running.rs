@@ -60,10 +60,10 @@ impl Chain {
 }
 
 /// A running server, and a service that signs its requests with [`SHOP_KEY`].
-pub struct Running {
+pub struct Running<C = Chain> {
     pub address: String,
     pub http: reqwest::Client,
-    pub chain: Arc<Chain>,
+    pub chain: Arc<C>,
     stop: oneshot::Sender<()>,
     running: JoinHandle<()>,
 }
@@ -72,8 +72,10 @@ impl Running {
     pub async fn start(world: &World) -> Self {
         Self::start_on(world, Arc::default()).await
     }
+}
 
-    pub async fn start_on(world: &World, chain: Arc<Chain>) -> Self {
+impl<C: ElectrumPort + 'static> Running<C> {
+    pub async fn start_on(world: &World, chain: Arc<C>) -> Self {
         let pool = world.database.pool().clone();
         let mut config = world.config();
         config.exchange_rate.url = exchange_rates().await.parse().unwrap();
@@ -100,7 +102,7 @@ impl Running {
     }
 
     /// Stops the server. The chain goes on without it.
-    pub async fn stop(self) -> Arc<Chain> {
+    pub async fn stop(self) -> Arc<C> {
         self.stop.send(()).unwrap();
         self.running.await.unwrap();
         self.chain
