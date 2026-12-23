@@ -88,7 +88,7 @@ async fn reject(buyer: &mut Buyer, reference: &str) {
 
 async fn drain(world: &World, lock: &PubkyLockResource) -> PaymentDrainSnapshot {
     let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
-    drains.create(lock).await.unwrap()
+    drains.create(lock, true).await.unwrap()
 }
 
 /// How many invoices a drain still waits for, how many have ended, and whether it is complete.

@@ -1752,8 +1752,8 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
         if let Some(replay) = self.lookup(lock_resource).await? {
             return Ok(replay);
         }
-        self.read_answers(creator).await?;
-        let drain = self.drains.create(lock_resource).await;
+        let feed_read = self.read_answers(creator).await?;
+        let drain = self.drains.create(lock_resource, feed_read).await;
         let drain = drain.map_err(|error| match error {
             PersistenceError::Conflict => PaymentDrainError::Conflict,
             _ => PaymentDrainError::Unavailable,
@@ -1791,9 +1791,9 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
 
 impl ProductionPaymentDrainOperations {
     /// Reads the creator's feed to its end, because a reader's answer can still be waiting there.
-    /// An approved app joins first. Without a working app nobody can read it, and the lock goes
-    /// all the same.
-    async fn read_answers(&self, creator: &CreatorPubky) -> Result<(), PaymentDrainError> {
+    /// An approved app joins first. Returns `false` without a working app: nobody can read the feed,
+    /// and the lock goes all the same.
+    async fn read_answers(&self, creator: &CreatorPubky) -> Result<bool, PaymentDrainError> {
         let feeds = self.orders.feeds();
         let app = feeds.host().apps().app_of(creator).await;
         let app = app.map_err(|_| PaymentDrainError::Unavailable)?;
@@ -1806,7 +1806,8 @@ impl ProductionPaymentDrainOperations {
             }
         }
         match feeds.read(creator).await {
-            Ok((true, _)) | Err(SellerFeedError::ReconnectRequired) => Ok(()),
+            Ok((true, _)) => Ok(true),
+            Err(SellerFeedError::ReconnectRequired) => Ok(false),
             Ok((false, _)) | Err(_) => Err(PaymentDrainError::Unavailable),
         }
     }

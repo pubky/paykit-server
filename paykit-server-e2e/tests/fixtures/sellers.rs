@@ -40,7 +40,7 @@ use pubky_dispatch_client::{
     app::{HomeserverReader, Protocol as _},
     approval::ApprovalLink,
     clock::{Clock, TestClock},
-    store::MemoryStore,
+    store::{MemoryStore, StoreHandle, WriteBatch, client_namespace},
     testing::TestIdentity,
     transport::BoxFuture,
 };
@@ -411,6 +411,21 @@ signed_burst = 5000
         let host = self.setups.feeds.host();
         let app = host.apps().load(id).await.unwrap();
         Box::pin(host.open(&app)).await.unwrap().0
+    }
+
+    /// Leaves the app's state as another version of the server would, which this one can't read.
+    pub async fn write_other_version(&self, id: Uuid) {
+        let host = self.setups.feeds.host();
+        let app = host.apps().load(id).await.unwrap();
+        let (paykit, store) = Box::pin(host.open(&app)).await.unwrap();
+        drop(paykit);
+        let mut other_version = WriteBatch::new();
+        let namespace = client_namespace(&app.keys.app_id_bytes());
+        other_version
+            .put(&namespace, "meta", br#"{"v":4294967295,"d":{}}"#.to_vec())
+            .unwrap();
+        let store = StoreHandle::blocking(store);
+        store.commit(other_version).await.unwrap();
     }
 
     /// Moves a seller's address counter, as orders do.
