@@ -74,7 +74,7 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
 
 /// The requests whose buyer is owed something that the server can send now, next to
 /// [`PAID_ORDERS`]. For a USDT transfer the receipt comes first: it is Paykit's credit, which
-/// makes the order paid.
+/// makes the order paid. From then on it is owed, whatever becomes of the transfer.
 const OWED_REQUESTS: &str = "owed_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at
@@ -82,7 +82,8 @@ const OWED_REQUESTS: &str = "owed_requests AS (
     WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
       AND CASE
           WHEN outbox.owed = 'cancellation' THEN TRUE
-          WHEN outbox.owed = 'receipt' AND proof.outbox_id IS NOT NULL THEN proof.pays
+          WHEN outbox.owed = 'receipt' AND proof.outbox_id IS NOT NULL
+              THEN proof.pays OR proof.credited
           ELSE EXISTS (
               SELECT 1 FROM paid_orders
               WHERE order_id = COALESCE(outbox.marketplace_preparation_id, outbox.invoice_id)

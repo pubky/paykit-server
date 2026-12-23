@@ -402,21 +402,29 @@ async fn give(
         Box::pin(paykit.flush()).await?;
     }
     let message = match request.owed {
-        Owed::Receipt => match Box::pin(paykit.confirm_payment(&sale.record)).await {
-            Ok(Some(receipt)) => {
-                // After a failure here, the next try gets the same receipt.
-                requests.credited(request).await?;
-                receipt
+        Owed::Receipt => {
+            // One that Paykit has already stands, also if the chain takes the payment back.
+            let given = activity(paykit, &sale.record).await?.receipt;
+            let receipt = match given {
+                Some(receipt) => Ok(Some(receipt.message().msg_id.clone())),
+                None => Box::pin(paykit.confirm_payment(&sale.record)).await,
+            };
+            match receipt {
+                Ok(Some(receipt)) => {
+                    // After a failure here, the next try gets the same receipt.
+                    requests.credited(request).await?;
+                    receipt
+                }
+                // A request takes only one proof, so one that doesn't fit the order ends it.
+                Ok(None) => {
+                    return Ok(is_refused(&activity(paykit, &sale.record).await?)
+                        || credited_elsewhere(paykit, &sale.record).await?);
+                }
+                // The block came too late for a receipt, although an order in Bitcoin is paid.
+                Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
+                Err(error) => return Err(error.into()),
             }
-            // A request takes only one proof, so one that doesn't fit the order ends it.
-            Ok(None) => {
-                return Ok(is_refused(&activity(paykit, &sale.record).await?)
-                    || credited_elsewhere(paykit, &sale.record).await?);
-            }
-            // The block came too late for a receipt, although an order in Bitcoin is paid.
-            Err(PaykitError::Refused(Refusal::PaymentTimeOutside { .. })) => return Ok(true),
-            Err(error) => return Err(error.into()),
-        },
+        }
         Owed::Cancellation | Owed::Closing => {
             let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
             match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {

@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    HOUR, ask, market, now, owed, pay_with, receipted, receipts, restarted, shop, usdt_order,
-    wait_for,
+    HOUR, ask, market, now, owed, pass_pause, pay_with, receipted, receipts, restarted, shop,
+    usdt_order, wait_for,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -160,6 +160,19 @@ fn for_the_seller(state: &str, units: u64, not_credited: Option<&str>) -> Seen {
 
 fn used_elsewhere() -> Seen {
     for_the_seller("confirmed", PRICE, Some("used_elsewhere"))
+}
+
+async fn cancel(world: &World, creator: &CreatorPubky, id: Uuid) -> StatusCode {
+    ask(world, creator, id, "cancel").await.0
+}
+
+/// A chain that doesn't have the transactions that this one has now.
+fn without_transactions(arbitrum: &Arbitrum) -> Value {
+    let chain = arbitrum.show(Value::Null);
+    arbitrum.show(chain.clone());
+    let mut empty = chain;
+    empty["receipts"] = serde_json::json!({});
+    empty
 }
 
 #[test]
@@ -427,6 +440,34 @@ fn a_transfer_proves_no_larger_payment_and_none_to_another_address() {
             assert_eq!(matches!(paid, Ok(Some(_))), holds, "{address} {value}");
             assert_eq!(matches!(paid, Err(RailError::Unavailable(_))), !holds);
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer has the seller's word, whatever becomes of the block.
+#[test]
+fn a_receipt_goes_out_also_when_the_chain_has_taken_the_payment_back() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+
+        arbitrum.show(without_transactions(&arbitrum));
+        look(&world, &arbitrum).await;
+        assert_eq!(seen(&world, creator, id).await, nothing());
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(cancel(&world, creator, id).await, StatusCode::CONFLICT);
         world.database.cleanup().await;
     });
 }
