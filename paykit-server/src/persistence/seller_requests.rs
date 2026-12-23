@@ -864,8 +864,8 @@ impl SellerRequests {
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the
-    /// seller's Dispatch. That can pass, so it is asked again, a USDT transfer until
-    /// [`CREDIT_REFUSALS`].
+    /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer at most nine
+    /// times.
     pub async fn refused(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
         if request.uncredited {
             let refusals: i32 = sqlx::query_scalar(
