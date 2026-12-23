@@ -45,6 +45,13 @@ const EXPIRED: &str = "proposal_expired";
 const UNCLEAR: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND outbox.status = 'sending'";
 
+/// How a row of `outbox` changes when its request is withdrawn. One that hasn't gone out never
+/// does, and the buyer is told of one that has.
+pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
+    status = CASE WHEN status IN ('queued', 'retryable') THEN 'permanently_failed' ELSE status END,
+    owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
+    next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()";
+
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the deadlines
 /// work.
 const OPEN_REQUESTS: &str = "open_orders AS (
