@@ -495,11 +495,7 @@ async fn record_news(
     }
     for (order, request) in decided.iter().flatten() {
         let recorded = match request {
-            Some(request) => {
-                // Its proof couldn't be kept before the server knew the request, so it is read now.
-                app.proven.remove(&request.request_hash);
-                requests.sent(creator, order.attempt, request).await
-            }
+            Some(request) => requests.sent(creator, order.attempt, request).await,
             None => requests.not_sent(order.attempt, true).await,
         };
         // Trouble with one order holds up neither the others nor the answers.

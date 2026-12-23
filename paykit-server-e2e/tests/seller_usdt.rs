@@ -515,6 +515,37 @@ fn a_proof_from_before_the_server_knew_its_request_is_kept() {
     });
 }
 
+/// An order whose buyer has sent a proof gets no other one. So the server saves that together with
+/// the transfer, or neither.
+#[test]
+fn a_transfer_that_cannot_be_saved_is_not_forgotten() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        let run = async |statement: &str| {
+            let pool = world.database.pool();
+            sqlx::query(statement).execute(pool).await.unwrap();
+        };
+        // The server stopped before it saved that the request went out.
+        run("DELETE FROM payment_request_lifecycles").await;
+        run("UPDATE outbox SET status = 'sending', message_id = NULL, request_hash = NULL").await;
+        run("ALTER TABLE usdt_proofs ADD CONSTRAINT nothing CHECK (FALSE)").await;
+        let _ = world.setups.feeds.read(creator).await;
+        end_payment(&world).await;
+        let requests = world.setups.feeds.host().requests();
+        assert!(requests.has_work(creator).await.unwrap());
+        assert_eq!(owed(&world, id).await, None);
+
+        run("ALTER TABLE usdt_proofs DROP CONSTRAINT nothing").await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
 /// Paykit asks about a request, and the server finds the transfer by its name alone.
 #[test]
 fn a_transfer_proves_no_larger_payment_and_none_to_another_address() {

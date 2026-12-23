@@ -878,6 +878,7 @@ fn a_server_ends_no_try_that_another_one_began() {
             proposal_expires_at: None,
             delivery: RequestDelivery::Delivered,
             answer: None,
+            transfer: None,
         };
         assert_eq!(
             requests.sent(creator, found.attempt, &request).await,

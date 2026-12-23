@@ -15,6 +15,7 @@ use crate::{
     domain::payment_request_lifecycle::PaymentRequestLifecycleState,
     persistence::{PersistenceError, RequestDelivery, SentRequest, UnclearRequest},
     seller_app::{SellerAppError, activity},
+    seller_payments::usdt_transfer,
 };
 
 /// Decides for each of the `unclear` orders what became of its request: the request that went
@@ -73,8 +74,9 @@ async fn recorded(
     order: &UnclearRequest,
     sale: &mut PayeeActivity,
 ) -> Result<SentRequest, SellerAppError> {
-    let request = activity(paykit, &sale.record).await?.request;
-    let request = request.ok_or(PersistenceError::CorruptOrMissing)?;
+    let record = activity(paykit, &sale.record).await?;
+    let transfer = usdt_transfer(&record);
+    let request = record.request.ok_or(PersistenceError::CorruptOrMissing)?;
     let message_id = request.message().msg_id.clone();
     // The app forgets a message after 30 days, and a canceled request that never went out at
     // once. It has none of an earlier app of the seller.
@@ -98,6 +100,7 @@ async fn recorded(
         proposal_expires_at: order.proposal_expires_at,
         delivery,
         answer: answer(sale),
+        transfer,
     })
 }
 

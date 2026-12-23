@@ -352,6 +352,7 @@ async fn send_order(
                 proposal_expires_at: expires_at,
                 delivery: (&sent.delivery).into(),
                 answer: None,
+                transfer: None,
             };
             Ok(requests.sent(creator, attempt, &request).await?)
         }

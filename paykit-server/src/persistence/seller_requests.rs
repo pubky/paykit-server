@@ -139,6 +139,8 @@ pub struct SentRequest {
     pub delivery: RequestDelivery,
     /// What the buyer has answered already, or that the request is canceled.
     pub answer: Option<PaymentRequestLifecycleState>,
+    /// The USDT transfer that their proof names.
+    pub transfer: Option<SignedTransfer>,
 }
 
 /// One try to send the request of an order. How it ended counts only while it is the latest one,
@@ -459,6 +461,10 @@ impl SellerRequests {
         if let Some(answer) = request.answer {
             let answers = [(request.request_hash, answer)];
             self.record_answers(&mut *tx, creator, &answers).await?;
+        }
+        if let Some(transfer) = &request.transfer {
+            self.keep_transfer(&mut tx, creator, &request.request_hash, transfer)
+                .await?;
         }
         note_payment(&mut tx, order).await?;
         tx.commit().await.map_err(unavailable)
