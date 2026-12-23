@@ -7,8 +7,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, seller_app_state::SellerAppStore,
-    usdt_orders::StoredProof,
+    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, invoices::InvoicePaymentRecordV1,
+    seller_app_state::SellerAppStore, usdt_orders::StoredProof,
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -45,6 +45,13 @@ const EXPIRED: &str = "proposal_expired";
 /// may have paid in time.
 const UNCLEAR: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND outbox.status = 'sending'";
+
+/// How a row of `outbox` changes when its request is withdrawn. One that hasn't gone out never
+/// does, and the buyer is told of one that has.
+pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
+    status = CASE WHEN status IN ('queued', 'retryable') THEN 'permanently_failed' ELSE status END,
+    owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
+    next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()";
 
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the deadlines
 /// work.
@@ -246,6 +253,21 @@ impl OwedRequest {
             uncredited,
         }))
     }
+}
+
+/// What a seller who has connected again brings instead of what they had.
+pub(super) struct Reconnection<'a> {
+    /// Another app, because they removed the one that sent the requests so far. The buyers' wallets
+    /// don't pay those any more.
+    pub new_app: bool,
+    /// Another account.
+    pub bitcoin: bool,
+    /// Another USDT address.
+    pub usdt: bool,
+    /// The requests that the app lists without a proof of payment.
+    pub unpaid: &'a [[u8; 32]],
+    /// Whether the app can tell no more of the requests that may have gone out.
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -474,12 +496,15 @@ impl SellerRequests {
     }
 
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
-    /// has been canceled.
+    /// has been canceled or names an account or address that the seller has left. The order then
+    /// ends as a canceled one.
     pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(
             "UPDATE outbox
-             SET status = CASE WHEN $2 AND canceled_at IS NULL THEN 'queued'
+             SET status = CASE WHEN $2 AND canceled_at IS NULL AND NOT outdated THEN 'queued'
                                ELSE 'permanently_failed' END,
+                 canceled_at = CASE WHEN outdated THEN COALESCE(canceled_at, CLOCK_TIMESTAMP())
+                                    ELSE canceled_at END,
                  updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
@@ -490,6 +515,97 @@ impl SellerRequests {
         .await
         .map(|_| ())
         .map_err(unavailable)
+    }
+
+    /// Withdraws the open requests that name an account or address the seller has left, except the
+    /// accepted ones, and all that an app sent which the seller has removed.
+    ///
+    /// One whose payment has been seen or proven stays, and is watched to its end. So does one that
+    /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record,
+    /// and one of which the app can never tell whether it went out: its buyer may have it, and can't
+    /// be told. If it does turn out that nothing went out, [`Self::not_sent`] ends it.
+    /// [`PersistenceError::Unavailable`] while the app can still tell more of one of them.
+    ///
+    /// The caller has locked the seller, so no order is activated meanwhile.
+    pub(super) async fn withdraw(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        creator: &CreatorPubky,
+        creator_id: Uuid,
+        reconnection: &Reconnection<'_>,
+    ) -> Result<(), PersistenceError> {
+        let Reconnection {
+            new_app,
+            bitcoin,
+            usdt,
+            unpaid,
+            complete,
+        } = *reconnection;
+        if !(new_app || bitcoin || usdt) {
+            return Ok(());
+        }
+        // The observer records a payment under the same locks: before this, or for a canceled order.
+        for orders in [
+            "SELECT 1 FROM marketplace_settlements settlement
+             JOIN marketplace_payment_preparations preparation
+               ON preparation.id = settlement.preparation_id
+             WHERE preparation.creator_id = $1 AND preparation.payment_deadline > NOW()
+             ORDER BY preparation.id FOR UPDATE OF settlement",
+            "SELECT 1 FROM invoices WHERE creator_id = $1 AND payment_deadline > NOW()
+             ORDER BY id FOR UPDATE",
+        ] {
+            sqlx::query(orders)
+                .bind(creator_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+        }
+        let unpaid: Vec<&[u8]> = unpaid.iter().map(<[u8; 32]>::as_slice).collect();
+        let open: Vec<(Uuid, Vec<u8>, bool, bool, bool)> = sqlx::query_as(&format!(
+            "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
+             SELECT outbox.id, outbox.intent_envelope, {UNSENT}, {UNCLEAR},
+                    COALESCE(lifecycle.request_state = 'accepted', FALSE)
+             FROM open_requests JOIN outbox ON outbox.id = open_requests.id
+             LEFT JOIN payment_request_lifecycles lifecycle
+                    ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+             WHERE outbox.creator_id = $1
+               AND (outbox.request_hash = ANY($2) OR {UNSENT} OR {UNCLEAR})
+               AND COALESCE(lifecycle.request_state, 'proposed') IN ('proposed', 'accepted')
+               AND outbox.paid_unproven_at IS NULL AND NOT {PAYMENT_SEEN}
+             ORDER BY outbox.id
+             FOR UPDATE OF outbox"
+        ))
+        .bind(creator_id)
+        .bind(unpaid)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let (mut withdrawn, mut outdated) = (Vec::new(), Vec::new());
+        for (id, envelope, unsent, unclear, accepted) in open {
+            let destinations = self
+                .open_intent(creator, id, envelope)
+                .and_then(|intent| InvoicePaymentRecordV1::from_intent(0, &intent));
+            // One that can't be read can name either.
+            let left = destinations.map_or(bitcoin || usdt, |named| {
+                bitcoin && named.has_bitcoin() || usdt && named.has_usdt()
+            });
+            if left && !accepted || new_app && !unsent {
+                match (unclear, complete) {
+                    (false, _) => withdrawn.push(id),
+                    (true, true) if left => outdated.push(id),
+                    (true, true) => {}
+                    (true, false) => return Err(PersistenceError::Unavailable),
+                }
+            }
+        }
+        for (change, ids) in [(WITHDRAWAL, withdrawn), ("outdated = TRUE", outdated)] {
+            sqlx::query(&format!("UPDATE outbox SET {change} WHERE id = ANY($1)"))
+                .bind(ids)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     /// The seller's requests that still have to arrive and be paid. One whose payment has been

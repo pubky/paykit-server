@@ -85,6 +85,19 @@ struct OpenApp {
     proven: HashSet<[u8; 32]>,
 }
 
+impl OpenApp {
+    fn new(id: Uuid, paykit: Paykit, store: Arc<SellerAppStore>) -> Self {
+        Self {
+            id,
+            paykit,
+            store,
+            used_at: Instant::now(),
+            recorded: Vec::new(),
+            proven: HashSet::new(),
+        }
+    }
+}
+
 /// What the buyer of a request has answered.
 type Answer = ([u8; 32], PaymentRequestLifecycleState);
 
@@ -209,21 +222,42 @@ impl SellerFeeds {
         Ok(result?)
     }
 
-    /// Joins with an accepted approval, or takes a renewed certificate. Returns when the
-    /// certificate that the app has now was issued. A failure is the app's own
+    /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's own
     /// [`SellerFeedError::App`], also when the seller has to connect again.
-    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<u64, SellerFeedError> {
+    pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
         let creator = self.host.apps().load(id).await?.creator;
         self.on_seat(&creator, move |feeds, creator, seat| {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
-                let connected = Box::pin(feeds.host.connect(id)).await;
+                let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_readable(creator, &connected);
                 connected.map_err(SellerFeedError::App)
             })
         })
         .await
+    }
+
+    /// Lets an approved or renewed app go on with the seller's orders. If the seller has changed
+    /// something, some of the orders end now, so what the buyers have answered and what became of
+    /// the unclear requests is recorded first.
+    async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<(), SellerAppError> {
+        let (app, paykit, store, all_sent) = Box::pin(self.host.connect(id)).await?;
+        let mut open = OpenApp::new(id, paykit, store);
+        let requests = self.host.requests();
+        let unclear = requests.unclear(creator).await?;
+        let recorded = record_news(&mut open, requests, creator, unclear, all_sent).await?;
+        let complete = all_sent && recorded;
+        let activity = open.paykit.payee_activity().await?;
+        let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
+        let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
+        let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
+        let apps = self.host.apps();
+        if apps.connected(&app, &open.store, &unpaid, complete).await? {
+            Ok(())
+        } else {
+            Err(seller_app::in_use())
+        }
     }
 
     /// Goes on with every app that still has to join, after a restart or a failure, and
@@ -246,10 +280,11 @@ impl SellerFeeds {
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<Option<EarlierApp>, SellerFeedError> {
-        let Some((id, stage)) = self.host.apps().app_of(creator).await? else {
+        let Some((id, _)) = self.host.apps().app_of(creator).await? else {
             return Ok(None);
         };
-        if stage == SellerAppStage::Approved {
+        let app = self.host.apps().load(id).await?;
+        if app.join.is_some() {
             match self.connect(id).await {
                 // It has joined, and what else ended its read is no reason to refuse a link.
                 Ok(_) | Err(SellerFeedError::App(SellerAppError::Unfinished)) => {}
@@ -257,7 +292,6 @@ impl SellerFeeds {
                 Err(error) => return Err(error),
             }
         }
-        let app = self.host.apps().load(id).await?;
         Ok(Some(EarlierApp {
             id,
             renewable: self.host.is_listed(&app).await?,
@@ -443,14 +477,7 @@ impl SellerFeeds {
         let opened = Box::pin(self.host.open(&app)).await;
         self.note_readable(creator, &opened);
         let (paykit, store) = opened?;
-        Ok(OpenApp {
-            id,
-            paykit,
-            store,
-            used_at: Instant::now(),
-            recorded: Vec::new(),
-            proven: HashSet::new(),
-        })
+        Ok(OpenApp::new(id, paykit, store))
     }
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
@@ -488,18 +515,19 @@ fn read_news(
 }
 
 /// Records what became of the `unclear` requests, and what the buyers have answered since the last
-/// time. The app can take an answer at any use, and doesn't tell of each.
+/// time. The app can take an answer at any use, and doesn't tell of each. Returns `false` if trouble
+/// that can pass left one of those requests unclear.
 async fn record_news(
     app: &mut OpenApp,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     unclear: Vec<UnclearRequest>,
     all_sent: bool,
-) -> Result<(), SellerAppError> {
+) -> Result<bool, SellerAppError> {
     let mut activity = match app.paykit.payee_activity().await {
         Ok(activity) => activity,
         // The app doesn't list all of the seller's requests yet.
-        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(()),
+        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     // The request of an order can still wait, or be in a record that the app can't open and
@@ -509,19 +537,21 @@ async fn record_news(
     let decided = if complete {
         look_up(&mut app.paykit, unclear, &mut activity).await
     } else {
-        Ok(Vec::new())
+        Ok((Vec::new(), true))
     };
     // An app that another server has opened meanwhile may know too little.
     if !app.store.is_writer().await? {
-        return Ok(());
+        return Ok(false);
     }
-    for (order, request) in decided.iter().flatten() {
+    let mut recorded_all = true;
+    for (order, request) in decided.iter().flat_map(|(orders, _)| orders) {
         let recorded = match request {
             Some(request) => requests.sent(creator, order.attempt, request).await,
             None => requests.not_sent(order.attempt, true).await,
         };
         // Trouble with one order holds up neither the others nor the answers.
         if recorded.is_err() {
+            recorded_all = false;
             tracing::warn!(
                 event = "paykit_unclear_request_not_recorded",
                 "What became of an order's request can't be recorded"
@@ -553,7 +583,7 @@ async fn record_news(
         .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
         .collect();
     requests.settle_credits(creator, &credits).await?;
-    decided.map(|_| ())
+    decided.map(|(_, looked_up_all)| looked_up_all && recorded_all)
 }
 
 /// The requests that offer USDT and have a proof, also those that have ended.

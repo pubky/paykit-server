@@ -159,6 +159,11 @@ impl Crypto {
         self.domain_separated_lookup_hash(b"paykit-server:bitcoin-outpoint:v1", outpoint)
     }
 
+    /// The value that finds a Bitcoin account by its extended public key.
+    pub(crate) fn bitcoin_account_lookup_hash(&self, xpub: &str) -> LookupHash {
+        self.domain_separated_lookup_hash(b"paykit-server:bitcoin-account:v1", xpub.as_bytes())
+    }
+
     /// Produces an opaque capability bound to one immutable payment drain.
     pub fn payment_drain_cleanup_token(&self, drain_id: uuid::Uuid) -> LookupHash {
         self.domain_separated_lookup_hash(

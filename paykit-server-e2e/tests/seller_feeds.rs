@@ -412,7 +412,8 @@ fn a_server_that_is_out_of_date_doesnt_bring_an_app_back() {
         let (_, ending) = Box::pin(second.open(&app)).await.unwrap();
         assert!(ending.end().await.unwrap());
 
-        assert!(!first.apps().connected(&app, &connecting).await.unwrap());
+        let connected = first.apps().connected(&app, &connecting, &[], true);
+        assert!(!connected.await.unwrap());
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
         world.database.cleanup().await;
     });

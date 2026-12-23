@@ -10,7 +10,8 @@ use paykit_server::{
     bitcoin::ObservedOutput,
     config::BitcoinNetwork,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext},
-    persistence::InvoiceStore,
+    domain::receiving::BitcoinAccount,
+    persistence::{CreatorCredentials, CreatorStore, InvoiceStore, PaymentRequestLifecycleStore},
     usdt::ArbitrumVerifier,
     workers::observer::observe_marketplace_once_at,
 };
@@ -1089,6 +1090,69 @@ async fn a_usdt_only_request_is_settled_by_its_proof_alone() {
     assert!(status["bitcoin"].is_null());
     assert_eq!(status["paid_asset"], "USDT");
     assert_eq!(status["payment_state"], "confirmed");
+    rig.cleanup().await;
+}
+
+#[tokio::test]
+async fn another_bitcoin_account_ends_no_request_that_only_usdt_can_pay() {
+    let rig = rig(BOTH_RAILS, true).await;
+    let mut requests = Vec::new();
+    for asset in ["USDT", "BTC"] {
+        for name in ["prepared", "active"] {
+            let operation = format!("{asset}-{name}");
+            let reference = Uuid::new_v4().to_string();
+            let prepared = rig
+                .prepare_with_reference(&reference, &operation, AMOUNT, "USD", &[asset], 1_800)
+                .await;
+            assert_eq!(prepared.0, StatusCode::OK);
+            let invoice = invoice_id(&prepared.1);
+            if name == "active" {
+                let (status, _) = rig.activate(&invoice, AMOUNT, "USD").await;
+                assert_eq!(status, StatusCode::OK);
+            }
+            requests.push(invoice);
+        }
+    }
+    let creators = CreatorStore::new(rig.database.pool(), crypto());
+    let current = creators.load(&creator()).await.unwrap();
+    let replacement = CreatorCredentials::new(
+        creator(),
+        "rotated-session".into(),
+        current.paykit_identity_secret().clone(),
+        Some(BitcoinAccount {
+            xpub: "replacement-xpub".to_owned().into(),
+            account_index: 1,
+        }),
+        current.usdt_address().cloned(),
+    );
+    let lifecycles = PaymentRequestLifecycleStore::new(rig.database.pool(), crypto());
+    creators
+        .rotate_bitcoin_account_after_receive(&lifecycles, &replacement, &[])
+        .await
+        .unwrap();
+    let states: Vec<(String, String)> = sqlx::query_as(
+        "SELECT preparation.state, COALESCE(outbox.status, 'none')
+         FROM UNNEST($1::UUID[]) WITH ORDINALITY AS request(id, place)
+         JOIN marketplace_payment_preparations preparation ON preparation.id = request.id
+         LEFT JOIN outbox ON outbox.marketplace_preparation_id = request.id
+         ORDER BY request.place",
+    )
+    .bind(
+        requests
+            .iter()
+            .map(|id| Uuid::parse_str(id).unwrap())
+            .collect::<Vec<_>>(),
+    )
+    .fetch_all(rig.database.pool())
+    .await
+    .unwrap();
+    let expected = [
+        ("prepared", "none"),
+        ("active", "queued"),
+        ("voided", "none"),
+        ("active", "permanently_failed"),
+    ];
+    assert_eq!(states, expected.map(|(a, b)| (a.to_owned(), b.to_owned())));
     rig.cleanup().await;
 }
 

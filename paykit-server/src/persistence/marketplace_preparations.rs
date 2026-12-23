@@ -30,7 +30,8 @@ use crate::{
     },
     persistence::{
         BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
-        bitcoin_orders::PAID_ORDERS, seller_requests::CREDIT_REFUSALS,
+        bitcoin_orders::PAID_ORDERS,
+        seller_requests::{CREDIT_REFUSALS, WITHDRAWAL},
     },
 };
 
@@ -1147,11 +1148,12 @@ impl MarketplacePreparationStore {
         .bind(encrypted.as_bytes())
         .bind(prepared_at)
         .bind(prepare_expires_at)
+        // On Paykit v0.1, a change of the Bitcoin account ends the orders with its number.
         .bind(
             input
                 .payloads
                 .expected_bitcoin_account_generation()
-                .map(|_| creator.bitcoin_account_generation),
+                .filter(|_| envelope.has_bitcoin()),
         )
         .execute(&mut *tx)
         .await
@@ -1593,15 +1595,11 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let canceled_at = sqlx::query_scalar(
-            "UPDATE outbox
-             SET canceled_at = CLOCK_TIMESTAMP(),
-                 status = CASE status WHEN 'queued' THEN 'permanently_failed' ELSE status END,
-                 owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
-                 next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
+        let canceled_at = sqlx::query_scalar(&format!(
+            "UPDATE outbox SET {WITHDRAWAL}
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
              RETURNING canceled_at",
-        )
+        ))
         .bind(row.id)
         .fetch_one(&mut *tx)
         .await
@@ -1770,7 +1768,7 @@ impl MarketplacePreparationStore {
              FROM marketplace_payment_preparations AS preparation
              JOIN creators ON creators.id = preparation.creator_id
              WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2
-             FOR UPDATE OF preparation",
+             FOR NO KEY UPDATE OF preparation",
         )
         .bind(invoice_id)
         .bind(creator_hash.as_bytes().as_slice())

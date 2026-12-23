@@ -752,7 +752,7 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash, next_child_index, bitcoin_account_generation FROM creators \
-             WHERE creator_lookup_hash = $1 FOR UPDATE",
+             WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
@@ -865,12 +865,13 @@ impl InvoiceStore {
             .begin()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
-        let creator_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR UPDATE")
-                .bind(creator_hash.as_bytes().as_slice())
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
+        let creator_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
+        )
+        .bind(creator_hash.as_bytes().as_slice())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
         let Some(creator_id) = creator_id else {
             transaction
                 .commit()
@@ -992,6 +993,14 @@ impl InvoiceStore {
                             FROM creator_bitcoin_account_rotation_items rotation_item
                             WHERE rotation_item.invoice_id = invoices.id
                               AND rotation_item.classification = 'proposal_suppressed'
+                        ) THEN 'canceled'
+                        WHEN EXISTS (
+                            SELECT 1
+                            FROM outbox proposal
+                            WHERE proposal.invoice_id = invoices.id
+                              AND proposal.intent_kind = 'payment_request_proposal'
+                              AND proposal.status = 'permanently_failed'
+                              AND proposal.canceled_at IS NOT NULL
                         ) THEN 'canceled'
                         WHEN EXISTS (
                             SELECT 1
@@ -1513,7 +1522,7 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash, next_child_index, bitcoin_account_generation \
-             FROM creators WHERE creator_lookup_hash = $1 FOR UPDATE",
+             FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
@@ -1760,7 +1769,7 @@ impl InvoiceStore {
             input
                 .invoice_payloads
                 .expected_bitcoin_account_generation()
-                .map(|_| creator.bitcoin_account_generation),
+                .filter(|_| payment_record.has_bitcoin()),
         )
         .execute(&mut *tx)
         .await

@@ -319,32 +319,23 @@ fn a_seller_who_removed_the_app_gets_a_new_one_with_the_same_label() {
 }
 
 #[test]
-fn a_seller_who_removed_the_app_can_add_the_usdt_address_but_not_change_it() {
+fn a_seller_who_removed_the_app_can_add_and_change_the_usdt_address() {
     run(async |mut world| {
         world.setups.usdt = true;
         let mut seller = world.seller("seller", 0).await;
         let creator = seller.creator.clone();
         let bitkit = world.sellers_bitkit(&mut seller).await;
-        let shared = Some(usdt_address(&[0x22; 20]));
-        for (answer, connects, stored) in [
-            (None, true, None),
-            (Some(&[0x22; 20]), true, shared.clone()),
-            (Some(&[0x33; 20]), false, shared),
-        ] {
+        for answer in [None, Some(&[0x22; 20]), Some(&[0x33; 20])] {
             let held = world.stored(&creator).await.is_some();
             let mut setup = world.begin(held.then_some(&creator)).await;
             let url = setup.url();
             world.answer_in(&bitkit, &mut seller, url, answer).await;
-            let expected = match connects {
-                true => Ok(Some(creator.clone())),
-                false => Err(SellerSetupError::OtherBinding),
-            };
-            assert_eq!(world.setups.complete(&mut setup, WAIT).await, expected);
-            assert_eq!(world.stored(&creator).await.unwrap().usdt_address, stored);
-            if connects {
-                let app = world.assert_one_working_app().await;
-                seller.remove(world.app_id(app).await).await;
-            }
+            let connected = world.setups.complete(&mut setup, WAIT).await;
+            assert_eq!(connected, Ok(Some(creator.clone())));
+            let stored = world.stored(&creator).await.unwrap().usdt_address;
+            assert_eq!(stored, answer.map(usdt_address));
+            let app = world.assert_one_working_app().await;
+            seller.remove(world.app_id(app).await).await;
         }
         world.database.cleanup().await;
     });
@@ -574,16 +565,59 @@ fn a_reconnect_without_the_account_changes_nothing() {
             Err(SellerSetupError::Expired)
         );
 
-        // Another account is refused as well.
-        let bound = std::mem::replace(&mut seller.account, account(1));
-        let mut setup = world.begin(Some(&seller.creator)).await;
-        assert_eq!(
-            world.approve(&mut seller, &mut setup).await,
-            Err(SellerSetupError::OtherBinding)
-        );
-        seller.account = bound;
         assert_eq!(world.stored(&seller.creator).await, before);
         assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller's Bitkit still has the app of such a try, and takes no second one under its label.
+#[test]
+fn a_try_that_came_to_nothing_does_not_stop_the_next_one() {
+    run(async |world| {
+        let other = world.seller("other", 1).await;
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let before = world.stored(&seller.creator).await;
+        seller.remove(seller.app()).await;
+
+        // No account comes, then one that somebody else has signed.
+        let mut expired = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &expired).await;
+        let tried = seller.app();
+        assert_eq!(world.setups.complete(&mut expired, SHORT).await, Ok(None));
+        world.dispatch.advance_ms(FIVE_MINUTES_MS);
+        let late = world.setups.complete(&mut expired, SHORT).await;
+        assert_eq!(late, Err(SellerSetupError::Expired));
+        let mut refused = world.begin(Some(&seller.creator)).await;
+        let signer = other.identity.key();
+        post_account(signer, &world.http, refused.url(), &other.account)
+            .await
+            .unwrap();
+        world.approve_only(&mut seller, &refused).await;
+        world.dispatch.advance_ms(1_000);
+        let refused = world.setups.complete(&mut refused, WAIT).await;
+        assert_eq!(refused, Err(SellerSetupError::InvalidAccount));
+        assert_eq!(world.stored(&seller.creator).await, before);
+
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        world.assert_one_working_app().await;
+        assert_eq!(seller.app(), tried);
+        let stored = world.stored(&seller.creator).await.unwrap();
+        assert_eq!(stored.bitcoin_account, Some(stored_account(&account(1))));
+
+        // An app that the seller has removed after the try is over for good.
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        let tried = seller.app();
+        seller.remove(tried).await;
+        world.connect_again(&mut seller).await;
+        world.assert_one_working_app().await;
+        assert_ne!(seller.app(), tried);
         world.database.cleanup().await;
     });
 }
@@ -731,15 +765,6 @@ fn the_link_asks_for_the_usdt_address_and_the_seller_decides() {
             assert_eq!(world.assert_one_working_app().await, app);
         }
 
-        let mut setup = world.begin(Some(&creator)).await;
-        world
-            .answer_in(&bitkit, &mut seller, setup.url(), Some(&[0x33; 20]))
-            .await;
-        assert_eq!(
-            world.setups.complete(&mut setup, WAIT).await,
-            Err(SellerSetupError::OtherBinding)
-        );
-        assert_eq!(world.stored(&creator).await, Some(with));
         world.database.cleanup().await;
     });
 }
@@ -811,15 +836,6 @@ fn a_seller_from_v01_keeps_the_account_and_the_address_counter() {
         world.add_v01_seller_with_usdt(&seller, usdt.as_str()).await;
         world.set_next_address(7).await;
 
-        seller.account = account(1);
-        let mut setup = world.begin(None).await;
-        assert_eq!(
-            world.approve(&mut seller, &mut setup).await,
-            Err(SellerSetupError::OtherBinding)
-        );
-        assert_eq!(world.apps().await, []);
-
-        seller.account = account(0);
         let mut setup = world.begin(Some(&seller.creator)).await;
         world
             .approve(&mut seller, &mut setup)
@@ -971,13 +987,14 @@ fn approved(seller: &SellerWallet, earlier: Option<Uuid>) -> ApprovedApp {
         earlier,
         creator: seller.creator.clone(),
         label: "label".into(),
-        bitcoin_account: stored_account(&seller.account),
+        bitcoin_account: Some(stored_account(&seller.account)),
         join: JoinRequest {
             identity: identity_key(&seller.creator).unwrap(),
             request: AppRequest::sign(&keys, request).unwrap(),
             keys,
             approval: Vec::new(),
         },
+        certified_at: 0,
     }
 }
 
@@ -1034,6 +1051,20 @@ fn a_seller_whose_approval_expired_before_the_app_joined_connects_again() {
             .unwrap()
             .unwrap();
         assert_ne!(world.assert_one_working_app().await, app);
+
+        // The same with a new app that waits for an account.
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        assert_eq!(world.setups.complete(&mut setup, SHORT).await, Ok(None));
+        let tried = seller.app();
+        world.dispatch.advance_ms(TWO_YEARS_MS);
+        world.begin(Some(&seller.creator)).await;
+        seller.remove(tried).await;
+        world.connect_again(&mut seller).await;
+        assert_ne!(seller.app(), tried);
+        world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
 }

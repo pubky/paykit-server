@@ -501,7 +501,7 @@ impl PaymentDrainStore {
 
         let creator = sqlx::query_as::<_, CreatorRow>(
             "SELECT id, creator_lookup_hash FROM creators
-             WHERE creator_lookup_hash = $1 FOR UPDATE",
+             WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
         )
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *transaction)
@@ -607,6 +607,14 @@ impl PaymentDrainStore {
                         FROM creator_bitcoin_account_rotation_items rotation_item
                         WHERE rotation_item.invoice_id = invoices.id
                           AND rotation_item.classification = 'proposal_suppressed'
+                    ) THEN 'canceled'
+                    WHEN EXISTS (
+                        SELECT 1
+                        FROM outbox proposal
+                        WHERE proposal.invoice_id = invoices.id
+                          AND proposal.intent_kind = 'payment_request_proposal'
+                          AND proposal.status = 'permanently_failed'
+                          AND proposal.canceled_at IS NOT NULL
                     ) THEN 'canceled'
                     WHEN EXISTS (
                         SELECT 1

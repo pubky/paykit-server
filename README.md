@@ -441,12 +441,25 @@ server finishes joining by itself, also after a restart.
 
 `GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
 it again. The approval renews the same app, so open requests stay payable. A Creator who removed
-the app gets a new one, and the server can still answer for the requests of the old one. A
-Creator from Paykit v0.1 connects the same way and keeps their Bitcoin account and address
-counter. A Creator can add a USDT address at a reconnect; if they leave out one that they shared
-before, it stays. Neither the Bitcoin account nor the USDT address can be changed: an approval
-with another one fails and leaves everything as it was. `asset=USDT` is refused, because Bitkit
-shares no USDT address without an account. A rejected or abandoned approval stores nothing.
+the app gets a new one, and the server can still answer for the requests of the old one. It
+cancels those that nobody has paid. If a Creator approves the new app and shares no account, they
+stay disconnected, and the next link is for that same app. A Creator from Paykit v0.1 connects the
+same way and keeps their Bitcoin account and address counter. A Creator can add a USDT address at
+a reconnect; if they leave out one that they shared before, it stays. `asset=USDT` is refused,
+because Bitkit shares no USDT address without an account. A rejected or abandoned approval changes
+neither the account nor the address.
+
+A Creator who shares another Bitcoin account or USDT address at a reconnect switches to it. Once
+the app has the renewed approval and has read its feed to the end, all of this happens at once:
+
+- New orders use the new account or address. An account that the Creator had before goes on with
+  its next unused address.
+- Prepared orders are voided, and requests that haven't gone out never do.
+- Sent requests that name the account or address from before are canceled, and the buyers are
+  told. Those that a buyer has accepted, or whose payment has been seen, stay open and are watched
+  at their address to the end. So are requests that went out on Paykit v0.1, and those that the
+  app can't find in its records although they may have gone out, because no cancellation would
+  reach their buyers. If it turns out that one of these never went out, it ends too.
 
 The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
 example is built and installed only by `Dockerfile.local`; it is not a normal
@@ -956,8 +969,7 @@ other authorized apps through the SDK's recovery flow.
 - One Electrum endpoint; no failover pool.
 - `tcp://` Electrum has no transport authentication; use a CA-valid `ssl://` endpoint for production.
 - No configured Creator-count bound or runtime eviction.
-- One xpub/account index per Creator, which can't be changed; no master-key or
-  immutable-invariant rotation.
+- One xpub/account index per Creator at a time; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
 - Locks invoices don't work for sellers who connected with Paykit v0.2.
