@@ -974,6 +974,26 @@ fn an_order_with_the_transfer_of_another_expires_unpaid() {
     });
 }
 
+/// Paykit v0.2 doesn't know what was paid on v0.1.
+#[test]
+fn a_transfer_that_was_seen_on_paykit_v01_pays_no_order() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let before = offer(&world, &orders, &seller, &buyer, "before").await;
+        let order = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        used_on_v01(&world, order, before).await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(seen(&world, creator, order).await, nothing());
+        assert_eq!(proof_of(&world, order).await, (false, false));
+        assert!(receipted(&mut buyer).await.is_empty());
+        assert_eq!(cancel(&world, creator, order).await, StatusCode::OK);
+        world.database.cleanup().await;
+    });
+}
+
 /// Paykit can't tell whether the transfer has paid for something else. The seller decides that once.
 #[test]
 fn an_unclear_transfer_of_two_orders_is_for_the_seller_to_decide_at_the_first() {
