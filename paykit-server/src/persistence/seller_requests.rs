@@ -494,12 +494,15 @@ impl SellerRequests {
     }
 
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
-    /// has been canceled.
+    /// has been canceled or names an account or address that the seller has left. The order then
+    /// ends as a canceled one.
     pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(
             "UPDATE outbox
-             SET status = CASE WHEN $2 AND canceled_at IS NULL THEN 'queued'
+             SET status = CASE WHEN $2 AND canceled_at IS NULL AND NOT outdated THEN 'queued'
                                ELSE 'permanently_failed' END,
+                 canceled_at = CASE WHEN outdated THEN COALESCE(canceled_at, CLOCK_TIMESTAMP())
+                                    ELSE canceled_at END,
                  updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $3",
         )
@@ -517,9 +520,9 @@ impl SellerRequests {
     ///
     /// One whose payment has been seen or proven stays, and is watched to its end. So does one that
     /// the app can't cancel, because Paykit v0.1 may have sent it or the app can't open its record,
-    /// and one of which even an app that has sent everything can't tell whether it went out: its
-    /// buyer may have it, and can't be told. [`PersistenceError::Unavailable`] until the app has
-    /// sent everything, if it can still find out more about one of them.
+    /// and one of which the app can never tell whether it went out: its buyer may have it, and can't
+    /// be told. If it does turn out that nothing went out, [`Self::not_sent`] ends it.
+    /// [`PersistenceError::Unavailable`] while the app can still tell more of one of them.
     ///
     /// The caller has locked the seller, so no order is activated meanwhile.
     pub(super) async fn withdraw(
@@ -575,7 +578,7 @@ impl SellerRequests {
         .fetch_all(&mut **tx)
         .await
         .map_err(unavailable)?;
-        let mut withdrawn = Vec::new();
+        let (mut withdrawn, mut outdated) = (Vec::new(), Vec::new());
         for (id, envelope, unsent, unclear, accepted) in open {
             let destinations = self
                 .open_intent(creator, id, envelope)
@@ -587,19 +590,20 @@ impl SellerRequests {
             if left && !accepted || new_app && !unsent {
                 match (unclear, complete) {
                     (false, _) => withdrawn.push(id),
+                    (true, true) if left => outdated.push(id),
                     (true, true) => {}
                     (true, false) => return Err(PersistenceError::Unavailable),
                 }
             }
         }
-        sqlx::query(&format!(
-            "UPDATE outbox SET {WITHDRAWAL} WHERE id = ANY($1)"
-        ))
-        .bind(withdrawn)
-        .execute(&mut **tx)
-        .await
-        .map(|_| ())
-        .map_err(unavailable)
+        for (change, ids) in [(WITHDRAWAL, withdrawn), ("outdated = TRUE", outdated)] {
+            sqlx::query(&format!("UPDATE outbox SET {change} WHERE id = ANY($1)"))
+                .bind(ids)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     /// The seller's requests that still have to arrive and be paid. One whose payment has been

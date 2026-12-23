@@ -493,6 +493,39 @@ fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
     });
 }
 
+/// Whether its buyer has it was unknown at the switch. The address on it is no longer the seller's.
+#[test]
+fn an_unclear_request_that_never_went_out_ends_after_the_switch() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        offer(&world, &orders, &creator, &buyer, ["sent"]).await;
+        let order = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        damage_record(&world, &creator).await;
+        let requests = world.setups.feeds.host().requests();
+        for (index, state) in [(0, "queued"), (1, "permanently_failed")] {
+            let [unsent] = requests.unsent(&creator).await.unwrap()[..] else {
+                panic!("one unsent order");
+            };
+            requests.start(&creator, unsent).await.unwrap().unwrap();
+            seller.account = account(index);
+            world.connect_again(&mut seller).await;
+            assert_order(&world, order, "sending", None).await;
+            assert!(!is_canceled(&world, order).await);
+
+            // As a later read finds out.
+            let unclear = requests.unclear(&creator).await.unwrap();
+            assert_eq!(unclear.len(), 1);
+            requests.not_sent(unclear[0].attempt, true).await.unwrap();
+            assert_order(&world, order, state, None).await;
+        }
+        assert_states(&world, &creator, &[(order, "canceled")]).await;
+        orders.send(&creator).await.unwrap();
+        assert_eq!(references(&buyer.requests().await), ["sent"]);
+        world.database.cleanup().await;
+    });
+}
+
 /// The order would stay open, although its buyer can still be told.
 #[test]
 fn a_switch_waits_until_what_became_of_a_request_is_recorded() {

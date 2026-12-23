@@ -13,6 +13,10 @@ ALTER TABLE seller_apps
     ADD COLUMN account_due BOOLEAN NOT NULL DEFAULT FALSE,
     ADD COLUMN certified_at BIGINT NOT NULL DEFAULT 0;
 
+-- The seller left the account or address that this order names, and whether its request had gone
+-- out wasn't known then. If it hadn't, it never does.
+ALTER TABLE outbox ADD COLUMN outdated BOOLEAN NOT NULL DEFAULT FALSE;
+
 -- The accounts that a seller has left. One that they come back to goes on with its own next
 -- address.
 CREATE TABLE left_bitcoin_accounts (
