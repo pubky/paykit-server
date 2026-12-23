@@ -32,7 +32,8 @@ WORKDIR /build/paykit-server
 # Override only the copied manifest's Docker build source resolution. Exact
 # matches make dependency-pin drift fail closed; committed files stay unchanged.
 RUN sh scripts/prepare-local-docker-sources.sh \
-    && cargo update --package locks-core --package paykit-lib --package paykit-sdk
+    && cargo update --package locks-core \
+        --package paykit-lib@0.1.1-rc9 --package paykit-sdk@0.1.1-rc9
 
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \

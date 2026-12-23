@@ -2902,6 +2902,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tower-service",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]
@@ -3794,7 +3795,7 @@ dependencies = [
  "percent-encoding",
  "quick-xml",
  "reqsign-core",
- "reqwest",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "tokio",
@@ -4014,7 +4015,7 @@ dependencies = [
  "libc",
  "pubky 0.16.2",
  "pubky-noise",
- "reqwest",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "thiserror 2.0.20",
@@ -4022,6 +4023,17 @@ dependencies = [
  "tracing",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "paykit-lib"
+version = "0.2.0-rc2"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc2#d2e1e8aaadcabcea4b537a783ef3957ed88bcb9b"
+dependencies = [
+ "pubky-dispatch-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
 ]
 
 [[package]]
@@ -4040,13 +4052,13 @@ dependencies = [
  "crypto_secretbox",
  "futures-util",
  "hex",
- "paykit-lib",
+ "paykit-lib 0.1.1-rc9",
  "percent-encoding",
  "postcard",
  "pubky 0.16.2",
  "pubky-common 0.16.2",
  "pubky-noise",
- "reqwest",
+ "reqwest 0.13.4",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4055,6 +4067,21 @@ dependencies = [
  "tracing",
  "url",
  "zeroize",
+]
+
+[[package]]
+name = "paykit-sdk"
+version = "0.2.0-rc2"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc2#d2e1e8aaadcabcea4b537a783ef3957ed88bcb9b"
+dependencies = [
+ "paykit-lib 0.2.0-rc2",
+ "pubky-dispatch-client",
+ "pubky-dispatch-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "web-time",
 ]
 
 [[package]]
@@ -4078,14 +4105,15 @@ dependencies = [
  "http-relay",
  "humantime-serde",
  "locks-core",
- "paykit-lib",
- "paykit-sdk",
+ "paykit-lib 0.1.1-rc9",
+ "paykit-sdk 0.1.1-rc9",
  "postcard",
  "prometheus-client",
  "pubky 0.16.2",
+ "pubky-dispatch-client",
  "qrcode",
  "rand 0.10.2",
- "reqwest",
+ "reqwest 0.13.4",
  "rustls-pki-types",
  "secp256k1 0.29.1",
  "serde",
@@ -4119,11 +4147,13 @@ dependencies = [
  "ed25519-dalek 2.2.0",
  "http-relay",
  "locks-core",
- "paykit-lib",
- "paykit-sdk",
+ "paykit-lib 0.1.1-rc9",
+ "paykit-sdk 0.1.1-rc9",
+ "paykit-sdk 0.2.0-rc2",
  "paykit-server",
  "postcard",
  "pubky 0.16.2",
+ "pubky-dispatch-client",
  "pubky-testnet",
  "serde",
  "serde_json",
@@ -4276,7 +4306,7 @@ dependencies = [
  "mainline",
  "ntimestamp",
  "page_size",
- "reqwest",
+ "reqwest 0.13.4",
  "rustls",
  "rustls-webpki",
  "self_cell",
@@ -4591,7 +4621,7 @@ dependencies = [
  "percent-encoding",
  "pkarr",
  "pubky-common 0.16.2",
- "reqwest",
+ "reqwest 0.13.4",
  "rustls",
  "serde",
  "serde_json",
@@ -4625,7 +4655,7 @@ dependencies = [
  "percent-encoding",
  "pkarr",
  "pubky-common 0.18.0",
- "reqwest",
+ "reqwest 0.13.4",
  "rustls",
  "serde",
  "serde_json",
@@ -4693,6 +4723,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "pubky-dispatch-client"
+version = "0.1.0"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a3483273ac9b09e792c84626b4424f3a20bcf634#a3483273ac9b09e792c84626b4424f3a20bcf634"
+dependencies = [
+ "blake3",
+ "bytes",
+ "ed25519-dalek 3.0.0",
+ "getrandom 0.3.4",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "pubky-dispatch-core",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "url",
+ "webpki-roots 1.0.11",
+]
+
+[[package]]
+name = "pubky-dispatch-core"
+version = "0.1.0"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=a3483273ac9b09e792c84626b4424f3a20bcf634#a3483273ac9b09e792c84626b4424f3a20bcf634"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "curve25519-dalek 5.0.0",
+ "ed25519-dalek 3.0.0",
+ "hpke",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "thiserror 2.0.20",
+ "zeroize",
+]
+
+[[package]]
 name = "pubky-homeserver"
 version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4734,7 +4806,7 @@ dependencies = [
  "pubky-common 0.16.2",
  "pubky_test_utils",
  "rand 0.10.2",
- "reqwest",
+ "reqwest 0.13.4",
  "sea-query",
  "sea-query-sqlx",
  "serde",
@@ -4769,7 +4841,7 @@ dependencies = [
  "hex",
  "pubky 0.16.2",
  "rand 0.9.5",
- "reqwest",
+ "reqwest 0.13.4",
  "sha2 0.11.0",
  "snow",
 ]
@@ -5192,6 +5264,44 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.0",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "reqwest"
+version = "0.12.28"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-core",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "js-sys",
+ "log",
+ "percent-encoding",
+ "pin-project-lite",
+ "quinn",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sync_wrapper",
+ "tokio",
+ "tokio-rustls",
+ "tower",
+ "tower-http 0.6.11",
+ "tower-service",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "webpki-roots 1.0.11",
 ]
 
 [[package]]

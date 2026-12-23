@@ -165,13 +165,20 @@ fn encryption_uses_fresh_nonces_for_identical_values_and_contexts() {
 fn supported_persistence_envelopes_bind_distinct_typed_contexts() {
     let crypto = Crypto::from_master_key(master_key()).expect("valid master key");
     let hash = crypto.lookup_hash(creator().to_string().as_bytes());
+    let other_hash = crypto.lookup_hash(b"other");
     let row = Uuid::new_v4();
+    let (app, other_app) = (Uuid::new_v4(), Uuid::new_v4());
+    // The last ones each differ from the next in one part only.
     let contexts = [
         EnvelopeContext::reader_assignment(hash, row),
         EnvelopeContext::invoice(hash, row),
         EnvelopeContext::outbox_semantic_intent(hash, row),
         EnvelopeContext::marketplace_settlement_payment_record(hash, row),
         EnvelopeContext::marketplace_seller_receipt(hash, row),
+        EnvelopeContext::seller_app_state_key(hash, row, app),
+        EnvelopeContext::seller_app_state_value(hash, row, app),
+        EnvelopeContext::seller_app_state_value(hash, row, other_app),
+        EnvelopeContext::seller_app_state_value(other_hash, row, other_app),
     ];
     for (index, context) in contexts.iter().enumerate() {
         let envelope = crypto.encrypt(context, b"task-seven-sentinel").unwrap();

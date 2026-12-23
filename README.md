@@ -59,6 +59,9 @@ payment-method tolerance, as paying the request
 ([Payment time and attribution](https://github.com/pubky/paykit-rs/blob/v0.1.1-rc9/specs/payment-requests.md#payment-time-and-attribution)).
 Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
+The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
+`paykit-sdk-v02` (`v0.2.0-rc2`). Until that is finished, v0.1 serves every request.
+
 Shared-state recovery requires Homeserver `0.16.2` or newer with the required GCS
 behavior on every serving instance. Drain older writes and coordinate all
 writers before adopting this release; updating the dependency does not deploy
@@ -823,6 +826,30 @@ Creator's shared SDK state (see [Seller Receipts](docs/architecture.md#seller-re
 
 There is no payload-retention or pruning contract, retention worker, runtime idle eviction, or SDK compaction contract. Operators must treat encrypted Creator, SDK, invoice, assignment, outbox, internal relay, and Bitcoin observation records as retained according to current database/SDK behavior. Any deletion policy requires a separate product and migration decision.
 
+### Seller app state
+
+`seller_apps` and `seller_app_state` hold the state of each seller's Paykit v0.2
+app. The server does not write them yet. Every key and value is encrypted with the
+deployment master key and bound to its row, app and Creator.
+
+This state contains private keys and messages, and Paykit deletes parts of it on
+purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum removes
+it, and longer in the write-ahead log and in backups. A deployment must therefore:
+
+- keep `PAYKIT_MASTER_KEY` out of the database and out of every database backup;
+- leave autovacuum on. The table's own settings make it run after about 100
+  deleted or replaced rows;
+- delete log archives and backups after a fixed, short time.
+
+These rules limit the exposure, but they are not deletion in the strict sense of
+the Pubky Dispatch specification: whoever gets both the database files and the
+master key can still read old encrypted rows.
+
+An open app keeps its whole state in memory, decrypted. Measured with up to 30 paid
+requests, that is about 35 kB for each. Extrapolated, a Creator with 1,000 paid
+requests takes about 35 MB. There is no upper limit: Paykit v0.2 keeps the record of
+every request, so the memory and the time to open an app grow with the Creator's orders.
+
 ### Backup and recovery
 
 Back up the whole PostgreSQL database as one consistent snapshot, including
@@ -875,6 +902,9 @@ other authorized apps through the SDK's recovery flow.
 - No public payer inbox or proof-submission API, and no receipt issuance.
 - No spending custody, refunds, credits, or change.
 - No output aggregation and no deep-reorg repair after finality.
+- Every prepared order uses up a Bitcoin address, paid or not. Bitkit looks for payments
+  up to 1,000 addresses past the last one it knows, so after about 1,000 unpaid orders in
+  a row a seller's Bitkit no longer shows new payments. The server still observes them.
 - No retention/pruning contract.
 - Shared-state safety inherits the pinned SDK's homeserver lock contract and pending-write cooldown. The cooldown does not guarantee safety if a stale homeserver write finalizes after lock ownership is lost.
 - Live Pubky evidence uses a local static testnet, not a remote production homeserver or the complete Bitkit user-approval journey.

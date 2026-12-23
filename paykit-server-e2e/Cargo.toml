@@ -34,7 +34,9 @@ ed25519-dalek.workspace = true
 locks-core.workspace = true
 paykit-lib.workspace = true
 paykit-sdk.workspace = true
+paykit-sdk-v02 = { workspace = true, features = ["test-support"] }
 pubky.workspace = true
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
 pubky-testnet.workspace = true
 postcard.workspace = true
 serde.workspace = true

@@ -213,6 +213,10 @@ pub enum EnvelopeType {
     MarketplaceSettlementPaymentRecord,
     /// The Receipt the seller's wallet issued for a Marketplace request.
     MarketplaceSellerReceipt,
+    /// A key of the state the Paykit SDK keeps for a seller's app.
+    SellerAppStateKey,
+    /// The value stored under a [`Self::SellerAppStateKey`].
+    SellerAppStateValue,
 }
 
 impl EnvelopeType {
@@ -232,6 +236,8 @@ impl EnvelopeType {
             Self::MarketplacePreparation => b"marketplace-preparation",
             Self::MarketplaceSettlementPaymentRecord => b"marketplace-settlement-payment-record",
             Self::MarketplaceSellerReceipt => b"marketplace-seller-receipt",
+            Self::SellerAppStateKey => b"seller-app-state-key",
+            Self::SellerAppStateValue => b"seller-app-state-value",
         }
     }
 }
@@ -395,6 +401,32 @@ impl EnvelopeContext {
             creator_lookup_hash,
             preparation_id,
         )
+    }
+
+    /// Binds a key of a seller app's state to its row and the app.
+    pub fn seller_app_state_key(
+        creator_lookup_hash: LookupHash,
+        row_id: Uuid,
+        seller_app_id: Uuid,
+    ) -> Self {
+        let mut context = Self::new(EnvelopeType::SellerAppStateKey, creator_lookup_hash, row_id);
+        context.parent_row_id = Some(seller_app_id);
+        context
+    }
+
+    /// Binds a value of a seller app's state to its row and the app.
+    pub fn seller_app_state_value(
+        creator_lookup_hash: LookupHash,
+        row_id: Uuid,
+        seller_app_id: Uuid,
+    ) -> Self {
+        let mut context = Self::new(
+            EnvelopeType::SellerAppStateValue,
+            creator_lookup_hash,
+            row_id,
+        );
+        context.parent_row_id = Some(seller_app_id);
+        context
     }
 
     fn new(envelope_type: EnvelopeType, creator_lookup_hash: LookupHash, row_id: Uuid) -> Self {
