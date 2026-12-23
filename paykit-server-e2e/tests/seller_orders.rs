@@ -573,6 +573,16 @@ async fn claim(outbox: &OutboxStore) -> ClaimedOutbox {
     claimed.remove(0)
 }
 
+/// Lets the older sender fail with an order, which it may try again after `pause`.
+async fn fail(
+    outbox: &OutboxStore,
+    order: &ClaimedOutbox,
+    class: OutboxRetryClass,
+    pause: Duration,
+) {
+    assert!(outbox.mark_retryable(order, pause, class).await.unwrap());
+}
+
 /// The orders that the older sender had begun when their seller moved over.
 struct Left {
     /// It couldn't reach the buyer yet.
@@ -583,6 +593,10 @@ struct Left {
     stopped: Uuid,
     /// It stopped as well, and later took the order again only to give it back.
     released: Uuid,
+    /// It failed while it sent this one, and couldn't reach the buyer the next time.
+    failed_twice: Uuid,
+    /// It stopped at some point, and couldn't reach the buyer the next time.
+    resumed: Uuid,
     /// It is still at this one.
     begun: Uuid,
 }
@@ -593,7 +607,9 @@ async fn moved_seller(world: &World, buyer: &mut Buyer) -> (SellerWallet, Outbox
     buyer.allow(&seller).await;
     let outbox = OutboxStore::new(world.database.pool(), Arc::clone(&world.crypto));
     let mut claims = Vec::new();
-    for reference in ["unsent", "failed", "stopped", "begun", "released"] {
+    for reference in [
+        "unsent", "failed", "stopped", "begun", "released", "twice", "resumed",
+    ] {
         let id = shop_order(world, &seller.creator, buyer, reference, HOUR).await;
         claims.push((id, claim(&outbox).await));
     }
@@ -603,13 +619,22 @@ async fn moved_seller(world: &World, buyer: &mut Buyer) -> (SellerWallet, Outbox
         stopped: claims[2].0,
         begun: claims[3].0,
         released: claims[4].0,
+        failed_twice: claims[5].0,
+        resumed: claims[6].0,
     };
     for ((_, claim), class) in claims.iter().zip([
         OutboxRetryClass::RegistryFetch,
         OutboxRetryClass::PaymentRequestProposal,
     ]) {
-        assert!(outbox.mark_retryable(claim, HOUR, class).await.unwrap());
+        fail(&outbox, claim, class, HOUR).await;
     }
+    let sending = OutboxRetryClass::PaymentRequestProposal;
+    fail(&outbox, &claims[5].1, sending, Duration::ZERO).await;
+    let again = claim(&outbox).await;
+    fail(&outbox, &again, OutboxRetryClass::RegistryFetch, HOUR).await;
+    end_lease(world, left.resumed).await;
+    let again = claim(&outbox).await;
+    fail(&outbox, &again, OutboxRetryClass::RegistryFetch, HOUR).await;
     end_lease(world, left.released).await;
     let again = claim(&outbox).await;
     assert!(outbox.release_unstarted_claim(&again).await.unwrap());
@@ -626,14 +651,14 @@ fn an_order_that_the_older_sender_may_have_sent_does_not_go_out_again() {
         let (seller, outbox, left) = moved_seller(&world, &mut buyer).await;
         end_lease(&world, left.begun).await;
         orders.send(&seller.creator).await.unwrap();
+        assert_eq!(references(&buyer.requests().await), ["unsent"]);
         assert_order(&world, left.unsent, "delivered", Some("proposed")).await;
-        for id in [left.failed, left.released] {
+        for id in [left.failed, left.released, left.failed_twice, left.resumed] {
             assert_order(&world, id, "retryable", None).await;
         }
         for id in [left.stopped, left.begun] {
             assert_order(&world, id, "leased", None).await;
         }
-        assert_eq!(references(&buyer.requests().await), ["unsent"]);
         // They are no sign that the older sender has trouble with its own sellers.
         assert!(outbox.delivery_available().await.unwrap());
         world.database.cleanup().await;
@@ -650,12 +675,20 @@ fn an_order_that_the_older_sender_may_have_sent_ends_at_its_payment_deadline() {
         let requests = world.setups.feeds.host().requests();
         requests.expire().await.unwrap();
         assert_order(&world, left.unsent, "permanently_failed", None).await;
-        assert_order(&world, left.failed, "retryable", None).await;
+        for id in [left.failed, left.released, left.failed_twice, left.resumed] {
+            assert_order(&world, id, "retryable", None).await;
+        }
         assert_order(&world, left.stopped, "leased", None).await;
 
         pass_payment_deadlines(&world).await;
         requests.expire().await.unwrap();
-        for id in [left.failed, left.stopped, left.released] {
+        for id in [
+            left.failed,
+            left.stopped,
+            left.released,
+            left.failed_twice,
+            left.resumed,
+        ] {
             assert_order(&world, id, "permanently_failed", None).await;
         }
         // The older sender may still record how this one went.

@@ -436,6 +436,7 @@ impl OutboxStore {
                  claim_token = gen_random_uuid(), \
                  lease_expires_at = clock_timestamp() + ($3 * INTERVAL '1 second'), \
                  attempt_count = o.attempt_count + 1, \
+                 maybe_sent = o.maybe_sent OR o.status = 'leased', \
                  updated_at = clock_timestamp() \
              FROM candidates \
              WHERE o.id = candidates.id \
@@ -902,6 +903,7 @@ impl OutboxStore {
         let changed = sqlx::query(
             "UPDATE outbox \
              SET status = $1, error_class = $2, \
+                 maybe_sent = maybe_sent OR COALESCE($2 = 'payment_request_proposal', FALSE), \
                  failure_count = CASE WHEN $2 = 'link_pending' THEN 0 \
                      WHEN $1 = 'retryable' THEN LEAST(failure_count::BIGINT + 1, 2147483647)::INTEGER \
                      ELSE failure_count END, \
