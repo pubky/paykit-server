@@ -442,14 +442,21 @@ impl SellerFeeds {
 
     /// Closes every app that nobody has used for `idle`, and forgets the seats without one.
     pub fn close_idle(&self, idle: Duration) {
-        lock(&self.seats).retain(|_, seat| match Arc::get_mut(seat) {
-            Some(seat) => {
-                let open = seat.get_mut();
-                open.as_ref()
-                    .is_some_and(|open| open.used_at.elapsed() < idle)
+        // They are dropped after the lock, because the others wait for it.
+        let mut closed = Vec::new();
+        lock(&self.seats).retain(|_, seat| {
+            let Some(seat) = Arc::get_mut(seat) else {
+                // Somebody uses it or waits for it.
+                return true;
+            };
+            let open = seat.get_mut();
+            let used = open
+                .as_ref()
+                .is_some_and(|open| open.used_at.elapsed() < idle);
+            if !used {
+                closed.extend(open.take());
             }
-            // Somebody uses it or waits for it.
-            None => true,
+            used
         });
     }
 
