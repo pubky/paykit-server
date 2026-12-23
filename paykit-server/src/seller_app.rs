@@ -364,6 +364,9 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
             Err(error) => return Err(error.into()),
         };
         let report = &summary.report;
+        // The app reports this only once.
+        let differ = |event: &&AppEvent| matches!(event, AppEvent::ListsDiffer { .. });
+        report.events.iter().filter(differ).for_each(note);
         let has = |event: &AppEvent| report.events.contains(event);
         if has(&AppEvent::Removed) {
             return Err(SellerAppError::Removed);
@@ -408,14 +411,121 @@ async fn acknowledge(paykit: &mut Paykit, events: &[AppEvent]) -> Result<(), Sel
         return Ok(());
     };
     for event in events.iter().filter(|event| event.is_duty()) {
-        // Only its name: the rest can tell who the seller's buyers are.
-        let event = format!("{event:?}");
-        let name = event.split(|c: char| !c.is_alphanumeric()).next();
-        tracing::info!(
-            event = "paykit_seller_app_event",
-            name,
-            "A seller's app has reported something"
-        );
+        note(event);
     }
     Ok(paykit.app_mut().ack_events_for(PAYKIT, last).await?)
+}
+
+/// Notes something in the log that an app has reported: how much its lists differ from those of
+/// the Dispatch or are unverified, and of anything else only the name. The rest can tell who the
+/// seller's buyers are.
+fn note(event: &AppEvent) {
+    match event {
+        AppEvent::ListsDiffer {
+            added,
+            unverified_kept_peers,
+            withdrawn_codes,
+        } => tracing::info!(
+            event = "paykit_seller_app_event",
+            name = "ListsDiffer",
+            added,
+            unverified_kept_peers,
+            withdrawn_codes,
+            "A seller's app has reported something"
+        ),
+        AppEvent::ListsUnverified {
+            kept,
+            replies,
+            contributed,
+            left_out,
+            ..
+        } => tracing::info!(
+            event = "paykit_seller_app_event",
+            name = "ListsUnverified",
+            kept,
+            replies,
+            contributed,
+            ?left_out,
+            "A seller's app has reported something"
+        ),
+        _ => {
+            let event = format!("{event:?}");
+            let name = event.split(|c: char| !c.is_alphanumeric()).next();
+            tracing::info!(
+                event = "paykit_seller_app_event",
+                name,
+                "A seller's app has reported something"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fmt::{Debug, Write as _},
+        sync::Mutex,
+    };
+
+    use pubky_dispatch_client::app::{EVENT_ID_LEN, ListsLeftOut};
+    use tracing::{
+        Event, Subscriber,
+        field::{Field, Visit},
+    };
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    use super::*;
+
+    /// What is in the log, a line for each entry.
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<String>>>);
+
+    impl<S: Subscriber> Layer<S> for Log {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            let mut line = Line(String::new());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+    }
+
+    struct Line(String);
+
+    impl Visit for Line {
+        fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+            if !["event", "message"].contains(&field.name()) {
+                write!(self.0, "{field}={value:?} ").unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_log_has_the_counts_of_the_lists_and_only_the_name_of_anything_else() {
+        let id = EventId::from_bytes(&[7; EVENT_ID_LEN]).unwrap();
+        let events = [
+            AppEvent::ListsDiffer {
+                added: 1,
+                unverified_kept_peers: 2,
+                withdrawn_codes: 3,
+            },
+            AppEvent::ListsUnverified {
+                id,
+                kept: 4,
+                replies: 5,
+                contributed: true,
+                left_out: ListsLeftOut::KeptAndReplies,
+            },
+            AppEvent::RecoveryNoticeCleared { id, generation: 6 },
+        ];
+        let log = Log::default();
+        let subscriber = tracing_subscriber::registry().with(log.clone());
+        tracing::subscriber::with_default(subscriber, || events.iter().for_each(note));
+        assert_eq!(
+            *log.0.lock().unwrap(),
+            [
+                r#"name="ListsDiffer" added=1 unverified_kept_peers=2 withdrawn_codes=3 "#,
+                r#"name="ListsUnverified" kept=4 replies=5 contributed=true left_out=KeptAndReplies "#,
+                r#"name="RecoveryNoticeCleared" "#,
+            ]
+        );
+    }
 }
