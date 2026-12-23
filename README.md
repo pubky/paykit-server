@@ -297,8 +297,8 @@ small, and otherwise one of:
   outage of it only delays the credit. An order that isn't paid otherwise can still be canceled
   then.
 
-A transfer from more than two hours before the activation isn't shown, because it paid something
-else. The time of the block counts, not the time of the credit, so a payment in time stays
+A transfer from more than two hours before the buyer's request isn't shown, because it paid
+something else. The time of the block counts, not the time of the credit, so a payment in time stays
 `detected` after the deadline until Paykit has credited it. The buyer's proof can also come after
 the deadline: the server reads the seller's feed often for one more day, and then once a day. It
 looks at a transfer until its block is final, for at most seven days after the payment deadline.

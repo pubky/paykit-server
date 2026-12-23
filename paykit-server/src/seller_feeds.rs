@@ -29,7 +29,7 @@ use crate::{
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{answer, look_up},
     seller_payments::usdt_transfer,
-    usdt::SignedTransfer,
+    usdt::ProvenTransfer,
     usdt_proof::is_usdt,
 };
 
@@ -542,7 +542,7 @@ struct UsdtProofs {
     /// Those whose proof can't be read now.
     unread: HashSet<[u8; 32]>,
     /// The transfers that the new proofs name.
-    transfers: Vec<([u8; 32], SignedTransfer)>,
+    transfers: Vec<([u8; 32], ProvenTransfer)>,
 }
 
 /// A proof has to be read while the seller has the app: only it says which order a transfer is for.

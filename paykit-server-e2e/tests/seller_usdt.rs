@@ -6,8 +6,8 @@ use std::{cell::Cell, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    HOUR, ask, market, now, owed, pass_pause, pay_with, receipted, receipts, report_changed,
-    restarted, shop, usdt_order, wait_for,
+    HOUR, ask, make_it, market, now, owed, pass_pause, pay_with, receipted, receipts,
+    report_changed, restarted, shop, usdt_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::{
@@ -407,19 +407,26 @@ fn a_transfer_that_does_not_fit_the_order_is_for_the_seller_to_decide() {
 #[test]
 fn a_transfer_from_up_to_two_hours_before_the_order_pays_it() {
     run(async |world| {
+        make_it(&world, now()).await;
         let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let creator = &seller.creator;
         let account = Account::new(1);
         for (reference, minutes, expected) in [
             ("shortly before", 110, paid(PRICE, false)),
             ("long before", 130, nothing()),
+            // Paykit counts from the request, which can go out later than its order.
+            ("request sent late", 110, nothing()),
         ] {
-            let id = offer(&world, &orders, &seller, &buyer, reference).await;
+            let id = usdt_order(&world, creator, &buyer, reference).await;
+            if reference == "request sent late" {
+                world.dispatch.advance_ms(30 * 60 * 1000);
+            }
+            orders.send(creator).await.unwrap();
             let time = now() - minutes * MINUTE;
             let sent = transfer(&arbitrum, &mut buyer, reference, &account, PRICE, time).await;
             report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
             settle(&world, &orders, &arbitrum, creator).await;
-            assert_eq!(seen(&world, creator, id).await, expected);
+            assert_eq!(seen(&world, creator, id).await, expected, "{reference}");
         }
         assert_eq!(receipted(&mut buyer).await, ["shortly before"]);
         world.database.cleanup().await;
@@ -945,28 +952,21 @@ fn a_transfer_of_somebody_else_pays_nothing_and_still_pays_their_own_order() {
 #[test]
 fn a_proof_for_the_wrong_order_does_not_use_up_the_transfer() {
     run(async |world| {
+        // The request of the wrong order goes out much later.
+        let before = now() - 3 * HOUR;
+        make_it(&world, before).await;
         let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let creator = &seller.creator;
         let account = Account::new(1);
         let right = offer(&world, &orders, &seller, &buyer, "right").await;
-        let sent = transfer(&arbitrum, &mut buyer, "right", &account, PRICE, now()).await;
+        let sent = transfer(&arbitrum, &mut buyer, "right", &account, PRICE, before).await;
+        make_it(&world, now()).await;
         let wrong = offer(&world, &orders, &seller, &buyer, "wrong").await;
-        // As if this order had come much later.
-        sqlx::query(
-            "UPDATE marketplace_payment_preparations
-             SET activated_at = activated_at + INTERVAL '3 hours',
-                 payment_deadline = payment_deadline + INTERVAL '3 hours'
-             WHERE id = $1",
-        )
-        .bind(wrong)
-        .execute(world.database.pool())
-        .await
-        .unwrap();
         for (reference, expected) in [("wrong", nothing()), ("right", paid(PRICE, false))] {
             report_transfer(&world, &mut buyer, &seller, reference, &account, sent).await;
             settle(&world, &orders, &arbitrum, creator).await;
             assert_eq!(seen(&world, creator, right).await, expected);
-            // The transfer is older than this order, so it paid something else.
+            // The transfer is older than this request, so it paid something else.
             assert_eq!(seen(&world, creator, wrong).await, nothing());
         }
         assert_eq!(receipted(&mut buyer).await, ["right"]);
@@ -1500,7 +1500,7 @@ async fn every_published_proof_gets_its_answer() {
         let address = UsdtAddress::try_from(address).unwrap();
         let terms = OrderTerms {
             amount: units(&case["expected_amount"]["value"]),
-            opened_at: OffsetDateTime::UNIX_EPOCH,
+            requested_at: OffsetDateTime::UNIX_EPOCH,
             deadline: now() + 24 * 365 * HOUR,
         };
         let (payer, payee) = (key(&case["payer"]), key(&case["payee"]));

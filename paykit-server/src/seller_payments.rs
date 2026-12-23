@@ -23,7 +23,8 @@ use sqlx::PgPool;
 use crate::{
     bitcoin_proof::{self, BitcoinProofs, fits, is_bitcoin},
     crypto::Crypto,
-    usdt::{EARLY_BLOCK, SignedTransfer},
+    seller_lookup::time,
+    usdt::{EARLY_BLOCK, ProvenTransfer},
     usdt_proof::{self, UsdtProofs, is_usdt, signed_by},
 };
 
@@ -85,11 +86,15 @@ fn paid_as_asked<'a>(
 
 /// The USDT transfer that the proof in the record of a request names. `None` if the buyer didn't
 /// sign the proof for this seller, or it isn't for what the request asks for.
-pub(crate) fn usdt_transfer(record: &ActivityRecord) -> Option<SignedTransfer> {
+pub(crate) fn usdt_transfer(record: &ActivityRecord) -> Option<ProvenTransfer> {
     let (request, message) = (record.request.as_ref()?, record.proof.as_ref()?);
     let (proof, _) = paid_as_asked(request, message)?;
     let endpoint = &proof.payment_endpoint_identifier;
-    signed_by(endpoint, &proof.proof, &message.sender(), &request.sender())
+    let signed = signed_by(endpoint, &proof.proof, &message.sender(), &request.sender())?;
+    Some(ProvenTransfer {
+        signed,
+        requested_at: time(request.message().created_at_ms)?,
+    })
 }
 
 fn settlement_id(

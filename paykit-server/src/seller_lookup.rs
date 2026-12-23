@@ -117,6 +117,6 @@ pub(crate) const fn answer(sale: &PayeeActivity) -> Option<PaymentRequestLifecyc
     }
 }
 
-fn time(ms: u64) -> Option<OffsetDateTime> {
+pub(crate) fn time(ms: u64) -> Option<OffsetDateTime> {
     OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000).ok()
 }

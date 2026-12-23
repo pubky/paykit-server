@@ -20,7 +20,6 @@ struct DueProof {
     /// answer is newer.
     next_check_at: OffsetDateTime,
     preparation_id: Uuid,
-    activated_at: OffsetDateTime,
     payment_deadline: OffsetDateTime,
     creator_lookup_hash: Vec<u8>,
     payment_record_envelope: Vec<u8>,
@@ -64,8 +63,8 @@ impl MarketplacePreparationStore {
                  RETURNING outbox_id, proof_envelope, next_check_at
              )
              SELECT due.outbox_id, due.proof_envelope, due.next_check_at,
-                    preparation.id AS preparation_id, preparation.activated_at,
-                    preparation.payment_deadline, creators.creator_lookup_hash,
+                    preparation.id AS preparation_id, preparation.payment_deadline,
+                    creators.creator_lookup_hash,
                     settlement.payment_record_envelope
              FROM due
              JOIN outbox ON outbox.id = due.outbox_id
@@ -113,7 +112,7 @@ impl MarketplacePreparationStore {
             .ok_or(PersistenceError::CorruptOrMissing)?;
         let terms = OrderTerms {
             amount: order.usdt_required_amount()?,
-            opened_at: due.activated_at,
+            requested_at: proof.requested_at,
             deadline: due.payment_deadline,
         };
         let over = due.payment_deadline + LAST_CHECK < OffsetDateTime::now_utc();

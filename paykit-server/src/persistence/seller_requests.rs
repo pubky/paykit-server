@@ -13,7 +13,7 @@ use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
-    usdt::SignedTransfer,
+    usdt::ProvenTransfer,
 };
 
 /// Which rows of `outbox` are requests that still have to go out. The Paykit v0.1 sender may have
@@ -140,7 +140,7 @@ pub struct SentRequest {
     /// What the buyer has answered already, or that the request is canceled.
     pub answer: Option<PaymentRequestLifecycleState>,
     /// The USDT transfer that their proof names.
-    pub transfer: Option<SignedTransfer>,
+    pub transfer: Option<ProvenTransfer>,
 }
 
 /// One try to send the request of an order. How it ended counts only while it is the latest one,
@@ -562,7 +562,7 @@ impl SellerRequests {
         &self,
         creator: &CreatorPubky,
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
-        transfers: &[([u8; 32], SignedTransfer)],
+        transfers: &[([u8; 32], ProvenTransfer)],
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         self.record_answers(&mut *tx, creator, answers).await?;
@@ -580,7 +580,7 @@ impl SellerRequests {
         tx: &mut Transaction<'_, Postgres>,
         creator: &CreatorPubky,
         request: &[u8; 32],
-        transfer: &SignedTransfer,
+        transfer: &ProvenTransfer,
     ) -> Result<(), PersistenceError> {
         let creator = self.hash(creator);
         let id: Option<Uuid> = sqlx::query_scalar(
@@ -598,7 +598,7 @@ impl SellerRequests {
         };
         let named = self
             .crypto
-            .usdt_transfer_lookup_hash(transfer.identity.as_bytes());
+            .usdt_transfer_lookup_hash(transfer.signed.identity.as_bytes());
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
         sqlx::query(
             "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)

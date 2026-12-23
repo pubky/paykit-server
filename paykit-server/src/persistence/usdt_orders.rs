@@ -12,15 +12,16 @@ use super::{PersistenceError, identity_lookup_hash};
 use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{invoice::CriterionAsset, receiving::UsdtAddress},
-    usdt::{SignedTransfer, VerifiedTransfer},
+    usdt::{ProvenTransfer, SignedTransfer, VerifiedTransfer},
 };
 
 /// A buyer's proof, as `usdt_proofs` keeps it.
 #[derive(Serialize, Deserialize)]
 pub(super) struct StoredProof {
     pub(super) signed: SignedTransfer,
+    pub(super) requested_at: OffsetDateTime,
     /// What the chain said last. `None` while it has no such transfer, or only one that is too old
-    /// for the order.
+    /// for the request.
     pub(super) transfer: Option<TransferFacts>,
 }
 
@@ -55,9 +56,10 @@ impl TransferFacts {
 }
 
 impl StoredProof {
-    pub(super) fn new(signed: SignedTransfer) -> Self {
+    pub(super) fn new(proven: ProvenTransfer) -> Self {
         Self {
-            signed,
+            signed: proven.signed,
+            requested_at: proven.requested_at,
             transfer: None,
         }
     }
