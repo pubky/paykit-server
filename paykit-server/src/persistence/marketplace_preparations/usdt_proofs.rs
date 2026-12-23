@@ -36,16 +36,16 @@ struct ProofStatusRow {
     proof_envelope: Vec<u8>,
     transfer_lookup_hash: Vec<u8>,
     credited: bool,
-    /// Whether the transfer pays the order as soon as Paykit has credited it.
-    uncredited: bool,
+    /// Whether the transfer pays the order as soon as the seller's app has credited it.
+    waits: bool,
     /// Whether the order was canceled or declined.
     ended: bool,
-    /// Whether the seller has an app that can credit it.
-    connected: bool,
     /// Whether the transfer could pay the order, whatever has become of its credit.
     pays: bool,
-    /// Whether the transfer has paid for something else.
+    /// Whether the transfer belongs to something else.
     elsewhere: bool,
+    /// Whether Paykit has said so about another order of the seller.
+    elsewhere_for_another: bool,
     /// Whether the transfer may have paid for something, or can still pay an order here.
     claimed: bool,
 }
@@ -274,18 +274,25 @@ impl MarketplacePreparationStore {
         payment_deadline: OffsetDateTime,
     ) -> Result<Option<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>>, PersistenceError>
     {
-        let row: Option<ProofStatusRow> = sqlx::query_as(
+        let waits = |proof: &str, request: &str| {
+            format!(
+                "({proof}.pays OR {proof}.crediting) AND NOT {proof}.credited
+                 AND {request}.owed IS NOT DISTINCT FROM 'receipt' AND EXISTS (
+                     SELECT 1 FROM seller_apps
+                     WHERE seller_apps.creator_id = {request}.creator_id AND stage <> 'ended'
+                 )"
+            )
+        };
+        let (waits, other_waits) = (waits("proof", "outbox"), waits("other", "theirs"));
+        let row: Option<ProofStatusRow> = sqlx::query_as(&format!(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.transfer_lookup_hash,
-                    proof.credited, proof.pays OR proof.crediting AS pays,
-                    proof.credited_elsewhere OR EXISTS (
-                        SELECT 1 FROM usdt_proofs other
-                        WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
-                          AND other.outbox_id <> proof.outbox_id AND other.credited
-                    ) OR EXISTS (
+                    proof.credited, proof.pays OR proof.crediting AS pays, {waits} AS waits,
+                    proof.credited_elsewhere OR others.have_it OR EXISTS (
                         -- Orders and invoices on Paykit v0.1.
                         SELECT 1 FROM usdt_observations
                         WHERE transfer_lookup_hash = proof.transfer_lookup_hash
                     ) AS elsewhere,
+                    others.credited_elsewhere AS elsewhere_for_another,
                     EXISTS (
                         SELECT 1 FROM usdt_proofs same
                         WHERE same.transfer_lookup_hash = proof.transfer_lookup_hash
@@ -293,20 +300,24 @@ impl MarketplacePreparationStore {
                                OR same.outbox_id <> proof.outbox_id
                                   AND same.next_check_at IS NOT NULL)
                     ) AS claimed,
-                    (proof.pays OR proof.crediting) AND NOT proof.credited
-                        AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS uncredited,
                     outbox.canceled_at IS NOT NULL OR EXISTS (
                         SELECT 1 FROM payment_request_lifecycles lifecycle
                         WHERE lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
                           AND lifecycle.request_state IN ('rejected', 'canceled')
-                    ) AS ended,
-                    EXISTS (
-                        SELECT 1 FROM seller_apps
-                        WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
-                    ) AS connected
+                    ) AS ended
              FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
-             WHERE outbox.marketplace_preparation_id = $1",
-        )
+             CROSS JOIN LATERAL (
+                 SELECT BOOL_OR(
+                            other.credited OR theirs.creator_id <> outbox.creator_id
+                                AND (other.credited_elsewhere OR {other_waits})
+                        ) IS TRUE AS have_it,
+                        BOOL_OR(other.credited_elsewhere) IS TRUE AS credited_elsewhere
+                 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                 WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND other.outbox_id <> proof.outbox_id
+             ) others
+             WHERE outbox.marketplace_preparation_id = $1"
+        ))
         .bind(preparation_id)
         .fetch_optional(&mut **tx)
         .await
@@ -324,11 +335,14 @@ impl MarketplacePreparationStore {
         let Some(transfer) = proof.transfer else {
             return Ok(Some(None));
         };
-        let waits = row.uncredited && row.connected;
+        let waits = row.waits;
         let pays = row.credited || waits;
+        // Paykit doesn't say what it has credited the transfer to. When it was asked about another
+        // order of the seller, that can be this one, if the transfer could have paid it.
+        let elsewhere = row.elsewhere || row.elsewhere_for_another && !row.pays && !row.ended;
         // The buyer can name one transfer for several orders. One that pays none of them belongs to
         // the order that it was found for first, so the seller decides about it once.
-        if !row.credited && (row.elsewhere || !waits && !proof.found_first) {
+        if !row.credited && (elsewhere || !waits && !proof.found_first) {
             return Ok(Some(None));
         }
         let status = MarketplaceUsdtStatus::new(
