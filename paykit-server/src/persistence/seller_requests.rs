@@ -223,7 +223,7 @@ pub struct OwedRequest {
 
 /// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
 /// seller has to decide what becomes of it.
-const CREDIT_REFUSALS: i32 = 9;
+pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
 /// went out, and what is owed also until the order is canceled or paid.
