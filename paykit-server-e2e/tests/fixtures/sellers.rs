@@ -39,7 +39,7 @@ use paykit_server_e2e::{
     postgres::TestDatabase,
 };
 use pubky_dispatch_client::{
-    app::Protocol as _,
+    app::{HomeserverReader, Protocol as _},
     approval::ApprovalLink,
     clock::{Clock, TestClock},
     store::MemoryStore,
@@ -54,7 +54,9 @@ use pubky_dispatch_core::{
     scopes::Permission,
 };
 use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
-use pubky_dispatch_signer::{CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
+use pubky_dispatch_signer::{
+    AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
+};
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
@@ -90,7 +92,12 @@ impl World {
             .build()
             .unwrap();
         let setups = SellerSetups {
-            feeds: Arc::new(SellerFeeds::new(host(database.pool(), &crypto, &dispatch))),
+            feeds: Arc::new(SellerFeeds::new(host(
+                database.pool(),
+                &crypto,
+                &dispatch,
+                Arc::clone(dispatch.files()) as _,
+            ))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
             network: BitcoinNetwork::Regtest,
@@ -118,7 +125,13 @@ impl World {
 
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
-        host(pool, &self.crypto, &self.dispatch)
+        let files = Arc::clone(self.dispatch.files()) as _;
+        host(pool, &self.crypto, &self.dispatch, files)
+    }
+
+    /// The server's side that reads everybody's public files from here.
+    pub fn host_reading(&self, files: Arc<dyn HomeserverReader>) -> SellerAppHost {
+        host(self.database.pool(), &self.crypto, &self.dispatch, files)
     }
 
     /// The configuration of a whole server that trusts [`SHOP_KEY`].
@@ -200,6 +213,22 @@ signed_burst = 5000
         let (identity, signer) = (&seller.identity, &mut seller.signer);
         self.wallet_app(identity, signer, rights, Arc::new(rail))
             .await
+    }
+
+    /// Somebody whose only app may not pay, as its public record says.
+    pub async fn requester(&self, name: &str) -> ReaderPubky {
+        let (identity, _, mut signer) = self.signer(name).await;
+        let rights = AppScopes::new().request().build().unwrap();
+        let rail = Arc::clone(&self.rail) as _;
+        let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
+        let cert = app.app().cert();
+        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
+        let keys = self.dispatch.app_keys(&identity, "bitkit").unwrap();
+        let record = AppRecord::sign(&keys, record).unwrap();
+        let file = serde_json::to_vec(record.signed()).unwrap();
+        let path = app_record_path(&cert.app_id());
+        self.dispatch.files().put(cert.identity(), &path, file);
+        parse_reader(&format!("pubky{}", identity.key().id())).unwrap()
     }
 
     async fn wallet_app(
@@ -409,18 +438,6 @@ signed_burst = 5000
         self.open(id).await.app().cert().hash()
     }
 
-    /// Publishes the record of an app, which shows everybody its rights.
-    pub async fn publish_record(&self, id: Uuid) {
-        let app = self.setups.feeds.host().apps().load(id).await.unwrap();
-        let paykit = self.open(id).await;
-        let cert = paykit.app().cert();
-        let record = AppRecordBody::new(cert, Vec::new(), self.dispatch.now_ms());
-        let record = AppRecord::sign(&app.keys, record).unwrap();
-        let file = serde_json::to_vec(record.signed()).unwrap();
-        let path = app_record_path(&cert.app_id());
-        self.dispatch.files().put(cert.identity(), &path, file);
-    }
-
     async fn open(&self, id: Uuid) -> Paykit {
         let host = self.setups.feeds.host();
         let app = host.apps().load(id).await.unwrap();
@@ -479,9 +496,11 @@ pub struct SellerWallet {
 }
 
 impl SellerWallet {
-    /// The only app that the seller has approved.
+    /// The only app that the seller has approved and not removed.
     pub fn app(&self) -> [u8; 16] {
-        let [app] = self.signer.apps().unwrap().try_into().unwrap();
+        let mut apps = self.signer.apps().unwrap();
+        apps.retain(|app| app.standing == AppStanding::Listed);
+        let [app] = apps.try_into().unwrap();
         app.app_id
     }
 
@@ -600,14 +619,19 @@ impl Protocol for Chat {
     }
 }
 
-fn host(pool: &PgPool, crypto: &Arc<Crypto>, dispatch: &DispatchWorld) -> SellerAppHost {
+fn host(
+    pool: &PgPool,
+    crypto: &Arc<Crypto>,
+    dispatch: &DispatchWorld,
+    homeserver: Arc<dyn HomeserverReader>,
+) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
         pool,
         Arc::clone(crypto),
         SellerAppEnv {
             transport: dispatch.transport(),
-            homeserver: Arc::clone(dispatch.files()) as _,
+            homeserver,
             rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,

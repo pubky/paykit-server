@@ -151,7 +151,9 @@ successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
 won the database order are included; later new creates return `409`. The drain withdraws
 the requests that are still open, and ends once those that the Reader has accepted or begun
-to pay are paid or past their deadline. Exact replay
+to pay, or that are just going out, are paid or past their deadline. The drain first reads the
+Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
+A Creator who has removed the app can drain a lock without that. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps
 this provider-v2 tombstone while preserving the existing v1 generation boundary.
 
@@ -162,7 +164,9 @@ threshold-satisfying evidence. USDT adds independent `bitcoin` and
 `usdt_arbitrum` rail evidence from the canonical payment-status projection.
 Threshold zero still requires a detected amount-matched output. Evidence observed exactly at the
 deadline is timely; later replacement, disappearance, reorg, or confirmation
-decrease may change `current_sample` but never rewrites first evidence. The
+decrease may change `current_sample` but never rewrites first evidence. A payment that came in
+time but is in no block at the deadline is watched until it is in one or gone, and the invoice
+isn't `expired` before. The
 status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
 
 Marketplace prepare and activate carry one request for every asset the buyer may pay

@@ -99,6 +99,12 @@ pub(super) const REQUEST_STATE: &str = "(
     ) AS state) AS request
 )";
 
+/// Whether the full payment of an invoice, which is a row of `invoices`, came in time and waits for
+/// its first block, next to [`PAID_ORDERS`].
+const PAYMENT_WAITS: &str = "EXISTS (
+    SELECT 1 FROM timely_payments WHERE order_id = invoices.id AND confirmations = 0
+)";
+
 /// Opaque inputs for one transactional invoice-allocation operation.
 ///
 /// The allocation callback binds the invoice address into the complete Payment
@@ -503,7 +509,8 @@ impl InvoiceStore {
         self.observation_targets_with_time(None).await
     }
 
-    /// Revalidates provider-v2 observation deadlines immediately before Electrum I/O.
+    /// Revalidates provider-v2 observation deadlines immediately before Electrum I/O. A payment
+    /// that came in time is watched until it is in a block or gone.
     /// The returned timestamp proves call-start eligibility only. Observation
     /// samples use a fresh authoritative timestamp after response validation and
     /// decisive invoice-row serialization.
@@ -521,14 +528,15 @@ impl InvoiceStore {
             let address_hash = self
                 .crypto
                 .bitcoin_address_lookup_hash(target.address().as_bytes());
-            let deadline = sqlx::query_scalar::<_, OffsetDateTime>(
-                "SELECT invoices.payment_deadline
+            let deadline = sqlx::query_scalar::<_, OffsetDateTime>(&format!(
+                "WITH {PAID_ORDERS}
+                 SELECT invoices.payment_deadline
                  FROM invoices
                  JOIN invoice_provider_v2 provider ON provider.invoice_id = invoices.id
-                 WHERE invoices.bitcoin_address_lookup_hash = $1
+                 WHERE invoices.bitcoin_address_lookup_hash = $1 AND NOT {PAYMENT_WAITS}
                  ORDER BY invoices.id
-                 FOR KEY SHARE OF invoices",
-            )
+                 FOR KEY SHARE OF invoices"
+            ))
             .bind(address_hash.as_bytes())
             .fetch_optional(&mut *tx)
             .await
@@ -599,20 +607,23 @@ impl InvoiceStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        sqlx::query(
-            "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
+        sqlx::query(&format!(
+            "WITH {PAID_ORDERS}
+             UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
                AND payment_deadline < $1
                AND EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
                AND first_amount_matched_observed_at IS NULL
-               AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id)",
-        )
+               AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id)
+               AND NOT {PAYMENT_WAITS}"
+        ))
         .bind(observed_at)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let rows = sqlx::query_as::<_, ObservationTargetRow>(
-            "SELECT invoices.id AS invoice_id, creators.creator_lookup_hash, \
+        let rows = sqlx::query_as::<_, ObservationTargetRow>(&format!(
+            "WITH {PAID_ORDERS} \
+             SELECT invoices.id AS invoice_id, creators.creator_lookup_hash, \
                     invoices.payment_record_envelope, invoices.bitcoin_address_lookup_hash, \
                     invoices.derivation_index_lookup_hash, observations.id AS observation_id, \
                     observations.observation_envelope, observations.outpoint_lookup_hash, observations.confirmations, observations.present \
@@ -621,12 +632,12 @@ impl InvoiceStore {
                ON observations.invoice_id = invoices.id AND observations.active \
              WHERE invoices.bitcoin_address_lookup_hash IS NOT NULL \
                AND (NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
-                    OR invoices.payment_deadline > $1) \
+                    OR invoices.payment_deadline > $1 OR {PAYMENT_WAITS}) \
                AND NOT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints timely \
                    WHERE timely.invoice_id = invoices.id AND timely.outpoint_lookup_hash = observations.outpoint_lookup_hash \
                      AND observations.present AND observations.confirmations >= 6) \
-             ORDER BY invoices.id",
-        )
+             ORDER BY invoices.id"
+        ))
         .bind(observed_at)
         .fetch_all(&mut *tx)
         .await
@@ -1307,6 +1318,17 @@ impl InvoiceStore {
                 return Err(PersistenceError::Conflict);
             }
         }
+        let in_time = amount_matched
+            && (observed_at <= invoice.payment_deadline
+                || sqlx::query_scalar(
+                    "SELECT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints
+                     WHERE invoice_id = $1 AND outpoint_lookup_hash = $2)",
+                )
+                .bind(invoice.id)
+                .bind(outpoint_lookup_hash.as_bytes().as_slice())
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?);
         let active = sqlx::query_as::<_, BitcoinObservationRow>(
             "SELECT id, invoice_id, marketplace_preparation_id,
                     observation_envelope, outpoint_lookup_hash,
@@ -1352,6 +1374,9 @@ impl InvoiceStore {
                 if invoice.provider_v2 {
                     return if record.outpoint == outpoint || !present {
                         ObservationAction::Update
+                    } else if row.present && record.observed_sats >= required && !in_time {
+                        // Only another full payment in time takes the place of one.
+                        ObservationAction::Ignore
                     } else {
                         ObservationAction::Replace
                     };
@@ -1432,7 +1457,7 @@ impl InvoiceStore {
         if observation_write.rows_affected() != 1 {
             return Err(PersistenceError::Conflict);
         }
-        if amount_matched && observed_at <= invoice.payment_deadline {
+        if in_time {
             sqlx::query(
                 "INSERT INTO invoice_timely_amount_matched_outpoints (
                      invoice_id, outpoint_lookup_hash
@@ -1446,10 +1471,18 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         }
         super::seller_requests::note_payment(tx, invoice.id).await?;
-        if amount_matched && !invoice.provider_v2 {
+        // With a deadline from Locks, enough confirmations in time settle an invoice. After it there
+        // can't be any, so the first block does.
+        let settled_late = in_time && confirmations > 0 && observed_at > invoice.payment_deadline;
+        let first_matched = if invoice.provider_v2 {
+            settled_late.then_some(invoice.payment_deadline)
+        } else {
+            amount_matched.then_some(observed_at)
+        };
+        if let Some(first_matched) = first_matched {
             sqlx::query("UPDATE invoices SET first_amount_matched_observed_at = COALESCE(first_amount_matched_observed_at, $2),
                 first_amount_matched_outpoint_lookup_hash = COALESCE(first_amount_matched_outpoint_lookup_hash, $3) WHERE id = $1")
-                .bind(invoice.id).bind(observed_at).bind(outpoint_lookup_hash.as_bytes().as_slice())
+                .bind(invoice.id).bind(first_matched).bind(outpoint_lookup_hash.as_bytes().as_slice())
                 .execute(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;
         }
         self.project_payments(tx, invoice.id, creator_hash, &payment_record, observed_at)

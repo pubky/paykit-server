@@ -1,19 +1,25 @@
 //! The Locks server's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! creators' and readers' wallets, and the server's own workers.
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, requested};
 use orders::{market, now, pay_request, references};
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
+    application::create_invoice::{ReaderWalletError, ReaderWallets},
     domain::locks::{ReaderPubky, parse_reader},
     persistence::identity_key,
+    seller_setup::SellerSetupError,
+};
+use pubky_dispatch_client::{
+    app::HomeserverReader,
+    transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::Running as Locks;
-use sellers::{SellerWallet, run};
+use sellers::{SellerWallet, WAIT, World, run};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
@@ -118,15 +124,14 @@ fn a_reader_needs_a_wallet_that_pays() {
     run(async |world| {
         let (creator, reader, _) = market(&world).await;
         let lock = publish_lock(&world, &creator);
-        let [(app, _)] = world.apps().await.try_into().unwrap();
         let locks = Locks::start(&world).await;
         // The creator's only app is the server's, which asks for payments and makes none.
-        world.publish_record(app).await;
         let seller = creator.creator.to_string();
         let seller = parse_reader(&seller).unwrap();
         let newcomer = world.dispatch.identity("newcomer").unwrap();
         let newcomer = format!("pubky{}", newcomer.key().id());
         let newcomer = parse_reader(&newcomer).unwrap();
+        let requester = world.requester("requester").await;
         for (reader, status, code) in [
             (
                 &newcomer,
@@ -134,6 +139,7 @@ fn a_reader_needs_a_wallet_that_pays() {
                 "reader_setup_pending",
             ),
             (&seller, StatusCode::CONFLICT, "reader_not_payable"),
+            (&requester, StatusCode::CONFLICT, "reader_not_payable"),
         ] {
             for (path, asked) in [
                 (INVOICES, invoice(&lock, reader)),
@@ -154,6 +160,37 @@ fn a_reader_needs_a_wallet_that_pays() {
         assert_eq!(status, StatusCode::BAD_GATEWAY, "{answer}");
         assert_eq!(answer["error"]["code"], "reader_registry_malformed");
         locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Homeservers that fail for every file but the identities.
+struct NoRecords(Arc<dyn HomeserverReader>);
+
+impl HomeserverReader for NoRecords {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if path == IDENTITY_PATH {
+            return self.0.get(identity, path);
+        }
+        Box::pin(async { Err(TransportError::Timeout) })
+    }
+}
+
+#[test]
+fn nobody_knows_a_readers_wallet_while_their_homeserver_fails() {
+    run(async |world| {
+        let requester = world.requester("requester").await;
+        let reader = world.buyer("reader").await.reader;
+        let files = Arc::clone(world.dispatch.files());
+        let host = world.host_reading(Arc::new(NoRecords(files)));
+        for reader in [requester, reader] {
+            let wallet = host.wallet(&reader).await;
+            assert_eq!(wallet, Err(ReaderWalletError::Unavailable));
+        }
         world.database.cleanup().await;
     });
 }
@@ -322,6 +359,79 @@ fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
         let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
         assert_eq!(status, StatusCode::OK, "{drain}");
         assert_eq!(drain["status"], "completed");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A reader's answer can be in what the creator's app hasn't read.
+#[test]
+fn a_lock_is_given_up_once_the_creators_feed_is_read_to_its_end() {
+    run(async |world| {
+        let (creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let asked = json!({"lock_resource": lock});
+        world.lose_account(&creator, true).await;
+        let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        world.lose_account(&creator, false).await;
+        let (status, drain) = locks.ask(DRAIN, asked).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The creator removes the app and approves another one, which can't reach the Dispatch to join.
+async fn approve_app_that_waits(world: &World, creator: &mut SellerWallet) {
+    creator.remove(creator.app()).await;
+    let mut setup = world.begin(Some(&creator.creator)).await;
+    world.answer(creator, &setup).await;
+    world.dispatch.unreachable("POST", "/ops");
+    assert_eq!(
+        world.setups.complete(&mut setup, WAIT).await,
+        Err(SellerSetupError::Unavailable)
+    );
+    assert_eq!(world.dispatch.faults_left(), 0);
+    assert_eq!(world.apps().await[0].1, "approved");
+}
+
+/// It reads the readers' answers that the removed app hasn't read.
+#[test]
+fn a_lock_is_given_up_once_the_creators_new_app_has_joined() {
+    run(async |world| {
+        let (mut creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        approve_app_that_waits(&world, &mut creator).await;
+        let asked = json!({"lock_resource": lock});
+        world.dispatch.unreachable("POST", "/ops");
+        let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let (status, drain) = locks.ask(DRAIN, asked).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        assert_eq!(world.apps().await[0].1, "ready");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_creator_can_give_up_a_lock_with_an_app_that_never_joins() {
+    run(async |world| {
+        let (mut creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        approve_app_that_waits(&world, &mut creator).await;
+        creator.remove(creator.app()).await;
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        assert_eq!(world.apps().await[0].1, "approved");
         locks.stop().await;
         world.database.cleanup().await;
     });

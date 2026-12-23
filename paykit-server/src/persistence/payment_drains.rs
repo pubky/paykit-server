@@ -451,7 +451,8 @@ impl PaymentDrainStore {
 
     /// Creates or exactly replays the drain of a lock. It waits for the invoices whose requests are
     /// accepted, or whose payment has been seen, and withdraws the requests that are still open. One
-    /// that may have gone out through Paykit v0.1 can't be withdrawn, so the drain waits for it too.
+    /// that is on its way, or that may have gone out through Paykit v0.1, can't be withdrawn, so the
+    /// drain waits for its payment or its deadline too.
     pub async fn create(
         &self,
         lock_resource: &PubkyLockResource,
@@ -569,7 +570,8 @@ impl PaymentDrainStore {
                           AND outbox.intent_kind = 'payment_request_proposal'
                           AND outbox.request_hash IS NULL
                           AND (outbox.maybe_sent
-                               OR outbox.status IN ('leased', 'handed_off', 'delivered'))
+                               OR outbox.status IN
+                                  ('sending', 'leased', 'handed_off', 'delivered'))
                     )
              FROM invoices
              WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
