@@ -272,7 +272,10 @@ impl SellerOrders {
                 owed.retain(|request| closes || request.owed != Owed::Closing);
                 owed.truncate(MESSAGES_PER_FLUSH);
                 let sales = paykit.payee_activity().await?;
-                for request in owed {
+                for mut request in owed {
+                    if request.owed == Owed::Closing && !requests.close(&mut request).await? {
+                        continue;
+                    }
                     let hash = Some(request.request_hash);
                     let given = match sales.iter().find(|sale| sale.request_hash == hash) {
                         Some(sale) => give(paykit, sale, &request).await,
@@ -368,7 +371,7 @@ async fn give(
             None => return Ok(is_refused(&activity(paykit, &sale.record).await?)),
         },
         Owed::Cancellation | Owed::Closing => {
-            let reason = (request.owed == Owed::Closing).then(|| PAID_OUTSIDE.to_owned());
+            let reason = (!request.canceled).then(|| PAID_OUTSIDE.to_owned());
             let message = match Box::pin(paykit.cancel_sent_request(&sale.record, reason)).await {
                 Ok(message) => message,
                 Err(PaykitError::Refused(Refusal::Cancelled)) => {

@@ -66,7 +66,8 @@ const OPEN_REQUESTS: &str = "open_orders AS (
 /// [`PAID_ORDERS`].
 const OWED_REQUESTS: &str = "owed_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
-           outbox.next_attempt_at, outbox.status = 'delivered' OR outbox.owed = 'receipt' AS arrived
+           outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
+           outbox.status = 'delivered' OR outbox.owed = 'receipt' AS arrived
     FROM outbox
     WHERE outbox.owed IS NOT NULL AND outbox.next_attempt_at <= NOW()
       AND (outbox.owed = 'cancellation' OR EXISTS (
@@ -112,9 +113,10 @@ pub struct UndeliveredRequest {
 pub enum Owed {
     /// The receipt for their proof, once the order is paid.
     Receipt,
-    /// Word that the seller has canceled their order.
+    /// Word that their request is canceled.
     Cancellation,
-    /// The end of a request that was paid without a proof, so that nobody pays it again.
+    /// The end of a request that was paid without a proof, so that nobody pays it again. Once
+    /// that has begun it is a [`Self::Cancellation`].
     Closing,
 }
 
@@ -143,6 +145,8 @@ pub struct OwedRequest {
     pub id: Uuid,
     pub request_hash: [u8; 32],
     pub owed: Owed,
+    /// Whether the seller has canceled the order.
+    pub canceled: bool,
     /// Whether the request itself has reached the buyer.
     pub arrived: bool,
     /// Whether an earlier try failed.
@@ -479,9 +483,9 @@ impl SellerRequests {
 
     /// The seller's requests whose buyer is owed something that can be sent now.
     pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
-        let rows: Vec<(Uuid, Vec<u8>, String, bool, i32)> = sqlx::query_as(&format!(
+        let rows: Vec<(Uuid, Vec<u8>, String, bool, bool, i32)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
-             SELECT owed_requests.id, request_hash, owed, arrived, failure_count
+             SELECT owed_requests.id, request_hash, owed, canceled, arrived, failure_count
              FROM owed_requests JOIN creators ON creators.id = creator_id
              WHERE creators.creator_lookup_hash = $1
              ORDER BY owed_requests.next_attempt_at, owed_requests.id"
@@ -491,16 +495,33 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         rows.into_iter()
-            .map(|(id, request_hash, owed, arrived, failures)| {
+            .map(|(id, request_hash, owed, canceled, arrived, failures)| {
                 Ok(OwedRequest {
                     id,
                     request_hash: request_hash.try_into().map_err(corrupt)?,
                     owed: Owed::parse(&owed)?,
+                    canceled,
                     arrived,
                     tried: failures > 0,
                 })
             })
             .collect()
+    }
+
+    /// Records that a request that was paid without a proof is being closed. From here on its
+    /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is gone
+    /// already, or there is a proof.
+    pub async fn close(&self, request: &mut OwedRequest) -> Result<bool, PersistenceError> {
+        let closing = sqlx::query(
+            "UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
+             WHERE id = $1 AND owed = 'closing'",
+        )
+        .bind(request.id)
+        .execute(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        request.owed = Owed::Cancellation;
+        Ok(closing.rows_affected() == 1)
     }
 
     /// Records that a buyer has got what they were owed.

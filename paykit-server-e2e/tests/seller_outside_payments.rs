@@ -467,6 +467,33 @@ fn a_payment_that_was_replaced_closes_nothing() {
 }
 
 #[test]
+fn a_closing_that_has_begun_ends_also_when_the_payment_was_undone() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        pass_pause(&world).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        // The buyer's app will no longer pay the request, so the order can't open again.
+        payment.seen(&world, None, now()).await;
+        world.setups.feeds.close_idle(Duration::ZERO);
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("accepted")).await;
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_owed(&world, id, None).await;
+        assert_eq!(shown(&mut buyer, "order").await, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_buyer_can_decline_an_order_again_once_its_payment_was_undone() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
