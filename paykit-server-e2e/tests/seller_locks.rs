@@ -5,7 +5,7 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, requested};
-use orders::{market, now, pay_request, references};
+use orders::{market, now, pay_request, prove_payment_of, references};
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::create_invoice::{ReaderWalletError, ReaderWallets},
@@ -356,9 +356,17 @@ fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
         assert_eq!(created.0, StatusCode::OK, "{}", created.1);
         requested(&mut reader).await;
         creator.remove(creator.app()).await;
-        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        let asked = json!({"lock_resource": lock});
+        let (status, drain) = locks.ask(DRAIN, asked.clone()).await;
         assert_eq!(status, StatusCode::OK, "{drain}");
-        assert_eq!(drain["status"], "completed");
+        // The reader has the request, and nobody can tell them any more that it is over.
+        assert_eq!(drain["status"], "active");
+        let address = prove_payment_of(&world, &reader.open_request().await);
+        locks.chain.pay(&address, PRICE);
+        let completed = json!({"status": "completed"});
+        locks.wait_for_answer(DRAINED, asked, completed).await;
+        let accepted = json!({"request_state": "accepted"});
+        locks.wait_for(REQUEST, &creator, accepted).await;
         locks.stop().await;
         world.database.cleanup().await;
     });

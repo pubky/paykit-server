@@ -568,10 +568,14 @@ impl PaymentDrainStore {
                         SELECT 1 FROM outbox
                         WHERE outbox.invoice_id = invoices.id
                           AND outbox.intent_kind = 'payment_request_proposal'
-                          AND outbox.request_hash IS NULL
-                          AND (outbox.maybe_sent
-                               OR outbox.status IN
-                                  ('sending', 'leased', 'handed_off', 'delivered'))
+                          AND CASE WHEN outbox.request_hash IS NULL
+                              THEN outbox.maybe_sent OR outbox.status IN
+                                   ('sending', 'leased', 'handed_off', 'delivered')
+                              ELSE NOT EXISTS (
+                                  SELECT 1 FROM seller_apps
+                                  WHERE seller_apps.creator_id = outbox.creator_id
+                                    AND seller_apps.stage = 'ready'
+                              ) END
                     )
              FROM invoices
              WHERE creator_id = $1 AND lock_resource_lookup_hash = $2

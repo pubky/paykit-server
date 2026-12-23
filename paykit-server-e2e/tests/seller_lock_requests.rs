@@ -361,6 +361,45 @@ fn a_drain_waits_for_a_request_that_is_on_its_way() {
     });
 }
 
+/// Without the creator's app nobody can tell a reader that their request is over, and they may pay
+/// it until its deadline.
+#[test]
+fn a_drain_waits_for_the_requests_that_a_removed_app_has_sent() {
+    run(async |world| {
+        let (mut seller, reader, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let lock = lock(&creator, 'G');
+        for bundle in [FIRST, SECOND] {
+            locks_order(&world, &creator, &reader, &lock, bundle).await;
+        }
+        orders.send(&creator).await.unwrap();
+        let unsent = locks_order(&world, &creator, &reader, &lock, THIRD).await;
+        seller.remove(seller.app()).await;
+        assert!(world.setups.feeds.read(&creator).await.is_err());
+
+        assert_eq!(progress(&drain(&world, &lock).await), (2, 1, false));
+        assert_order(&world, unsent, "permanently_failed", None).await;
+        let states = [
+            (FIRST, "proposed"),
+            (SECOND, "proposed"),
+            (THIRD, "canceled"),
+        ];
+        for (bundle, state) in states {
+            assert_eq!(told(&world, &creator, bundle).await, state);
+        }
+        Payment(1, &[(FIRST, AMOUNT)])
+            .seen(&world, Some(1), now())
+            .await;
+        assert_eq!(told(&world, &creator, FIRST).await, "accepted");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 2, false));
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(told(&world, &creator, SECOND).await, "proposal_expired");
+        assert_eq!(progress(&drain(&world, &lock).await), (0, 3, true));
+        world.database.cleanup().await;
+    });
+}
+
 /// The deadline ends the watch only for those without a payment.
 #[test]
 fn a_payment_that_came_in_time_is_watched_until_it_is_in_a_block() {
