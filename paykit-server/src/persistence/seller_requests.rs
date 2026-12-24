@@ -946,7 +946,8 @@ impl SellerRequests {
     /// stands for one that can't be canceled yet: it may have gone out, which has to be found out
     /// first, or its payment has been seen but is in no block, and may still be undone, or that was
     /// undone a moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more
-    /// doesn't count.
+    /// doesn't count, nor does an outdated one if the app can never tell what became of it: that one
+    /// stays open.
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
@@ -964,7 +965,8 @@ impl SellerRequests {
                              OR outbox.id IN (SELECT id FROM open_requests)
                                  AND outbox.paid_unproven_at IS NULL
                                  AND (outbox.outdated OR {PAYMENT_SEEN}))
-                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN}))"
+                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN})
+                    OR {UNDECIDED} AND outbox.outdated)"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)
