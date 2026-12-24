@@ -429,7 +429,7 @@ pub(crate) fn same_rights(approved: &[String], asked: &[String]) -> bool {
 /// Whether the app can sell under its `label` with its certificate. The seller can give it another
 /// one at any time, with fewer or more rights than the server asked for.
 ///
-/// Selling takes the three of [`rights`]. Paykit refuses a certificate with a right to sell but
+/// Selling takes the three of `rights`. Paykit refuses a certificate with a right to sell but
 /// without the two others, and takes one without a right to sell under this label.
 pub fn can_sell(paykit: &Paykit, label: &str) -> bool {
     let held = paykit.app().cert().scopes();
