@@ -1187,8 +1187,10 @@ impl SellerRequests {
              WHERE outbox.id = outbox_id AND outbox_id = $1
                AND canceled_at IS NULL AND NOT credited
                AND (NOT $3 OR (pays AND NOT EXISTS (
-                   SELECT 1 FROM usdt_proofs other
-                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash AND other.crediting
+                   SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                     AND (other.crediting OR theirs.creator_id <> outbox.creator_id
+                          AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
                )))",
         )
         .bind(id)

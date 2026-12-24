@@ -2266,6 +2266,47 @@ fn a_credit_that_starts_while_another_seller_gets_theirs_does_not_count() {
     });
 }
 
+/// Something was recorded for the order of another seller after the check of the chain.
+#[test]
+fn a_credit_does_not_start_if_another_seller_may_have_the_transfer() {
+    run(async |world| {
+        let (first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let account = Account::new(1);
+        offer(&world, &orders, &first, &buyer, "order").await;
+        offer(&world, &orders, &second, &buyer, "other").await;
+        let sent = transfer(&arbitrum, &mut buyer, "order", &account, PRICE, now()).await;
+        for (seller, reference) in [(&first, "order"), (&second, "other")] {
+            report_transfer(&world, &mut buyer, seller, reference, &account, sent).await;
+            world.setups.feeds.read(&seller.creator).await.unwrap();
+            look(&world, &arbitrum).await;
+        }
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        let owed = requests.owed(&first.creator).await.unwrap().remove(0);
+        let mut starts = Vec::new();
+        for others in [
+            "credited = TRUE",
+            "credited = FALSE, credited_elsewhere = TRUE",
+            "credited_elsewhere = FALSE, refusals = 1",
+            "refusals = 0",
+        ] {
+            let change = format!("UPDATE usdt_proofs SET {others} WHERE NOT pays");
+            let changed = sqlx::query(&change).execute(world.database.pool()).await;
+            assert_eq!(changed.unwrap().rows_affected(), 1);
+            starts.push(requests.start_credit(&owed).await.unwrap());
+            let ended = "UPDATE usdt_proofs SET crediting = FALSE";
+            sqlx::query(ended)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+        }
+        assert_eq!(starts, [false, false, false, true]);
+        world.database.cleanup().await;
+    });
+}
+
 /// It can pay an order of another seller with the same address then.
 #[test]
 fn an_ended_order_no_longer_takes_its_transfer() {
