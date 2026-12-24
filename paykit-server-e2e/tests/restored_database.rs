@@ -39,7 +39,7 @@ use paykit_server::{
     seller_connections::seller_preparation,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
-    seller_setup::SellerSetupError,
+    seller_setup::{SellerSetup, SellerSetupError},
     startup::initialize_database,
     workers::observer::{ElectrumPort, ObserverError, observe_marketplace_once_at},
 };
@@ -915,4 +915,108 @@ fn an_app_stays_open_until_it_is_restored() {
         orders.feeds().read(creator).await.unwrap();
         world.database.cleanup().await;
     });
+}
+
+#[test]
+fn a_new_app_joins_after_a_failure_although_the_one_before_was_not_restored() {
+    run(async |mut world| {
+        let (mut seller, _, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        world.back_up().await;
+        seller.remove(seller.app()).await;
+        let (orders, _) = start_restored(&mut world).await;
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        assert_eq!(orders.feeds().resume().await.unwrap(), 0);
+        assert_eq!(restores_due(&world).await, 1);
+        assert!(orders.feeds().read(&creator).await.unwrap().0);
+        assert_eq!(restores_due(&world).await, 0);
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The copy is from when a seller was connecting: their Dispatch didn't get this request.
+async fn copy_while_connecting(
+    world: &World,
+    method: &str,
+    path: &str,
+) -> (SellerWallet, SellerSetup) {
+    pay_with(world, BITCOIN);
+    let mut seller = world.seller("seller", 0).await;
+    let mut setup = world.begin(None).await;
+    world.answer(&mut seller, &setup).await;
+    world.dispatch.unreachable(method, path);
+    let failed = world.setups.complete(&mut setup, WAIT).await;
+    assert_eq!(failed, Err(SellerSetupError::Unavailable));
+    assert_eq!(world.dispatch.faults_left(), 0);
+    world.back_up().await;
+    (seller, setup)
+}
+
+/// The seller is connected after all, and sells something.
+async fn connect_and_sell(world: &World, seller: &SellerWallet, setup: &mut SellerSetup) {
+    let connected = world.setups.complete(setup, WAIT).await;
+    assert_eq!(connected, Ok(Some(seller.creator.clone())));
+    let mut buyer = world.buyer("buyer").await;
+    buyer.allow(seller).await;
+    let orders = orders::orders(world);
+    lost_order(&orders, &seller.creator, &buyer, &address_of(seller, 0)).await;
+}
+
+/// The Dispatch may have the app already, and the app may have sold since.
+#[test]
+fn a_seller_who_was_connecting_when_the_copy_was_made_is_connected_after_it() {
+    for (method, path) in [("POST", "/ops"), ("GET", "/feed")] {
+        for (has_sold, next_address) in [(false, 20), (true, 1 + 20)] {
+            run(async move |mut world| {
+                let (seller, mut setup) = copy_while_connecting(&world, method, path).await;
+                if has_sold {
+                    connect_and_sell(&world, &seller, &mut setup).await;
+                }
+                let (orders, _) = start_restored(&mut world).await;
+                assert_eq!(orders.feeds().resume().await.unwrap(), 0);
+                assert!(orders.feeds().read(&seller.creator).await.unwrap().0);
+                assert_eq!(restores_due(&world).await, 0);
+                assert_eq!(world.next_address().await, next_address);
+                world.assert_one_working_app().await;
+                world.database.cleanup().await;
+            });
+        }
+    }
+}
+
+/// The app has joined since, and the copy can't go on from there: it has nothing of the app yet, or
+/// the Dispatch has forgotten its answer.
+#[test]
+fn a_seller_whose_app_cannot_finish_joining_after_the_copy_connects_again() {
+    for days in [0, 40] {
+        run(async move |mut world| {
+            let (mut seller, mut setup) = copy_while_connecting(&world, "POST", "/ops").await;
+            let creator = seller.creator.clone();
+            connect_and_sell(&world, &seller, &mut setup).await;
+            if days == 0 {
+                let nothing = sqlx::query("DELETE FROM backup.seller_app_state");
+                nothing.execute(world.database.pool()).await.unwrap();
+            }
+            world.dispatch.advance_ms(days * DAY_MS);
+            let (orders, _) = start_restored(&mut world).await;
+            assert_eq!(orders.feeds().resume().await.unwrap(), 1);
+            let link = world.setups.begin(Some(&creator)).await;
+            assert_eq!(link.err(), Some(SellerSetupError::Unavailable));
+
+            seller.remove(seller.app()).await;
+            world.connect_again(&mut seller).await;
+            assert!(orders.feeds().read(&creator).await.unwrap().0);
+            assert_eq!(restores_due(&world).await, 0);
+            assert_eq!(world.next_address().await, 1 + 20);
+            world.assert_one_working_app().await;
+            world.database.cleanup().await;
+        });
+    }
 }

@@ -275,6 +275,7 @@ impl SellerAppHost {
     ///
     /// Only this opens a stored app. After the database was put back to an earlier copy, the first
     /// opening restores the app: a load would take what the app did later for another one's work.
+    /// An app that stopped while it was joining has nothing to restore yet, and goes on with that.
     pub async fn open(
         &self,
         app: &SellerApp,
@@ -282,12 +283,17 @@ impl SellerAppHost {
         let (env, store) = self.app_env(app).await?;
         let (config, id) = (config(app)?, app.keys.app_id_bytes());
         let (rail, timer) = (Arc::clone(&self.env.rail), Arc::clone(&self.env.timer));
-        let paykit = if app.restore_due {
-            Box::pin(Paykit::restore_from_store(env, config, id, rail, timer)).await
-        } else {
-            Box::pin(Paykit::load(env, config, id, rail, timer)).await
-        };
-        Ok((paykit?, store))
+        if app.restore_due {
+            let (env, config) = (env.clone(), config.clone());
+            let (rail, timer) = (Arc::clone(&rail), Arc::clone(&timer));
+            let restored = Paykit::restore_from_store(env, config, id, rail, timer);
+            match Box::pin(restored).await {
+                Err(error) if app.join.is_some() && is_not_registered(&error) => {}
+                restored => return Ok((restored?, store)),
+            }
+        }
+        let paykit = Box::pin(Paykit::load(env, config, id, rail, timer)).await?;
+        Ok((paykit, store))
     }
 
     async fn join(&self, app: &SellerApp) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
@@ -426,6 +432,14 @@ pub(crate) fn in_use() -> SellerAppError {
 /// Whether the Dispatch no longer takes the app, or its certificate.
 fn is_not_current(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::NotCurrent)
+}
+
+/// Whether an app can't be restored because the Dispatch hasn't answered its join yet.
+fn is_not_registered(error: &PaykitError) -> bool {
+    matches!(
+        error,
+        PaykitError::Client(AppError::Refused(Refusal::NotNow(_)))
+    )
 }
 
 fn has_expired(error: &PaykitError) -> bool {
