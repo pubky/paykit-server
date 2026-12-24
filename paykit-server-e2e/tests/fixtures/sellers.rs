@@ -57,7 +57,7 @@ use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
 use pubky_dispatch_signer::{
     AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
 };
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool};
 use url::Url;
 use uuid::Uuid;
 
@@ -484,6 +484,33 @@ signed_burst = 5000
             .unwrap();
         let store = StoreHandle::blocking(store);
         store.commit(other_version).await.unwrap();
+    }
+
+    /// Keeps a copy of the whole database.
+    pub async fn back_up(&self) {
+        let copy = "
+            DROP SCHEMA IF EXISTS backup CASCADE;
+            CREATE SCHEMA backup;
+            DO $$ DECLARE name TEXT; BEGIN
+                FOR name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                    EXECUTE FORMAT('CREATE TABLE backup.%1$I AS TABLE public.%1$I', name);
+                END LOOP;
+            END $$;";
+        self.database.pool().execute(copy).await.unwrap();
+    }
+
+    /// Puts the whole database back to the last copy.
+    pub async fn put_back(&self) {
+        let put_back = "
+            DO $$ DECLARE name TEXT; BEGIN
+                -- The copy is consistent as a whole, but not after each table.
+                PERFORM set_config('session_replication_role', 'replica', TRUE);
+                FOR name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                    EXECUTE FORMAT('DELETE FROM public.%I', name);
+                    EXECUTE FORMAT('INSERT INTO public.%1$I SELECT * FROM backup.%1$I', name);
+                END LOOP;
+            END $$;";
+        self.database.pool().execute(put_back).await.unwrap();
     }
 
     /// Moves a seller's address counter, as orders do.

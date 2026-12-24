@@ -434,7 +434,9 @@ Ring, approves the server. The Creator has to have approved Bitkit before. See t
 A link can be approved for five minutes. If it was approved in an app that can't share an
 account, it stays open until Bitkit shares one or it expires. A pending setup lives in
 memory, so after a restart the Creator scans a new link. Once an approval is stored, the
-server finishes joining by itself, also after a restart.
+server finishes joining by itself, also after a restart. Before new orders use a new app or
+another account, the server asks its Electrum server for payments to that account. If it doesn't
+answer, the setup page goes on waiting and the server tries again.
 
 `GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
 it again. The approval renews the same app, so open requests stay payable. A Creator who removed
@@ -642,6 +644,63 @@ Once the new version has started, the old one refuses the database with `postgre
 Don't go back by restoring the backup: it knows nothing of the addresses given out and the payments
 seen since.
 
+### A database put back to an earlier copy
+
+A copy of the database is older than what the Creators' apps have done since: requests went out,
+addresses were given out, buyers paid. So the server has to be told that the database was put back.
+It then restores each Creator's app before it goes on with it.
+
+1. **Stop the old server** for good. Nothing else may go on with this database, or with another copy
+   of it.
+2. **Put the database back**, to the latest moment you can. The master key and the config file stay
+   the same.
+3. **Start the server with `PAYKIT_DATABASE_RESTORED_AT`** set to a time after step 2 and before this
+   start, such as `2027-01-31T18:00:00Z`. Write the time down as it is: a command that gives another
+   one at every start would restore everybody again. If the time is in the future or can't be read,
+   the server doesn't start and changes nothing. If the server has already run on this copy without
+   it, stop it and take a time after that.
+4. **Wait until every Creator is restored.** The log says at the start how many there are
+   (`paykit_database_restored`), then `paykit_seller_restored` for each of them, and once a minute
+   how many still wait (`paykit_sellers_not_restored`). One who waits, because their Dispatch or the
+   Electrum server doesn't answer, holds up nobody else, but can't get new orders until then. One
+   whose app can't go on has to connect again.
+5. **Remove `PAYKIT_DATABASE_RESTORED_AT`.** A further start with the same time restores nobody
+   again. The next time that the database is put back needs a time of its own.
+
+What becomes of the orders:
+
+| In the copy | After |
+| --- | --- |
+| A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
+| A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
+| A prepared order | Is voided. |
+| The next address of a Creator | Is 20 after the last one that the copy, a request in the Creator's app or a payment on the chain knows, so no two orders share one. |
+
+What the copy doesn't have stays lost:
+
+- **An order from after the copy.** The server answers `404` for it. If its request went out, the
+  buyer can still pay it: the money reaches the Creator, but no order shows it and the buyer gets no
+  Receipt. A reader who paid for a lock like this sees it as pending until the deadline. It never
+  opens by itself, and to buy it again is to pay twice. So tell the Creators concerned: they can see
+  the payment in their wallet, and refund it or send the content some other way.
+  `requests_without_order` in `paykit_seller_restored` says how many requests of a Creator have no
+  order here, but the log names no Creator. Whose they are shows in the orders for which Locks or
+  the shop now gets a `404`. A service that prepares and activates such an order again makes a new
+  one, and its buyer gets a second request.
+- **A Creator who connected after the copy** connects again. First they remove the shop's app in
+  Bitkit. The server then looks on the chain which addresses of their account were paid, and their
+  new orders go on 20 after the last one. It looks no further than 1,000 unpaid ones in a row. And
+  it knows nothing of a lost request that nobody has paid: a payment for it that comes later can
+  count for a new order with the same address.
+- **A Creator who was connecting when the copy was made** is connected once the server runs again.
+  If their app can't go on from the copy, no setup link can be made for them. They remove the shop's
+  app in Bitkit and connect again.
+- **Another account or USDT address** that a Creator has given since. New orders name the earlier
+  one until they connect again.
+
+So keep the copies young: archive the write-ahead log continuously, and the database can be put back
+to minutes before the loss. A copy from before the move to Paykit v0.2 can't be restored like this.
+
 ## Configuration and secrets
 
 Copy [`config/paykit-server.example.toml`](config/paykit-server.example.toml) to an operator-controlled path. The TOML schema is closed: unknown sections and keys are rejected. Durations are strings such as `"10s"` and `"5m"`.
@@ -661,6 +720,9 @@ Required environment variables:
 - `PAYKIT_MASTER_KEY` — unpadded base64url encoding of exactly 32 bytes.
 
 `PAYKIT_OPEN_USDT_ORDERS` counts only [when a database leaves Paykit v0.1](#from-paykit-v01-to-v02).
+
+`PAYKIT_DATABASE_RESTORED_AT` is only for a start with
+[a database put back to an earlier copy](#a-database-put-back-to-an-earlier-copy).
 
 Do not put database credentials or the master key in TOML, logs, shell history, or source control. Effective-config debug output redacts secret values.
 
@@ -941,11 +1003,9 @@ successful startup does not prove the backup is complete.
 For a live recovery, stop the old instance before starting its replacement.
 Do not reset a database or generate a new master key to bypass a decode or
 integrity failure; retain the original data and investigate with its matching
-release. Restoring an older snapshot is not automatically safe to resume:
-addresses may have been allocated, invoices paid, or messages sent since
-the snapshot. Those differences need reconciliation before delivery resumes to
-avoid address reuse, duplicate requests, or an app whose keys are older than what its peers
-have seen. Backup preservation does not implement that reconciliation.
+release. Never just start the server with an older snapshot: addresses were given out, orders
+paid and requests sent since, and it would do some of that again. Follow
+[A database put back to an earlier copy](#a-database-put-back-to-an-earlier-copy).
 
 ## Known limitations
 

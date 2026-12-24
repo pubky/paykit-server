@@ -50,6 +50,13 @@ use crate::{
 pub(crate) const PAYKIT: &str = "paykit";
 /// The right of an app that pays for its owner (Paykit spec 3.1).
 const RIGHT_TO_PAY: &str = "paykit_pay";
+/// The client's reason not to restore an app whose join has no answer yet. It refuses others for other
+/// reasons, and those may have sold since, so they must not be loaded.
+///
+/// `device_keys` doesn't tell: after a Dispatch has lost its data, `registered` is `false` there also
+/// for an app that has joined. If the client words the reason differently one day, the app isn't
+/// loaded and goes on waiting.
+const NOT_REGISTERED: &str = "the app isn't registered";
 /// How long a read goes on while the Dispatch has more, before others can use the app.
 const LONGEST_READ: Duration = Duration::from_secs(60);
 
@@ -272,19 +279,28 @@ impl SellerAppHost {
     }
 
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
+    ///
+    /// Only this opens a stored app. After the database was put back to an earlier copy, the first
+    /// opening restores the app: a load would take what the app did later for another one's work.
+    /// An app that stopped while it was joining has nothing to restore yet, and goes on with that.
     pub async fn open(
         &self,
         app: &SellerApp,
     ) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
         let (env, store) = self.app_env(app).await?;
-        let paykit = Paykit::load(
-            env,
-            config(app)?,
-            app.keys.app_id_bytes(),
-            Arc::clone(&self.env.rail),
-            Arc::clone(&self.env.timer),
-        );
-        Ok((paykit.await?, store))
+        let (config, id) = (config(app)?, app.keys.app_id_bytes());
+        let (rail, timer) = (Arc::clone(&self.env.rail), Arc::clone(&self.env.timer));
+        if app.restore_due {
+            let (env, config) = (env.clone(), config.clone());
+            let (rail, timer) = (Arc::clone(&rail), Arc::clone(&timer));
+            let restored = Paykit::restore_from_store(env, config, id, rail, timer);
+            match Box::pin(restored).await {
+                Err(error) if app.join.is_some() && is_not_registered(&error) => {}
+                restored => return Ok((restored?, store)),
+            }
+        }
+        let paykit = Box::pin(Paykit::load(env, config, id, rail, timer)).await?;
+        Ok((paykit, store))
     }
 
     async fn join(&self, app: &SellerApp) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
@@ -425,6 +441,14 @@ fn is_not_current(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::NotCurrent)
 }
 
+/// Whether an app can't be restored because the Dispatch hasn't answered its join yet.
+fn is_not_registered(error: &PaykitError) -> bool {
+    matches!(
+        error,
+        PaykitError::Client(AppError::Refused(Refusal::NotNow(reason))) if reason == NOT_REGISTERED
+    )
+}
+
 fn has_expired(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::CertExpired)
 }
@@ -437,6 +461,8 @@ fn has_expired(error: &PaykitError) -> bool {
 /// have may still exist.
 pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
     let mut read_again = false;
+    // A long read comes in parts, and only one of them tells of a message that it left waiting.
+    let mut waiting = false;
     let started = Instant::now();
     loop {
         // The app takes over these events and those that the read reports. One that comes up
@@ -454,6 +480,7 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
         if summary.account_gone || report.stopped || has(&AppEvent::ListingWaitsForKey) {
             return Err(SellerAppError::Unfinished);
         }
+        waiting |= report.events.iter().any(tells_of_waiting);
         if report.more {
             if started.elapsed() < LONGEST_READ {
                 continue;
@@ -474,16 +501,16 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
             // After a loss, or more than 30 days away, the app counts what it knows as uncertain
             // and credits no payment, until this says that it has caught up.
             if paykit.finish_reconcile().await? != ReconcileFinish::Later {
-                let complete = !summary.report.events.iter().any(tells_of_waiting);
                 events.extend(summary.report.events);
                 acknowledge(paykit, &events).await?;
-                return Ok(complete);
+                return Ok(!waiting);
             }
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
         }
         read_again = true;
+        waiting = false;
     }
 }
 
@@ -590,6 +617,18 @@ mod tests {
                 write!(self.0, "{field}={value:?} ").unwrap();
             }
         }
+    }
+
+    #[test]
+    fn an_app_that_cannot_be_restored_for_another_reason_counts_as_registered() {
+        let refused = |reason: &str| {
+            let refusal = Refusal::NotNow(reason.to_owned());
+            is_not_registered(&PaykitError::Client(refusal.into()))
+        };
+        assert!(refused(NOT_REGISTERED));
+        assert!(!refused(
+            "the backup predates the installation's list recovery"
+        ));
     }
 
     #[test]

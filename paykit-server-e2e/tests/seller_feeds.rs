@@ -8,9 +8,10 @@ use std::{
     time::Duration,
 };
 
-use paykit_sdk_v02::PaykitError;
+use paykit_sdk_v02::{PayeeActivity, PayeeStatus, PaykitError};
 use paykit_server::{
     application::setup_status::SetupStatus,
+    domain::locks::parse_creator,
     runtime::{PostgresDependency, Runtime},
     seller_app::SellerAppError,
     seller_connections::seller_status,
@@ -567,7 +568,7 @@ fn a_server_that_is_out_of_date_doesnt_bring_an_app_back() {
         let (_, ending) = Box::pin(second.open(&app)).await.unwrap();
         assert!(ending.end().await.unwrap());
 
-        let connected = first.apps().connected(&app, &connecting, &[], true);
+        let connected = first.apps().connected(&app, &connecting, &[], true, 0);
         assert!(!connected.await.unwrap());
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
         world.database.cleanup().await;
@@ -605,6 +606,65 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
         feeds.read(&seller.creator).await.unwrap();
         assert_eq!(feeds.unusable(), 0);
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_app_written_with_rc7_goes_on() {
+    run(async |world| {
+        let rows = include_str!("fixtures/seller-app-sdk-0.2.0-rc7.json");
+        let stored: serde_json::Value = serde_json::from_str(rows).unwrap();
+        for table in ["creators", "seller_apps", "seller_app_state"] {
+            // As after an upgrade: a column that came later has its default, and one that is gone
+            // is left out.
+            let columns: String = sqlx::query_scalar(
+                "SELECT STRING_AGG(column_name, ', ') FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = $1
+                   AND $2::JSONB -> $1 -> 0 ? column_name",
+            )
+            .bind(table)
+            .bind(rows)
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            sqlx::query(&format!(
+                "INSERT INTO {table} ({columns}) SELECT {columns} FROM
+                 JSONB_POPULATE_RECORDSET(NULL::{table}, $1::JSONB -> '{table}')"
+            ))
+            .bind(rows)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        }
+        let creator = parse_creator(stored["creator"].as_str().unwrap()).unwrap();
+        world.dispatch.advance_ms(60_000);
+
+        let feeds = &world.setups.feeds;
+        for _ in 0..2 {
+            let sales = feeds.with(&creator, |paykit| {
+                Box::pin(async move { Ok(paykit.payee_activity().await?) })
+            });
+            let sales = sales.await.unwrap();
+            assert_eq!(sales.left_out, 0);
+            let status = |reference| {
+                let mut sales = sales.iter();
+                let named = |sale: &&PayeeActivity| {
+                    sale.payment_reference.as_ref().unwrap().as_str() == reference
+                };
+                &sales.find(named).unwrap().status
+            };
+            assert_eq!(sales.len(), 2);
+            assert_eq!(status("open"), &PayeeStatus::Requested);
+            assert_eq!(status("paid"), &PayeeStatus::Receipted);
+            // The seller's Dispatch is away, and the app stays.
+            let read = feeds.read(&creator).await;
+            assert!(matches!(read, Err(SellerFeedError::App(_))));
+            assert_eq!(world.apps().await[0].1, "ready");
+            // The next opening reads what this one has written.
+            feeds.close_idle(Duration::ZERO);
+        }
+        assert_eq!(feeds.unusable(), 0);
         world.database.cleanup().await;
     });
 }

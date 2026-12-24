@@ -10,7 +10,8 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
+use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -31,6 +32,14 @@ use crate::{
 /// The version before this one was written for Paykit v0.1.
 pub(super) const SELLER_VERSION: u8 = 2;
 const APP_VERSION: u8 = 1;
+
+/// The rows of `seller_apps` whose app still has to be restored, see
+/// [`SellerApps::database_restored`]: their last read counts for nothing.
+const RESTORE_DUE: &str = "seller_apps.read_at = 'epoch'";
+
+/// The sellers whose app was last read before `$1`, and isn't one of [`RESTORE_DUE`].
+pub(super) const READ_BEFORE: &str =
+    "SELECT creator_id FROM seller_apps WHERE read_at > 'epoch' AND read_at < $1";
 
 /// What the server keeps about a seller: where their money goes, and under which label
 /// their app sells.
@@ -70,6 +79,8 @@ pub struct SellerApp {
     /// When the certificate was issued that the seller approved last, in Unix milliseconds. The app
     /// may not have it yet.
     pub certified_at: u64,
+    /// The database was put back to an earlier copy, so the app has done more than its state says.
+    pub restore_due: bool,
 }
 
 /// How far a seller's app is.
@@ -223,15 +234,102 @@ impl SellerApps {
         .transpose()
     }
 
-    /// Records that the feed of the seller's app was read to its end.
-    pub async fn mark_read(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
+    /// Records that the database was put back to an earlier copy shortly before `at`. Every app that
+    /// was last read before that has to be restored, and returns how many of them are in use. A
+    /// repeat finds none: they have been read since, or still wait for it.
+    ///
+    /// The orders that were only prepared end, and no request goes out that hadn't by then. It may
+    /// have gone out later, and the restored app tells.
+    pub async fn database_restored(&self, at: OffsetDateTime) -> Result<usize, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        SellerRequests::withhold(&mut tx, at).await?;
+        sqlx::query(&format!(
+            "UPDATE marketplace_payment_preparations
+             SET state = 'voided', voided_at = CLOCK_TIMESTAMP(), updated_at = CLOCK_TIMESTAMP()
+             WHERE state = 'prepared' AND creator_id IN ({READ_BEFORE})"
+        ))
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let in_use: Vec<bool> = sqlx::query_scalar(&format!(
+            "UPDATE seller_apps SET read_at = 'epoch'
+             WHERE creator_id IN ({READ_BEFORE}) RETURNING stage = 'ready'"
+        ))
+        .bind(at)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(in_use.into_iter().filter(|in_use| *in_use).count())
+    }
+
+    /// How many apps in use still have to be restored.
+    pub async fn restores_due(&self) -> Result<i64, PersistenceError> {
+        sqlx::query_scalar(&format!(
+            "SELECT COUNT(*) FROM seller_apps WHERE stage = 'ready' AND {RESTORE_DUE}"
+        ))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
+    /// The seller's account and the index of its next address; `None` without an account.
+    pub async fn next_address(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
+        self.next_address_in(&self.pool, creator).await
+    }
+
+    async fn next_address_in(
+        &self,
+        executor: impl PgExecutor<'_>,
+        creator: &CreatorPubky,
+    ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
-        sqlx::query(
-            "UPDATE seller_apps SET read_at = clock_timestamp() FROM creators
-             WHERE creators.id = seller_apps.creator_id AND creators.creator_lookup_hash = $1",
+        let row: Option<(Uuid, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
+            "SELECT id, creator_lookup_hash, credential_envelope, next_child_index
+             FROM creators WHERE creator_lookup_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
-        .execute(&self.pool)
+        .fetch_optional(executor)
+        .await
+        .map_err(unavailable)?;
+        let Some((id, creator_lookup_hash, credential_envelope, index)) = row else {
+            return Ok(None);
+        };
+        let seller = self.open_seller(&CreatorRow {
+            id,
+            creator_lookup_hash,
+            credential_envelope,
+        })?;
+        Ok(seller.bitcoin_account.map(|account| (account, index)))
+    }
+
+    /// Lets the seller's new orders go on with the address of this index, or a later one.
+    pub async fn skip_addresses(
+        &self,
+        creator: &CreatorPubky,
+        index: i64,
+    ) -> Result<(), PersistenceError> {
+        self.skip_addresses_in(&self.pool, creator, index).await
+    }
+
+    async fn skip_addresses_in(
+        &self,
+        executor: impl PgExecutor<'_>,
+        creator: &CreatorPubky,
+        index: i64,
+    ) -> Result<(), PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        sqlx::query(
+            "UPDATE creators SET next_child_index = $2, updated_at = NOW()
+             WHERE creator_lookup_hash = $1 AND next_child_index < $2",
+        )
+        .bind(hash.as_bytes().as_slice())
+        .bind(index)
+        .execute(executor)
         .await
         .map(|_| ())
         .map_err(unavailable)
@@ -356,11 +454,14 @@ impl SellerApps {
             return tx.commit().await.map_err(unavailable);
         }
 
-        sqlx::query("DELETE FROM seller_apps WHERE creator_id = $1")
-            .bind(creator_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
+        // With which address the seller's new orders can go on is still open with a new app too.
+        let restore_due: Option<bool> = sqlx::query_scalar(&format!(
+            "DELETE FROM seller_apps WHERE creator_id = $1 RETURNING {RESTORE_DUE}"
+        ))
+        .bind(creator_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
         let join = &approved.join;
         let app = self.seal(
             &EnvelopeContext::seller_app(hash, approved.id),
@@ -376,8 +477,9 @@ impl SellerApps {
         sqlx::query(
             "INSERT INTO seller_apps
                  (id, creator_id, stage, app_envelope, next_credential_envelope, account_due,
-                  certified_at)
-             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5, $6)",
+                  certified_at, read_at)
+             VALUES ($1, $2, CASE WHEN $5 THEN 'ended' ELSE 'approved' END, $3, $4, $5, $6,
+                     CASE WHEN $7 THEN 'epoch' ELSE CLOCK_TIMESTAMP() END)",
         )
         .bind(approved.id)
         .bind(creator_id)
@@ -385,6 +487,7 @@ impl SellerApps {
         .bind(next)
         .bind(account_due)
         .bind(certified_at)
+        .bind(restore_due.unwrap_or(false))
         .execute(&mut *tx)
         .await
         .map_err(conflict)?;
@@ -429,8 +532,9 @@ impl SellerApps {
     ///
     /// If the seller approved another account or USDT address, new orders use it from here on, and
     /// the orders that name the one before end. So do those whose requests an app sent that this
-    /// one replaces. [`SellerRequests::withdraw`] says which ones stay. All of this happens at once
-    /// or not at all.
+    /// one replaces. [`SellerRequests::withdraw`] says which ones stay. The new orders go on with
+    /// the address of `next_index`, or a later one if the server has already used that for the same
+    /// account. All of this happens at once or not at all.
     ///
     /// An app that had ended and is in use again counts as a new one from then on, because the
     /// payments of the orders that it was sending have counted without it.
@@ -445,6 +549,7 @@ impl SellerApps {
         store: &SellerAppStore,
         unpaid: &[[u8; 32]],
         complete: bool,
+        next_index: i64,
     ) -> Result<bool, PersistenceError> {
         let hash = self.crypto.lookup_hash(app.creator.to_string().as_bytes());
         let envelope = self.seal(
@@ -456,36 +561,20 @@ impl SellerApps {
             },
         )?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let seller = self.creator_row(&mut tx, &app.creator, true).await?;
-        let seller = seller.ok_or(PersistenceError::CorruptOrMissing)?;
-        // An approval waits for the lock above. The app's own row is locked last, because whoever
-        // records what the app has done with an order waits for it with that order locked.
-        let stored: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
-            "SELECT next_credential_envelope, stage = 'approved' FROM seller_apps
-             WHERE id = $1 AND writer = $2 AND certified_at = $3",
-        )
-        .bind(app.id)
-        .bind(store.writer())
-        .bind(i64::try_from(app.certified_at).map_err(corrupt)?)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        let Some((next, new_app)) = stored else {
+        let Some(switched) = self.switch(&mut tx, app, store).await? else {
             return Ok(false);
         };
-        let (bitcoin, usdt) = match next {
-            Some(next) => self.switch(&mut tx, &seller, next).await?,
-            None => (false, false),
-        };
+        self.skip_addresses_in(&mut *tx, &app.creator, next_index)
+            .await?;
         let reconnection = Reconnection {
-            new_app,
-            bitcoin,
-            usdt,
+            new_app: switched.new_app,
+            bitcoin: switched.bitcoin,
+            usdt: switched.usdt,
             unpaid,
             complete,
         };
         SellerRequests::new(&self.pool, Arc::clone(&self.crypto))
-            .withdraw(&mut tx, &app.creator, seller.id, &reconnection)
+            .withdraw(&mut tx, &app.creator, switched.creator_id, &reconnection)
             .await?;
         let connected = sqlx::query(
             "UPDATE seller_apps
@@ -508,26 +597,74 @@ impl SellerApps {
         Ok(true)
     }
 
-    /// Puts the `next` details in the place of the seller's present ones, and voids the prepared
-    /// orders. Returns whether the account and the USDT address are others than before.
+    /// The account that the seller's new orders use once `app` is [`Self::connected`], and the index
+    /// of its next address as the server knows it; `None` if they go on with the same account and
+    /// app, or without an account.
+    pub async fn next_account(
+        &self,
+        app: &SellerApp,
+        store: &SellerAppStore,
+    ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let next = match self.switch(&mut tx, app, store).await? {
+            Some(switched) if switched.new_app || switched.bitcoin => {
+                self.next_address_in(&mut *tx, &app.creator).await?
+            }
+            _ => None,
+        };
+        // The seller isn't locked any more when the caller goes on.
+        tx.rollback().await.map_err(unavailable)?;
+        Ok(next)
+    }
+
+    /// Locks the seller. If they have approved other details with `app`, puts those in the place of
+    /// the present ones, and voids the prepared orders. `None` if a later opening than `store` has
+    /// taken the app over or the seller has approved again since it was loaded.
     async fn switch(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        seller: &CreatorRow,
-        next: Vec<u8>,
-    ) -> Result<(bool, bool), PersistenceError> {
-        let before = self.open_seller(seller)?;
+        app: &SellerApp,
+        store: &SellerAppStore,
+    ) -> Result<Option<Switched>, PersistenceError> {
+        let seller = self.creator_row(tx, &app.creator, true).await?;
+        let seller = seller.ok_or(PersistenceError::CorruptOrMissing)?;
+        // An approval waits for the lock above. The app's own row is locked last, because whoever
+        // records what the app has done with an order waits for it with that order locked.
+        let stored: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
+            "SELECT next_credential_envelope, stage = 'approved' FROM seller_apps
+             WHERE id = $1 AND writer = $2 AND certified_at = $3",
+        )
+        .bind(app.id)
+        .bind(store.writer())
+        .bind(i64::try_from(app.certified_at).map_err(corrupt)?)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((next, new_app)) = stored else {
+            return Ok(None);
+        };
+        let mut switched = Switched {
+            creator_id: seller.id,
+            new_app,
+            bitcoin: false,
+            usdt: false,
+        };
+        let Some(next) = next else {
+            return Ok(Some(switched));
+        };
+        let before = self.open_seller(&seller)?;
         let seller = CreatorRow {
-            id: seller.id,
-            creator_lookup_hash: seller.creator_lookup_hash.clone(),
             credential_envelope: next,
+            ..seller
         };
         let now = self.open_seller(&seller)?;
-        let bitcoin = replaced(&before.bitcoin_account, &now.bitcoin_account);
-        let usdt = replaced(&before.usdt_address, &now.usdt_address);
-        if let (true, Some(left), Some(account)) =
-            (bitcoin, before.bitcoin_account, now.bitcoin_account)
-        {
+        switched.bitcoin = replaced(&before.bitcoin_account, &now.bitcoin_account);
+        switched.usdt = replaced(&before.usdt_address, &now.usdt_address);
+        if let (true, Some(left), Some(account)) = (
+            switched.bitcoin,
+            before.bitcoin_account,
+            now.bitcoin_account,
+        ) {
             self.change_account(tx, seller.id, &left, &account).await?;
         }
         // The generation refuses an order that is being prepared with the details from before.
@@ -551,7 +688,7 @@ impl SellerApps {
         .execute(&mut **tx)
         .await
         .map_err(unavailable)?;
-        Ok((bitcoin, usdt))
+        Ok(Some(switched))
     }
 
     /// Goes on with the addresses of `account` where they stopped, or begins with its first one if
@@ -622,14 +759,16 @@ impl SellerApps {
         connection: &mut PgConnection,
         id: Uuid,
     ) -> Result<SellerApp, PersistenceError> {
-        let (envelope, creator_id, certified_at): (Vec<u8>, Uuid, i64) = sqlx::query_as(
-            "SELECT app_envelope, creator_id, certified_at FROM seller_apps WHERE id = $1",
-        )
+        let app: Option<(Vec<u8>, Uuid, i64, bool)> = sqlx::query_as(&format!(
+            "SELECT app_envelope, creator_id, certified_at, {RESTORE_DUE}
+             FROM seller_apps WHERE id = $1"
+        ))
         .bind(id)
         .fetch_optional(&mut *connection)
         .await
-        .map_err(unavailable)?
-        .ok_or(PersistenceError::CorruptOrMissing)?;
+        .map_err(unavailable)?;
+        let (envelope, creator_id, certified_at, restore_due) =
+            app.ok_or(PersistenceError::CorruptOrMissing)?;
         let row: CreatorRow = sqlx::query_as(
             "SELECT id, creator_lookup_hash, credential_envelope
              FROM creators WHERE id = $1",
@@ -668,6 +807,7 @@ impl SellerApps {
             keys: app.keys,
             join,
             certified_at: u64::try_from(certified_at).map_err(corrupt)?,
+            restore_due,
         })
     }
 
@@ -734,6 +874,17 @@ pub(super) struct StoredSeller {
     pub(super) label: String,
     pub(super) bitcoin_account: Option<BitcoinAccount>,
     pub(super) usdt_address: Option<UsdtAddress>,
+}
+
+/// What changes for a seller when their app is connected.
+struct Switched {
+    creator_id: Uuid,
+    /// The app has only joined now.
+    new_app: bool,
+    /// The account is another than before.
+    bitcoin: bool,
+    /// So is the USDT address.
+    usdt: bool,
 }
 
 #[derive(Serialize, Deserialize)]
