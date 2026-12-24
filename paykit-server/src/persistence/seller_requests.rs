@@ -820,9 +820,7 @@ impl SellerRequests {
         let Some(id) = id else {
             return Ok(());
         };
-        let named = self
-            .crypto
-            .usdt_transfer_lookup_hash(transfer.signed.identity.as_bytes());
+        let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
         sqlx::query(
             "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)
@@ -852,8 +850,7 @@ impl SellerRequests {
             if !without_order.contains(request) {
                 continue;
             }
-            let named = transfer.signed.identity.as_bytes();
-            let named = self.crypto.usdt_transfer_lookup_hash(named);
+            let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
             let mut database = self.pool.acquire().await.map_err(unavailable)?;
             StoredProof::take_transfer(&mut database, named.as_bytes(), None).await?;
         }

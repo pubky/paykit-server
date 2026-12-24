@@ -17,7 +17,7 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::domain::locks::CreatorPubky;
+use crate::{domain::locks::CreatorPubky, usdt::SignedTransfer};
 
 const ENVELOPE_VERSION: u8 = 1;
 const NONCE_LENGTH: usize = 24;
@@ -172,8 +172,17 @@ impl Crypto {
         )
     }
 
+    /// The value that finds a USDT transfer that was seen on Paykit v0.1.
     pub fn usdt_transfer_lookup_hash(&self, identity: &[u8]) -> LookupHash {
         self.domain_separated_lookup_hash(b"paykit-server:usdt-transfer", identity)
+    }
+
+    /// The value that finds the proofs of a USDT transfer on Paykit v0.2. It covers the account that
+    /// signed them. Anybody can name any transfer, so a proof of another account than the one that
+    /// sent it doesn't stand in the way of the others.
+    pub(crate) fn signed_transfer_lookup_hash(&self, transfer: &SignedTransfer) -> LookupHash {
+        let named = [&transfer.sender[..], transfer.identity.as_bytes()].concat();
+        self.domain_separated_lookup_hash(b"paykit-server:signed-usdt-transfer", &named)
     }
 
     /// The payment reference of a Shop order: 32 hex characters.

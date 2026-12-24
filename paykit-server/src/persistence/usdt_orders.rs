@@ -94,7 +94,7 @@ impl StoredProof {
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
         let proof: Self =
             postcard::from_bytes(&proof).map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let named = crypto.usdt_transfer_lookup_hash(proof.signed.identity.as_bytes());
+        let named = crypto.signed_transfer_lookup_hash(&proof.signed);
         if named.as_bytes() != transfer {
             return Err(PersistenceError::CorruptOrMissing);
         }
@@ -183,8 +183,7 @@ impl UsdtOrders {
         buyer: &[u8; 32],
         seller: &[u8; 32],
     ) -> Result<Option<OffsetDateTime>, PersistenceError> {
-        let transfer = signed.identity.as_bytes();
-        let named = self.crypto.usdt_transfer_lookup_hash(transfer);
+        let named = self.crypto.signed_transfer_lookup_hash(signed);
         let [buyer, seller] = [buyer, seller].map(|key| identity_lookup_hash(&self.crypto, key));
         let order: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
             "SELECT proof.outbox_id, proof.proof_envelope
