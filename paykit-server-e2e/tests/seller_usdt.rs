@@ -7,7 +7,7 @@ use std::{cell::Cell, sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use orders::{
     HOUR, ask, lock, locks_usdt_order_v2, make_it, market, now, owed, pass_pause, pay_with,
-    receipted, receipts, report_changed, restarted, shop, usdt_order, wait_for,
+    receipted, receipts, report_changed, restarted, shop, usdt_order, wait_for, waiting,
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::{
@@ -19,6 +19,7 @@ use paykit_server::{
         locks::CreatorPubky,
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
+    persistence::SellerRequests,
     seller_orders::SellerOrders,
     usdt::{Fit, OrderTerms, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
@@ -279,6 +280,17 @@ async fn look_at(world: &World, arbitrum: &Arbitrum, id: Uuid) {
     .unwrap();
     let node = arbitrum.verifier();
     shop(world).check_usdt_proofs(&node, 1).await.unwrap();
+}
+
+/// Paykit credits the payment of the seller's only order, without a look at what became of it here.
+async fn confirm(world: &World, creator: &CreatorPubky) -> Option<String> {
+    let confirmed = world.setups.feeds.with(creator, |paykit| {
+        Box::pin(async move {
+            let sale = paykit.payee_activity().await?[0].record;
+            Ok(paykit.confirm_payment(&sale).await)
+        })
+    });
+    confirmed.await.unwrap().ok().flatten()
 }
 
 /// The chain has no transaction any more until it shows the returned one again.
@@ -1551,13 +1563,7 @@ fn an_order_is_paid_once_when_the_server_stops_right_after_the_credit() {
             .execute(world.database.pool())
             .await
             .unwrap();
-        let confirmed = world.setups.feeds.with(creator, |paykit| {
-            Box::pin(async move {
-                let sale = paykit.payee_activity().await?[0].record;
-                Ok(paykit.confirm_payment(&sale).await?)
-            })
-        });
-        let receipt = confirmed.await.unwrap().unwrap();
+        let receipt = confirm(&world, creator).await.expect("a receipt");
         assert_eq!(seen(&world, creator, id).await, detected());
 
         let restarted = restarted(&world);
@@ -2096,6 +2102,75 @@ fn a_transfer_that_an_invoice_of_another_seller_may_have_is_for_the_seller_to_de
         assert_eq!(status, StatusCode::OK);
         assert_eq!(seen(&world, &second.creator, order).await, canceled());
         assert!(receipted(&mut buyer).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// The server reads that the first seller's Bitkit has the credit at the moment at which it starts
+/// one for the second seller, each on a connection of its own.
+#[test]
+fn a_credit_that_starts_while_another_seller_gets_theirs_does_not_count() {
+    run(async |world| {
+        let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let rail = BitkitRail::new(&world, &arbitrum);
+        let mut bitkit = world.sellers_bitkit_on(&mut first, rail).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let account = Account::new(1);
+        let credited = offer(&world, &orders, &first, &buyer, "credited").await;
+        let waits = offer(&world, &orders, &second, &buyer, "waits").await;
+        let sent = transfer(&arbitrum, &mut buyer, "waits", &account, PRICE, now()).await;
+        for (seller, reference) in [(&second, "waits"), (&first, "credited")] {
+            report_transfer(&world, &mut buyer, seller, reference, &account, sent).await;
+            world.setups.feeds.read(&seller.creator).await.unwrap();
+            look(&world, &arbitrum).await;
+        }
+        credit_in(&mut bitkit, "credited").await;
+
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        let owed = requests.owed(&second.creator).await.unwrap().remove(0);
+        let request: Vec<u8> = sqlx::query_scalar(
+            "SELECT request_hash FROM outbox WHERE marketplace_preparation_id = $1",
+        )
+        .bind(credited)
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap();
+        let credits = [(request.try_into().unwrap(), true)];
+        // This holds up the start of the credit where it changes its proof.
+        let mut held = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM usdt_proofs WHERE outbox_id = $1 FOR UPDATE")
+            .bind(owed.id)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let starts = {
+            let requests = requests.clone();
+            tokio::spawn(async move { requests.start_credit(&owed).await })
+        };
+        waiting(&world, 1).await;
+        let creator = first.creator.clone();
+        let settles =
+            tokio::spawn(async move { requests.settle_credits(&creator, &credits).await });
+        let settled = async {
+            while !settles.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        // It may have to wait too.
+        let _ = tokio::time::timeout(Duration::from_secs(2), settled).await;
+        held.commit().await.unwrap();
+        starts.await.unwrap().unwrap();
+        settles.await.unwrap().unwrap();
+
+        // What the server does next, if it has started.
+        confirm(&world, &second.creator).await;
+        assert_eq!(receipted(&mut buyer).await, ["credited"]);
+        orders.give(&second.creator).await.unwrap();
+        let state = seen(&world, &first.creator, credited).await;
+        assert_eq!(state, paid(PRICE, false));
+        assert_eq!(seen(&world, &second.creator, waits).await, nothing());
         world.database.cleanup().await;
     });
 }
