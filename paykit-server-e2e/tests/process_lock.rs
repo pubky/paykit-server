@@ -1498,7 +1498,7 @@ async fn replacement_fences_and_waits_out_quarantine_before_initialize_database(
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let timing = ProcessLockTiming {
         check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_millis(400),
+        reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
 
