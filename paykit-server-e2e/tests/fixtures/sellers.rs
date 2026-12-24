@@ -24,7 +24,7 @@ use paykit_server::{
         receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{Seller, SellerApps, run_migrations},
-    seller_app::{SellerAppEnv, SellerAppHost},
+    seller_app::{SellerAppEnv, SellerAppHost, can_sell},
     seller_feeds::SellerFeeds,
     seller_payments::SellerPayments,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
@@ -452,6 +452,7 @@ signed_burst = 5000
         let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
         let summary = Box::pin(paykit.receive(None)).await.unwrap();
         assert!(summary.certificate_refused.is_none());
+        assert!(can_sell(&paykit, &app.label));
         *id
     }
 
@@ -589,6 +590,14 @@ impl SellerWallet {
             expires_at: None,
         };
         Box::pin(self.signer.renew(app_id, change)).await.unwrap();
+    }
+
+    /// Takes the right to sell from the only app, and leaves it the others.
+    pub async fn take_right_to_sell(&mut self) {
+        let app = self.app();
+        let mut others = self.rights(app);
+        others.retain(|right| !right.starts_with("paykit_request:"));
+        self.set_rights(app, others).await;
     }
 
     /// Gives an app a certificate that expires at `ms`.

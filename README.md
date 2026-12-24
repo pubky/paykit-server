@@ -137,8 +137,9 @@ won the database order are included; later new creates return `409`. The drain w
 the requests that are still open, and ends once those that the Reader has accepted or begun
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
-A Creator who has removed the app, or whose app this server can't open, can drain a lock without
-that, but it waits for every request that has gone out, because nobody can tell its Reader. A
+A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
+its certificate, can drain a lock without that, but it waits for every request that has gone out,
+because nobody can tell its Reader. A
 provider-v2 invoice is paid once a full payment that came in time has its `minimum_confirmations`,
 also if it gets them after the deadline. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps

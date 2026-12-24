@@ -25,6 +25,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use sellers::{SellerWallet, WAIT, World, run};
+use sqlx::Executor as _;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -450,6 +451,26 @@ fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
     });
 }
 
+/// The seller takes the right to sell from the app right after they have renewed it. No order is open
+/// that would find that out.
+#[test]
+fn a_renewal_that_finds_the_app_unable_to_sell_says_so_at_once() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        seller.take_right_to_sell().await;
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        let told = status(&world, &seller).await;
+        assert_eq!(told, SetupStatus::ReconnectRequired);
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller removes the app right after they have renewed it. No order is open that would find
 /// that out.
 #[test]
@@ -463,6 +484,20 @@ fn a_renewal_that_finds_the_app_removed_ends_it() {
         seller.remove(world.app_id(id).await).await;
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
 
+        // As long as the database can't record that, the setup is worth another try.
+        let run = async |sql| world.database.pool().execute(sql).await.unwrap();
+        run(
+            "CREATE FUNCTION fail() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'the app does not end'; END $$;
+             CREATE TRIGGER fail BEFORE UPDATE ON seller_apps
+             FOR EACH ROW WHEN (NEW.stage = 'ended') EXECUTE FUNCTION fail()",
+        )
+        .await;
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+
+        run("DROP TRIGGER fail ON seller_apps").await;
         let failed = world.setups.complete(&mut setup, WAIT).await;
         assert_eq!(failed, Err(SellerSetupError::AlreadyUsed));
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);

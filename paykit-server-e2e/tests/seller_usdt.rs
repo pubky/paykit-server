@@ -26,7 +26,7 @@ use paykit_server::{
 use pubky_dispatch_client::app::OpBatch;
 use sellers::{Buyer, SellerWallet, World, run};
 use serde_json::Value;
-use sqlx::{Postgres, Transaction};
+use sqlx::{Executor as _, Postgres, Transaction};
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
 use usdt::{
@@ -1678,6 +1678,56 @@ fn an_order_is_not_canceled_until_an_unclear_credit_is_known() {
             world.database.cleanup().await;
         });
     }
+}
+
+/// The seller's app is opened again before it is asked for another credit.
+#[test]
+fn no_other_credit_is_tried_with_a_store_that_has_failed() {
+    run(async |world| {
+        let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = &seller.creator;
+        let mut ids = Vec::new();
+        for reference in ["one", "two"] {
+            ids.push(offer(&world, &orders, &seller, &buyer, reference).await);
+            pay(&world, &arbitrum, &mut buyer, &seller, reference).await;
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        let run = async |sql| world.database.pool().execute(sql).await.unwrap();
+
+        world.dispatch.hold_back_next("POST", "/ops");
+        let fail = async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            run(
+                "CREATE FUNCTION fail() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                 BEGIN RAISE EXCEPTION 'the store fails'; END $$;
+                 CREATE TRIGGER fail BEFORE INSERT ON seller_app_state
+                 FOR EACH ROW EXECUTE FUNCTION fail()",
+            )
+            .await;
+            world.dispatch.let_go();
+        };
+        let (given, ()) = tokio::join!(orders.give(creator), fail);
+        given.unwrap_err();
+        let tried: i64 = sqlx::query_scalar("SELECT count(*) FROM usdt_proofs WHERE crediting")
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(tried, 1);
+
+        run("DROP TRIGGER fail ON seller_app_state").await;
+        orders.give(creator).await.unwrap();
+        for id in ids {
+            assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
+        }
+        // The receipt that was cut off goes out with the next try.
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await.len(), 2);
+        world.database.cleanup().await;
+    });
 }
 
 /// The buyer named one transfer for two orders, and the server doesn't know yet whether the first

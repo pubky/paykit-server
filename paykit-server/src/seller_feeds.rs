@@ -350,8 +350,12 @@ impl SellerFeeds {
                 {
                     feeds.host.apps().never_joins(&app).await?;
                     // An app that has joined ends with a use, which first records what the buyers have
-                    // answered. The next one could be the daily read.
-                    let _ = Box::pin(feeds.read_app(creator, seat, true)).await;
+                    // answered. The next one could be the daily read, so a failure of this one counts:
+                    // the caller tries again.
+                    let read = Box::pin(feeds.read_app(creator, seat, true)).await;
+                    if let Err(error @ SellerFeedError::App(_)) = read {
+                        return Err(error);
+                    }
                 }
                 connected.map_err(SellerFeedError::App)
             })
@@ -427,7 +431,10 @@ impl SellerFeeds {
         if app.join.is_some() {
             match self.connect(id).await {
                 // It has joined, and what else ended its read is no reason to refuse a link.
-                Ok(_) | Err(SellerFeedError::App(SellerAppError::Unfinished)) => {}
+                Ok(_)
+                | Err(SellerFeedError::App(
+                    SellerAppError::Unfinished | SellerAppError::CannotSell,
+                )) => {}
                 Err(SellerFeedError::App(error)) if error.needs_reconnect() => {}
                 Err(error) => return Err(error),
             }
@@ -666,7 +673,7 @@ impl SellerFeeds {
         result: &Result<T, SellerAppError>,
         can_sell: bool,
     ) {
-        let why = if !can_sell {
+        let why = if !can_sell || matches!(result, Err(SellerAppError::CannotSell)) {
             Unusable::Certificate
         } else if matches!(result, Err(error) if error.is_unreadable()) {
             Unusable::State
@@ -828,7 +835,7 @@ fn read_news(
         let finished = match read {
             Ok(_) => true,
             // The wait says when it's worth reading on.
-            Err(SellerAppError::Unfinished) => false,
+            Err(SellerAppError::Unfinished | SellerAppError::CannotSell) => false,
             Err(error) => return Err(error),
         };
         let complete = recorded? && complete;

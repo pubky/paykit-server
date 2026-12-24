@@ -493,29 +493,35 @@ fn a_reader_hears_that_a_lock_was_drained() {
 }
 
 #[test]
-fn a_creator_who_removed_the_app_can_still_give_up_a_lock() {
-    run(async |world| {
-        let (mut creator, mut reader, _) = market(&world).await;
-        let lock = publish_lock(&world, &creator);
-        let locks = Locks::start(&world).await;
-        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
-        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
-        requested(&mut reader).await;
-        creator.remove(creator.app()).await;
-        let asked = json!({"lock_resource": lock});
-        let (status, drain) = locks.ask(DRAIN, asked.clone()).await;
-        assert_eq!(status, StatusCode::OK, "{drain}");
-        // The reader has the request, and nobody can tell them any more that it is over.
-        assert_eq!(drain["status"], "active");
-        let address = prove_payment_of(&world, &reader.open_request().await);
-        locks.chain.pay(&address, PRICE);
-        let completed = json!({"status": "completed"});
-        locks.wait_for_answer(DRAINED, asked, completed).await;
-        let accepted = json!({"request_state": "accepted"});
-        locks.wait_for(REQUEST, &creator, accepted).await;
-        locks.stop().await;
-        world.database.cleanup().await;
-    });
+fn a_creator_whose_app_is_gone_or_cannot_sell_can_still_give_up_a_lock() {
+    for removed in [true, false] {
+        run(async move |world| {
+            let (mut creator, mut reader, _) = market(&world).await;
+            let lock = publish_lock(&world, &creator);
+            let locks = Locks::start(&world).await;
+            let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+            assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+            requested(&mut reader).await;
+            if removed {
+                creator.remove(creator.app()).await;
+            } else {
+                creator.take_right_to_sell().await;
+            }
+            let asked = json!({"lock_resource": lock});
+            let (status, drain) = locks.ask(DRAIN, asked.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{drain}");
+            // The reader has the request, and nobody can tell them any more that it is over.
+            assert_eq!(drain["status"], "active");
+            let address = prove_payment_of(&world, &reader.open_request().await);
+            locks.chain.pay(&address, PRICE);
+            let completed = json!({"status": "completed"});
+            locks.wait_for_answer(DRAINED, asked, completed).await;
+            let accepted = json!({"request_state": "accepted"});
+            locks.wait_for(REQUEST, &creator, accepted).await;
+            locks.stop().await;
+            world.database.cleanup().await;
+        });
+    }
 }
 
 /// The app still counts as working, but this server can neither read the reader's answer with it nor
@@ -570,12 +576,17 @@ fn a_lock_is_given_up_once_the_creators_feed_is_read_to_its_end() {
     });
 }
 
-/// The creator removes the app and approves another one, which can't reach the Dispatch to join.
-async fn approve_app_that_waits(world: &World, creator: &mut SellerWallet) {
+/// The creator removes the app and approves another one, which can't reach the Dispatch to join, or
+/// doesn't hear that it `joined`.
+async fn approve_app_that_waits(world: &World, creator: &mut SellerWallet, joined: bool) {
     creator.remove(creator.app()).await;
     let mut setup = world.begin(Some(&creator.creator)).await;
     world.answer(creator, &setup).await;
-    world.dispatch.unreachable("POST", "/ops");
+    if joined {
+        world.dispatch.lose_answer("POST", "/ops");
+    } else {
+        world.dispatch.unreachable("POST", "/ops");
+    }
     assert_eq!(
         world.setups.complete(&mut setup, WAIT).await,
         Err(SellerSetupError::Unavailable)
@@ -591,7 +602,7 @@ fn a_lock_is_given_up_once_the_creators_new_app_has_joined() {
         let (mut creator, _, _) = market(&world).await;
         let lock = publish_lock(&world, &creator);
         let locks = Locks::start(&world).await;
-        approve_app_that_waits(&world, &mut creator).await;
+        approve_app_that_waits(&world, &mut creator, false).await;
         let asked = json!({"lock_resource": lock});
         world.dispatch.unreachable("POST", "/ops");
         let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
@@ -612,12 +623,30 @@ fn a_creator_can_give_up_a_lock_with_an_app_that_never_joins() {
         let (mut creator, _, _) = market(&world).await;
         let lock = publish_lock(&world, &creator);
         let locks = Locks::start(&world).await;
-        approve_app_that_waits(&world, &mut creator).await;
+        approve_app_that_waits(&world, &mut creator, false).await;
         creator.remove(creator.app()).await;
         let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
         assert_eq!(status, StatusCode::OK, "{drain}");
         assert_eq!(drain["status"], "completed");
         assert_eq!(world.apps().await[0].1, "ended");
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The creator takes the right to sell from the app before the server has gone on with it.
+#[test]
+fn a_creator_can_give_up_a_lock_with_a_new_app_that_cannot_sell() {
+    run(async |world| {
+        let (mut creator, _, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        approve_app_that_waits(&world, &mut creator, true).await;
+        creator.take_right_to_sell().await;
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "completed");
+        assert_eq!(world.apps().await[0].1, "approved");
         locks.stop().await;
         world.database.cleanup().await;
     });

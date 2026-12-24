@@ -28,7 +28,7 @@ use crate::{
         SellerAppStage, identity_key, release_process_ownership,
     },
     runtime::{PostgresDependency, Runtime, operational_router},
-    seller_app::{SellerAppEnv, SellerAppHost},
+    seller_app::{SellerAppEnv, SellerAppError, SellerAppHost},
     seller_connections::{
         SellerConnections, seller_connection_status, seller_invoices, seller_invoices_v2,
         seller_preparation, seller_status,
@@ -1330,8 +1330,8 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
 
 impl ProductionPaymentDrainOperations {
     /// Reads the creator's feed to its end, because a reader's answer can still be waiting there.
-    /// An approved app joins first. Returns `false` without a working app: nobody can read the feed,
-    /// and the lock goes all the same.
+    /// An approved app joins first. Returns `false` without a working app, or with one that can't sell
+    /// with its certificate: nobody can read the feed to its end, and the lock goes all the same.
     async fn read_answers(&self, creator: &CreatorPubky) -> Result<bool, PaymentDrainError> {
         let feeds = self.orders.feeds();
         let app = feeds.host().apps().app_of(creator).await;
@@ -1341,11 +1341,13 @@ impl ProductionPaymentDrainOperations {
                 Ok(_) => {}
                 // It can't join any more.
                 Err(SellerFeedError::App(error)) if error.needs_reconnect() => {}
+                Err(SellerFeedError::App(SellerAppError::CannotSell)) => {}
                 Err(_) => return Err(PaymentDrainError::Unavailable),
             }
         }
         match feeds.read(creator).await {
             Ok((true, _)) => Ok(true),
+            Ok((false, _)) if feeds.is_refused(creator) => Ok(false),
             Err(SellerFeedError::ReconnectRequired) => Ok(false),
             Ok((false, _)) | Err(_) => Err(PaymentDrainError::Unavailable),
         }
