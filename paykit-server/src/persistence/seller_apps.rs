@@ -10,7 +10,7 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use sqlx::{PgConnection, PgPool, Postgres, Transaction};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -293,13 +293,21 @@ impl SellerApps {
         &self,
         creator: &CreatorPubky,
     ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
+        self.next_address_in(&self.pool, creator).await
+    }
+
+    async fn next_address_in(
+        &self,
+        executor: impl PgExecutor<'_>,
+        creator: &CreatorPubky,
+    ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
         let row: Option<(Uuid, Vec<u8>, Vec<u8>, i64)> = sqlx::query_as(
             "SELECT id, creator_lookup_hash, credential_envelope, next_child_index
              FROM creators WHERE creator_lookup_hash = $1",
         )
         .bind(hash.as_bytes().as_slice())
-        .fetch_optional(&self.pool)
+        .fetch_optional(executor)
         .await
         .map_err(unavailable)?;
         let Some((id, creator_lookup_hash, credential_envelope, index)) = row else {
@@ -319,6 +327,15 @@ impl SellerApps {
         creator: &CreatorPubky,
         index: i64,
     ) -> Result<(), PersistenceError> {
+        self.skip_addresses_in(&self.pool, creator, index).await
+    }
+
+    async fn skip_addresses_in(
+        &self,
+        executor: impl PgExecutor<'_>,
+        creator: &CreatorPubky,
+        index: i64,
+    ) -> Result<(), PersistenceError> {
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
         sqlx::query(
             "UPDATE creators SET next_child_index = $2, updated_at = NOW()
@@ -326,7 +343,7 @@ impl SellerApps {
         )
         .bind(hash.as_bytes().as_slice())
         .bind(index)
-        .execute(&self.pool)
+        .execute(executor)
         .await
         .map(|_| ())
         .map_err(unavailable)
@@ -529,8 +546,9 @@ impl SellerApps {
     ///
     /// If the seller approved another account or USDT address, new orders use it from here on, and
     /// the orders that name the one before end. So do those whose requests an app sent that this
-    /// one replaces. [`SellerRequests::withdraw`] says which ones stay. All of this happens at once
-    /// or not at all.
+    /// one replaces. [`SellerRequests::withdraw`] says which ones stay. The new orders go on with
+    /// the address that `next_index` returns for their account and the index of its next address as
+    /// the server knows it, or with a later one. All of this happens at once or not at all.
     ///
     /// An app that had ended and is in use again counts as a new one from then on, because the
     /// payments of the orders that it was sending have counted without it.
@@ -545,6 +563,7 @@ impl SellerApps {
         store: &SellerAppStore,
         unpaid: &[[u8; 32]],
         complete: bool,
+        next_index: impl FnOnce(BitcoinAccount, i64) -> Result<i64, PersistenceError>,
     ) -> Result<bool, PersistenceError> {
         let hash = self.crypto.lookup_hash(app.creator.to_string().as_bytes());
         let envelope = self.seal(
@@ -577,6 +596,11 @@ impl SellerApps {
             Some(next) => self.switch(&mut tx, &seller, next).await?,
             None => (false, false),
         };
+        if let Some((account, index)) = self.next_address_in(&mut *tx, &app.creator).await? {
+            let index = next_index(account, index)?;
+            self.skip_addresses_in(&mut *tx, &app.creator, index)
+                .await?;
+        }
         let reconnection = Reconnection {
             new_app,
             bitcoin,

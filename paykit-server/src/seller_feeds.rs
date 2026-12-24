@@ -290,18 +290,21 @@ impl SellerFeeds {
         let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
-        let apps = self.host.apps();
-        if !apps.connected(&app, &open.store, &unpaid, complete).await? {
-            return Err(seller_app::in_use());
-        }
         // If the database was put back, the seller can have sold to this account before, and the
-        // server doesn't know. No new order comes in between: each needs a read of the app first.
-        if let (Some((account, index)), Some((_, network))) =
-            (apps.next_address(creator).await?, &self.chain)
-        {
+        // server doesn't know. An order that is on its way can ask for an address as soon as the
+        // account counts, so the used ones have to be left out by then.
+        let next_index = |account, index| {
+            let Some((_, network)) = &self.chain else {
+                return Ok(index);
+            };
             let mut next = NextAddress::new(account, network, index);
             next.skip_asked(&activity)?;
-            apps.skip_addresses(creator, next.index()).await?;
+            Ok(next.index())
+        };
+        let apps = self.host.apps();
+        let connected = apps.connected(&app, &open.store, &unpaid, complete, next_index);
+        if !connected.await? {
+            return Err(seller_app::in_use());
         }
         Ok(())
     }

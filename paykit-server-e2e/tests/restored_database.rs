@@ -2,7 +2,7 @@
 #![recursion_limit = "256"]
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
@@ -11,7 +11,7 @@ use axum::http::StatusCode;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Payment, ask, assert_order, damage_record, invoices, lock, locks_order,
     locks_order_v2, market, now, pay_with, prepared_order, prove_payment_of, receipted, references,
-    shop_order, shop_status, usdt_order,
+    shop, shop_order, shop_status, usdt_order,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -20,24 +20,32 @@ use paykit_sdk_v02::{
 use paykit_server::{
     application::{
         create_invoice::derive_bip84_p2wpkh_address,
+        marketplace_preparation::PrepareMarketplaceRequest,
         payment_request_status::PaymentRequestStatusOperations,
     },
     bitcoin::{ObservationTarget, ObservedOutput},
     config::BitcoinNetwork,
     domain::{
+        invoice::CriterionAsset,
         locks::{CreatorPubky, parse_bundle_id},
         receiving::USDT_ENDPOINT,
     },
     persistence::identity_key,
     seller_app::SellerAppError,
+    seller_connections::seller_preparation,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     startup::initialize_database,
     workers::observer::{ElectrumPort, ObserverError},
 };
-use sellers::{Buyer, World, account, run, stored_account};
+use pubky_dispatch_client::{
+    app::HomeserverReader,
+    transport::{BoxFuture, TransportError},
+};
+use sellers::{Buyer, SellerWallet, World, account, run, stored_account};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
+use tokio::sync::Notify;
 use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
 use uuid::Uuid;
 
@@ -285,31 +293,151 @@ fn a_new_app_of_the_seller_uses_no_address_again_either() {
     });
 }
 
+/// A seller who connected another account after the copy was made. A lost order names its address of
+/// index 2.
+async fn market_with_a_lost_account(world: &mut World) -> (SellerWallet, Buyer) {
+    let (mut seller, buyer, _) = market(world).await;
+    world.back_up().await;
+    seller.account = account(1);
+    world.connect_again(&mut seller).await;
+    let now_theirs = stored_account(&seller.account);
+    let address = derive_bip84_p2wpkh_address(
+        &now_theirs.xpub,
+        now_theirs.account_index,
+        &BitcoinNetwork::Regtest,
+        2,
+    );
+    let orders = orders::orders(world);
+    lost_order(&orders, &seller.creator, &buyer, &address.unwrap()).await;
+    (seller, buyer)
+}
+
 #[test]
 fn an_account_that_the_copy_lacks_uses_no_address_again_either() {
     run(async |mut world| {
-        let (mut seller, buyer, _) = market(&world).await;
+        let (mut seller, _) = market_with_a_lost_account(&mut world).await;
         let creator = seller.creator.clone();
-        world.back_up().await;
-        seller.account = account(1);
-        world.connect_again(&mut seller).await;
-        let now_theirs = stored_account(&seller.account);
-        let address = derive_bip84_p2wpkh_address(
-            &now_theirs.xpub,
-            now_theirs.account_index,
-            &BitcoinNetwork::Regtest,
-            2,
-        );
-        let orders = orders::orders(&world);
-        lost_order(&orders, &creator, &buyer, &address.unwrap()).await;
-
         let (orders, _) = start_restored(&mut world).await;
         assert!(orders.feeds().read(&creator).await.unwrap().0);
         assert_eq!(world.next_address().await, 20);
+        // Keeps the index of each commit from here on.
+        sqlx::raw_sql(
+            "CREATE TABLE next_addresses (index BIGINT);
+             CREATE FUNCTION keep_next_address() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO next_addresses SELECT next_child_index FROM creators;
+                 RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER keep_next_address AFTER UPDATE ON creators
+                 DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION keep_next_address()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+
         world.connect_again(&mut seller).await;
         let stored = world.stored(&creator).await.unwrap();
-        assert_eq!(stored.bitcoin_account, Some(now_theirs));
+        assert_eq!(
+            stored.bitcoin_account,
+            Some(stored_account(&seller.account))
+        );
         assert_eq!(world.next_address().await, 2 + 1);
+        let indexes = sqlx::query_scalar("SELECT DISTINCT index FROM next_addresses");
+        let indexes: Vec<i64> = indexes.fetch_all(world.database.pool()).await.unwrap();
+        assert_eq!(indexes, [2 + 1]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Everybody's public files. The next one who asks for a file of `buyer` waits until it answers.
+struct SlowHomeserver {
+    files: Arc<dyn HomeserverReader>,
+    buyer: Mutex<Option<[u8; 32]>>,
+    asked: Notify,
+    answers: Notify,
+}
+
+impl HomeserverReader for SlowHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            let waits = |buyer: &mut _| *buyer == identity;
+            let waits = self.buyer.lock().unwrap().take_if(waits).is_some();
+            if waits {
+                self.asked.notify_one();
+                self.answers.notified().await;
+            }
+            self.files.get(identity, path).await
+        })
+    }
+}
+
+#[test]
+fn an_order_whose_buyer_is_looked_up_while_the_seller_connects_uses_no_address_again() {
+    run(async |mut world| {
+        let (mut seller, buyer) = market_with_a_lost_account(&mut world).await;
+        let creator = seller.creator.clone();
+        start_restored(&mut world).await;
+        let homeserver = Arc::new(SlowHomeserver {
+            files: Arc::clone(world.dispatch.files()) as _,
+            buyer: Mutex::default(),
+            asked: Notify::new(),
+            answers: Notify::new(),
+        });
+        let feeds = SellerFeeds::new(world.host_reading(Arc::clone(&homeserver) as _));
+        let chain = Arc::<Chain>::default();
+        let feeds = Arc::new(feeds.with_chain(chain, BitcoinNetwork::Regtest));
+        world.setups.feeds = Arc::clone(&feeds);
+        assert!(feeds.read(&creator).await.unwrap().0);
+        *homeserver.buyer.lock().unwrap() = identity_key(&buyer.reader).ok();
+        // Leaves an order the time to come in before the server sets the seller's next address.
+        sqlx::raw_sql(
+            "CREATE FUNCTION wait_a_second() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM PG_SLEEP(1);
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER wait_a_second BEFORE UPDATE OF next_child_index ON creators
+                 FOR EACH STATEMENT EXECUTE FUNCTION wait_a_second()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let config = world.config();
+        let network = BitcoinNetwork::Regtest;
+        let shop = seller_preparation(feeds, Arc::new(shop(&world)), &config.paykit, network)
+            .with_request_deadline(HOUR);
+        let order = shop.prepare(PrepareMarketplaceRequest {
+            creator: creator.clone(),
+            reader: buyer.reader.clone(),
+            reference: Uuid::new_v4().to_string(),
+            amount: 50_000,
+            asset: CriterionAsset::Btc,
+            accepted_assets: None,
+            operation_id: "order".to_owned(),
+            payment_window_seconds: HOUR.as_secs(),
+            description: None,
+        });
+        let connected = async {
+            homeserver.asked.notified().await;
+            let connecting = world.connect_again(&mut seller);
+            // The buyer is found as soon as the seller's new account counts.
+            let found = async {
+                let theirs = Some(stored_account(&account(1)));
+                while world.stored(&creator).await.unwrap().bitcoin_account != theirs {
+                    tokio::task::yield_now().await;
+                }
+                homeserver.answers.notify_one();
+            };
+            tokio::join!(connecting, found);
+        };
+        let (order, ()) = tokio::join!(order, connected);
+        order.unwrap();
+        assert_eq!(world.next_address().await, 2 + 1 + 1);
         world.database.cleanup().await;
     });
 }
