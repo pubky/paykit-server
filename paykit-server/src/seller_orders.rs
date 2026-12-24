@@ -258,20 +258,27 @@ impl SellerOrders {
         creator: &CreatorPubky,
         waiting: &[UndeliveredRequest],
     ) -> Result<(), SellerFeedError> {
-        let messages: Vec<_> = waiting
+        let mut messages: Vec<_> = waiting
             .iter()
             .filter(|request| request.delivery == RequestDelivery::WaitingForBuyer)
             .map(|request| request.message_id.clone())
             .collect();
-        for messages in messages.chunks(MESSAGES_PER_FLUSH) {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        // Before the first try: once a buyer takes a message, Paykit leaves out none of theirs.
+        let left_out = self.feeds.with(creator, move |paykit| {
+            Box::pin(async move {
+                let tried = paykit.app().queued_for_flush(PAYKIT).await?;
+                messages.retain(|message| tried.iter().all(|queued| queued.msg_id != *message));
+                Ok(messages)
+            })
+        });
+        for messages in left_out.await?.chunks(MESSAGES_PER_FLUSH) {
             let messages = messages.to_vec();
             let sent = self.feeds.with(creator, move |paykit| {
                 Box::pin(async move {
-                    let tried = paykit.app().queued_for_flush(PAYKIT).await?;
-                    let left_out = messages
-                        .iter()
-                        .filter(|message| tried.iter().all(|queued| queued.msg_id != **message));
-                    for message in left_out {
+                    for message in &messages {
                         Box::pin(paykit.retry_delivery(message)).await?;
                     }
                     Ok(())
