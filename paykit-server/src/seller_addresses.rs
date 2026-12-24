@@ -21,8 +21,8 @@ use crate::{
 
 /// How many addresses after the last used one a seller's wallet looks for payments.
 const WALLET_GAP: i64 = 1_000;
-/// How many addresses in a row have to be unpaid. After a restore, new orders also leave out this
-/// many: a lost order whose request never went out can have had one of them.
+/// How many more addresses new orders leave out after a restore. A lost order whose request never
+/// went out can have had one of them, and one whose request did can still be paid.
 pub(crate) const MARGIN: i64 = 20;
 
 /// The next address of an account.
@@ -66,27 +66,27 @@ impl<'a> NextAddress<'a> {
         Ok(())
     }
 
-    /// Moves past the last address that somebody has paid to.
+    /// Moves past the last address that somebody has paid to. Between two of those can be many that
+    /// orders had which nobody paid.
     pub async fn skip_paid(&mut self, chain: &dyn ElectrumPort) -> Result<(), ObserverError> {
-        loop {
-            let next = (self.index..self.index + MARGIN)
+        let mut looked = self.index;
+        while looked < self.index + WALLET_GAP {
+            let indexes = looked..self.index + WALLET_GAP;
+            looked = indexes.end;
+            let next = indexes
+                .clone()
                 .map(|index| Ok(ObservationTarget::new(self.address(index)?, None)))
                 .collect::<Result<Vec<_>, PersistenceError>>()
                 .map_err(|_| ObserverError::InvalidObservation)?;
-            let outputs = chain.observations(&next).await?;
-            let is_paid = |target: &ObservationTarget| {
-                let mut outputs = outputs.iter();
-                outputs.any(|output| output.address == target.address())
-            };
-            let Some(last) = (self.index..)
+            let paid = chain.paid(&next).await?;
+            let paid = indexes
                 .zip(&next)
-                .filter(|(_, next)| is_paid(next))
-                .last()
-            else {
-                return Ok(());
-            };
-            self.index = last.0 + 1;
+                .filter(|(_, next)| paid.contains(next.address()));
+            if let Some((index, _)) = paid.last() {
+                self.index = index + 1;
+            }
         }
+        Ok(())
     }
 
     fn address(&self, index: i64) -> Result<String, PersistenceError> {

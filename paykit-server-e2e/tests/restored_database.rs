@@ -486,6 +486,50 @@ fn a_seller_whom_the_copy_lacks_uses_no_paid_address_again() {
     });
 }
 
+/// Which addresses somebody has paid to. A shop makes many orders that nobody pays, and each has an
+/// address.
+const PAID: [&[i64]; 2] = [&[25], &[0, 1_000]];
+
+#[test]
+fn a_connected_account_leaves_out_an_address_paid_after_many_unpaid_ones() {
+    for paid in PAID {
+        run(async move |mut world| {
+            world.back_up().await;
+            let (mut seller, _, _) = market(&world).await;
+            let chain = Arc::<Chain>::default();
+            for index in paid {
+                chain.pay(address_of(&seller, *index));
+            }
+            world.put_back().await;
+            start_on(&mut world, &chain);
+            seller.remove(seller.app()).await;
+            world.connect(&mut seller).await;
+            assert_eq!(world.next_address().await, paid[paid.len() - 1] + 1 + 20);
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn a_restored_seller_leaves_out_an_address_paid_after_many_unpaid_ones() {
+    for paid in PAID {
+        run(async move |mut world| {
+            let (seller, _, _) = market(&world).await;
+            world.back_up().await;
+            let chain = Arc::<Chain>::default();
+            for index in paid {
+                chain.pay(address_of(&seller, *index));
+            }
+            world.put_back().await;
+            let restored_at = now().format(&Rfc3339).unwrap();
+            let orders = start(&mut world, &chain, &restored_at).await;
+            assert!(orders.feeds().read(&seller.creator).await.unwrap().0);
+            assert_eq!(world.next_address().await, paid[paid.len() - 1] + 1 + 20);
+            world.database.cleanup().await;
+        });
+    }
+}
+
 #[test]
 fn a_seller_connects_only_once_the_chain_can_be_read() {
     run(async |mut world| {

@@ -11,9 +11,9 @@ use async_trait::async_trait;
 use bdk_electrum::{
     BdkElectrumClient,
     bdk_core::{BlockId, CheckPoint, spk_client::SyncRequest},
-    electrum_client::{Client, ConfigBuilder, Error as ElectrumError},
+    electrum_client::{Client, ConfigBuilder, ElectrumApi, Error as ElectrumError},
 };
-use bitcoin::{Address, Network, constants::genesis_block};
+use bitcoin::{Address, Network, ScriptBuf, constants::genesis_block};
 use time::OffsetDateTime;
 
 use crate::{
@@ -25,6 +25,9 @@ use crate::{
     },
 };
 
+/// How many addresses one request asks an Electrum server about.
+const HISTORY_BATCH: usize = 100;
+
 /// Production Electrum adapters are injected here. This boundary deliberately
 /// does not prescribe an Electrum wire protocol or invent payer messages.
 #[async_trait]
@@ -33,6 +36,12 @@ pub trait ElectrumPort: Send + Sync {
         &self,
         targets: &[ObservationTarget],
     ) -> Result<Vec<ObservedOutput>, ObserverError>;
+
+    /// The addresses of these targets that somebody has paid to.
+    async fn paid(&self, targets: &[ObservationTarget]) -> Result<HashSet<String>, ObserverError> {
+        let outputs = self.observations(targets).await?;
+        Ok(outputs.into_iter().map(|output| output.address).collect())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +127,41 @@ impl ElectrumPort for ElectrumAdapter {
             .await
             .map_err(|_| ObserverError::Unavailable)?
     }
+
+    /// Fetches no transaction, which would be a request for each payment.
+    async fn paid(&self, targets: &[ObservationTarget]) -> Result<HashSet<String>, ObserverError> {
+        let client = self.client().await?;
+        let network = self.network.as_bitcoin_network();
+        let targets = targets.to_vec();
+        tokio::task::spawn_blocking(move || paid_blocking(&client.inner, network, &targets))
+            .await
+            .map_err(|_| ObserverError::Unavailable)?
+    }
+}
+
+fn paid_blocking(
+    client: &Client,
+    network: Network,
+    targets: &[ObservationTarget],
+) -> Result<HashSet<String>, ObserverError> {
+    let genesis = client.block_header(0).map_err(map_electrum)?;
+    if genesis.block_hash() != genesis_block(network).block_hash() {
+        return Err(ObserverError::WrongNetwork);
+    }
+    let mut paid = HashSet::new();
+    for targets in targets.chunks(HISTORY_BATCH) {
+        let scripts = targets
+            .iter()
+            .map(|target| Ok(parse_address(target.address(), network)?.script_pubkey()))
+            .collect::<Result<Vec<_>, ObserverError>>()?;
+        let scripts = scripts.iter().map(ScriptBuf::as_script);
+        let histories = client.batch_script_get_history(scripts);
+        let histories = histories.map_err(map_electrum)?;
+        let used = targets.iter().zip(histories);
+        let used = used.filter(|(_, history)| !history.is_empty());
+        paid.extend(used.map(|(target, _)| target.address().to_owned()));
+    }
+    Ok(paid)
 }
 
 fn observe_blocking(
@@ -155,7 +199,9 @@ fn observe_blocking(
         .spks(scripts)
         .expected_spk_txids(expected_txids)
         .build();
-    let response = client.sync(request, 100, false).map_err(map_electrum)?;
+    let response = client
+        .sync(request, HISTORY_BATCH, false)
+        .map_err(map_electrum)?;
     let tip_height = response
         .chain_update
         .as_ref()
