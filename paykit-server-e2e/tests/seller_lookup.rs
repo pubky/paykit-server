@@ -122,6 +122,14 @@ async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
     assert_order(world, id, "sending", None).await;
 }
 
+/// The seller's Dispatch takes an order's request, and its answer gets lost.
+async fn lose_answer(world: &World, creator: &CreatorPubky, id: Uuid) {
+    world.dispatch.lose_answer("POST", "/ops");
+    restarted(world).send(creator).await.unwrap();
+    assert_eq!(world.dispatch.faults_left(), 0);
+    assert_order(world, id, "sending", None).await;
+}
+
 /// A restarted server gets the order's request to its buyer. They get each of the `expected`
 /// requests once, also after another restart.
 async fn assert_arrives_once(
@@ -428,9 +436,7 @@ fn a_request_that_the_app_gave_up_is_withdrawn_or_never_went_out() {
         let (seller, mut buyer, _) = market(&world).await;
         let creator = &seller.creator;
         let sent = shop_order(&world, creator, &buyer, "sent", HOUR).await;
-        world.dispatch.lose_answer("POST", "/ops");
-        crash_before_saving(&world, creator, sent).await;
-        assert_eq!(world.dispatch.faults_left(), 0);
+        lose_answer(&world, creator, sent).await;
         // A payment doesn't undo that.
         let payment = Payment(1, &[("sent", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
@@ -470,8 +476,7 @@ fn a_read_in_which_the_store_closes_does_not_count() {
         // A server with an app that has given up the order's request and hasn't canceled it yet.
         let given_up = async |reference| {
             let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
-            world.dispatch.lose_answer("POST", "/ops");
-            crash_before_saving(&world, creator, id).await;
+            lose_answer(&world, creator, id).await;
             world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
             let orders = restarted(&world);
             let received = orders.feeds().with(creator, |paykit| {
@@ -747,8 +752,7 @@ fn what_an_app_reports_is_acknowledged_by_the_next_good_read() {
         let (seller, buyer, _) = market(&world).await;
         let creator = &seller.creator;
         let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
-        world.dispatch.lose_answer("POST", "/ops");
-        crash_before_saving(&world, creator, id).await;
+        lose_answer(&world, creator, id).await;
         world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
 
         let read = restarted(&world);

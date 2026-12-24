@@ -349,6 +349,8 @@ async fn send_order(
         return Ok(requests.not_sent(attempt, false).await?);
     };
     match Box::pin(paykit.send_request(buyer, draft)).await {
+        // The app tries that again, and can still have to drop it.
+        Ok(sent) if matches!(sent.delivery, MessageDelivery::Kept { .. }) => Ok(()),
         Ok(sent) => {
             let request = sent.request.ok_or(PersistenceError::CorruptOrMissing)?;
             let request = SentRequest {

@@ -571,6 +571,9 @@ fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
 
         // It holds up no other order, and a payment at its address counts.
         offer(&world, &orders, &creator, &buyer, ["new"]).await;
+        let requests = world.setups.feeds.host().requests();
+        let ended = requests.ended_undelivered(&creator).await;
+        assert!(ended.unwrap().is_empty());
         let payment = Payment(1, &[("order", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
         let status = shop_status(&world, &creator, order).await;
@@ -707,6 +710,53 @@ fn a_request_that_still_waits_does_not_arrive_after_the_switch() {
             &[(undone, "canceled"), (seen, "canceled")],
         )
         .await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The app keeps a request that it couldn't get through, and sends it along with the next one.
+#[test]
+fn a_request_that_the_app_keeps_does_not_arrive_after_the_switch() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let kept = shop_order(&world, &creator, &buyer, "kept", HOUR).await;
+        world.dispatch.unreachable("POST", "/ops");
+        orders.send(&creator).await.unwrap();
+        let payment = Payment(1, &[("kept", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+
+        seller.account = account(1);
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("POST", "/ops");
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, kept, "sending", None).await;
+        assert!(!is_canceled(&world, kept).await);
+
+        payment.seen(&world, None, now()).await;
+        let next = shop_order(&world, &creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = world.setups.feeds.host().requests();
+        let send_again = async || {
+            let undelivered = requests.undelivered(&creator).await.unwrap();
+            orders.send_again(&creator, undelivered).await
+        };
+        let sent = send_again().await;
+        assert!(references(&buyer.requests().await).is_empty());
+        assert!(sent.is_err());
+
+        // Once the server knows what became of it, it is withdrawn.
+        world.setups.feeds.read(&creator).await.unwrap();
+        orders.send(&creator).await.unwrap();
+        give(&world, &orders, &creator).await;
+        send_again().await.unwrap();
+        assert_eq!(references(&buyer.requests().await), ["next"]);
+        assert_states(&world, &creator, &[(kept, "canceled")]).await;
         world.database.cleanup().await;
     });
 }
