@@ -1,0 +1,641 @@
+//! A server whose database was put back to an earlier copy.
+#![recursion_limit = "256"]
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use orders::{
+    AMOUNT, BITCOIN, HOUR, Payment, ask, assert_order, damage_record, invoices, lock, locks_order,
+    locks_order_v2, market, now, pay_with, prepared_order, prove_payment_of, receipted, references,
+    shop, shop_order, shop_status, usdt_order,
+};
+use paykit_sdk_v02::{
+    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, RequestDestination, RequestDraft, RequestStatus,
+};
+use paykit_server::{
+    application::{
+        create_invoice::derive_bip84_p2wpkh_address,
+        marketplace_preparation::PrepareMarketplaceRequest,
+        payment_request_status::PaymentRequestStatusOperations,
+    },
+    bitcoin::{ObservationTarget, ObservedOutput},
+    config::BitcoinNetwork,
+    domain::{
+        invoice::CriterionAsset,
+        locks::{CreatorPubky, parse_bundle_id},
+        receiving::USDT_ENDPOINT,
+    },
+    persistence::identity_key,
+    seller_app::SellerAppError,
+    seller_connections::seller_preparation,
+    seller_feeds::{SellerFeedError, SellerFeeds},
+    seller_orders::SellerOrders,
+    startup::initialize_database,
+    workers::observer::{ElectrumPort, ObserverError},
+};
+use pubky_dispatch_client::{
+    app::HomeserverReader,
+    transport::{BoxFuture, TransportError},
+};
+use sellers::{Buyer, SellerWallet, World, account, run, stored_account};
+use serde_json::Value;
+use time::format_description::well_known::Rfc3339;
+use tokio::sync::Notify;
+use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
+use uuid::Uuid;
+
+mod common;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+#[path = "fixtures/usdt.rs"]
+mod usdt;
+
+const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
+const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
+
+/// A chain on which nobody has paid. It can be away.
+#[derive(Default)]
+struct Chain(AtomicBool);
+
+#[async_trait]
+impl ElectrumPort for Chain {
+    async fn observations(
+        &self,
+        _: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        if self.0.load(Ordering::SeqCst) {
+            return Err(ObserverError::Unavailable);
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// The server starts again, and the operator says that the database was put back by this time.
+async fn start(world: &mut World, chain: &Arc<Chain>, restored_at: &str) -> Arc<SellerOrders> {
+    let mut config = world.config();
+    config.set_database_restored_at(restored_at).unwrap();
+    initialize_database(&config).await.unwrap();
+    let feeds = SellerFeeds::new(world.host());
+    let feeds = feeds.with_chain(Arc::clone(chain) as _, BitcoinNetwork::Regtest);
+    world.setups.feeds = Arc::new(feeds);
+    orders::orders(world)
+}
+
+/// The database is put back to the last copy, and the server starts with it.
+async fn start_restored(world: &mut World) -> (Arc<SellerOrders>, String) {
+    world.put_back().await;
+    let restored_at = now().format(&Rfc3339).unwrap();
+    let orders = start(world, &Arc::default(), &restored_at).await;
+    (orders, restored_at)
+}
+
+async fn restores_due(world: &World) -> i64 {
+    world.host().apps().restores_due().await.unwrap()
+}
+
+/// The server can't send the request of this order before tomorrow.
+async fn hold_back(world: &World, id: Uuid) {
+    sqlx::query(
+        "UPDATE outbox SET next_attempt_at = NOW() + INTERVAL '1 day'
+         WHERE marketplace_preparation_id = $1",
+    )
+    .bind(id)
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+}
+
+/// An order that no copy has: its request names this address.
+async fn lost_order(orders: &SellerOrders, creator: &CreatorPubky, buyer: &Buyer, address: &str) {
+    let amount = PaymentAmount {
+        asset: Asset::new("btc").unwrap(),
+        value: Decimal::new("0.00000100").unwrap(),
+    };
+    let endpoint = PaymentEndpointIdentifier::new(BITCOIN).unwrap();
+    let endpoints = [(endpoint, PaymentEndpointPayload::new(address).unwrap())];
+    let draft = RequestDraft::new(
+        amount,
+        PaymentReference::new("lost").unwrap(),
+        RequestDestination::Endpoints(endpoints.into()),
+    );
+    let buyer = identity_key(&buyer.reader).unwrap();
+    let sent = orders.feeds().with(creator, move |paykit| {
+        Box::pin(async move { Ok(Box::pin(paykit.send_request(buyer, draft)).await?) })
+    });
+    sent.await.unwrap();
+}
+
+async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
+    let mut requests = buyer.requests().await.into_iter();
+    let request = requests.find(|request| request.payment_reference == reference);
+    let request = request.unwrap();
+    prove_payment_of(world, &request);
+    buyer.try_pay(&request).await.unwrap();
+}
+
+#[test]
+fn a_request_that_went_out_later_is_found_and_none_goes_out_twice() {
+    // With a new receive key, which a copy that is a few hours old can lack or not.
+    for newer_key in [false, true] {
+        run(async move |mut world| {
+            let (seller, mut buyer, orders) = market(&world).await;
+            let creator = &seller.creator;
+            let open = shop_order(&world, creator, &buyer, "open", HOUR).await;
+            orders.send(creator).await.unwrap();
+            let sent = shop_order(&world, creator, &buyer, "sent", HOUR).await;
+            let locked = lock(creator, '0');
+            let locked = locks_order_v2(&world, creator, &buyer, &locked, "locked", 1).await;
+            let unsent = shop_order(&world, creator, &buyer, "unsent", HOUR).await;
+            hold_back(&world, unsent).await;
+            let prepared = prepared_order(&world, creator, &buyer, "prepared").await;
+            world.back_up().await;
+
+            for _ in 0..if newer_key { 3 } else { 0 } {
+                world.dispatch.advance_ms(2 * DAY_MS);
+                orders.feeds().read(creator).await.unwrap();
+            }
+            orders.send(creator).await.unwrap();
+            shop_order(&world, creator, &buyer, "later", HOUR).await;
+            orders.send(creator).await.unwrap();
+            let arrived = ["later", "locked", "open", "sent"];
+            assert_eq!(references(&buyer.requests().await), arrived);
+            pay(&world, &mut buyer, "open").await;
+
+            let (orders, restored_at) = start_restored(&mut world).await;
+            assert_eq!(restores_due(&world).await, 1);
+            assert!(orders.feeds().read(creator).await.unwrap().0);
+            assert_eq!(restores_due(&world).await, 0);
+            assert_order(&world, open, "delivered", Some("proof_submitted")).await;
+            // The restored app doesn't know whether they have arrived.
+            for id in [sent, locked] {
+                assert_order(&world, id, "sent", Some("proposed")).await;
+            }
+            assert_order(&world, unsent, "permanently_failed", None).await;
+            let (_, status) = ask(&world, creator, prepared, "status").await;
+            assert_eq!(status["state"], "voided");
+
+            // The orders of the copy go on, and nobody is asked again.
+            let payment = Payment(1, &[("open", AMOUNT)]);
+            payment.seen(&world, Some(1), now()).await;
+            orders.give(creator).await.unwrap();
+            orders.send(creator).await.unwrap();
+            assert_eq!(receipted(&mut buyer).await, ["open"]);
+            assert_eq!(references(&buyer.requests().await), arrived);
+            assert_eq!(world.next_address().await, 5 + 20);
+
+            // Another start with the same time changes nothing.
+            let new = shop_order(&world, creator, &buyer, "new", HOUR).await;
+            let orders = start(&mut world, &Arc::default(), &restored_at).await;
+            assert_eq!(restores_due(&world).await, 0);
+            orders.send(creator).await.unwrap();
+            assert_order(&world, new, "delivered", Some("proposed")).await;
+            assert_eq!(buyer.requests().await.len(), arrived.len() + 1);
+            assert_eq!(world.next_address().await, 5 + 20 + 1);
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn a_seller_sends_nothing_until_they_are_restored() {
+    run(async |mut world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        world.back_up().await;
+        world.put_back().await;
+        let restored_at = now().format(&Rfc3339).unwrap();
+        let chain = Arc::<Chain>::default();
+        chain.0.store(true, Ordering::SeqCst);
+        // Whether an address is used isn't known, also after another start.
+        for _ in 0..2 {
+            let orders = start(&mut world, &chain, &restored_at).await;
+            let read = orders.feeds().read(creator).await;
+            assert!(matches!(
+                read,
+                Err(SellerFeedError::App(SellerAppError::Unfinished))
+            ));
+            assert_eq!(restores_due(&world).await, 1);
+            assert_eq!(world.next_address().await, 0);
+        }
+        let new = shop_order(&world, creator, &buyer, "new", HOUR).await;
+        let orders = orders::orders(&world);
+        let sent = orders.send(creator).await;
+        assert!(matches!(
+            sent,
+            Err(SellerFeedError::App(SellerAppError::Unfinished))
+        ));
+        assert_order(&world, new, "queued", None).await;
+
+        chain.0.store(false, Ordering::SeqCst);
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        assert_eq!(restores_due(&world).await, 0);
+        assert_eq!(world.next_address().await, 1 + 20);
+        orders.send(creator).await.unwrap();
+        assert_order(&world, new, "delivered", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_cannot_be_restored_holds_up_nobody() {
+    run(async |mut world| {
+        let (seller, buyer, _) = market(&world).await;
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        let apps = world.apps().await;
+        world.write_other_version(apps[1].0).await;
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        assert_eq!(restores_due(&world).await, 1);
+        assert!(orders.feeds().is_unusable(&other.creator));
+        let new = shop_order(&world, &seller.creator, &buyer, "new", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        assert_order(&world, new, "delivered", Some("proposed")).await;
+
+        other.remove(world.app_id(apps[1].0).await).await;
+        world.connect_again(&mut other).await;
+        orders.feeds().read(&other.creator).await.unwrap();
+        assert_eq!(restores_due(&world).await, 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_new_app_of_the_seller_uses_no_address_again_either() {
+    run(async |mut world| {
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        shop_order(&world, &creator, &buyer, "open", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        world.back_up().await;
+        seller.remove(seller.app()).await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        let read = orders.feeds().read(&creator).await;
+        assert!(matches!(read, Err(SellerFeedError::ReconnectRequired)));
+        world.connect_again(&mut seller).await;
+        assert_eq!(world.next_address().await, 1);
+        assert_eq!(restores_due(&world).await, 1);
+        assert!(orders.feeds().read(&creator).await.unwrap().0);
+        assert_eq!(world.next_address().await, 1 + 20);
+        assert_eq!(restores_due(&world).await, 0);
+        world.assert_one_working_app().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A seller who connected another account after the copy was made. A lost order names its address of
+/// index 2.
+async fn market_with_a_lost_account(world: &mut World) -> (SellerWallet, Buyer) {
+    let (mut seller, buyer, _) = market(world).await;
+    world.back_up().await;
+    seller.account = account(1);
+    world.connect_again(&mut seller).await;
+    let now_theirs = stored_account(&seller.account);
+    let address = derive_bip84_p2wpkh_address(
+        &now_theirs.xpub,
+        now_theirs.account_index,
+        &BitcoinNetwork::Regtest,
+        2,
+    );
+    let orders = orders::orders(world);
+    lost_order(&orders, &seller.creator, &buyer, &address.unwrap()).await;
+    (seller, buyer)
+}
+
+#[test]
+fn an_account_that_the_copy_lacks_uses_no_address_again_either() {
+    run(async |mut world| {
+        let (mut seller, _) = market_with_a_lost_account(&mut world).await;
+        let creator = seller.creator.clone();
+        let (orders, _) = start_restored(&mut world).await;
+        assert!(orders.feeds().read(&creator).await.unwrap().0);
+        assert_eq!(world.next_address().await, 20);
+        // Keeps the index of each commit from here on.
+        sqlx::raw_sql(
+            "CREATE TABLE next_addresses (index BIGINT);
+             CREATE FUNCTION keep_next_address() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO next_addresses SELECT next_child_index FROM creators;
+                 RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER keep_next_address AFTER UPDATE ON creators
+                 DEFERRABLE INITIALLY DEFERRED
+                 FOR EACH ROW EXECUTE FUNCTION keep_next_address()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+
+        world.connect_again(&mut seller).await;
+        let stored = world.stored(&creator).await.unwrap();
+        assert_eq!(
+            stored.bitcoin_account,
+            Some(stored_account(&seller.account))
+        );
+        assert_eq!(world.next_address().await, 2 + 1);
+        let indexes = sqlx::query_scalar("SELECT DISTINCT index FROM next_addresses");
+        let indexes: Vec<i64> = indexes.fetch_all(world.database.pool()).await.unwrap();
+        assert_eq!(indexes, [2 + 1]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Everybody's public files. The next one who asks for a file of `buyer` waits until it answers.
+struct SlowHomeserver {
+    files: Arc<dyn HomeserverReader>,
+    buyer: Mutex<Option<[u8; 32]>>,
+    asked: Notify,
+    answers: Notify,
+}
+
+impl HomeserverReader for SlowHomeserver {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            let waits = |buyer: &mut _| *buyer == identity;
+            let waits = self.buyer.lock().unwrap().take_if(waits).is_some();
+            if waits {
+                self.asked.notify_one();
+                self.answers.notified().await;
+            }
+            self.files.get(identity, path).await
+        })
+    }
+}
+
+#[test]
+fn an_order_whose_buyer_is_looked_up_while_the_seller_connects_uses_no_address_again() {
+    run(async |mut world| {
+        let (mut seller, buyer) = market_with_a_lost_account(&mut world).await;
+        let creator = seller.creator.clone();
+        start_restored(&mut world).await;
+        let homeserver = Arc::new(SlowHomeserver {
+            files: Arc::clone(world.dispatch.files()) as _,
+            buyer: Mutex::default(),
+            asked: Notify::new(),
+            answers: Notify::new(),
+        });
+        let feeds = SellerFeeds::new(world.host_reading(Arc::clone(&homeserver) as _));
+        let chain = Arc::<Chain>::default();
+        let feeds = Arc::new(feeds.with_chain(chain, BitcoinNetwork::Regtest));
+        world.setups.feeds = Arc::clone(&feeds);
+        assert!(feeds.read(&creator).await.unwrap().0);
+        *homeserver.buyer.lock().unwrap() = identity_key(&buyer.reader).ok();
+        // Leaves an order the time to come in before the server sets the seller's next address.
+        sqlx::raw_sql(
+            "CREATE FUNCTION wait_a_second() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 PERFORM PG_SLEEP(1);
+                 RETURN NULL;
+             END $$;
+             CREATE TRIGGER wait_a_second BEFORE UPDATE OF next_child_index ON creators
+                 FOR EACH STATEMENT EXECUTE FUNCTION wait_a_second()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let config = world.config();
+        let network = BitcoinNetwork::Regtest;
+        let shop = seller_preparation(feeds, Arc::new(shop(&world)), &config.paykit, network)
+            .with_request_deadline(HOUR);
+        let order = shop.prepare(PrepareMarketplaceRequest {
+            creator: creator.clone(),
+            reader: buyer.reader.clone(),
+            reference: Uuid::new_v4().to_string(),
+            amount: 50_000,
+            asset: CriterionAsset::Btc,
+            accepted_assets: None,
+            operation_id: "order".to_owned(),
+            payment_window_seconds: HOUR.as_secs(),
+            description: None,
+        });
+        let connected = async {
+            homeserver.asked.notified().await;
+            let connecting = world.connect_again(&mut seller);
+            // The buyer is found as soon as the seller's new account counts.
+            let found = async {
+                let theirs = Some(stored_account(&account(1)));
+                while world.stored(&creator).await.unwrap().bitcoin_account != theirs {
+                    tokio::task::yield_now().await;
+                }
+                homeserver.answers.notify_one();
+            };
+            tokio::join!(connecting, found);
+        };
+        let (order, ()) = tokio::join!(order, connected);
+        order.unwrap();
+        assert_eq!(world.next_address().await, 2 + 1 + 1);
+        world.database.cleanup().await;
+    });
+}
+
+/// Also while nobody can say yet whether its request went out after the copy was made.
+#[test]
+fn an_order_that_waits_for_the_restored_app_ends_with_its_payment_deadline() {
+    run(async |mut world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let shop = shop_order(&world, creator, &buyer, "shop", HOUR).await;
+        let bundle = parse_bundle_id(BUNDLE).unwrap();
+        let locks = locks_order(&world, creator, &buyer, &lock(creator, 'G'), BUNDLE).await;
+        world.back_up().await;
+        let (orders, _) = start_restored(&mut world).await;
+        let states = async || {
+            let [_, shop] = shop_status(&world, creator, shop).await;
+            let locks = invoices(&world).lookup(creator, &bundle).await.unwrap();
+            (shop, locks.unwrap().request_state().as_str())
+        };
+        assert_eq!(states().await, ("undetected".into(), "proposed"));
+        for deadline in [
+            "UPDATE marketplace_payment_preparations SET payment_deadline = CLOCK_TIMESTAMP()",
+            "UPDATE invoices
+             SET invoice_created_at = invoice_created_at - INTERVAL '2 hours',
+                 proposal_expires_at = proposal_expires_at - INTERVAL '2 hours',
+                 payment_deadline = payment_deadline - INTERVAL '2 hours'",
+        ] {
+            let moved = sqlx::query(deadline).execute(world.database.pool());
+            assert_eq!(moved.await.unwrap().rows_affected(), 1);
+        }
+        let requests = orders.feeds().host().requests();
+        requests.expire().await.unwrap();
+        assert_eq!(states().await, ("expired".into(), "proposal_expired"));
+        // Its buyer may have paid it in time, so somebody still has to look.
+        for id in [shop, locks] {
+            assert_order(&world, id, "sending", None).await;
+        }
+        assert_eq!(requests.apps_with_work().await.unwrap().len(), 1);
+
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        orders.send(creator).await.unwrap();
+        for id in [shop, locks] {
+            assert_order(&world, id, "permanently_failed", None).await;
+        }
+        assert_eq!(states().await, ("expired".into(), "proposal_expired"));
+        assert!(requests.apps_with_work().await.unwrap().is_empty());
+        assert!(buyer.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// The server stopped before it saved that the request had gone out, and the order was canceled.
+#[test]
+fn a_buyer_learns_after_a_restore_that_their_order_was_canceled() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        for forget in [
+            "DELETE FROM payment_request_lifecycles",
+            "UPDATE outbox SET status = 'sending', message_id = NULL, request_hash = NULL",
+        ] {
+            let forget = sqlx::query(forget).execute(world.database.pool());
+            assert_eq!(forget.await.unwrap().rows_affected(), 1);
+        }
+        let (canceled, _) = ask(&world, creator, id, "cancel").await;
+        assert_eq!(canceled, StatusCode::OK);
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        orders.give(creator).await.unwrap();
+        let [request] = &buyer.requests().await[..] else {
+            panic!("one request");
+        };
+        assert_eq!(request.status, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_counts_although_the_restored_app_cannot_tell_of_its_request() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "damaged", HOUR).await;
+        orders.send(creator).await.unwrap();
+        damage_record(&world, creator).await;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        let paid = Payment(1, &[("order", AMOUNT)]);
+        paid.seen(&world, Some(1), now()).await;
+        // The buyer can have declined, as long as that can still be found out.
+        let [request, _] = shop_status(&world, creator, id).await;
+        assert_eq!(request, Value::Null);
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        let [request, _] = shop_status(&world, creator, id).await;
+        assert_eq!(request, "accepted");
+        // Nor does it go out once the payment is undone.
+        paid.seen(&world, None, now()).await;
+        orders.feeds().read(creator).await.unwrap();
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
+        // Nor once the app can tell, as after an update.
+        let requests = orders.feeds().host().requests();
+        let unclear = requests.unclear(creator).await.unwrap();
+        assert_eq!(unclear.len(), 1);
+        requests.not_sent(unclear[0].attempt, true).await.unwrap();
+        assert_order(&world, id, "permanently_failed", None).await;
+        assert_eq!(references(&buyer.requests().await), ["damaged"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit has the credit in the seller's app, and the copy knows nothing of it.
+#[test]
+fn a_transfer_that_was_used_after_the_copy_pays_no_other_order() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        pay_with(&world, USDT_ENDPOINT);
+        let arbitrum = Arbitrum::start().await;
+        let creator = &seller.creator;
+        let mut kept = Vec::new();
+        for reference in ["paid", "again", "again after a loss"] {
+            kept.push(usdt_order(&world, creator, &buyer, reference).await);
+        }
+        orders.send(creator).await.unwrap();
+        world.back_up().await;
+        usdt_order(&world, creator, &buyer, "lost").await;
+        orders.send(creator).await.unwrap();
+        let account = Account::new(1);
+        let mut used = Vec::new();
+        for reference in ["paid", "lost"] {
+            let address = account_of(&request_of(&mut buyer, reference).await);
+            let transfer = arbitrum.transfer(&account, address, PRICE, now());
+            report_transfer(&world, &mut buyer, &seller, reference, &account, transfer).await;
+            used.push(transfer);
+        }
+        let settle = async |world: &World, orders: &Arc<SellerOrders>| {
+            orders.feeds().read(creator).await.unwrap();
+            look(world, &arbitrum).await;
+            orders.give(creator).await.unwrap();
+        };
+        settle(&world, &orders).await;
+        assert_eq!(receipted(&mut buyer).await, ["lost", "paid"]);
+
+        let (orders, _) = start_restored(&mut world).await;
+        for (reference, transfer) in ["again", "again after a loss"].into_iter().zip(used) {
+            report_transfer(&world, &mut buyer, &seller, reference, &account, transfer).await;
+        }
+        for _ in 0..2 {
+            settle(&world, &orders).await;
+            assert!(seen(&world, creator, kept[0]).await.paid);
+            for id in &kept[1..] {
+                let seen = seen(&world, creator, *id).await;
+                assert_eq!(
+                    (seen.payment_state.as_str(), seen.paid),
+                    ("undetected", false)
+                );
+                assert_eq!(seen.usdt, None);
+            }
+        }
+        assert_eq!(receipted(&mut buyer).await, ["lost", "paid"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// It would begin again with each reading of its feed.
+#[test]
+fn an_app_stays_open_until_it_is_restored() {
+    run(async |mut world| {
+        let (seller, _, _) = market(&world).await;
+        let creator = &seller.creator;
+        world.back_up().await;
+        world.put_back().await;
+        let restored_at = now().format(&Rfc3339).unwrap();
+        let chain = Arc::<Chain>::default();
+        chain.0.store(true, Ordering::SeqCst);
+        let orders = start(&mut world, &chain, &restored_at).await;
+        let opening = async || {
+            sqlx::query_scalar::<_, Uuid>("SELECT writer FROM seller_apps")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap()
+        };
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        let first = opening().await;
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        assert_eq!(restores_due(&world).await, 1);
+        chain.0.store(false, Ordering::SeqCst);
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        assert_eq!(restores_due(&world).await, 0);
+        assert_eq!(opening().await, first);
+        orders.feeds().read(creator).await.unwrap();
+        world.database.cleanup().await;
+    });
+}

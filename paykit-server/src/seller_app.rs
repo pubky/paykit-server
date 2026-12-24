@@ -272,19 +272,22 @@ impl SellerAppHost {
     }
 
     /// Opens an app that has joined. An earlier opening of the same app can't write any more.
+    ///
+    /// Only this opens a stored app. After the database was put back to an earlier copy, the first
+    /// opening restores the app: a load would take what the app did later for another one's work.
     pub async fn open(
         &self,
         app: &SellerApp,
     ) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
         let (env, store) = self.app_env(app).await?;
-        let paykit = Paykit::load(
-            env,
-            config(app)?,
-            app.keys.app_id_bytes(),
-            Arc::clone(&self.env.rail),
-            Arc::clone(&self.env.timer),
-        );
-        Ok((paykit.await?, store))
+        let (config, id) = (config(app)?, app.keys.app_id_bytes());
+        let (rail, timer) = (Arc::clone(&self.env.rail), Arc::clone(&self.env.timer));
+        let paykit = if app.restore_due {
+            Box::pin(Paykit::restore_from_store(env, config, id, rail, timer)).await
+        } else {
+            Box::pin(Paykit::load(env, config, id, rail, timer)).await
+        };
+        Ok((paykit?, store))
     }
 
     async fn join(&self, app: &SellerApp) -> Result<(Paykit, Arc<SellerAppStore>), SellerAppError> {
@@ -437,6 +440,8 @@ fn has_expired(error: &PaykitError) -> bool {
 /// have may still exist.
 pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
     let mut read_again = false;
+    // A long read comes in parts, and only one of them tells of a message that it left waiting.
+    let mut waiting = false;
     let started = Instant::now();
     loop {
         // The app takes over these events and those that the read reports. One that comes up
@@ -454,6 +459,7 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
         if summary.account_gone || report.stopped || has(&AppEvent::ListingWaitsForKey) {
             return Err(SellerAppError::Unfinished);
         }
+        waiting |= report.events.iter().any(tells_of_waiting);
         if report.more {
             if started.elapsed() < LONGEST_READ {
                 continue;
@@ -474,16 +480,16 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
             // After a loss, or more than 30 days away, the app counts what it knows as uncertain
             // and credits no payment, until this says that it has caught up.
             if paykit.finish_reconcile().await? != ReconcileFinish::Later {
-                let complete = !summary.report.events.iter().any(tells_of_waiting);
                 events.extend(summary.report.events);
                 acknowledge(paykit, &events).await?;
-                return Ok(complete);
+                return Ok(!waiting);
             }
         }
         if read_again {
             return Err(SellerAppError::Unfinished);
         }
         read_again = true;
+        waiting = false;
     }
 }
 

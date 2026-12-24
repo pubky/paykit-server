@@ -21,7 +21,7 @@ use running::{Chain, Running};
 use sellers::{Buyer, SellerWallet, WAIT, World, account, run, run_in, stored_account};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use usdt::{Account, Arbitrum, PRICE, account_of, report_transfer};
 use uuid::Uuid;
 use v01::{LAST_MIGRATION, Left, Order, everything, old_migrator};
@@ -1101,6 +1101,59 @@ fn a_lock_that_was_being_drained_still_comes_to_its_end() {
         server.chain.pay(address(accepted), accepted.sats());
         let completed = json!({"status": "completed", "accepted_count": 0});
         server.wait_for_answer(DRAINED, asked, completed).await;
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A copy from after the move is put back. Sellers who haven't connected again have no app that
+/// could have done more than it says.
+#[test]
+fn a_database_put_back_after_the_move_waits_for_no_seller_without_an_app() {
+    before(async |world, left| {
+        pay_with(&world, BITCOIN);
+        let (server, arbitrum) = switch(&world, &left).await;
+        let chain = server.stop().await;
+        world.back_up().await;
+        world.put_back().await;
+        let mut config = config(&world, &arbitrum, None);
+        let restored_at = now().format(&Rfc3339).unwrap();
+        config.set_database_restored_at(&restored_at).unwrap();
+        initialize(&config).await.unwrap();
+        assert_eq!(world.host().apps().restores_due().await.unwrap(), 0);
+        let mut server = Running::start_with(&world, chain, config).await;
+
+        for (name, request, payment) in [
+            ("sent", Value::Null, "undetected"),
+            ("accepted", json!("accepted"), "undetected"),
+            ("paid", json!("accepted"), "confirmed"),
+            ("unsent", json!("canceled"), "undetected"),
+        ] {
+            let expected = json!({"request_state": request, "payment_state": payment});
+            server.says(&world, &left.orders[name], expected).await;
+        }
+        let order = &left.orders["accepted"];
+        server.chain.pay(address(order), order.sats());
+        let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
+        server.says(&world, order, paid).await;
+
+        // One of them connects again, and sells at once.
+        let mut seller = world.seller("seller", 0).await;
+        let creator = seller.creator.to_string();
+        let answer = server
+            .ask(SETUP_STATUS, json!({"creator": creator}))
+            .await
+            .1;
+        assert_eq!(answer["status"], "reconnect_required");
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
+        let next = next_address(&world, "seller").await;
+        let chain = server.stop().await;
+        world.connect(&mut seller).await;
+        server = Running::start_on(&world, chain).await;
+        assert_eq!(world.host().apps().restores_due().await.unwrap(), 0);
+        server.sell(&seller, &buyer, "new").await;
+        assert_eq!(next_address(&world, "seller").await, next + 1);
         server.stop().await;
         world.database.cleanup().await;
     });

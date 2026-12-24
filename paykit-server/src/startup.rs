@@ -53,6 +53,9 @@ pub enum StartupError {
     /// At least one Marketplace settlement or Bitcoin evidence row failed authentication.
     #[error("marketplace observation integrity check failed")]
     MarketplaceObservationIntegrity,
+    /// The database was put back to an earlier copy, and that couldn't be recorded.
+    #[error("the restored database could not be taken over")]
+    DatabaseRestored,
 }
 
 const PROCESS_LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -302,9 +305,20 @@ async fn finalize_database_initialization(
         .scan_payment_record_integrity()
         .await
         .map_err(|_| StartupError::PaymentRecordIntegrity)?;
-    MarketplacePreparationStore::new(pool, crypto)
+    MarketplacePreparationStore::new(pool, crypto.clone())
         .scan_observation_integrity()
         .await
         .map_err(|_| StartupError::MarketplaceObservationIntegrity)?;
+    if let Some(at) = config.database_restored_at {
+        // Before anything reads or sends for a seller.
+        let apps = SellerApps::new(pool, crypto);
+        let sellers = apps.database_restored(at).await;
+        let sellers = sellers.map_err(|_| StartupError::DatabaseRestored)?;
+        tracing::info!(
+            event = "paykit_database_restored",
+            sellers,
+            "The database was put back to an earlier copy, and these sellers are restored from it now"
+        );
+    }
     Ok(())
 }

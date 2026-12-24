@@ -8,7 +8,7 @@ use uuid::Uuid;
 
 use super::{
     PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, invoices::InvoicePaymentRecordV1,
-    seller_app_state::SellerAppStore, usdt_orders::StoredProof,
+    seller_app_state::SellerAppStore, seller_apps::READ_BEFORE, usdt_orders::StoredProof,
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -30,6 +30,10 @@ const PAYMENT_SEEN: &str = "EXISTS (
 /// The error of an order that ended before its request went out. It tells Locks that the order has
 /// expired.
 const EXPIRED: &str = "proposal_expired";
+
+/// The next attempt of a request that hadn't gone out, or not for sure, in the copy of the database
+/// that was put back. It never goes out from here: the seller's restored app tells whether it did.
+const WITHHELD: &str = "infinity";
 
 /// Which rows of `outbox` are requests that may have gone out. That has to be found out also after
 /// a cancellation, which the buyer has to learn of, and after the payment deadline, because they
@@ -284,6 +288,37 @@ impl SellerRequests {
         }
     }
 
+    /// Keeps back the requests of the sellers whose app was last read before `at`, see [`WITHHELD`].
+    pub(super) async fn withhold(
+        tx: &mut Transaction<'_, Postgres>,
+        at: OffsetDateTime,
+    ) -> Result<(), PersistenceError> {
+        sqlx::query(&format!(
+            "UPDATE outbox
+             SET status = 'sending', next_attempt_at = '{WITHHELD}',
+                 claim_token = GEN_RANDOM_UUID(), updated_at = NOW()
+             WHERE (({UNSENT}) OR ({UNCLEAR})) AND creator_id IN ({READ_BEFORE})"
+        ))
+        .bind(at)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// How many of these requests belong to no order.
+    pub async fn without_order(&self, requests: &[[u8; 32]]) -> Result<i64, PersistenceError> {
+        let requests: Vec<_> = requests.iter().map(<[u8; 32]>::as_slice).collect();
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM UNNEST($1::BYTEA[]) AS request(hash)
+             WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.request_hash = request.hash)",
+        )
+        .bind(requests)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
     /// The seller's orders whose request can go out now, oldest first. An order that is paid
     /// already waits, as long as its payment stands, and so does one whose last tries failed. One
     /// that is outdated never goes out, see [`Self::end_outdated`].
@@ -447,7 +482,7 @@ impl SellerRequests {
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4, error_class = NULL,
                  owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
-                 failure_count = 0, updated_at = NOW()
+                 next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
              WHERE id = $1 AND status = 'sending' AND claim_token = $5",
         )
         .bind(attempt.order)
@@ -490,11 +525,12 @@ impl SellerRequests {
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
     /// has been canceled. The first new try can follow at once, and later ones wait ten seconds,
     /// thirty, and then a minute each. One that names an account or address that the seller has
-    /// left waits for [`Self::end_outdated`].
+    /// left waits for [`Self::end_outdated`]. One that was [`WITHHELD`] never goes out.
     pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE outbox
-             SET status = CASE WHEN ($2 OR outdated) AND canceled_at IS NULL THEN 'queued'
+             SET status = CASE WHEN ($2 AND next_attempt_at < '{WITHHELD}' OR outdated)
+                                    AND canceled_at IS NULL THEN 'queued'
                                ELSE 'permanently_failed' END,
                  error_class = NULL,
                  next_attempt_at = NOW() + LEAST(
@@ -502,8 +538,8 @@ impl SellerRequests {
                      INTERVAL '1 minute'
                  ),
                  failure_count = failure_count + 1, updated_at = NOW()
-             WHERE id = $1 AND status = 'sending' AND claim_token = $3",
-        )
+             WHERE id = $1 AND status = 'sending' AND claim_token = $3"
+        ))
         .bind(attempt.order)
         .bind(again)
         .bind(attempt.token)
@@ -1071,22 +1107,7 @@ impl SellerRequests {
                 .await
                 .map_err(unavailable)?;
         }
-        if starts {
-            // Since the last look at the transfer, another seller with the same address can have
-            // credited it in their Bitkit.
-            sqlx::query(
-                "UPDATE usdt_proofs proof SET pays = FALSE
-                 FROM outbox ours, usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
-                 WHERE proof.outbox_id = $1 AND ours.id = proof.outbox_id
-                   AND other.transfer_lookup_hash = proof.transfer_lookup_hash
-                   AND theirs.creator_id <> ours.creator_id
-                   AND (other.credited OR other.credited_elsewhere)",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-        }
+        StoredProof::lock_transfer(&mut tx, id).await?;
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
@@ -1112,6 +1133,20 @@ impl SellerRequests {
                          LEAST(first_amount_matched_observed_at, payment_deadline, NOW()),
                      payment_expired_at = NULL, updated_at = NOW()
                  FROM outbox WHERE outbox.id = $1 AND invoices.id = outbox.invoice_id",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            // The seller's Bitkit doesn't ask whether an order of another seller with the same
+            // address waits for the transfer. That one no longer gets it, also if its credit has
+            // just started: Paykit still asks the server whether the transfer pays it.
+            sqlx::query(
+                "UPDATE usdt_proofs other SET pays = FALSE
+                 FROM usdt_proofs proof JOIN outbox ours ON ours.id = proof.outbox_id, outbox theirs
+                 WHERE proof.outbox_id = $1 AND theirs.id = other.outbox_id
+                   AND other.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND theirs.creator_id <> ours.creator_id",
             )
             .bind(id)
             .execute(&mut *tx)

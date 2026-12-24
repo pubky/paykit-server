@@ -2,7 +2,7 @@ use std::{env, fs, time::Duration};
 
 use paykit_server::{
     Server,
-    config::{Config, ConfigEnvironment, OPEN_USDT_ORDERS},
+    config::{Config, ConfigEnvironment, DATABASE_RESTORED_AT, OPEN_USDT_ORDERS},
     persistence::ProcessLockTiming,
     startup::{acquire_process_lock, initialize_database_holding_process_lock_with_owner},
 };
@@ -64,6 +64,9 @@ async fn run() -> anyhow::Result<()> {
         },
     )?;
     config.open_usdt_orders = env::var(OPEN_USDT_ORDERS).ok();
+    if let Some(value) = env::var_os(DATABASE_RESTORED_AT) {
+        config.set_database_restored_at(&value.to_string_lossy())?;
+    }
     if check_config {
         println!("configuration valid");
         return Ok(());
