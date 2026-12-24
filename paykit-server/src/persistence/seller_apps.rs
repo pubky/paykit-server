@@ -605,14 +605,16 @@ impl SellerApps {
         app: &SellerApp,
         store: &SellerAppStore,
     ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
-        // It isn't committed.
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        match self.switch(&mut tx, app, store).await? {
+        let next = match self.switch(&mut tx, app, store).await? {
             Some(switched) if switched.new_app || switched.bitcoin => {
-                self.next_address_in(&mut *tx, &app.creator).await
+                self.next_address_in(&mut *tx, &app.creator).await?
             }
-            _ => Ok(None),
-        }
+            _ => None,
+        };
+        // The seller isn't locked any more when the caller goes on.
+        tx.rollback().await.map_err(unavailable)?;
+        Ok(next)
     }
 
     /// Locks the seller. If they have approved other details with `app`, puts those in the place of
