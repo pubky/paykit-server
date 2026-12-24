@@ -376,12 +376,20 @@ impl SellerFeeds {
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
         let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
-        let (finished, wait) = read.await?;
-        if finished && seat.as_ref().is_some_and(|app| app.restoring) {
-            self.end_restore(creator, seat).await?;
-        } else if finished {
-            self.host.apps().mark_read(creator).await?;
-        }
+        let (finished, complete, wait) = read.await?;
+        let finished = match seat {
+            // It can still tell that a request went out.
+            Some(app) if app.restoring && !complete => false,
+            Some(app) if app.restoring => {
+                self.end_restore(creator, seat).await?;
+                true
+            }
+            Some(_) if finished => {
+                self.host.apps().mark_read(creator).await?;
+                true
+            }
+            _ => false,
+        };
         Ok((finished, wait))
     }
 
@@ -659,13 +667,13 @@ impl SellerFeeds {
     }
 }
 
-/// Reads an app's feed, and records what is in it. Returns whether that was all of it, and a
-/// wait for more.
+/// Reads an app's feed, and records what is in it. Returns whether that was all of it, whether
+/// also nothing waits in the app and everything is recorded, and a wait for more.
 fn read_news(
     app: &mut OpenApp,
     requests: SellerRequests,
     creator: CreatorPubky,
-) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
+) -> BoxFuture<'_, Result<(bool, bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
         let (unclear, complete) = match &read {
@@ -683,8 +691,9 @@ fn read_news(
             Err(SellerAppError::Unfinished) => false,
             Err(error) => return Err(error),
         };
-        recorded?;
-        Ok((finished, app.paykit.app().feed_wait(WAIT_SECONDS)))
+        let complete = recorded? && complete;
+        let wait = app.paykit.app().feed_wait(WAIT_SECONDS);
+        Ok((finished, complete, wait))
     })
 }
 

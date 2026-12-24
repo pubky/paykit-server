@@ -706,6 +706,43 @@ fn a_payment_counts_although_the_restored_app_cannot_tell_of_its_request() {
     });
 }
 
+/// Until then the server doesn't know what became of some orders of the copy.
+#[test]
+fn an_app_is_restored_only_once_all_it_tells_is_recorded() {
+    run(async |mut world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        world.back_up().await;
+        orders.send(creator).await.unwrap();
+
+        let (orders, _) = start_restored(&mut world).await;
+        sqlx::raw_sql(
+            "CREATE FUNCTION refuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 RAISE EXCEPTION 'refused';
+             END $$;
+             CREATE TRIGGER refuse BEFORE UPDATE ON outbox
+                 FOR EACH ROW EXECUTE FUNCTION refuse()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        for _ in 0..2 {
+            assert!(!orders.feeds().read(creator).await.unwrap().0);
+            assert_eq!(restores_due(&world).await, 1);
+            assert_eq!(world.next_address().await, 1);
+        }
+        let allow = sqlx::query("DROP TRIGGER refuse ON outbox");
+        allow.execute(world.database.pool()).await.unwrap();
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        assert_eq!(restores_due(&world).await, 0);
+        assert_eq!(world.next_address().await, 1 + 20);
+        assert_order(&world, id, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
 /// Paykit has the credit in the seller's app, and the copy knows nothing of it.
 #[test]
 fn a_transfer_that_was_used_after_the_copy_pays_no_other_order() {
