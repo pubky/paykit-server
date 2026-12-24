@@ -296,8 +296,8 @@ That is so if:
   server found it for shows it.
 
 Paykit doesn't say what it has credited a transfer to. So if only another order of the seller got that
-answer, an order that the transfer could have paid still shows it, also after a cancellation: it can
-be the one that Paykit has credited.
+answer, every order that the transfer could have paid shows it, also after a cancellation: it can be
+the one that Paykit has credited.
 
 A transfer that is shown can still turn out to belong to something else: one that was too late for
 one order can pay a later one, and then the first order shows `null`.

@@ -332,12 +332,18 @@ impl MarketplacePreparationStore {
         };
         let waits = row.waits;
         let pays = row.credited || waits;
-        // Paykit doesn't say what it has credited the transfer to. When it was asked about another
-        // order of the seller, that can be this one, if the transfer could have paid it.
-        let elsewhere = row.elsewhere || row.elsewhere_for_another && !row.pays && !row.ended;
-        // The buyer can name one transfer for several orders. One that pays none of them belongs to
-        // the order that it was found for first, so the seller decides about it once.
-        if !row.credited && (elsewhere || !waits && !proof.found_first) {
+        let is_enough = transfer.amount >= payment.usdt_required_amount()?;
+        // The buyer can name one transfer for several orders.
+        let shown = if row.elsewhere_for_another {
+            // Paykit doesn't say what it has credited the transfer to. It can be this order, if the
+            // transfer could have paid it.
+            is_enough && (row.pays || row.ended)
+        } else {
+            // One that pays none of them belongs to the order that it was found for first, so the
+            // seller decides about it once.
+            proof.found_first
+        };
+        if !row.credited && (row.elsewhere || !waits && !shown) {
             return Ok(Some(None));
         }
         let status = MarketplaceUsdtStatus::new(
@@ -349,7 +355,7 @@ impl MarketplacePreparationStore {
             pays,
             transfer.finalized && !waits,
         );
-        let not_credited = if pays || transfer.amount < payment.usdt_required_amount()? {
+        let not_credited = if pays || !is_enough {
             None
         } else if transfer.timestamp > payment_deadline {
             Some(NotCredited::Late)

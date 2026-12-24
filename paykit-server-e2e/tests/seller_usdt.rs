@@ -1500,6 +1500,45 @@ fn a_canceled_order_that_the_sellers_bitkit_has_credited_is_for_the_seller_to_de
     });
 }
 
+/// The buyer has a receipt for the canceled order, although the transfer was found for another one
+/// first. So one of the orders has to show it.
+#[test]
+fn a_canceled_order_that_may_have_the_credit_shows_a_transfer_that_was_found_for_another() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let rail = BitkitRail::new(&world, &arbitrum);
+        let mut bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
+        let creator = &seller.creator;
+        let account = Account::new(1);
+        let late = offer(&world, &orders, &seller, &buyer, "late").await;
+        end_payment(&world).await;
+        let time = now() + MINUTE;
+        let sent = transfer(&arbitrum, &mut buyer, "late", &account, PRICE, time).await;
+        report_transfer(&world, &mut buyer, &seller, "late", &account, sent).await;
+        settle(&world, &orders, &arbitrum, creator).await;
+
+        let canceled_id = offer(&world, &orders, &seller, &buyer, "canceled").await;
+        let other = offer(&world, &orders, &seller, &buyer, "other").await;
+        report_transfer(&world, &mut buyer, &seller, "canceled", &account, sent).await;
+        credit_in(&mut bitkit, "canceled").await;
+        assert_eq!(cancel(&world, creator, canceled_id).await, StatusCode::OK);
+        settle(&world, &orders, &arbitrum, creator).await;
+        // Until Paykit says that the transfer is credited, the seller decides at the first one.
+        let for_the_seller = for_the_seller("expired", PRICE, Some("late"));
+        assert_eq!(seen(&world, creator, late).await, for_the_seller);
+        assert_eq!(seen(&world, creator, canceled_id).await, nothing());
+
+        report_transfer(&world, &mut buyer, &seller, "other", &account, sent).await;
+        settle(&world, &orders, &arbitrum, creator).await;
+        assert_eq!(seen(&world, creator, other).await, nothing());
+        assert_eq!(seen(&world, creator, late).await, expired());
+        assert_eq!(seen(&world, creator, canceled_id).await, canceled());
+        assert_eq!(paid_from(&world, creator, canceled_id).await, None);
+        assert_eq!(receipted(&mut buyer).await, ["canceled"]);
+        world.database.cleanup().await;
+    });
+}
+
 /// Otherwise the order would be without a payment, and couldn't be canceled.
 #[test]
 fn that_a_transfer_has_paid_for_something_else_is_recorded_as_a_whole() {
