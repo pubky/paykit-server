@@ -591,6 +591,14 @@ impl SellerWallet {
         Box::pin(self.signer.renew(app_id, change)).await.unwrap();
     }
 
+    /// Takes the right to sell from the only app, and leaves it the others.
+    pub async fn take_right_to_sell(&mut self) {
+        let app = self.app();
+        let mut others = self.rights(app);
+        others.retain(|right| !right.starts_with("paykit_request:"));
+        self.set_rights(app, others).await;
+    }
+
     /// Gives an app a certificate that expires at `ms`.
     pub async fn set_expiry(&mut self, app_id: [u8; 16], ms: u64) {
         let change = CertChange {

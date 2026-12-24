@@ -449,6 +449,26 @@ fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
     });
 }
 
+/// The seller takes the right to sell from the app right after they have renewed it. No order is open
+/// that would find that out.
+#[test]
+fn a_renewal_that_finds_the_app_unable_to_sell_says_so_at_once() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        seller.take_right_to_sell().await;
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        let told = status(&world, &seller).await;
+        assert_eq!(told, SetupStatus::ReconnectRequired);
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller removes the app right after they have renewed it. No order is open that would find
 /// that out.
 #[test]

@@ -65,11 +65,14 @@ const LONGEST_READ: Duration = Duration::from_secs(60);
 pub enum SellerAppError {
     #[error(transparent)]
     Persistence(#[from] PersistenceError),
-    /// The app misses a key, its newest certificate or a list of the seller's requests, or can't
-    /// use that certificate, or the seller's Dispatch is moving or lost their account, or its feed
-    /// is long. A later read goes on from there.
+    /// The app misses a key, its newest certificate or a list of the seller's requests, or the
+    /// seller's Dispatch is moving or lost their account, or its feed is long. A later read goes on
+    /// from there.
     #[error("the app can't read its feed to the end yet")]
     Unfinished,
+    /// The app can't sell with its certificate, and does nothing until the seller renews it.
+    #[error("the app can't sell with its certificate")]
+    CannotSell,
     #[error(transparent)]
     Paykit(#[from] PaykitError),
 }
@@ -126,6 +129,7 @@ impl SellerAppError {
         match self {
             Self::Persistence(error) => *error == PersistenceError::Unavailable,
             Self::Unfinished => true,
+            Self::CannotSell => false,
             Self::Paykit(error) => error.is_wait(),
         }
     }
@@ -508,12 +512,10 @@ pub(crate) async fn read(paykit: &mut Paykit, label: &str) -> Result<bool, Selle
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
-            // With a certificate that it can't sell with, the app does nothing until the seller
-            // renews it.
-            if summary.records_unlisted.is_some()
-                || summary.scope_keys_awaited
-                || !can_sell(paykit, label)
-            {
+            if !can_sell(paykit, label) {
+                return Err(SellerAppError::CannotSell);
+            }
+            if summary.records_unlisted.is_some() || summary.scope_keys_awaited {
                 return Err(SellerAppError::Unfinished);
             }
             // After a loss, or more than 30 days away, the app counts what it knows as uncertain
