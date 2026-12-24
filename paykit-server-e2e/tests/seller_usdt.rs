@@ -19,7 +19,7 @@ use paykit_server::{
         locks::CreatorPubky,
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
-    persistence::SellerRequests,
+    persistence::{PaymentDrainStore, SellerRequests},
     seller_orders::SellerOrders,
     usdt::{Fit, OrderTerms, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
@@ -1962,10 +1962,10 @@ fn a_transfer_that_the_bitkit_of_one_seller_has_credited_pays_no_other_seller() 
     });
 }
 
-/// The seller's Bitkit credited it, the order was canceled, and only then did the server hear of the
-/// credit. The canceled order doesn't become paid by it.
+/// The seller's Bitkit credited it, the order ended, and only then did the server hear of the credit.
+/// The order doesn't become paid by it.
 #[test]
-fn a_transfer_that_a_canceled_order_has_pays_no_other_seller() {
+fn a_transfer_that_an_ended_order_has_pays_no_other_seller() {
     run(async |world| {
         let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let rail = BitkitRail::new(&world, &arbitrum);
@@ -1973,11 +1973,26 @@ fn a_transfer_that_a_canceled_order_has_pays_no_other_seller() {
         let mut second = world.seller("second", 1).await;
         world.connect(&mut second).await;
         buyer.allow(&second).await;
+        let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
         let account = Account::new(1);
-        let mut states = Vec::new();
-        for reported in ["before the credit", "after it"] {
-            let [order, other] = ["order", "other"].map(|name| format!("{name}, {reported}"));
-            let order_id = offer(&world, &orders, &first, &buyer, &order).await;
+        let (mut states, mut expected, mut credited) = (Vec::new(), Vec::new(), Vec::new());
+        for (ended, reported) in [
+            ("canceled", "before the credit"),
+            ("canceled", "after it"),
+            ("drained", "before the credit"),
+            ("drained", "after it"),
+        ] {
+            let [order, other] =
+                ["order", "other"].map(|name| format!("{name}, {ended}, {reported}"));
+            let last = if reported == "after it" { 'G' } else { '0' };
+            let lock = lock(&first.creator, last);
+            let order_id = if ended == "drained" {
+                let id = locks_usdt_order_v2(&world, &first.creator, &buyer, &lock, &order).await;
+                orders.send(&first.creator).await.unwrap();
+                id
+            } else {
+                offer(&world, &orders, &first, &buyer, &order).await
+            };
             let other_id = offer(&world, &orders, &second, &buyer, &other).await;
             let sent = transfer(&arbitrum, &mut buyer, &order, &account, PRICE, now()).await;
             if reported == "before the credit" {
@@ -1988,8 +2003,12 @@ fn a_transfer_that_a_canceled_order_has_pays_no_other_seller() {
             }
             report_transfer(&world, &mut buyer, &first, &order, &account, sent).await;
             credit_in(&mut bitkit, &order).await;
-            let canceled = cancel(&world, &first.creator, order_id).await;
-            assert_eq!(canceled, StatusCode::OK);
+            if ended == "drained" {
+                assert!(drains.create(&lock, true).await.unwrap().completed());
+            } else {
+                let canceled = cancel(&world, &first.creator, order_id).await;
+                assert_eq!(canceled, StatusCode::OK);
+            }
             // Each read tells of the credit again.
             for _ in 0..2 {
                 settle(&world, &orders, &arbitrum, &first.creator).await;
@@ -1998,17 +2017,20 @@ fn a_transfer_that_a_canceled_order_has_pays_no_other_seller() {
                 report_transfer(&world, &mut buyer, &second, &other, &account, sent).await;
             }
             settle(&world, &orders, &arbitrum, &second.creator).await;
-            states.push((
-                reported,
-                seen(&world, &first.creator, order_id).await,
-                seen(&world, &second.creator, other_id).await,
-            ));
+            let case = (ended, reported);
+            states.push((case, seen(&world, &second.creator, other_id).await));
+            expected.push((case, nothing()));
+            if ended == "canceled" {
+                states.push((case, seen(&world, &first.creator, order_id).await));
+                expected.push((case, canceled()));
+            }
+            credited.push(order);
         }
-        let expected = |reported| (reported, canceled(), nothing());
-        assert_eq!(states, ["before the credit", "after it"].map(expected));
+        assert_eq!(states, expected);
         let mut receipts = receipted(&mut buyer).await;
         receipts.sort();
-        assert_eq!(receipts, ["order, after it", "order, before the credit"]);
+        credited.sort();
+        assert_eq!(receipts, credited);
         world.database.cleanup().await;
     });
 }
