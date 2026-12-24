@@ -24,7 +24,7 @@ use paykit_server::{
         receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{Seller, SellerApps, run_migrations},
-    seller_app::{SellerAppEnv, SellerAppHost},
+    seller_app::{SellerAppEnv, SellerAppHost, can_sell},
     seller_feeds::SellerFeeds,
     seller_payments::SellerPayments,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
@@ -452,6 +452,7 @@ signed_burst = 5000
         let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
         let summary = Box::pin(paykit.receive(None)).await.unwrap();
         assert!(summary.certificate_refused.is_none());
+        assert!(can_sell(&paykit, &app.label));
         *id
     }
 

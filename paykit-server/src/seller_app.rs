@@ -429,7 +429,7 @@ pub(crate) fn same_rights(approved: &[String], asked: &[String]) -> bool {
 ///
 /// Selling takes the three of [`rights`]. Paykit refuses a certificate with a right to sell but
 /// without the two others, and takes one without a right to sell under this label.
-pub(crate) fn can_sell(paykit: &Paykit, label: &str) -> bool {
+pub fn can_sell(paykit: &Paykit, label: &str) -> bool {
     let held = paykit.app().cert().scopes();
     let sells = |label| holds(held, &PaykitScope::RequestLabel(label));
     paykit.certificate_refused().is_none() && Label::parse(label).is_ok_and(sells)
