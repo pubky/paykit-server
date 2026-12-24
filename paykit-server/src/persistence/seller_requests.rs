@@ -240,8 +240,8 @@ pub struct OwedRequest {
 }
 
 /// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
-/// seller has to decide what becomes of it. A proof also gets this count when Paykit says that it
-/// never credits the transfer, or when nobody can find out any more whether it did.
+/// seller has to decide what becomes of it. A proof also gets this count when Paykit never credits
+/// the transfer, or when nobody can find out any more whether it did.
 pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
@@ -1075,6 +1075,22 @@ impl SellerRequests {
                 .await
                 .map_err(unavailable)?;
         }
+        if starts {
+            // Since the last look at the transfer, another seller with the same address can have
+            // credited it in their Bitkit.
+            sqlx::query(
+                "UPDATE usdt_proofs proof SET pays = FALSE
+                 FROM outbox ours, usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                 WHERE proof.outbox_id = $1 AND ours.id = proof.outbox_id
+                   AND other.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND theirs.creator_id <> ours.creator_id
+                   AND (other.credited OR other.credited_elsewhere)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+        }
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
@@ -1110,19 +1126,30 @@ impl SellerRequests {
         Ok(changed)
     }
 
-    /// Records that a buyer has got what they were owed, or never gets it.
-    pub async fn given(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        // A credit would have ended this.
+    /// Records that a buyer has got what they were owed, or never gets it. `elsewhere`: Paykit has
+    /// credited their USDT transfer to something else.
+    pub async fn given(
+        &self,
+        request: &OwedRequest,
+        elsewhere: bool,
+    ) -> Result<(), PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        // Before the proof, as a cancellation does.
+        give_no_more(&mut *tx, request).await?;
+        // A credit would have ended `crediting`.
         sqlx::query(
-            "UPDATE usdt_proofs SET crediting = FALSE, refusals = $2
-             WHERE outbox_id = $1 AND crediting",
+            "UPDATE usdt_proofs
+             SET crediting = FALSE, refusals = CASE WHEN crediting THEN $2 ELSE refusals END,
+                 credited_elsewhere = credited_elsewhere OR $3
+             WHERE outbox_id = $1 AND NOT credited",
         )
         .bind(request.id)
         .bind(CREDIT_REFUSALS)
-        .execute(&self.pool)
+        .bind(elsewhere)
+        .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
-        give_no_more(&self.pool, request).await
+        tx.commit().await.map_err(unavailable)
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the

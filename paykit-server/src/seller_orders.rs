@@ -470,14 +470,12 @@ async fn give(
                     message
                 }
                 Receipt::Unclear => return Ok(Given::Later),
-                Receipt::None(given) => {
+                Receipt::None { given, elsewhere } => {
                     let over = matches!(given, Given::Done);
-                    if request.uncredited {
-                        if over {
-                            requests.given(request).await?;
-                        }
-                    } else {
+                    if !request.uncredited {
                         in_time(requests.no_receipt(store, request, over).await?)?;
+                    } else if over {
+                        requests.given(request, elsewhere).await?;
                     }
                     return Ok(given);
                 }
@@ -492,7 +490,7 @@ async fn give(
     if waits(paykit, &message).await? {
         return Ok(Given::Later);
     }
-    requests.given(request).await?;
+    requests.given(request, false).await?;
     Ok(Given::Done)
 }
 
@@ -502,8 +500,9 @@ enum Receipt {
     Issued(String),
     /// The app doesn't know yet whether its message counts.
     Unclear,
-    /// There is none, and the try has ended like this.
-    None(Given),
+    /// There is none, and the try has ended as `given`. `elsewhere`: the seller already has the
+    /// payment for something else.
+    None { given: Given, elsewhere: bool },
 }
 
 /// Makes the receipt for the proof of an order, unless there is one. For a USDT transfer that is
@@ -537,8 +536,10 @@ async fn receipt(paykit: &mut Paykit, sale: &PayeeActivity) -> Result<Receipt, S
         return Ok(Receipt::Unclear);
     }
     // A request takes only one proof, so one that doesn't fit the order ends it.
-    let never = is_refused(&record) || credited_elsewhere(paykit, &sale.record).await?;
-    Ok(Receipt::None(if never { Given::Done } else { ended }))
+    let elsewhere = credited_elsewhere(paykit, &sale.record).await?;
+    let never = elsewhere || is_refused(&record);
+    let given = if never { Given::Done } else { ended };
+    Ok(Receipt::None { given, elsewhere })
 }
 
 /// Cancels the request of an order, which the seller has `canceled` or which is paid, and returns

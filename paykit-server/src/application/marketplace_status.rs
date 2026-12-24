@@ -72,10 +72,9 @@ pub enum NotCredited {
     Late,
     /// The order was canceled or declined before.
     RequestEnded,
-    /// The seller has removed the app that could credit it.
+    /// The seller's app can't credit it: they have removed it, or Paykit can't rule out that the
+    /// transfer has paid for something else.
     SellerDisconnected,
-    /// Paykit has credited it to something else, or can't rule that out.
-    UsedElsewhere,
 }
 
 impl NotCredited {
@@ -84,7 +83,6 @@ impl NotCredited {
             Self::Late => "late",
             Self::RequestEnded => "request_ended",
             Self::SellerDisconnected => "seller_disconnected",
-            Self::UsedElsewhere => "used_elsewhere",
         }
     }
 }
