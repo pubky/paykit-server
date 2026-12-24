@@ -17,7 +17,7 @@ use paykit_lib_v02::{
 };
 use paykit_sdk_v02::{
     AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, ReconcileFinish,
-    Refusal as PaykitRefusal, Timer, rail::Rail,
+    Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
     app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
@@ -231,7 +231,7 @@ impl SellerAppHost {
         // The app can read its feed to the end before a renewal is in it.
         let certificate = paykit.app().cert();
         if certificate.issued_at() < app.certified_at
-            || !same_rights(certificate.scopes(), &rights(&app.label)?)
+            || !same_rights(certificate.scopes(), &rights(&app.label)?.scopes)
         {
             return Err(SellerAppError::Unfinished);
         }
@@ -415,9 +415,9 @@ impl ReaderWallets for SellerAppHost {
 
 /// What the server asks a seller for: to sell under one label, with the two rights that this
 /// one requires (Paykit spec 3.1).
-pub(crate) fn rights(label: &str) -> Result<Vec<String>, PaykitError> {
+pub(crate) fn rights(label: &str) -> Result<RequestedScopes, PaykitError> {
     let label = Label::parse(label)?;
-    Ok(AppScopes::new().request_label(&label).build()?.scopes)
+    AppScopes::new().request_label(&label).build()
 }
 
 /// The SDK doesn't compare the rights with those asked for. A missing one would fail later,
