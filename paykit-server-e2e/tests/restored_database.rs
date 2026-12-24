@@ -15,9 +15,9 @@ use axum::http::StatusCode;
 use bitcoin::{OutPoint, Txid, hashes::Hash};
 use common::marketplace_rig::USDT_ADDRESS;
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Payment, ask, assert_order, damage_record, invoices, lock, locks_order,
-    locks_order_v2, market, now, pass_pause, pay_with, prepared_order, prove_payment_of, receipted,
-    references, shop, shop_order, shop_status, usdt_order,
+    AMOUNT, BITCOIN, HOUR, Orders, Payment, ask, assert_order, damage_record, invoices, lock,
+    locks_order, locks_order_v2, market, now, pass_pause, pay_with, prepared_order,
+    prove_payment_of, receipted, references, shop, shop_order, shop_status, usdt_order,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, Paykit, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -40,7 +40,6 @@ use paykit_server::{
     seller_app::SellerAppError,
     seller_connections::seller_preparation,
     seller_feeds::{SellerFeedError, SellerFeeds},
-    seller_orders::SellerOrders,
     seller_setup::{SellerSetup, SellerSetupError},
     startup::initialize_database,
     workers::observer::{ElectrumPort, ObserverError, observe_marketplace_once_at},
@@ -165,7 +164,7 @@ fn purchase(creator: &CreatorPubky, buyer: &Buyer, id: Uuid) -> PrepareMarketpla
 }
 
 /// The server starts again.
-fn start_on(world: &mut World, chain: &Arc<Chain>) -> Arc<SellerOrders> {
+fn start_on(world: &mut World, chain: &Arc<Chain>) -> Orders {
     let feeds = SellerFeeds::new(world.host());
     let feeds = feeds.with_chain(Arc::clone(chain) as _, BitcoinNetwork::Regtest);
     world.setups.feeds = Arc::new(feeds);
@@ -173,7 +172,7 @@ fn start_on(world: &mut World, chain: &Arc<Chain>) -> Arc<SellerOrders> {
 }
 
 /// The same, and the operator says that the database was put back by this time.
-async fn start(world: &mut World, chain: &Arc<Chain>, restored_at: &str) -> Arc<SellerOrders> {
+async fn start(world: &mut World, chain: &Arc<Chain>, restored_at: &str) -> Orders {
     let mut config = world.config();
     config.set_database_restored_at(restored_at).unwrap();
     initialize_database(&config).await.unwrap();
@@ -181,7 +180,7 @@ async fn start(world: &mut World, chain: &Arc<Chain>, restored_at: &str) -> Arc<
 }
 
 /// The database is put back to the last copy, and the server starts with it.
-async fn start_restored(world: &mut World) -> (Arc<SellerOrders>, String) {
+async fn start_restored(world: &mut World) -> (Orders, String) {
     world.put_back().await;
     let restored_at = now().format(&Rfc3339).unwrap();
     let orders = start(world, &Arc::default(), &restored_at).await;
@@ -205,7 +204,7 @@ async fn hold_back(world: &World, id: Uuid) {
 }
 
 /// An order that no copy has: its request names this address.
-async fn lost_order(orders: &SellerOrders, creator: &CreatorPubky, buyer: &Buyer, address: &str) {
+async fn lost_order(orders: &Orders, creator: &CreatorPubky, buyer: &Buyer, address: &str) {
     let amount = PaymentAmount {
         asset: Asset::new("btc").unwrap(),
         value: Decimal::new("0.00000100").unwrap(),
@@ -222,6 +221,7 @@ async fn lost_order(orders: &SellerOrders, creator: &CreatorPubky, buyer: &Buyer
         Box::pin(async move { Ok(Box::pin(paykit.send_request(buyer, draft)).await?) })
     });
     sent.await.unwrap();
+    orders.feeds().wait_until_sent().await;
 }
 
 async fn pay(world: &World, buyer: &mut Buyer, reference: &str) {
@@ -596,6 +596,21 @@ impl HomeserverReader for SlowHomeserver {
     }
 }
 
+/// The app then asks the buyers for what they may have sent since the copy was made.
+#[test]
+fn what_a_restored_app_has_to_send_goes_out_once_it_has_caught_up() {
+    run(async |mut world| {
+        let (seller, _) = market_with_a_lost_account(&mut world).await;
+        let (orders, _) = start_restored(&mut world).await;
+        let (feeds, creator) = (orders.feeds(), &seller.creator);
+        world.dispatch.lose_answer("POST", "/inbox");
+        assert!(feeds.read(creator).await.unwrap().0);
+        feeds.wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_order_whose_buyer_is_looked_up_while_the_seller_connects_uses_no_address_again() {
     run(async |mut world| {
@@ -613,6 +628,7 @@ fn an_order_whose_buyer_is_looked_up_while_the_seller_connects_uses_no_address_a
         let feeds = Arc::new(feeds.with_chain(chain, BitcoinNetwork::Regtest));
         world.setups.feeds = Arc::clone(&feeds);
         assert!(feeds.read(&creator).await.unwrap().0);
+        feeds.wait_until_sent().await;
         *homeserver.buyer.lock().unwrap() = identity_key(&buyer.reader).ok();
         // Leaves an order the time to come in before the server sets the seller's next address.
         sqlx::raw_sql(
@@ -861,7 +877,7 @@ fn a_transfer_that_was_used_after_the_copy_pays_no_other_order() {
             report_transfer(&world, &mut buyer, &seller, reference, &account, transfer).await;
             used.push(transfer);
         }
-        let settle = async |world: &World, orders: &Arc<SellerOrders>| {
+        let settle = async |world: &World, orders: &Orders| {
             orders.feeds().read(creator).await.unwrap();
             look(world, &arbitrum).await;
             orders.give(creator).await.unwrap();
@@ -919,7 +935,7 @@ struct SharedAddress {
 }
 
 impl SharedAddress {
-    async fn new(world: &mut World) -> (Self, Arc<SellerOrders>) {
+    async fn new(world: &mut World) -> (Self, Orders) {
         let (mut first, mut buyer, orders) = market(world).await;
         pay_with(world, USDT_ENDPOINT);
         let arbitrum = Arbitrum::start().await;
@@ -967,7 +983,7 @@ impl SharedAddress {
     }
 
     /// The server reads the seller's news, asks the chain, and gives the buyer what they are owed.
-    async fn settle(&self, world: &World, orders: &Arc<SellerOrders>, first: bool) {
+    async fn settle(&self, world: &World, orders: &Orders, first: bool) {
         let seller = if first { &self.first } else { &self.second };
         orders.feeds().read(&seller.creator).await.unwrap();
         look(world, &self.arbitrum).await;

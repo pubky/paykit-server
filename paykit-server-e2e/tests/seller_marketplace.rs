@@ -466,6 +466,35 @@ fn buyers_who_cannot_be_reached_cost_the_others_no_time() {
 }
 
 #[test]
+fn a_server_that_stops_while_a_buyer_is_looked_up_sends_the_request_after_its_next_start() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let homeservers = Homeservers::new(&world);
+        let host = world.host_reading(Arc::clone(&homeservers) as _);
+        let shop = Shop::start_for(&world, Arc::default(), world.config(), host).await;
+        let reader = buyer.reader.to_string();
+        let (status, prepared) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        let invoice = prepared["invoice_id"].as_str().unwrap();
+        homeservers.silence(&buyer);
+        let (status, activated) = shop.activate(&seller, invoice, TERMS).await;
+        assert_eq!(status, StatusCode::OK, "{activated}");
+        homeservers.until(true).await;
+        let started = Instant::now();
+        shop.stop().await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(buyer.requests().await, []);
+
+        let shop = Shop::start(&world).await;
+        let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
+        shop.wait_for(&seller, invoice, sent, SOON).await;
+        assert_eq!(buyer.requests().await.len(), 1);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_cancellation_goes_out_right_after_the_call() {
     run(async |world| {
         let (seller, buyer, _) = market(&world).await;
@@ -906,16 +935,19 @@ fn the_shop_sees_a_payment_while_the_request_is_still_on_its_way() {
         assert_eq!(status, StatusCode::OK);
         world.dispatch.hold_back_next("POST", "/inbox");
         let invoice = shop.order(&seller, &buyer, "order-1").await;
-        orders::wait_for(&world, invoice.parse().unwrap(), "sending", None).await;
+        while world.dispatch.held_back_now() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         shop.chain.pay(&address(&seller, 1), PRICE);
-        let paid = json!({"proposal_delivery_state": "pending", "request_state": null,
+        let paid = json!({"proposal_delivery_state": "pending", "request_state": "accepted",
             "paid_asset": "BTC"});
         shop.wait_for(&seller, &invoice, paid, SOON).await;
         let status = shop.status(&seller, &invoice).await;
         assert_eq!(status["bitcoin"]["amount_matched"], true);
         world.dispatch.let_go();
-        let accepted = json!({"request_state": "accepted", "paid_asset": "BTC"});
-        shop.wait_for(&seller, &invoice, accepted, SOON).await;
+        let arrived = json!({"proposal_delivery_state": "delivered", "request_state": "accepted",
+            "paid_asset": "BTC"});
+        shop.wait_for(&seller, &invoice, arrived, SOON).await;
         shop.stop().await;
         world.database.cleanup().await;
     });
@@ -999,6 +1031,9 @@ fn a_seller_sells_orders_in_usdt() {
         let paid = json!({"request_state": "proof_submitted", "payment_state": "confirmed",
             "paid_asset": "USDT"});
         shop.wait_for(&seller, invoice, paid, SOON).await;
+        while receipted(&mut buyer).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         assert_eq!(receipted(&mut buyer).await, [reference]);
         let (status, answer) = shop.about(CANCEL, &seller, invoice).await;
         assert_eq!(status, StatusCode::CONFLICT);

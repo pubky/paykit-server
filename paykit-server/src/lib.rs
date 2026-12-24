@@ -39,6 +39,7 @@ mod seller_lookup;
 pub mod seller_orders;
 /// What Paykit asks the server about payments.
 pub mod seller_payments;
+mod seller_sendings;
 /// Connecting a seller for Paykit v0.2.
 pub mod seller_setup;
 pub mod server;

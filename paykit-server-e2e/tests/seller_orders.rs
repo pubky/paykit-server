@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 use common::marketplace_rig::Batch;
 use homeservers::Homeservers;
 use orders::{
-    HOUR, address, assert_order, lock, locks_order, market, pass_pause, pass_payment_deadlines,
-    pass_proposal_expiry, payable_script, references, shop_order, wait_for,
+    HOUR, Orders, address, assert_order, lock, locks_order, market, pass_pause,
+    pass_payment_deadlines, pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
@@ -394,7 +394,7 @@ fn a_send_with_an_unclear_end_holds_up_no_other_order() {
 
 /// Sends the seller's new order while their Dispatch can't be reached. The app keeps its request,
 /// and has to get it through before it can send another one.
-async fn send_unreachable(world: &World, orders: &Arc<SellerOrders>, creator: &CreatorPubky) {
+async fn send_unreachable(world: &World, orders: &Orders, creator: &CreatorPubky) {
     world.dispatch.unreachable("POST", "/ops");
     orders.send(creator).await.unwrap();
     assert_eq!(world.dispatch.faults_left(), 0);
@@ -656,16 +656,16 @@ fn two_calls_for_an_order_send_its_request_once() {
         let homeservers = Homeservers::new(&world);
         let host = world.host_reading(Arc::clone(&homeservers) as _);
         let feeds = Arc::new(SellerFeeds::new(host));
-        let orders = Arc::new(SellerOrders::new(Arc::clone(&feeds)));
+        let orders = Orders::new(Arc::clone(&feeds));
         // This one doesn't know what the first one works on.
-        let others = Arc::new(SellerOrders::new(feeds));
+        let others = Orders::new(feeds);
         let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
         homeservers.silence(&buyer);
         let restored = async {
             homeservers.until(true).await;
             // Long enough for the other call to get as far.
             tokio::time::sleep(Duration::from_millis(500)).await;
-            orders.send(creator).await.unwrap();
+            SellerOrders::send(&orders, creator).await.unwrap();
             homeservers.restore(&buyer);
             homeservers.give_up();
         };

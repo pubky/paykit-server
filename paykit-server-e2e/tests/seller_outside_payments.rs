@@ -146,7 +146,7 @@ fn an_order_that_is_paid_while_its_request_goes_out_is_closed() {
                 while world.dispatch.held_back_now() == 0 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                assert_order(&world, id, "sending", None).await;
+                assert_order(&world, id, "sent", Some("proposed")).await;
                 // The server looks no further at a payment with this many blocks.
                 let payment = Payment(transaction, &[(reference, AMOUNT)]);
                 payment.seen(&world, Some(6), now()).await;

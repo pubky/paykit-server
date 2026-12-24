@@ -44,7 +44,8 @@ impl Homeservers {
         self.silent.lock().unwrap().insert(key);
     }
 
-    /// Whoever asks for a file of this buyer from now on gets it again.
+    /// Whoever asks for a file of this buyer from now on gets it again. Those who wait get it with
+    /// [`Self::give_up`].
     pub fn restore(&self, buyer: &Buyer) {
         let key = identity_key(&buyer.reader).unwrap();
         self.silent.lock().unwrap().remove(&key);
@@ -66,7 +67,7 @@ impl Homeservers {
         assert!(there.is_ok(), "somebody waits: {}", !waiting);
     }
 
-    /// Everybody who waits has waited too long.
+    /// Everybody who waits has waited too long, unless the Homeserver answers again.
     pub fn give_up(&self) {
         self.gave_up.notify_waiters();
     }
@@ -81,11 +82,15 @@ impl HomeserverReader for Homeservers {
         if !self.silent.lock().unwrap().contains(&identity) {
             return self.files.get(identity, path);
         }
-        Box::pin(async {
+        Box::pin(async move {
             let gave_up = self.gave_up.notified();
-            let _waiting = Waiting::begin(&self.waiting);
+            let waiting = Waiting::begin(&self.waiting);
             gave_up.await;
-            Err(TransportError::Timeout)
+            drop(waiting);
+            if self.silent.lock().unwrap().contains(&identity) {
+                return Err(TransportError::Timeout);
+            }
+            self.files.get(identity, path).await
         })
     }
 }

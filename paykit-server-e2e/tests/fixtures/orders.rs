@@ -1,7 +1,7 @@
 //! Orders of the Shop and of Locks for tests, and payments to them on a scripted chain.
 #![allow(dead_code)]
 
-use std::{sync::Arc, time::Duration};
+use std::{ops::Deref, sync::Arc, time::Duration};
 
 use axum::{Extension, http::StatusCode};
 use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::Hash};
@@ -30,8 +30,9 @@ use paykit_server::{
         MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
         MarketplacePreparationStore, PersistenceError, ProviderV2AtomicInvoiceInput,
+        UndeliveredRequest,
     },
-    seller_feeds::SellerFeeds,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
@@ -524,8 +525,48 @@ pub fn pay_with(world: &World, endpoint: &str) {
     world.rail.set_endpoint_identifiers(vec![endpoint]);
 }
 
+/// The server's sender. What a call leaves to the buyers' tasks is done as well once it returns.
+#[derive(Clone)]
+pub struct Orders(Arc<SellerOrders>);
+
+impl Orders {
+    pub fn new(feeds: Arc<SellerFeeds>) -> Self {
+        Self(Arc::new(SellerOrders::new(feeds)))
+    }
+
+    pub async fn send(&self, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        let sent = self.0.send(creator).await;
+        self.feeds().wait_until_sent().await;
+        sent
+    }
+
+    pub async fn send_again(
+        &self,
+        creator: &CreatorPubky,
+        waiting: Vec<UndeliveredRequest>,
+    ) -> Result<(), SellerFeedError> {
+        let sent = self.0.send_again(creator, waiting).await;
+        self.feeds().wait_until_sent().await;
+        sent
+    }
+
+    pub async fn give(&self, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        let given = self.0.give(creator).await;
+        self.feeds().wait_until_sent().await;
+        given
+    }
+}
+
+impl Deref for Orders {
+    type Target = Arc<SellerOrders>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 /// A connected seller, a buyer who has allowed them, and the server's sender.
-pub async fn market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>) {
+pub async fn market(world: &World) -> (SellerWallet, Buyer, Orders) {
     pay_with(world, BITCOIN);
     let mut seller = world.seller("seller", 0).await;
     world.connect(&mut seller).await;
@@ -534,8 +575,8 @@ pub async fn market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>) {
     (seller, buyer, orders(world))
 }
 
-pub fn orders(world: &World) -> Arc<SellerOrders> {
-    Arc::new(SellerOrders::new(Arc::clone(&world.setups.feeds)))
+pub fn orders(world: &World) -> Orders {
+    Orders::new(Arc::clone(&world.setups.feeds))
 }
 
 /// Lets two hours pass for every Shop order, more than any of them has to be paid.
@@ -749,8 +790,8 @@ pub async fn owed(world: &World, id: Uuid) -> Option<String> {
 }
 
 /// The server as after a restart.
-pub fn restarted(world: &World) -> Arc<SellerOrders> {
-    Arc::new(SellerOrders::new(Arc::new(SellerFeeds::new(world.host()))))
+pub fn restarted(world: &World) -> Orders {
+    Orders::new(Arc::new(SellerFeeds::new(world.host())))
 }
 
 /// Lets the time pass after which the server tries again to give the buyers what they are owed, in
