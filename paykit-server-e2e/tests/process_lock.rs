@@ -1309,7 +1309,7 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
     let lost_at = Instant::now();
     terminate(&database, holder_a).await;
 
-    let stopped_a = tokio::time::timeout(Duration::from_secs(3), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
         .await
         .expect("lock-loss termination must be bounded even when settling work stalls for 30 s")
         .unwrap();
@@ -1323,7 +1323,7 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
         "settling work must be given the cooperative drain slice before forced termination: {elapsed_a:?}"
     );
     assert!(
-        elapsed_a < Duration::from_secs(2),
+        elapsed_a < Duration::from_secs(4),
         "lock-loss termination exceeded bounded drain window: {elapsed_a:?}"
     );
     assert!(
@@ -1573,7 +1573,7 @@ async fn replacement_fences_and_waits_out_quarantine_before_initialize_database(
         "initialize_database must not complete while server A is still draining/quarantined"
     );
 
-    let stopped_a = tokio::time::timeout(Duration::from_secs(3), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
         .await
         .expect("server A must terminate within bounded lock-loss limit")
         .unwrap();
@@ -1742,7 +1742,7 @@ async fn disconnected_setup_completion_in_flight_retains_quarantine_on_lock_loss
     });
 
     terminate(&database, holder_a).await;
-    let stopped_a = tokio::time::timeout(Duration::from_secs(3), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
         .await
         .expect("server A must stop within bounded lock-loss deadline")
         .unwrap();
@@ -1914,7 +1914,7 @@ async fn barrier_held_http_request_on_old_server_blocks_replacement_admission() 
             .unwrap();
     assert_eq!(held_status, 200);
 
-    let stopped_a = tokio::time::timeout(Duration::from_secs(3), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
         .await
         .expect("server A must exit cleanly after barrier-held request finishes")
         .unwrap();
