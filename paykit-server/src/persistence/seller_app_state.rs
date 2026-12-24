@@ -159,6 +159,11 @@ impl SellerAppStore {
         rows.as_ref().map(read).map_err(StoreError::clone)
     }
 
+    /// Whether the store hasn't closed.
+    pub(crate) fn is_open(&self) -> bool {
+        self.read(|_| ()).is_ok()
+    }
+
     /// The mark of this opening.
     pub(super) const fn writer(&self) -> Uuid {
         self.writer

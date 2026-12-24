@@ -60,9 +60,9 @@ fn proposal_intent_for_reader(
             PaymentReference::new(payment_reference.to_owned()).unwrap(),
             vec![PaymentEndpointIdentifier::new("btc-bitcoin-p2wpkh").unwrap()],
         )
-        .proposal_expires_at(Some("2027-01-15T08:00:00Z".into()))
+        .proposal_expires_at(Some("2100-01-01T00:00:00Z".into()))
         .payment_deadline(Some(PaymentDeadline::At {
-            timestamp: "2027-01-16T08:00:00Z".into(),
+            timestamp: "2100-01-02T00:00:00Z".into(),
         }))
         .required_app_id(Some(app_id))
         .payment_endpoints(Some(HashMap::from([(
@@ -198,7 +198,7 @@ async fn insert_invoice_with_receiver_path(
             .as_bytes()
             .to_vec()
     };
-    let created_at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let created_at = OffsetDateTime::from_unix_timestamp(4_102_444_800).unwrap();
 
     sqlx::query(
         "INSERT INTO invoices (
@@ -419,9 +419,9 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     .await;
     // A request ends with its payment deadline.
     sqlx::query(
-        "UPDATE invoices SET invoice_created_at = invoice_created_at - INTERVAL '1 year',
-             proposal_expires_at = proposal_expires_at - INTERVAL '1 year',
-             payment_deadline = payment_deadline - INTERVAL '1 year'
+        "UPDATE invoices SET invoice_created_at = invoice_created_at - INTERVAL '100 years',
+             proposal_expires_at = proposal_expires_at - INTERVAL '100 years',
+             payment_deadline = payment_deadline - INTERVAL '100 years'
          WHERE id = $1",
     )
     .bind(expired_invoice)
