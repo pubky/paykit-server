@@ -14,6 +14,7 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use bitcoin::{OutPoint, Txid, hashes::Hash};
 use common::marketplace_rig::USDT_ADDRESS;
+use homeservers::Homeservers;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, ask, assert_order, damage_record, invoices, lock,
     locks_order, locks_order_v2, market, now, pass_pause, pay_with, prepared_order,
@@ -59,6 +60,8 @@ use usdt::{
 use uuid::Uuid;
 
 mod common;
+#[path = "fixtures/homeservers.rs"]
+mod homeservers;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/sellers.rs"]
@@ -605,6 +608,55 @@ fn what_a_restored_app_has_to_send_goes_out_once_it_has_caught_up() {
         let (feeds, creator) = (orders.feeds(), &seller.creator);
         world.dispatch.lose_answer("POST", "/inbox");
         assert!(feeds.read(creator).await.unwrap().0);
+        feeds.wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_daily_read_sends_nothing_for_a_restored_app_until_it_has_caught_up() {
+    run(async |mut world| {
+        market_with_a_lost_account(&mut world).await;
+        world.put_back().await;
+        let restored_at = now().format(&Rfc3339).unwrap();
+        let chain = Arc::<Chain>::default();
+        chain.set_away(true);
+        let orders = start(&mut world, &chain, &restored_at).await;
+        world.dispatch.lose_answer("POST", "/inbox");
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        assert_eq!(restores_due(&world).await, 1);
+        assert_eq!(world.dispatch.faults_left(), 1);
+
+        chain.set_away(false);
+        orders.feeds().read_quiet_sellers().await.unwrap();
+        orders.feeds().wait_until_sent().await;
+        assert_eq!(restores_due(&world).await, 0);
+        assert_eq!(world.dispatch.faults_left(), 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn what_a_restored_app_sends_after_the_daily_read_waits_for_its_buyer() {
+    run(async |mut world| {
+        let (_, buyer) = market_with_a_lost_account(&mut world).await;
+        start_restored(&mut world).await;
+        let homeservers = Homeservers::new(&world);
+        let feeds = SellerFeeds::new(world.host_reading(Arc::clone(&homeservers) as _));
+        let chain = Arc::<Chain>::default();
+        let feeds = Arc::new(feeds.with_chain(chain, BitcoinNetwork::Regtest));
+        // The app knows them for ten minutes without another look-up.
+        world.dispatch.advance_ms(11 * 60 * 1_000);
+        homeservers.silence(&buyer);
+        world.dispatch.lose_answer("POST", "/inbox");
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(restores_due(&world).await, 0);
+        homeservers.until(true).await;
+        assert_eq!(world.dispatch.faults_left(), 1);
+
+        homeservers.restore(&buyer);
+        homeservers.give_up();
         feeds.wait_until_sent().await;
         assert_eq!(world.dispatch.faults_left(), 0);
         world.database.cleanup().await;
