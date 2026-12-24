@@ -957,8 +957,11 @@ have seen. Backup preservation does not implement that reconciliation.
 - One xpub/account index per Creator at a time; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
-- Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
-  has read the proof, the order shows no payment.
+- Only the apps that the seller has at that time can read a buyer's USDT proof. If the seller
+  removes the server's app before it has read the proof, the order shows no payment until the
+  seller's Bitkit has read it.
+- A Reader who pays for a lock in USDT at the moment the Creator changes their payout or removes
+  the lock gets no access by itself.
 - If two sellers of a deployment have the same USDT address, a transfer that fits an open order of
   one of them never pays an order of the other.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is
