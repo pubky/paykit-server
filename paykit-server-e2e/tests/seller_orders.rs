@@ -413,9 +413,17 @@ fn a_request_that_the_app_has_dropped_is_sent_anew() {
             } else {
                 send_unreachable(&world, &orders, &creator).await;
             }
+            assert_order(&world, id, "sending", None).await;
             assert_eq!(buyer.requests().await, []);
 
             seller.remove(bitkit.app().cert().app_id()).await;
+            feeds.read(&creator).await.unwrap();
+            // The Dispatch has the first one, and the app has dropped the other.
+            if reaches_dispatch {
+                assert_order(&world, id, "sent", Some("proposed")).await;
+            } else {
+                assert_order(&world, id, "queued", None).await;
+            }
             for _ in 0..2 {
                 feeds.read(&creator).await.unwrap();
                 orders.send(&creator).await.unwrap();
