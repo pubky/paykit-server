@@ -272,7 +272,7 @@ impl SellerOrders {
                         .iter()
                         .filter(|message| tried.iter().all(|queued| queued.msg_id != **message));
                     for message in left_out {
-                        Box::pin(paykit.flush_message_in_delivery(message)).await?;
+                        Box::pin(paykit.retry_delivery(message)).await?;
                     }
                     Ok(())
                 })

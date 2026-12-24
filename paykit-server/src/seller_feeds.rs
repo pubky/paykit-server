@@ -829,7 +829,7 @@ fn read_news(
             // What fails here is tried again with everything else.
             for (_, message) in (requests.undelivered_to(&creator, buyer).await).unwrap_or_default()
             {
-                let _ = Box::pin(app.paykit.flush_message_in_delivery(&message)).await;
+                let _ = Box::pin(app.paykit.retry_delivery(&message)).await;
             }
         }
         let finished = match read {

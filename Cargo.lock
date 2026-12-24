@@ -4104,7 +4104,7 @@ dependencies = [
 [[package]]
 name = "paykit-lib"
 version = "0.2.0-rc8"
-source = "git+https://github.com/pubky/paykit-rs.git?rev=c423094a934263b0c1236a6d82975213e6bb833a#c423094a934263b0c1236a6d82975213e6bb833a"
+source = "git+https://github.com/pubky/paykit-rs.git?rev=63c2365106a95b83145c3f590a8bb8da1ac2e5b3#63c2365106a95b83145c3f590a8bb8da1ac2e5b3"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
@@ -4116,7 +4116,7 @@ dependencies = [
 [[package]]
 name = "paykit-sdk"
 version = "0.2.0-rc8"
-source = "git+https://github.com/pubky/paykit-rs.git?rev=c423094a934263b0c1236a6d82975213e6bb833a#c423094a934263b0c1236a6d82975213e6bb833a"
+source = "git+https://github.com/pubky/paykit-rs.git?rev=63c2365106a95b83145c3f590a8bb8da1ac2e5b3#63c2365106a95b83145c3f590a8bb8da1ac2e5b3"
 dependencies = [
  "paykit-lib 0.2.0-rc8",
  "pubky-dispatch-client",
