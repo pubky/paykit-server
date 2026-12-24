@@ -44,6 +44,9 @@ struct ProofStatusRow {
     pays: bool,
     /// Whether the transfer belongs to something else.
     elsewhere: bool,
+    /// Whether Paykit has credited it to this order, and the server heard of that only after the order
+    /// was canceled.
+    taken: bool,
     /// Whether Paykit has said so about another order of the seller.
     elsewhere_for_another: bool,
     /// Whether the transfer may have paid for something, or can still pay an order here.
@@ -201,6 +204,9 @@ impl MarketplacePreparationStore {
                        AND (other.pays OR other.crediting OR other.credited
                             OR other.credited_elsewhere OR other.refusals > 0)
                  ) AND NOT EXISTS (
+                     SELECT 1 FROM usdt_transfers_taken taken
+                     WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
+                 ) AND NOT EXISTS (
                      -- Orders and invoices on Paykit v0.1.
                      SELECT 1 FROM usdt_observations
                      WHERE transfer_lookup_hash = proof.transfer_lookup_hash
@@ -286,7 +292,9 @@ impl MarketplacePreparationStore {
                         -- Orders and invoices on Paykit v0.1.
                         SELECT 1 FROM usdt_observations
                         WHERE transfer_lookup_hash = proof.transfer_lookup_hash
-                    ) AS elsewhere,
+                    ) OR taken.transfer_lookup_hash IS NOT NULL
+                         AND taken.outbox_id IS DISTINCT FROM proof.outbox_id AS elsewhere,
+                    (taken.outbox_id = proof.outbox_id) IS TRUE AS taken,
                     others.credited_elsewhere AS elsewhere_for_another,
                     EXISTS (
                         SELECT 1 FROM usdt_proofs same
@@ -301,6 +309,8 @@ impl MarketplacePreparationStore {
                           AND lifecycle.request_state IN ('rejected', 'canceled')
                     ) AS ended
              FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
+             LEFT JOIN usdt_transfers_taken taken
+                    ON taken.transfer_lookup_hash = proof.transfer_lookup_hash
              CROSS JOIN LATERAL (
                  SELECT BOOL_OR(
                             other.credited OR theirs.creator_id <> outbox.creator_id
@@ -334,7 +344,9 @@ impl MarketplacePreparationStore {
         let pays = row.credited || waits;
         let is_enough = transfer.amount >= payment.usdt_required_amount()?;
         // The buyer can name one transfer for several orders.
-        let shown = if row.elsewhere_for_another {
+        let shown = if row.taken {
+            true
+        } else if row.elsewhere_for_another {
             // Paykit doesn't say what it has credited the transfer to. It can be this order, if the
             // transfer could have paid it.
             is_enough && (row.pays || row.ended)

@@ -291,6 +291,8 @@ That is so if:
 
 - Paykit has credited the transfer to something else, here or in another app of the seller;
 - another seller here with the same address has it;
+- Paykit had credited it to an order when that was canceled, and the server didn't know yet: only the
+  canceled order shows it, with `request_ended`;
 - the server saw it for an order or an invoice on Paykit v0.1;
 - the buyer reported it for several orders and it pays none of them: only the first one that the
   server found it for shows it.

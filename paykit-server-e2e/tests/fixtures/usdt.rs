@@ -8,7 +8,7 @@ use alloy_sol_types::{SolStruct, eip712_domain, sol};
 use axum::{Json, Router, extract::State, routing::post};
 use bitcoin::secp256k1::{Message, PublicKey, Secp256k1, SecretKey};
 use paykit_sdk_v02::{
-    AttemptId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    AttemptId, Paykit, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     RequestDestination, RequestView,
     rail::{
         EndpointSelection, PaymentEndpointCandidate, ProofCheck, Rail, RailDeclaration, RailError,
@@ -34,7 +34,7 @@ use uuid::Uuid;
 
 use crate::{
     orders::{ask, shop},
-    sellers::{Buyer, SellerWallet, World},
+    sellers::{Buyer, SellerWallet, World, read_all},
 };
 
 /// The price of [`crate::orders::usdt_order`], in the smallest unit of USDT.
@@ -390,6 +390,24 @@ pub async fn report_transfer(
     let payer = buyer.app.identity();
     let proof = account.proof(&payer, &seller.identity.public(), transfer);
     report(world, buyer, reference, proof).await;
+}
+
+/// The record of the order with this reference in one of the seller's apps.
+pub async fn record_of(paykit: &mut Paykit, reference: &str) -> [u8; 32] {
+    let sales = paykit.payee_activity().await.unwrap();
+    let sale = sales.iter().find(|sale| {
+        let of_sale = sale.payment_reference.as_ref();
+        of_sale.is_some_and(|of_sale| of_sale.as_str() == reference)
+    });
+    sale.unwrap().record
+}
+
+/// The seller's Bitkit credits the transfer of the order with this reference, and sends the receipt.
+pub async fn credit_in(bitkit: &mut Paykit, reference: &str) -> String {
+    read_all(bitkit).await;
+    let record = record_of(bitkit, reference).await;
+    let credited = Box::pin(bitkit.confirm_payment(&record)).await;
+    credited.unwrap().expect("a receipt")
 }
 
 /// The server asks the chain about every proof that it still asks about.

@@ -1050,7 +1050,7 @@ impl SellerRequests {
 
     /// Records for the requests with a USDT proof whether the seller's app has a receipt for them:
     /// from a try whose end wasn't clear, or from another app of the seller. An order that has none
-    /// stays unpaid.
+    /// stays unpaid, and so does a canceled one, but its transfer pays no other order then.
     pub async fn settle_credits(
         &self,
         creator: &CreatorPubky,
@@ -1069,8 +1069,14 @@ impl SellerRequests {
              JOIN outbox ON outbox.request_hash = settled.request
              JOIN creators ON creators.id = outbox.creator_id
              JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
-             WHERE creators.creator_lookup_hash = $1 AND outbox.canceled_at IS NULL
-               AND NOT proof.credited AND (settled.credited OR proof.crediting)",
+             WHERE creators.creator_lookup_hash = $1 AND NOT proof.credited
+               AND CASE WHEN outbox.canceled_at IS NULL THEN settled.credited OR proof.crediting
+                        ELSE settled.credited AND NOT EXISTS (
+                            SELECT 1 FROM usdt_transfers_taken taken
+                            WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
+                              AND taken.outbox_id IS NOT NULL
+                        )
+                   END",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
@@ -1152,6 +1158,18 @@ impl SellerRequests {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
+        } else if credited {
+            let of_canceled: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT transfer_lookup_hash FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+                 WHERE outbox_id = $1 AND canceled_at IS NOT NULL",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if let Some(transfer) = of_canceled {
+                StoredProof::take_transfer(&mut tx, &transfer, Some(id)).await?;
+            }
         }
         tx.commit().await.map_err(unavailable)?;
         Ok(changed)
