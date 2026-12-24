@@ -286,8 +286,12 @@ impl SellerFeeds {
                 {
                     feeds.host.apps().never_joins(&app).await?;
                     // An app that has joined ends with a use, which first records what the buyers have
-                    // answered. The next one could be the daily read.
-                    let _ = Box::pin(feeds.read_app(creator, seat)).await;
+                    // answered. The next one could be the daily read, so a failure of this one counts:
+                    // the caller tries again.
+                    let read = Box::pin(feeds.read_app(creator, seat)).await;
+                    if let Err(error @ SellerFeedError::App(_)) = read {
+                        return Err(error);
+                    }
                 }
                 connected.map_err(SellerFeedError::App)
             })

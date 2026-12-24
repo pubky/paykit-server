@@ -24,6 +24,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use sellers::{SellerWallet, WAIT, World, run};
+use sqlx::Executor as _;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
@@ -482,6 +483,20 @@ fn a_renewal_that_finds_the_app_removed_ends_it() {
         seller.remove(world.app_id(id).await).await;
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
 
+        // As long as the database can't record that, the setup is worth another try.
+        let run = async |sql| world.database.pool().execute(sql).await.unwrap();
+        run(
+            "CREATE FUNCTION fail() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN RAISE EXCEPTION 'the app does not end'; END $$;
+             CREATE TRIGGER fail BEFORE UPDATE ON seller_apps
+             FOR EACH ROW WHEN (NEW.stage = 'ended') EXECUTE FUNCTION fail()",
+        )
+        .await;
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+
+        run("DROP TRIGGER fail ON seller_apps").await;
         let failed = world.setups.complete(&mut setup, WAIT).await;
         assert_eq!(failed, Err(SellerSetupError::AlreadyUsed));
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
