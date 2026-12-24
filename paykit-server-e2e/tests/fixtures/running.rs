@@ -13,6 +13,7 @@ use paykit_server::{
     bitcoin::{ObservationTarget, ObservedOutput},
     config::{BitcoinNetwork, Config},
     http::auth::signature_preimage,
+    seller_app::SellerAppHost,
     workers::observer::{ElectrumPort, ObserverError},
 };
 use serde_json::{Value, json};
@@ -94,13 +95,22 @@ impl<C: ElectrumPort + 'static> Running<C> {
         Self::start_with(world, chain, world.config()).await
     }
 
-    pub async fn start_with(world: &World, chain: Arc<C>, mut config: Config) -> Self {
+    pub async fn start_with(world: &World, chain: Arc<C>, config: Config) -> Self {
+        Self::start_for(world, chain, config, world.host()).await
+    }
+
+    /// A server with these sellers' apps.
+    pub async fn start_for(
+        world: &World,
+        chain: Arc<C>,
+        mut config: Config,
+        sellers: SellerAppHost,
+    ) -> Self {
         let pool = world.database.pool().clone();
         config.exchange_rate.url = exchange_rates().await.parse().unwrap();
-        let server =
-            Server::build_with_sellers(config, pool, world.host(), Arc::clone(&chain) as _)
-                .await
-                .unwrap();
+        let server = Server::build_with_sellers(config, pool, sellers, Arc::clone(&chain) as _)
+            .await
+            .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let (stop, stopped) = oneshot::channel::<()>();

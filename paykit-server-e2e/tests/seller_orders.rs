@@ -3,6 +3,7 @@
 use std::{sync::Arc, time::Duration};
 
 use common::marketplace_rig::Batch;
+use homeservers::Homeservers;
 use orders::{
     HOUR, address, assert_order, lock, locks_order, market, pass_pause, pass_payment_deadlines,
     pass_proposal_expiry, payable_script, references, shop_order, wait_for,
@@ -11,11 +12,13 @@ use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_server::{
     Server,
     domain::locks::CreatorPubky,
+    persistence::identity_key,
     seller_app::SellerAppError,
-    seller_feeds::SellerFeedError,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     startup::{StartupError, initialize_database},
 };
+use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::UserConfirmed;
 use sellers::{Buyer, World, run};
 use time::OffsetDateTime;
@@ -23,6 +26,8 @@ use tokio::{sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
 mod common;
+#[path = "fixtures/homeservers.rs"]
+mod homeservers;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/sellers.rs"]
@@ -638,6 +643,65 @@ fn a_buyer_who_cannot_be_reached_holds_up_nobody_else() {
         assert_order(&world, reachable, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["buyer"]);
         assert_order(&world, unreachable, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn two_calls_for_an_order_send_its_request_once() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let homeservers = Homeservers::new(&world);
+        let host = world.host_reading(Arc::clone(&homeservers) as _);
+        let feeds = Arc::new(SellerFeeds::new(host));
+        let orders = Arc::new(SellerOrders::new(Arc::clone(&feeds)));
+        // This one doesn't know what the first one works on.
+        let others = Arc::new(SellerOrders::new(feeds));
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        homeservers.silence(&buyer);
+        let restored = async {
+            homeservers.until(true).await;
+            // Long enough for the other call to get as far.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            orders.send(creator).await.unwrap();
+            homeservers.restore(&buyer);
+            homeservers.give_up();
+        };
+        let (first, second, ()) =
+            tokio::join!(orders.send(creator), others.send(creator), restored);
+        first.unwrap();
+        second.unwrap();
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = wait_for(&world, id, "delivered", Some("proposed")) => {}
+        }
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_who_can_be_reached_again_gets_the_request_at_the_next_try() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        let files = world.dispatch.files();
+        let key = identity_key(&buyer.reader).unwrap();
+        let identity = files.file(key, IDENTITY_PATH).unwrap();
+        files.remove(key, IDENTITY_PATH);
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                wait_for(&world, id, "sent", Some("proposed")).await;
+                files.put(key, IDENTITY_PATH, identity);
+                wait_for(&world, id, "delivered", Some("proposed")).await;
+            } => {}
+        }
+        assert_eq!(references(&buyer.requests().await), ["order"]);
         world.database.cleanup().await;
     });
 }

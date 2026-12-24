@@ -1,17 +1,22 @@
 //! The Shop's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! sellers' and buyers' wallets, and the server's own workers.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use alloy_primitives::Address;
 use axum::http::StatusCode;
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
+use homeservers::Homeservers;
 use orders::{make_it, market, now, pay_request, pay_with, receipted, waiting};
 use paykit_sdk_v02::{PaykitError, Refusal, RequestStatus};
 use paykit_server::{
     application::create_invoice::derive_bip84_p2wpkh_address,
     config::{BitcoinNetwork, UsdtConfig},
     domain::{locks::CreatorPubky, receiving::USDT_ENDPOINT},
+    persistence::identity_key,
     startup::initialize_database,
 };
 use paykit_server_e2e::bitkit::approve_setup_link;
@@ -24,6 +29,8 @@ use usdt::{Account, Arbitrum, account_of, report_transfer};
 use uuid::Uuid;
 
 mod common;
+#[path = "fixtures/homeservers.rs"]
+mod homeservers;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/running.rs"]
@@ -360,6 +367,98 @@ fn a_request_goes_out_right_after_the_activation() {
         let sent = json!({"proposal_delivery_state": "delivered"});
         shop.wait_for(&seller, &invoice, sent, Duration::from_secs(5))
             .await;
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// How long an order takes, from the Shop's first call until the buyer has the request.
+async fn time_to_sell(shop: &Shop, seller: &SellerWallet, buyer: &Buyer, order: &str) -> Duration {
+    let started = Instant::now();
+    let invoice = shop.order(seller, buyer, order).await;
+    let sent = json!({"proposal_delivery_state": "delivered"});
+    shop.wait_for(seller, &invoice, sent, SOON).await;
+    started.elapsed()
+}
+
+#[test]
+fn buyers_who_cannot_be_reached_cost_the_others_no_time() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let mut other_seller = world.seller("other-seller", 1).await;
+        world.connect(&mut other_seller).await;
+        buyer.allow(&other_seller).await;
+        let mut others = Vec::new();
+        for name in ["silent", "nowhere", "another"] {
+            let mut other = world.buyer(name).await;
+            other.allow(&seller).await;
+            others.push(other);
+        }
+        let [silent, nowhere, another] = &others[..] else {
+            unreachable!()
+        };
+        let homeservers = Homeservers::new(&world);
+        let host = world.host_reading(Arc::clone(&homeservers) as _);
+        let shop = Shop::start_for(&world, Arc::default(), world.config(), host).await;
+        let alone = time_to_sell(&shop, &seller, &buyer, "alone").await;
+        let in_time = |time: Duration, when: &str| {
+            println!("alone {alone:.1?}, {when} {time:.1?}");
+            assert!(time < alone + Duration::from_secs(4), "{when}: {time:?}");
+        };
+
+        // They could still be reached when they ordered.
+        let mut unreachable = Vec::new();
+        for (buyer, order) in [(silent, "silent"), (nowhere, "nowhere")] {
+            let reader = buyer.reader.to_string();
+            let (status, prepared) = shop.prepare(&seller, &reader, order).await;
+            assert_eq!(status, StatusCode::OK, "{prepared}");
+            unreachable.push(prepared["invoice_id"].as_str().unwrap().to_owned());
+        }
+        homeservers.silence(silent);
+        let nobody = identity_key(&nowhere.reader).unwrap();
+        world.dispatch.files().remove(nobody, IDENTITY_PATH);
+        for invoice in &unreachable {
+            let (status, activated) = shop.activate(&seller, invoice, TERMS).await;
+            assert_eq!(status, StatusCode::OK, "{activated}");
+        }
+        homeservers.until(true).await;
+        let (same, other) = tokio::join!(
+            time_to_sell(&shop, &seller, another, "while sent"),
+            time_to_sell(&shop, &other_seller, &buyer, "elsewhere"),
+        );
+        in_time(same, "while the two are sent their requests");
+        in_time(other, "at another seller");
+
+        // Meanwhile nothing has failed, and the Shop gets its answers in time.
+        let pending = shop.status(&seller, &unreachable[0]).await;
+        assert_eq!(pending["proposal_delivery_state"], "pending", "{pending}");
+        let reader = silent.reader.to_string();
+        let (status, again) = shop.prepare(&seller, &reader, "silent").await;
+        assert_eq!(status, StatusCode::OK, "{again}");
+        assert_eq!(again["invoice_id"], json!(unreachable[0]));
+        let started = Instant::now();
+        let (status, answer) = shop.prepare(&seller, &reader, "silent-2").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"]["code"], error("dependency_timeout"));
+        assert!(started.elapsed() < Duration::from_secs(17));
+        assert!(homeservers.keep_waiting());
+
+        // Some time after the first try has failed, the server tries them again.
+        homeservers.give_up();
+        homeservers.until(false).await;
+        homeservers.until(true).await;
+        let time = time_to_sell(&shop, &seller, &buyer, "while tried").await;
+        in_time(time, "while the two are tried again");
+        assert!(homeservers.keep_waiting());
+
+        for invoice in &unreachable {
+            let (status, canceled) = shop.about(CANCEL, &seller, invoice).await;
+            assert_eq!(status, StatusCode::OK, "{canceled}");
+        }
+        let time = time_to_sell(&shop, &seller, another, "while canceled").await;
+        in_time(time, "while the two are canceled");
+        assert!(homeservers.keep_waiting());
+        homeservers.give_up();
         shop.stop().await;
         world.database.cleanup().await;
     });
