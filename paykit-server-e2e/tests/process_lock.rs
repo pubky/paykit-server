@@ -2524,7 +2524,7 @@ async fn stalled_setup_completion_is_aborted_and_joined_on_graceful_shutdown() {
     let database = TestDatabase::create().await;
     let config = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
