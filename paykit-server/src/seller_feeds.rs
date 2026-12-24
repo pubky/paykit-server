@@ -102,6 +102,15 @@ impl OpenApp {
             restoring: false,
         }
     }
+
+    /// Records that its feed was read to the end.
+    async fn mark_read(&self) -> Result<(), SellerAppError> {
+        if self.store.mark_read().await? {
+            Ok(())
+        } else {
+            Err(seller_app::in_use())
+        }
+    }
 }
 
 /// What the buyer of a request has answered.
@@ -381,11 +390,11 @@ impl SellerFeeds {
             // It can still tell that a request went out.
             Some(app) if app.restoring && !complete => false,
             Some(app) if app.restoring => {
-                self.end_restore(creator, seat).await?;
+                self.end_restore(creator, app).await?;
                 true
             }
-            Some(_) if finished => {
-                self.host.apps().mark_read(creator).await?;
+            Some(app) if finished => {
+                app.mark_read().await?;
                 true
             }
             _ => false,
@@ -415,12 +424,9 @@ impl SellerFeeds {
     async fn end_restore(
         &self,
         creator: &CreatorPubky,
-        seat: &mut Option<OpenApp>,
-    ) -> Result<(), SellerFeedError> {
-        let sales = self.use_app(creator, seat, |app| {
-            Box::pin(async { Ok(app.paykit.payee_activity().await?.entries) })
-        });
-        let sales = sales.await?;
+        app: &mut OpenApp,
+    ) -> Result<(), SellerAppError> {
+        let sales = app.paykit.payee_activity().await?.entries;
         let requests: Vec<_> = sales.iter().filter_map(|sale| sale.request_hash).collect();
         let without_order = self.host.requests().without_order(&requests).await?;
         let (chain, network) = self.chain.as_ref().ok_or(SellerAppError::Unfinished)?;
@@ -432,10 +438,8 @@ impl SellerFeeds {
             unpaid.map_err(|_| SellerAppError::Unfinished)?;
             apps.skip_addresses(creator, next.index() + MARGIN).await?;
         }
-        apps.mark_read(creator).await?;
-        if let Some(app) = seat {
-            app.restoring = false;
-        }
+        app.mark_read().await?;
+        app.restoring = false;
         tracing::info!(
             event = "paykit_seller_restored",
             requests_without_order = without_order,

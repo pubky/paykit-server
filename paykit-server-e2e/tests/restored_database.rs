@@ -67,6 +67,9 @@ const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 struct Chain {
     paid: Mutex<Vec<String>>,
     away: AtomicBool,
+    asked: Notify,
+    /// It answers nobody while somebody else has this.
+    answers: tokio::sync::Mutex<()>,
 }
 
 #[async_trait]
@@ -75,6 +78,8 @@ impl ElectrumPort for Chain {
         &self,
         targets: &[ObservationTarget],
     ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        self.asked.notify_one();
+        drop(self.answers.lock().await);
         if self.away.load(Ordering::SeqCst) {
             return Err(ObserverError::Unavailable);
         }
@@ -739,6 +744,43 @@ fn an_app_is_restored_only_once_all_it_tells_is_recorded() {
         assert_eq!(restores_due(&world).await, 0);
         assert_eq!(world.next_address().await, 1 + 20);
         assert_order(&world, id, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller approves it while the one before is being restored.
+#[test]
+fn an_app_that_replaces_a_restored_one_has_to_be_restored_too() {
+    run(async |mut world| {
+        let (mut seller, _, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        world.back_up().await;
+        world.put_back().await;
+        let restored_at = now().format(&Rfc3339).unwrap();
+        let chain = Arc::<Chain>::default();
+        let orders = start(&mut world, &chain, &restored_at).await;
+        let first = world.apps().await[0].0;
+
+        let answers = chain.answers.lock().await;
+        let replace = async {
+            chain.asked.notified().await;
+            seller.remove(seller.app()).await;
+            let mut setup = world.begin(Some(&creator)).await;
+            world.answer(&mut seller, &setup).await;
+            let approved = async {
+                while world.apps().await[0].0 == first {
+                    tokio::task::yield_now().await;
+                }
+                drop(answers);
+            };
+            tokio::join!(world.setups.complete(&mut setup, WAIT), approved).0
+        };
+        let (read, replaced) = tokio::join!(orders.feeds().read(&creator), replace);
+        assert_eq!(replaced, Ok(Some(creator.clone())));
+        assert_eq!(restores_due(&world).await, 1);
+        assert!(read.is_err());
+        assert!(orders.feeds().read(&creator).await.unwrap().0);
+        assert_eq!(restores_due(&world).await, 0);
         world.database.cleanup().await;
     });
 }

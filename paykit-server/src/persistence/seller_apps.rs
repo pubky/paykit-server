@@ -234,20 +234,6 @@ impl SellerApps {
         .transpose()
     }
 
-    /// Records that the feed of the seller's app was read to its end.
-    pub async fn mark_read(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
-        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
-        sqlx::query(
-            "UPDATE seller_apps SET read_at = clock_timestamp() FROM creators
-             WHERE creators.id = seller_apps.creator_id AND creators.creator_lookup_hash = $1",
-        )
-        .bind(hash.as_bytes().as_slice())
-        .execute(&self.pool)
-        .await
-        .map(|_| ())
-        .map_err(unavailable)
-    }
-
     /// Records that the database was put back to an earlier copy shortly before `at`. Every app that
     /// was last read before that has to be restored, and returns how many of them are in use. A
     /// repeat finds none: they have been read since, or still wait for it.
