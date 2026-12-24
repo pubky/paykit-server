@@ -4,6 +4,7 @@
 //! connected seller, a buyer who has allowed them, and the server's production routes and
 //! workers. It writes a JSON handoff to the file named by `PAYKIT_HARNESS_HANDOFF`, then serves
 //! until `<handoff>.stop` exists or `PAYKIT_HARNESS_SERVE_SECONDS` have passed.
+#![recursion_limit = "256"]
 
 use std::{
     fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::Path, sync::Arc, time::Duration,

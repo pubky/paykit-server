@@ -1,5 +1,6 @@
 //! The Locks server's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! creators' and readers' wallets, and the server's own workers.
+#![recursion_limit = "256"]
 
 use std::{sync::Arc, time::Duration};
 

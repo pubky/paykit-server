@@ -559,7 +559,8 @@ async fn send_waiting(
             cancel(paykit, sale, request.canceled).await?;
         }
     }
-    Ok(Box::pin(paykit.flush()).await?)
+    Box::pin(paykit.flush()).await?;
+    Ok(())
 }
 
 fn sale<'a>(sales: &'a [PayeeActivity], request: &[u8; 32]) -> Option<&'a PayeeActivity> {

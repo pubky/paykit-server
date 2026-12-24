@@ -1,5 +1,6 @@
 //! The Shop's way through the whole server on Paykit v0.2: signed requests over HTTP, the
 //! sellers' and buyers' wallets, and the server's own workers.
+#![recursion_limit = "256"]
 
 use std::{
     sync::Arc,

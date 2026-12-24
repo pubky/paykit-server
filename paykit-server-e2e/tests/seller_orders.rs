@@ -1,4 +1,5 @@
 //! One Paykit v0.2 request for each order, and what the buyer answers to it.
+#![recursion_limit = "256"]
 
 use std::{sync::Arc, time::Duration};
 
