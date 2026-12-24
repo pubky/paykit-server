@@ -435,6 +435,65 @@ fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
     });
 }
 
+/// Nobody knows whether a commit went through whose connection broke, so the store takes nothing
+/// more. The use can end well all the same.
+#[test]
+fn an_app_whose_store_has_closed_is_opened_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        let first = opening(&world).await;
+
+        // The app stores the certificate that it reads.
+        let app = seller.app();
+        let expiry = world.dispatch.now_ms() + 24 * 60 * 60 * 1_000;
+        seller.set_expiry(app, expiry).await;
+        let mut hold = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM seller_apps FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let used = feeds.with(&seller.creator, |paykit| {
+            Box::pin(async move {
+                Box::pin(paykit.receive(None)).await.unwrap_err();
+                Ok(())
+            })
+        });
+        let (used, ()) = tokio::join!(used, async {
+            break_waiting_connection(&world).await;
+            hold.commit().await.unwrap();
+        });
+        used.unwrap();
+
+        feeds.read(&seller.creator).await.unwrap();
+        assert_ne!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+/// Ends the only connection that waits for a lock.
+async fn break_waiting_connection(world: &World) {
+    let broken = async {
+        loop {
+            let broken: Option<bool> = sqlx::query_scalar(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_optional(world.database.pool())
+            .await
+            .unwrap();
+            if broken.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let broken = tokio::time::timeout(Duration::from_secs(30), broken).await;
+    broken.expect("a connection waits for a lock");
+}
+
 #[test]
 fn an_app_with_an_expired_certificate_goes_on_after_a_reconnect() {
     run(async |world| {

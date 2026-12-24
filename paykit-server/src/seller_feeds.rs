@@ -248,8 +248,11 @@ impl SellerFeeds {
                 }
             }
             _ if app.store.is_writer().await? => {
-                app.used_at = Instant::now();
-                *seat = Some(app);
+                // A use can end well although the store has closed on the way.
+                if app.store.is_open() {
+                    app.used_at = Instant::now();
+                    *seat = Some(app);
+                }
             }
             _ => return Err(seller_app::in_use().into()),
         }
@@ -373,10 +376,11 @@ impl SellerFeeds {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
         let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
         let (finished, wait) = read.await?;
-        if finished && seat.as_ref().is_some_and(|app| app.restoring) {
-            self.end_restore(creator, seat).await?;
-        } else if finished {
-            self.host.apps().mark_read(creator).await?;
+        match seat {
+            Some(app) if finished && app.restoring => self.end_restore(creator, seat).await?,
+            Some(_) if finished => self.host.apps().mark_read(creator).await?,
+            // It isn't read to its end, or its store has closed on the way.
+            _ => {}
         }
         Ok((finished, wait))
     }
