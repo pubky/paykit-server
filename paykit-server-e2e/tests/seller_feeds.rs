@@ -364,6 +364,50 @@ fn a_seller_whose_app_has_a_certificate_that_paykit_refuses_has_to_connect_again
     });
 }
 
+/// The seller has renewed the app themselves. Selling takes the three rights that the server asks
+/// for, and more of them are no trouble.
+#[test]
+fn a_seller_whose_app_has_no_right_to_sell_has_to_connect_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let app = world.app_id(id).await;
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let to_sell = format!("paykit_request:{label}");
+        let (settlements, contacts) = ("paykit_settlements", "paykit_contacts");
+        let gone = SetupStatus::ReconnectRequired;
+        for (rights, expected) in [
+            (&[settlements, contacts][..], gone),
+            (&[&to_sell, settlements, contacts], SetupStatus::Ready),
+            (&["paykit_request:other", settlements, contacts], gone),
+            (
+                &["paykit_request", settlements, contacts],
+                SetupStatus::Ready,
+            ),
+            (&[&to_sell, contacts], gone),
+            (
+                &[&to_sell, settlements, contacts, "paykit_manage_contacts"],
+                SetupStatus::Ready,
+            ),
+            (&[&to_sell, settlements], gone),
+        ] {
+            let certified = rights.iter().map(ToString::to_string).collect();
+            seller.set_rights(app, certified).await;
+            // The app takes its new certificate with this read, and has read to the end with the
+            // next.
+            feeds.read(&seller.creator).await.unwrap();
+            let (finished, _) = feeds.read(&seller.creator).await.unwrap();
+            let told = status(&world, &seller).await;
+            let sells = expected == SetupStatus::Ready;
+            assert_eq!((finished, told), (sells, expected), "{rights:?}");
+        }
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_app_with_an_expired_certificate_goes_on_after_a_reconnect() {
     run(async |world| {

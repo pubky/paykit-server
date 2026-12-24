@@ -562,20 +562,122 @@ fn a_new_order_finds_out_that_the_app_has_its_rights_back() {
         let (mut seller, buyer, _) = market(&world).await;
         let shop = Shop::start(&world).await;
         let reader = buyer.reader.to_string();
-        let prepare = async |seller: &SellerWallet| {
-            let (status, answer) = shop.prepare(seller, &reader, "order-1").await;
+        let prepare = async |seller: &SellerWallet, order| {
+            let (status, answer) = shop.prepare(seller, &reader, order).await;
             (status, answer["error"]["code"].clone())
         };
-        let rights = take_rights(&world, &mut seller).await;
-        for _ in 0..2 {
-            let refused = (StatusCode::CONFLICT, error("creator_session_invalid"));
-            assert_eq!(prepare(&seller).await, refused);
-        }
+        let app = seller.app();
+        let asked = seller.rights(app);
+        let sells = |right: &String| right.starts_with("paykit_request:");
+        // Paykit refuses the right to sell without the others, but takes those without it.
+        let (to_sell, others) = asked.iter().cloned().partition(sells);
+        for (order, less) in [("order-1", to_sell), ("order-2", others)] {
+            seller.set_rights(app, less).await;
+            for _ in 0..2 {
+                let refused = (StatusCode::CONFLICT, error("creator_session_invalid"));
+                assert_eq!(prepare(&seller, order).await, refused);
+            }
 
-        seller.set_rights(seller.app(), rights).await;
-        // The app takes its new certificate with this read, and has read to the end with the next.
-        prepare(&seller).await;
-        assert_eq!(prepare(&seller).await, (StatusCode::OK, Value::Null));
+            seller.set_rights(app, asked.clone()).await;
+            // The app takes its new certificate with this read, and has read to the end with the
+            // next.
+            prepare(&seller, order).await;
+            assert_eq!(prepare(&seller, order).await, (StatusCode::OK, Value::Null));
+        }
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller takes the right to sell from the app after the order was prepared.
+#[test]
+fn an_order_waits_until_the_app_has_its_right_to_sell_back() {
+    run(async |world| {
+        let (mut seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let reader = buyer.reader.to_string();
+        let (status, prepared) = shop.prepare(&seller, &reader, "order-1").await;
+        assert_eq!(status, StatusCode::OK, "{prepared}");
+        let app = seller.app();
+        let asked = seller.rights(app);
+        let mut others = asked.clone();
+        others.retain(|right| !right.starts_with("paykit_request:"));
+        seller.set_rights(app, others).await;
+        let invoice = prepared["invoice_id"].as_str().unwrap();
+        let (status, answer) = shop.activate(&seller, invoice, TERMS).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+
+        let lost = async {
+            let gone = json!(["reconnect_required", "setup_required"]);
+            while shop.setup_status(&seller.creator).await != gone {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        };
+        let lost = tokio::time::timeout(SOON, lost).await;
+        lost.expect("the shop hears that the seller has to connect again");
+        let status = shop.status(&seller, invoice).await;
+        assert_eq!(status["proposal_delivery_state"], "pending", "{status}");
+
+        // The next try comes up to a minute later.
+        seller.set_rights(app, asked).await;
+        world.dispatch.advance_ms(60_000);
+        let sent = json!({"proposal_delivery_state": "delivered"});
+        let next_try = Duration::from_secs(90);
+        shop.wait_for(&seller, invoice, sent, next_try).await;
+        assert_eq!(
+            shop.setup_status(&seller.creator).await,
+            json!(["ready", "ready"])
+        );
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The right to sell without a label covers every label.
+#[test]
+fn a_seller_who_gives_the_app_more_rights_goes_on_selling() {
+    run(async |world| {
+        pay_with(&world, "btc-regtest-p2wpkh");
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        let label = world.stored(&seller.creator).await.unwrap().label;
+        let app = seller.app();
+        let asked = seller.rights(app);
+        let more = [asked.clone(), vec!["paykit_manage_contacts".to_owned()]].concat();
+        let any_label = asked.into_iter().map(|right| {
+            let sells = right.starts_with("paykit_request:");
+            if sells {
+                "paykit_request".to_owned()
+            } else {
+                right
+            }
+        });
+        for (index, rights) in (0..).zip([more, any_label.collect()]) {
+            seller.set_rights(app, rights).await;
+            world.dispatch.advance_ms(60_000);
+            let order = format!("order-{index}");
+            // The app takes its new certificate with this read, and has read to the end with the
+            // next.
+            let reader = buyer.reader.to_string();
+            shop.prepare(&seller, &reader, &order).await;
+            let invoice = shop.order(&seller, &buyer, &order).await;
+            let sent = json!({"proposal_delivery_state": "delivered"});
+            shop.wait_for(&seller, &invoice, sent, SOON).await;
+            let request = buyer.open_request().await;
+            assert_eq!(request.label, label);
+            let paid_to = pay_request(&world, &mut buyer).await;
+            assert_eq!(paid_to, address(&seller, index));
+            shop.chain.pay(&paid_to, PRICE);
+            let paid = json!({"request_state": "proof_submitted", "payment_state": "confirmed"});
+            shop.wait_for(&seller, &invoice, paid, SOON).await;
+            let receipt = async {
+                while receipted(&mut buyer).await.len() < index as usize + 1 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            };
+            let receipt = tokio::time::timeout(SOON, receipt).await;
+            receipt.expect("the buyer gets a receipt");
+        }
         shop.stop().await;
         world.database.cleanup().await;
     });

@@ -24,7 +24,7 @@ use crate::{
     config::BitcoinNetwork,
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
     persistence::{
-        PersistenceError, SellerAppStage, SellerAppStore, SellerRequests, UnclearRequest,
+        PersistenceError, SellerApp, SellerAppStage, SellerAppStore, SellerRequests, UnclearRequest,
     },
     runtime::{Runtime, TaskRegistry},
     seller_addresses::{MARGIN, NextAddress},
@@ -78,6 +78,8 @@ type Seat = Mutex<Option<OpenApp>>;
 
 struct OpenApp {
     id: Uuid,
+    /// The app sells under this one.
+    label: String,
     paykit: Paykit,
     store: Arc<SellerAppStore>,
     used_at: Instant,
@@ -91,9 +93,10 @@ struct OpenApp {
 }
 
 impl OpenApp {
-    fn new(id: Uuid, paykit: Paykit, store: Arc<SellerAppStore>) -> Self {
+    fn new(app: &SellerApp, paykit: Paykit, store: Arc<SellerAppStore>) -> Self {
         Self {
-            id,
+            id: app.id,
+            label: app.label.clone(),
             paykit,
             store,
             used_at: Instant::now(),
@@ -112,7 +115,7 @@ type Answer = ([u8; 32], PaymentRequestLifecycleState);
 enum Unusable {
     /// This version can't read its state, however often it tries.
     State,
-    /// Paykit refuses its certificate. The seller can give the app another one at any time.
+    /// It can't sell with its certificate. The seller can give it another one at any time.
     Certificate,
 }
 
@@ -230,7 +233,8 @@ impl SellerFeeds {
     {
         let mut app = Box::pin(self.open(creator, seat)).await?;
         let result = work(&mut app).await;
-        self.note_usable(creator, &result, Some(&app.paykit));
+        let can_sell = seller_app::can_sell(&app.paykit, &app.label);
+        self.note_usable(creator, &result, can_sell);
         match &result {
             Err(error) if error.closes_store() => {}
             // To an app that is out of date, what a later opening did can look like trouble that
@@ -262,7 +266,7 @@ impl SellerFeeds {
                 // Two openings of one app would shut each other out.
                 *seat = None;
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
-                feeds.note_usable(creator, &connected, None);
+                feeds.note_usable(creator, &connected, true);
                 // An app that is in use ends at its next use. Nobody uses one that never joined.
                 if let Err(error) = &connected
                     && error.needs_reconnect()
@@ -281,7 +285,7 @@ impl SellerFeeds {
     /// the unclear requests is recorded first.
     async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<(), SellerAppError> {
         let (app, paykit, store, complete) = Box::pin(self.host.connect(id)).await?;
-        let mut open = OpenApp::new(id, paykit, store);
+        let mut open = OpenApp::new(&app, paykit, store);
         let requests = self.host.requests();
         let unclear = requests.unclear(creator).await?;
         let recorded = record_news(&mut open, requests, creator, unclear, complete).await?;
@@ -486,8 +490,8 @@ impl SellerFeeds {
     /// in it is urgent: the Dispatch keeps it, and the app only renews its keys and learns
     /// whether the seller has removed it.
     ///
-    /// A seller whose certificate Paykit refuses is read each time. Nobody tells the server when
-    /// they give the app its rights back, and until it knows they get no orders.
+    /// A seller whose app can't sell with its certificate is read each time. Nobody tells the server
+    /// when they give the app its rights back, and until it knows they get no orders.
     pub async fn read_quiet_sellers(self: &Arc<Self>) -> Result<(), SellerFeedError> {
         let refused = self.refused();
         for creator in &refused {
@@ -526,7 +530,7 @@ impl SellerFeeds {
         let _ = tokio::time::timeout(TURN, self.read_quiet(creator)).await;
     }
 
-    /// The sellers whose certificate Paykit refused the last time.
+    /// The sellers whose app couldn't sell with its certificate the last time.
     fn refused(&self) -> HashSet<CreatorPubky> {
         let unusable = lock(&self.unusable);
         let refused = unusable
@@ -546,15 +550,15 @@ impl SellerFeeds {
         lock(&self.unusable).contains_key(creator)
     }
 
-    /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. With a
-    /// certificate that Paykit refuses, `app` does nothing until the seller renews it.
+    /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. An app that
+    /// can't sell with its certificate does nothing until the seller renews it.
     fn note_usable<T>(
         &self,
         creator: &CreatorPubky,
         result: &Result<T, SellerAppError>,
-        app: Option<&Paykit>,
+        can_sell: bool,
     ) {
-        let why = if app.is_some_and(|app| app.certificate_refused().is_some()) {
+        let why = if !can_sell {
             Unusable::Certificate
         } else if matches!(result, Err(error) if error.is_unreadable()) {
             Unusable::State
@@ -638,10 +642,10 @@ impl SellerFeeds {
         }
         let app = self.host.apps().load(id).await?;
         let opened = Box::pin(self.host.open(&app)).await;
-        let paykit = opened.as_ref().ok().map(|(paykit, _)| paykit);
-        self.note_usable(creator, &opened, paykit);
+        let can_sell = |(paykit, _): &(Paykit, _)| seller_app::can_sell(paykit, &app.label);
+        self.note_usable(creator, &opened, opened.as_ref().map_or(true, can_sell));
         let (paykit, store) = opened?;
-        let mut open = OpenApp::new(id, paykit, store);
+        let mut open = OpenApp::new(&app, paykit, store);
         open.restoring = app.restore_due;
         Ok(open)
     }
@@ -659,7 +663,7 @@ fn read_news(
     creator: CreatorPubky,
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
-        let read = seller_app::read(&mut app.paykit).await;
+        let read = seller_app::read(&mut app.paykit, &app.label).await;
         let (unclear, complete) = match &read {
             // Nothing is being sent now, because that takes the app as well.
             Ok(complete) => (requests.unclear(&creator).await?, *complete),
