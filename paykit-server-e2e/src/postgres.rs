@@ -1,9 +1,10 @@
 //! Isolated PostgreSQL databases for E2E tests.
 
-use std::{str::FromStr, thread, time::Duration};
+use std::{path::Path, str::FromStr, thread, time::Duration};
 
 use sqlx::{
     Connection, PgConnection, PgPool,
+    migrate::Migrator,
     postgres::{PgConnectOptions, PgPoolOptions},
 };
 use url::Url;
@@ -16,6 +17,17 @@ fn isolated_database_url(database_url: &str, database_name: &str) -> String {
         Url::parse(database_url).expect("TEST_DATABASE_URL must be a valid PostgreSQL URL");
     isolated_database_url.set_path(&format!("/{database_name}"));
     isolated_database_url.to_string()
+}
+
+/// The server's migrations up to `last`, as an earlier version has them.
+pub async fn migrations_until(last: i64) -> Migrator {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../paykit-server/migrations");
+    let mut migrator = Migrator::new(Path::new(path))
+        .await
+        .expect("read the server's migrations");
+    let migrations = migrator.migrations.to_mut();
+    migrations.retain(|migration| migration.version <= last);
+    migrator
 }
 
 /// A unique temporary PostgreSQL database created from `TEST_DATABASE_URL`.

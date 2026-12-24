@@ -3,7 +3,6 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use axum::http::StatusCode;
 use locks_core::lock_policy::{
     AccessPolicy, CONTENT_LOCK_VERSION, ContentLock, Criterion, LockLogic, LockServerConfig,
     VerifierType,
@@ -13,14 +12,12 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 
 use crate::{
-    running::Running,
+    running::{Running, SOON},
     sellers::{Buyer, SellerWallet, World},
 };
 
 pub const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
 pub const PRICE: u64 = 50_000;
-/// Long enough for a few rounds of the server's workers.
-const SOON: Duration = Duration::from_secs(45);
 
 /// The creator publishes a lock that opens for [`PRICE`] sats. Returns its address.
 pub fn publish_lock(world: &World, creator: &SellerWallet) -> String {
@@ -73,26 +70,6 @@ impl<C: ElectrumPort + 'static> Running<C> {
         let creator = creator.creator.to_string();
         let body = json!({"creator": creator, "bundle_id": BUNDLE});
         self.wait_for_answer(path, body, expected).await
-    }
-
-    pub async fn wait_for_answer(&self, path: &str, body: Value, expected: Value) -> Value {
-        let expected = expected.as_object().unwrap();
-        let mut last = Value::Null;
-        let there = async {
-            loop {
-                let (status, answer) = self.ask(path, body.clone()).await;
-                last = json!([status.as_u16(), answer]);
-                let as_expected = |(field, value): (&String, &Value)| answer[field] == *value;
-                if status == StatusCode::OK && expected.iter().all(as_expected) {
-                    return answer;
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        };
-        match tokio::time::timeout(SOON, there).await {
-            Ok(answer) => answer,
-            Err(_) => panic!("{last}, not {expected:?}"),
-        }
     }
 }
 

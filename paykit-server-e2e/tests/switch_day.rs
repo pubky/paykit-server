@@ -4,9 +4,8 @@
 
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
-use axum::http::StatusCode;
 use bitcoin::{Txid, hashes::Hash};
-use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
+use common::marketplace_rig::{CANCEL, STATUS};
 use orders::{
     BITCOIN, HOUR, market, now, pay_request, pay_with, prepared_order, references, shop_order,
     wait_for,
@@ -19,7 +18,7 @@ use paykit_server::{
     startup::{StartupError, initialize_database},
 };
 use running::{Chain, Running};
-use sellers::{Buyer, SellerWallet, WAIT, World, account, run, run_in, stored_account};
+use sellers::{WAIT, World, account, run, run_in, stored_account};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -145,41 +144,6 @@ impl Running {
             }
         };
         self.wait_for_answer(path, body, expected).await
-    }
-
-    /// Sells an order over 50,000 sats, see [`Self::sell_for`].
-    async fn sell(&self, seller: &SellerWallet, buyer: &Buyer, name: &str) -> Uuid {
-        self.sell_for(seller, buyer, name, ("50000", "BTC")).await
-    }
-
-    /// Prepares and activates an order at this price, and waits until its request has gone out.
-    async fn sell_for(
-        &self,
-        seller: &SellerWallet,
-        buyer: &Buyer,
-        name: &str,
-        (amount, asset): (&str, &str),
-    ) -> Uuid {
-        let mut reference = [0; 16];
-        reference[..name.len()].copy_from_slice(name.as_bytes());
-        let reference = uuid::Builder::from_random_bytes(reference).into_uuid();
-        let creator = seller.creator.to_string();
-        let prepare = json!({
-            "creator": creator, "reader": buyer.reader.to_string(), "reference": reference,
-            "operation_id": name, "amount": amount, "asset": asset, "accepted_assets": [asset],
-            "payment_window_seconds": 1_800,
-        });
-        let (status, prepared) = self.ask(PREPARE, prepare).await;
-        assert_eq!(status, StatusCode::OK, "{prepared}");
-        let id = &prepared["invoice_id"];
-        let activate =
-            json!({"creator": creator, "invoice_id": id, "amount": amount, "asset": asset});
-        let (status, activated) = self.ask(ACTIVATE, activate).await;
-        assert_eq!(status, StatusCode::OK, "{activated}");
-        let order = json!({"creator": creator, "invoice_id": id});
-        let sent = json!({"proposal_delivery_state": "delivered"});
-        self.wait_for_answer(STATUS, order, sent).await;
-        id.as_str().unwrap().parse().unwrap()
     }
 }
 
