@@ -172,6 +172,33 @@ fn an_app_that_was_closed_while_a_buyer_is_looked_up_sends_the_request_once() {
     });
 }
 
+/// The buyer is looked up for the app as it was open before. Opened again, it knows nothing of that.
+#[test]
+fn an_order_that_ends_while_its_app_is_opened_again_never_goes_out() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders, homeservers) = silent_market(&mut world).await;
+        let creator = &seller.creator;
+        let canceled = shop_order(&world, creator, &buyer, "canceled", HOUR).await;
+        shop_order(&world, creator, &buyer, "paid", HOUR).await;
+        send(&orders, creator, &homeservers).await;
+        orders.feeds().close_idle(Duration::ZERO);
+        orders.feeds().read(creator).await.unwrap();
+        let (status, answered) = ask(&world, creator, canceled, "cancel").await;
+        assert_eq!(status, StatusCode::OK, "{answered}");
+        let payment = [("paid", AMOUNT)];
+        Payment(1, &payment).seen(&world, Some(1), now()).await;
+        assert!(homeservers.keep_waiting());
+
+        answer(&orders, &buyer, &homeservers).await;
+        assert_eq!(buyer.requests().await, []);
+        orders.give(creator).await.unwrap();
+        shop_order(&world, creator, &buyer, "next", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_eq!(references(&buyer.requests().await), ["next"]);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_server_that_was_replaced_while_a_buyer_is_looked_up_sends_nothing() {
     run(async |mut world| {
