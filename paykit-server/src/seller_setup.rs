@@ -53,7 +53,7 @@ use crate::{
         receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
-    seller_app::{EarlierApp, SellerAppError, rights, same_rights},
+    seller_app::{EarlierApp, rights, same_rights},
     seller_feeds::{SellerFeedError, SellerFeeds},
     setup_orchestration::CompanionRelay,
 };
@@ -171,7 +171,7 @@ impl SellerSetups {
         let connected = self.feeds.connect(setup.app).await;
         connected.map_err(|error| match error {
             // The seller removed the app after approving it.
-            SellerFeedError::App(SellerAppError::Removed) => SellerSetupError::AlreadyUsed,
+            SellerFeedError::App(error) if error.is_removal() => SellerSetupError::AlreadyUsed,
             // The approval doesn't help the app, which the seller still has.
             SellerFeedError::App(error) if error.needs_reconnect() => {
                 SellerSetupError::StillConnected

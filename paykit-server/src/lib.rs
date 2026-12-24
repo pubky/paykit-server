@@ -14,7 +14,6 @@ pub mod config;
 /// Versioned authenticated encryption for persisted private state.
 pub mod crypto;
 mod diagnostics;
-mod dispatch_answers;
 /// Side-effect-free protocol and business value objects.
 pub mod domain;
 pub mod http;
@@ -24,6 +23,8 @@ pub mod metrics;
 pub mod persistence;
 /// Server lifecycle, dependency checks, admission control, and shutdown.
 pub mod runtime;
+/// The address of a seller's next order after the database was put back to an earlier copy.
+mod seller_addresses;
 /// The sellers' Paykit v0.2 apps.
 pub mod seller_app;
 /// The setup addresses and the readiness check on the sellers' Paykit v0.2 apps.

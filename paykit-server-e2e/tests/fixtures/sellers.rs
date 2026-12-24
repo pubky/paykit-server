@@ -37,6 +37,7 @@ use paykit_server_e2e::{
     },
     postgres::TestDatabase,
 };
+use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::{
     app::{HomeserverReader, Protocol as _},
     approval::ApprovalLink,
@@ -56,7 +57,7 @@ use pubky_dispatch_harness::{Backend, World as DispatchWorld, parties::Asking};
 use pubky_dispatch_signer::{
     AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
 };
-use sqlx::PgPool;
+use sqlx::{Executor, PgPool};
 use url::Url;
 use uuid::Uuid;
 
@@ -187,7 +188,12 @@ signed_burst = 5000
     }
 
     pub async fn seller(&self, name: &str, account_index: u32) -> SellerWallet {
-        let (identity, origin, signer) = self.signer(name).await;
+        self.seller_on(name, account_index, Limits::default()).await
+    }
+
+    /// A seller whose Dispatch has these limits.
+    pub async fn seller_on(&self, name: &str, account_index: u32, limits: Limits) -> SellerWallet {
+        let (identity, origin, signer) = self.signer(name, limits).await;
         SellerWallet {
             creator: parse_creator(&format!("pubky{}", identity.key().id())).unwrap(),
             identity,
@@ -199,7 +205,7 @@ signed_burst = 5000
 
     /// A buyer's Bitkit.
     pub async fn buyer(&self, name: &str) -> Buyer {
-        let (identity, _, mut signer) = self.signer(name).await;
+        let (identity, _, mut signer) = self.signer(name, Limits::default()).await;
         let rights = AppScopes::new().pay().manage_contacts().build().unwrap();
         let rail = Arc::clone(&self.rail) as _;
         let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
@@ -229,7 +235,7 @@ signed_burst = 5000
 
     /// Somebody whose only app may not pay, as its public record says.
     pub async fn requester(&self, name: &str) -> ReaderPubky {
-        let (identity, _, mut signer) = self.signer(name).await;
+        let (identity, _, mut signer) = self.signer(name, Limits::default()).await;
         let rights = AppScopes::new().request().build().unwrap();
         let rail = Arc::clone(&self.rail) as _;
         let app = self.wallet_app(&identity, &mut signer, rights, rail).await;
@@ -279,11 +285,11 @@ signed_burst = 5000
         app
     }
 
-    async fn signer(&self, name: &str) -> (TestIdentity, String, Signer) {
+    async fn signer(&self, name: &str, limits: Limits) -> (TestIdentity, String, Signer) {
         let identity = self.dispatch.identity(name).unwrap();
         let origin = format!("https://{name}.public.test");
         self.dispatch
-            .add_dispatch(&origin, &[&identity])
+            .add_dispatch_with(&origin, &[&identity], limits)
             .await
             .unwrap();
         let mut env = self
@@ -480,6 +486,33 @@ signed_burst = 5000
         store.commit(other_version).await.unwrap();
     }
 
+    /// Keeps a copy of the whole database.
+    pub async fn back_up(&self) {
+        let copy = "
+            DROP SCHEMA IF EXISTS backup CASCADE;
+            CREATE SCHEMA backup;
+            DO $$ DECLARE name TEXT; BEGIN
+                FOR name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                    EXECUTE FORMAT('CREATE TABLE backup.%1$I AS TABLE public.%1$I', name);
+                END LOOP;
+            END $$;";
+        self.database.pool().execute(copy).await.unwrap();
+    }
+
+    /// Puts the whole database back to the last copy.
+    pub async fn put_back(&self) {
+        let put_back = "
+            DO $$ DECLARE name TEXT; BEGIN
+                -- The copy is consistent as a whole, but not after each table.
+                PERFORM set_config('session_replication_role', 'replica', TRUE);
+                FOR name IN SELECT tablename FROM pg_tables WHERE schemaname = 'public' LOOP
+                    EXECUTE FORMAT('DELETE FROM public.%I', name);
+                    EXECUTE FORMAT('INSERT INTO public.%1$I SELECT * FROM backup.%1$I', name);
+                END LOOP;
+            END $$;";
+        self.database.pool().execute(put_back).await.unwrap();
+    }
+
     /// Moves a seller's address counter, as orders do.
     pub async fn set_next_address(&self, next: i64) {
         sqlx::query("UPDATE creators SET next_child_index = $1")
@@ -585,7 +618,7 @@ impl Buyer {
     pub async fn requests(&mut self) -> Vec<RequestView> {
         read_all(&mut self.app).await;
         Box::pin(self.app.flush()).await.unwrap();
-        self.app.requests().await.unwrap()
+        self.app.requests().await.unwrap().entries
     }
 
     /// The only request that is still open.

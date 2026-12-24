@@ -21,16 +21,19 @@ use tokio::{sync::Mutex, time::MissedTickBehavior};
 use uuid::Uuid;
 
 use crate::{
+    config::BitcoinNetwork,
     domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
     persistence::{
         PersistenceError, SellerAppStage, SellerAppStore, SellerRequests, UnclearRequest,
     },
     runtime::{Runtime, TaskRegistry},
+    seller_addresses::{MARGIN, NextAddress},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{Outcome, answer, look_up},
     seller_payments::usdt_transfer,
     usdt::ProvenTransfer,
     usdt_proof::is_usdt,
+    workers::observer::ElectrumPort,
 };
 
 /// How long the Dispatch holds one wait for news.
@@ -83,6 +86,8 @@ struct OpenApp {
     recorded: Vec<Answer>,
     /// The requests with a proof in USDT that has been read.
     proven: HashSet<[u8; 32]>,
+    /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
+    restoring: bool,
 }
 
 impl OpenApp {
@@ -94,6 +99,7 @@ impl OpenApp {
             used_at: Instant::now(),
             recorded: Vec::new(),
             proven: HashSet::new(),
+            restoring: false,
         }
     }
 }
@@ -120,6 +126,8 @@ pub struct SellerFeeds {
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
     runtime: Option<Arc<Runtime>>,
+    /// Shows which addresses somebody has paid to. Without it, no app is restored.
+    chain: Option<(Arc<dyn ElectrumPort>, BitcoinNetwork)>,
 }
 
 impl SellerFeeds {
@@ -130,7 +138,13 @@ impl SellerFeeds {
             unusable: StdMutex::default(),
             work: Arc::default(),
             runtime: None,
+            chain: None,
         }
+    }
+
+    pub fn with_chain(mut self, chain: Arc<dyn ElectrumPort>, network: BitcoinNetwork) -> Self {
+        self.chain = Some((chain, network));
+        self
     }
 
     /// Begins no work once the server stops or has lost its database to another one, and lets
@@ -157,6 +171,9 @@ impl SellerFeeds {
     /// Work that has begun goes on to its end when the caller stops waiting for it, so the next
     /// user never meets a write that is still under way. Its result counts only if no other server
     /// has opened the app meanwhile, because it may rest on what the app has read alone.
+    ///
+    /// An app that is being restored is only read until it has caught up. Before that, it could give
+    /// a buyer something twice.
     pub async fn with<T, W>(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -190,9 +207,13 @@ impl SellerFeeds {
     {
         self.on_seat(creator, move |feeds, creator, seat| {
             Box::pin(async move {
-                feeds
-                    .use_app(creator, seat, |app| work(&mut app.paykit, &app.store))
-                    .await
+                let work = feeds.use_app(creator, seat, |app| {
+                    if app.restoring {
+                        return Box::pin(async { Err(SellerAppError::Unfinished) });
+                    }
+                    work(&mut app.paykit, &app.store)
+                });
+                work.await
             })
         })
         .await
@@ -212,8 +233,8 @@ impl SellerFeeds {
         self.note_usable(creator, &result, Some(&app.paykit));
         match &result {
             Err(error) if error.closes_store() => {}
-            // To an app that is out of date, what a later opening did can look like an
-            // intruder's work.
+            // To an app that is out of date, what a later opening did can look like trouble that
+            // only the seller can end.
             Err(error) if error.needs_reconnect() => {
                 // Nobody opens an app that has ended, so the answers it knows come first.
                 let requests = self.host.requests();
@@ -259,22 +280,33 @@ impl SellerFeeds {
     /// something, some of the orders end now, so what the buyers have answered and what became of
     /// the unclear requests is recorded first.
     async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<(), SellerAppError> {
-        let (app, paykit, store, all_sent) = Box::pin(self.host.connect(id)).await?;
+        let (app, paykit, store, complete) = Box::pin(self.host.connect(id)).await?;
         let mut open = OpenApp::new(id, paykit, store);
         let requests = self.host.requests();
         let unclear = requests.unclear(creator).await?;
-        let recorded = record_news(&mut open, requests, creator, unclear, all_sent).await?;
-        let complete = all_sent && recorded;
+        let recorded = record_news(&mut open, requests, creator, unclear, complete).await?;
+        let complete = complete && recorded;
         let activity = open.paykit.payee_activity().await?;
         let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
+        // If the database was put back, the seller can have sold to this account before, and the
+        // server doesn't know. An order that is on its way can ask for an address as soon as the
+        // account counts, so the used ones have to be left out by then.
+        let next_index = |account, index| {
+            let Some((_, network)) = &self.chain else {
+                return Ok(index);
+            };
+            let mut next = NextAddress::new(account, network, index);
+            next.skip_asked(&activity)?;
+            Ok(next.index())
+        };
         let apps = self.host.apps();
-        if apps.connected(&app, &open.store, &unpaid, complete).await? {
-            Ok(())
-        } else {
-            Err(seller_app::in_use())
+        let connected = apps.connected(&app, &open.store, &unpaid, complete, next_index);
+        if !connected.await? {
+            return Err(seller_app::in_use());
         }
+        Ok(())
     }
 
     /// Goes on with every app that still has to join, after a restart or a failure, and
@@ -337,25 +369,63 @@ impl SellerFeeds {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
         let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
         let (finished, wait) = read.await?;
-        if finished {
+        if finished && seat.as_ref().is_some_and(|app| app.restoring) {
+            self.end_restore(creator, seat).await?;
+        } else if finished {
             self.host.apps().mark_read(creator).await?;
         }
         Ok((finished, wait))
     }
 
-    /// Like [`Self::read`], but leaves the app open only if it was so before.
+    /// Like [`Self::read`], but leaves the app open only if it was so before, or still has to be
+    /// restored.
     async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let was_open = seat.is_some();
                 let read = feeds.read_app(creator, seat).await;
-                if !was_open {
+                // An app that is still being restored would begin again.
+                let restoring = seat.as_ref().is_some_and(|app| app.restoring);
+                if !(was_open || restoring) {
                     *seat = None;
                 }
                 read.map(|_| ())
             })
         })
         .await
+    }
+
+    /// Lets a restored app that has caught up go on, and the seller have new orders.
+    async fn end_restore(
+        &self,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+    ) -> Result<(), SellerFeedError> {
+        let sales = self.use_app(creator, seat, |app| {
+            Box::pin(async { Ok(app.paykit.payee_activity().await?.entries) })
+        });
+        let sales = sales.await?;
+        let requests: Vec<_> = sales.iter().filter_map(|sale| sale.request_hash).collect();
+        let without_order = self.host.requests().without_order(&requests).await?;
+        let (chain, network) = self.chain.as_ref().ok_or(SellerAppError::Unfinished)?;
+        let apps = self.host.apps();
+        if let Some((account, index)) = apps.next_address(creator).await? {
+            let mut next = NextAddress::new(account, network, index);
+            next.skip_asked(&sales)?;
+            let unpaid = next.skip_paid(chain.as_ref()).await;
+            unpaid.map_err(|_| SellerAppError::Unfinished)?;
+            apps.skip_addresses(creator, next.index() + MARGIN).await?;
+        }
+        apps.mark_read(creator).await?;
+        if let Some(app) = seat {
+            app.restoring = false;
+        }
+        tracing::info!(
+            event = "paykit_seller_restored",
+            requests_without_order = without_order,
+            "A seller goes on after the database was put back to an earlier copy"
+        );
+        Ok(())
     }
 
     /// Reads the seller's feed whenever there is news, until the seller has to connect again.
@@ -429,6 +499,14 @@ impl SellerFeeds {
             {
                 self.read_in_turn(&app.creator).await;
             }
+        }
+        let sellers = self.host.apps().restores_due().await?;
+        if sellers > 0 {
+            tracing::warn!(
+                event = "paykit_sellers_not_restored",
+                sellers,
+                "These sellers get no orders until their app has caught up with the restored database"
+            );
         }
         let sellers = self.unusable();
         if sellers > 0 {
@@ -560,10 +638,12 @@ impl SellerFeeds {
         }
         let app = self.host.apps().load(id).await?;
         let opened = Box::pin(self.host.open(&app)).await;
-        let app = opened.as_ref().ok().map(|(paykit, _)| paykit);
-        self.note_usable(creator, &opened, app);
+        let paykit = opened.as_ref().ok().map(|(paykit, _)| paykit);
+        self.note_usable(creator, &opened, paykit);
         let (paykit, store) = opened?;
-        Ok(OpenApp::new(id, paykit, store))
+        let mut open = OpenApp::new(id, paykit, store);
+        open.restoring = app.restore_due;
+        Ok(open)
     }
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
@@ -580,15 +660,15 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit).await;
-        let (unclear, all_sent) = match &read {
+        let (unclear, complete) = match &read {
             // Nothing is being sent now, because that takes the app as well.
-            Ok(all_sent) => (requests.unclear(&creator).await?, *all_sent),
+            Ok(complete) => (requests.unclear(&creator).await?, *complete),
             // The buyer's answer can be in what the app hasn't read. And what a removed app
             // couldn't send is gone with it, although it has a record of it.
             Err(_) => (Vec::new(), false),
         };
         // Also after a failed read, which can have taken some answers before it failed.
-        let recorded = record_news(app, &requests, &creator, unclear, all_sent).await;
+        let recorded = record_news(app, &requests, &creator, unclear, complete).await;
         let finished = match read {
             Ok(_) => true,
             // The wait says when it's worth reading on.
@@ -608,7 +688,7 @@ async fn record_news(
     requests: &SellerRequests,
     creator: &CreatorPubky,
     unclear: Vec<UnclearRequest>,
-    all_sent: bool,
+    complete: bool,
 ) -> Result<bool, SellerAppError> {
     let mut activity = match app.paykit.payee_activity().await {
         Ok(activity) => activity,
@@ -617,7 +697,7 @@ async fn record_news(
         Err(error) => return Err(error.into()),
     };
     // The request of an order can still wait. Another one could look like it until then.
-    let decided = if all_sent && !unclear.is_empty() {
+    let decided = if complete && !unclear.is_empty() {
         look_up(&mut app.paykit, unclear, &mut activity).await
     } else {
         Ok((Vec::new(), true))
@@ -659,12 +739,12 @@ async fn record_news(
         app.recorded = answers;
     }
     app.proven = proven;
-    // Another app of the seller can have credited a transfer. And what this one couldn't send can
-    // still become a credit, so until then a missing receipt says nothing.
+    // Another app of the seller can have credited a transfer. And what waits in this one can still
+    // become a credit, so until then a missing receipt says nothing.
     let credits: Vec<_> = activity
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
-        .filter(|(request, credited)| app.proven.contains(request) && (*credited || all_sent))
+        .filter(|(request, credited)| app.proven.contains(request) && (*credited || complete))
         .collect();
     requests.settle_credits(creator, &credits).await?;
     decided.map(|(_, looked_up_all)| looked_up_all && recorded_all)
