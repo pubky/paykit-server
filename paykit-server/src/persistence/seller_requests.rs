@@ -7,8 +7,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, invoices::InvoicePaymentRecordV1,
-    seller_app_state::SellerAppStore, seller_apps::READ_BEFORE, usdt_orders::StoredProof,
+    PersistenceError,
+    bitcoin_orders::PAID_ORDERS,
+    identity_key,
+    invoices::InvoicePaymentRecordV1,
+    seller_app_state::SellerAppStore,
+    seller_apps::{READ_BEFORE, SellerApps},
+    usdt_orders::StoredProof,
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -1038,9 +1043,46 @@ impl SellerRequests {
 
     /// Records that Paykit is asked now to credit a USDT transfer to its order. From here on it may
     /// have done so, until something shows how that ended. `false`: the transfer doesn't pay the order
-    /// any more, or it isn't known yet how an earlier try with it ended, for this order or another.
+    /// any more, or it isn't known yet how an earlier try with it ended, for this order or another, or
+    /// whether it has paid a seller who still has to be restored.
     pub async fn start_credit(&self, request: &OwedRequest) -> Result<bool, PersistenceError> {
+        if self.awaits_restore(request).await? {
+            return Ok(false);
+        }
         self.set_credit(request.id, false, true).await
+    }
+
+    /// Whether another seller still has to be restored who takes USDT at the address of this order:
+    /// only their app knows what they were paid for after the copy of the database was made. They may
+    /// never come back, so once the server no longer waits for a proof of the order either, it is
+    /// left to its seller.
+    async fn awaits_restore(&self, request: &OwedRequest) -> Result<bool, PersistenceError> {
+        let apps = SellerApps::new(&self.pool, Arc::clone(&self.crypto));
+        let addresses = apps.usdt_addresses_to_restore().await?;
+        if addresses.is_empty() {
+            return Ok(false);
+        }
+        let (envelope, named, creator, counts): (Vec<u8>, Vec<u8>, Vec<u8>, bool) = sqlx::query_as(
+            "SELECT proof.proof_envelope, proof.transfer_lookup_hash,
+                    creators.creator_lookup_hash, (outbox.usdt_proof_until > NOW()) IS TRUE
+             FROM usdt_proofs proof
+             JOIN outbox ON outbox.id = proof.outbox_id
+             JOIN creators ON creators.id = outbox.creator_id
+             WHERE proof.outbox_id = $1",
+        )
+        .bind(request.id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let creator = creator.as_slice().try_into().map(LookupHash::from_bytes);
+        let creator = creator.map_err(|_| PersistenceError::CorruptOrMissing)?;
+        let proof = StoredProof::open(&self.crypto, creator, request.id, envelope, &named)?;
+        let to = proof.transfer.map(|transfer| transfer.recipient);
+        let waits = to.is_some_and(|to| addresses.contains(&to));
+        if waits && !counts {
+            self.given(request, false).await?;
+        }
+        Ok(waits)
     }
 
     /// Records that Paykit has credited a USDT transfer to its order, which makes the order paid.

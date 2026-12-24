@@ -283,7 +283,8 @@ small, and otherwise one of:
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
   A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
   order that isn't paid otherwise can still be canceled then. It is the same if another seller here
-  with the same address tried to credit the transfer, and nobody knows how that ended.
+  with the same address tried to credit the transfer, and nobody knows how that ended, or if one
+  [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
 The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
@@ -663,8 +664,9 @@ It then restores each Creator's app before it goes on with it.
 4. **Wait until every Creator is restored.** The log says at the start how many there are
    (`paykit_database_restored`), then `paykit_seller_restored` for each of them, and once a minute
    how many still wait (`paykit_sellers_not_restored`). One who waits, because their Dispatch or the
-   Electrum server doesn't answer, holds up nobody else, but can't get new orders until then. One
-   whose app can't go on has to connect again.
+   Electrum server doesn't answer, can't get new orders until then. They hold up nobody else, except
+   the USDT payments of a Creator with the same address, see below. One whose app can't go on has to
+   connect again.
 5. **Remove `PAYKIT_DATABASE_RESTORED_AT`.** A further start with the same time restores nobody
    again. The next time that the database is put back needs a time of its own.
 
@@ -675,6 +677,7 @@ What becomes of the orders:
 | A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
 | A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
 | A prepared order | Is voided. |
+| A USDT payment that isn't credited yet | Waits for every other Creator with the same USDT address to be restored: only their app knows whether the transfer has paid them since the copy. Until then the order stays `detected`, and can't expire or be canceled. If one of them still isn't restored one day after its payment deadline, the order stays unpaid and shows the transfer with `seller_disconnected`, so the seller decides. |
 | The next address of a Creator | Is 20 after the last one that the copy, a request in the Creator's app or a payment on the chain knows, so no two orders share one. |
 
 What the copy doesn't have stays lost:

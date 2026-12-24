@@ -6,15 +6,17 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+use alloy_primitives::Address;
 use async_trait::async_trait;
 use axum::http::StatusCode;
+use common::marketplace_rig::USDT_ADDRESS;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Payment, ask, assert_order, damage_record, invoices, lock, locks_order,
-    locks_order_v2, market, now, pay_with, prepared_order, prove_payment_of, receipted, references,
-    shop, shop_order, shop_status, usdt_order,
+    locks_order_v2, market, now, pass_pause, pay_with, prepared_order, prove_payment_of, receipted,
+    references, shop, shop_order, shop_status, usdt_order,
 };
 use paykit_sdk_v02::{
-    Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    Asset, Decimal, Paykit, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference, RequestDestination, RequestDraft, RequestStatus,
 };
 use paykit_server::{
@@ -42,11 +44,14 @@ use pubky_dispatch_client::{
     app::HomeserverReader,
     transport::{BoxFuture, TransportError},
 };
-use sellers::{Buyer, SellerWallet, World, account, run, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Notify;
-use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
+use usdt::{
+    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, look, report_transfer, request_of,
+    seen,
+};
 use uuid::Uuid;
 
 mod common;
@@ -605,6 +610,182 @@ fn a_transfer_that_was_used_after_the_copy_pays_no_other_order() {
             }
         }
         assert_eq!(receipted(&mut buyer).await, ["lost", "paid"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller connects in this Bitkit of theirs, and takes USDT at `address`.
+async fn connect_with_usdt(
+    world: &mut World,
+    bitkit: &Paykit,
+    seller: &mut SellerWallet,
+    address: &str,
+) {
+    world.setups.usdt = true;
+    let known = world.stored(&seller.creator).await.is_some();
+    let mut setup = world.begin(known.then_some(&seller.creator)).await;
+    let address = address.parse::<Address>().unwrap().into_array();
+    world
+        .answer_in(bitkit, seller, setup.url(), Some(&address))
+        .await;
+    let connected = world.setups.complete(&mut setup, WAIT).await;
+    assert_eq!(connected, Ok(Some(seller.creator.clone())));
+}
+
+/// Two sellers with one USDT address. There is a third with another. The first one's Bitkit can
+/// credit payments.
+struct SharedAddress {
+    first: SellerWallet,
+    bitkit: Paykit,
+    second: SellerWallet,
+    buyer: Buyer,
+    arbitrum: Arbitrum,
+}
+
+impl SharedAddress {
+    async fn new(world: &mut World) -> (Self, Arc<SellerOrders>) {
+        let (mut first, mut buyer, orders) = market(world).await;
+        pay_with(world, USDT_ENDPOINT);
+        let arbitrum = Arbitrum::start().await;
+        let rail = BitkitRail::new(world, &arbitrum);
+        let bitkit = world.sellers_bitkit_on(&mut first, rail).await;
+        connect_with_usdt(world, &bitkit, &mut first, USDT_ADDRESS).await;
+        let mut second = world.seller("second", 1).await;
+        let mut third = world.seller("third", 2).await;
+        let another = "0x3333333333333333333333333333333333333333";
+        for (seller, address) in [(&mut second, USDT_ADDRESS), (&mut third, another)] {
+            let bitkit = world.sellers_bitkit(seller).await;
+            connect_with_usdt(world, &bitkit, seller, address).await;
+        }
+        buyer.allow(&second).await;
+        let market = Self {
+            first,
+            bitkit,
+            second,
+            buyer,
+            arbitrum,
+        };
+        (market, orders)
+    }
+
+    /// The buyer pays the order with this reference in USDT, and doesn't say so yet.
+    async fn pay(&mut self, reference: &str) -> Transfer {
+        let address = account_of(&request_of(&mut self.buyer, reference).await);
+        self.arbitrum
+            .transfer(&Account::new(1), address, PRICE, now())
+    }
+
+    /// The buyer reports this transfer for the order with this reference.
+    async fn report(&mut self, world: &World, first: bool, reference: &str, transfer: Transfer) {
+        let seller = if first { &self.first } else { &self.second };
+        let account = Account::new(1);
+        report_transfer(
+            world,
+            &mut self.buyer,
+            seller,
+            reference,
+            &account,
+            transfer,
+        )
+        .await;
+    }
+
+    /// The server reads the seller's news, asks the chain, and gives the buyer what they are owed.
+    async fn settle(&self, world: &World, orders: &Arc<SellerOrders>, first: bool) {
+        let seller = if first { &self.first } else { &self.second };
+        orders.feeds().read(&seller.creator).await.unwrap();
+        look(world, &self.arbitrum).await;
+        pass_pause(world).await;
+        orders.give(&seller.creator).await.unwrap();
+    }
+
+    /// What the Shop sees of an order of the second seller: whether it is paid, and of its transfer
+    /// whether it counts, is confirmed, and why it isn't credited.
+    async fn seen(&self, world: &World, id: Uuid) -> (bool, Option<(bool, bool, Option<String>)>) {
+        let seen = seen(world, &self.second.creator, id).await;
+        let usdt = seen.usdt;
+        let usdt = usdt.map(|usdt| (usdt.amount_matched, usdt.confirmed, usdt.not_credited));
+        (seen.paid, usdt)
+    }
+}
+
+/// The transfer pays the order, and Paykit hasn't credited it yet.
+fn waits() -> (bool, Option<(bool, bool, Option<String>)>) {
+    (false, Some((true, false, None)))
+}
+
+/// A server that hasn't read what the first seller's app did after the copy doesn't know which
+/// transfers it has credited.
+#[test]
+fn a_transfer_waits_for_the_other_seller_with_its_address_to_be_restored() {
+    run(async |mut world| {
+        let (mut market, orders) = SharedAddress::new(&mut world).await;
+        usdt_order(&world, &market.first.creator, &market.buyer, "credited").await;
+        let mut ids = Vec::new();
+        for reference in ["again", "new"] {
+            ids.push(usdt_order(&world, &market.second.creator, &market.buyer, reference).await);
+        }
+        for seller in [&market.first, &market.second] {
+            orders.send(&seller.creator).await.unwrap();
+        }
+        world.back_up().await;
+        let used = market.pay("credited").await;
+        market.report(&world, true, "credited", used).await;
+        market.settle(&world, &orders, true).await;
+        assert_eq!(receipted(&mut market.buyer).await, ["credited"]);
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert_eq!(restores_due(&world).await, 3);
+        market.report(&world, false, "again", used).await;
+        let paid = market.pay("new").await;
+        market.report(&world, false, "new", paid).await;
+        for _ in 0..2 {
+            market.settle(&world, &orders, false).await;
+            for id in &ids {
+                assert_eq!(market.seen(&world, *id).await, waits());
+            }
+        }
+        assert_eq!(receipted(&mut market.buyer).await, ["credited"]);
+
+        // Nobody waits for the third seller, who has another address.
+        market.settle(&world, &orders, true).await;
+        assert_eq!(restores_due(&world).await, 1);
+        market.settle(&world, &orders, false).await;
+        assert_eq!(market.seen(&world, ids[0]).await, (false, None));
+        assert!(market.seen(&world, ids[1]).await.0);
+        assert_eq!(receipted(&mut market.buyer).await, ["credited", "new"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The first seller's app may never tell. Then the second one decides.
+#[test]
+fn a_transfer_waits_for_another_seller_only_as_long_as_its_order_counts() {
+    run(async |mut world| {
+        let (mut market, orders) = SharedAddress::new(&mut world).await;
+        let creator = market.second.creator.clone();
+        let id = usdt_order(&world, &creator, &market.buyer, "order").await;
+        orders.send(&creator).await.unwrap();
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        let paid = market.pay("order").await;
+        market.report(&world, false, "order", paid).await;
+        market.settle(&world, &orders, false).await;
+        assert_eq!(market.seen(&world, id).await, waits());
+        let (refused, _) = ask(&world, &creator, id, "cancel").await;
+        assert_eq!(refused, StatusCode::CONFLICT);
+
+        sqlx::query("UPDATE outbox SET usdt_proof_until = NOW()")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        market.settle(&world, &orders, false).await;
+        let for_the_seller = Some((false, true, Some("seller_disconnected".to_owned())));
+        assert_eq!(market.seen(&world, id).await, (false, for_the_seller));
+        assert!(receipted(&mut market.buyer).await.is_empty());
+        let (canceled, _) = ask(&world, &creator, id, "cancel").await;
+        assert_eq!(canceled, StatusCode::OK);
         world.database.cleanup().await;
     });
 }
