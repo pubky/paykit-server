@@ -686,11 +686,12 @@ What the copy doesn't have stays lost:
   buyer can still pay it: the money reaches the Creator, but no order shows it and the buyer gets no
   Receipt. A reader who paid for a lock like this sees it as pending until the deadline. It never
   opens by itself, and to buy it again is to pay twice. So tell the Creators concerned: they can see
-  the payment in their wallet, and refund it or send the content some other way.
-  `requests_without_order` in `paykit_seller_restored` says how many requests of a Creator have no
-  order here, but the log names no Creator. Whose they are shows in the orders for which Locks or
-  the shop now gets a `404`. A service that prepares and activates such an order again makes a new
-  one, and its buyer gets a second request.
+  the payment in their wallet, and refund it or send the content some other way. A USDT transfer
+  that Paykit has credited to it pays no other order. `requests_without_order` in
+  `paykit_seller_restored` says how many requests of a Creator have no order here, but the log names
+  no Creator. Whose they are shows in the orders for which Locks or the shop now gets a `404`. A
+  service that prepares and activates such an order again makes a new one, and its buyer gets a
+  second request.
 - **A Creator who connected after the copy** connects again. First they remove the shop's app in
   Bitkit.
 - **Another account or USDT address** that a Creator has given since. New orders name the earlier

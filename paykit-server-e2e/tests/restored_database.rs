@@ -49,8 +49,8 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Notify;
 use usdt::{
-    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, look, report_transfer, request_of,
-    seen,
+    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, report_transfer,
+    request_of, seen,
 };
 use uuid::Uuid;
 
@@ -786,6 +786,51 @@ fn a_transfer_waits_for_another_seller_only_as_long_as_its_order_counts() {
         assert!(receipted(&mut market.buyer).await.is_empty());
         let (canceled, _) = ask(&world, &creator, id, "cancel").await;
         assert_eq!(canceled, StatusCode::OK);
+        world.database.cleanup().await;
+    });
+}
+
+/// Only the first seller's app still knows the order that it paid.
+#[test]
+fn a_transfer_that_was_credited_to_a_lost_order_pays_no_other_seller() {
+    run(async |mut world| {
+        let (mut market, orders) = SharedAddress::new(&mut world).await;
+        let mut ids = Vec::new();
+        for reference in ["again", "found first"] {
+            ids.push(usdt_order(&world, &market.second.creator, &market.buyer, reference).await);
+        }
+        orders.send(&market.second.creator).await.unwrap();
+        world.back_up().await;
+        let mut used = Vec::new();
+        for lost in ["credited", "credited later"] {
+            usdt_order(&world, &market.first.creator, &market.buyer, lost).await;
+            orders.send(&market.first.creator).await.unwrap();
+            let transfer = market.pay(lost).await;
+            market.report(&world, true, lost, transfer).await;
+            used.push(transfer);
+            if lost == "credited" {
+                market.settle(&world, &orders, true).await;
+            }
+        }
+        assert_eq!(receipted(&mut market.buyer).await, ["credited"]);
+
+        let (orders, _) = start_restored(&mut world).await;
+        market.settle(&world, &orders, true).await;
+        market.report(&world, false, "again", used[0]).await;
+        market.settle(&world, &orders, false).await;
+        assert_eq!(market.seen(&world, ids[0]).await, (false, None));
+
+        market.report(&world, false, "found first", used[1]).await;
+        orders.feeds().read(&market.second.creator).await.unwrap();
+        look(&world, &market.arbitrum).await;
+        assert_eq!(market.seen(&world, ids[1]).await, waits());
+        credit_in(&mut market.bitkit, "credited later").await;
+        market.settle(&world, &orders, true).await;
+        market.settle(&world, &orders, false).await;
+        assert_eq!(market.seen(&world, ids[1]).await, (false, None));
+        let mut receipts = receipted(&mut market.buyer).await;
+        receipts.sort();
+        assert_eq!(receipts, ["credited", "credited later"]);
         world.database.cleanup().await;
     });
 }

@@ -311,15 +311,18 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// How many of these requests belong to no order.
-    pub async fn without_order(&self, requests: &[[u8; 32]]) -> Result<i64, PersistenceError> {
+    /// Which of these requests belong to no order.
+    pub async fn without_order(
+        &self,
+        requests: &[[u8; 32]],
+    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
         let requests: Vec<_> = requests.iter().map(<[u8; 32]>::as_slice).collect();
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM UNNEST($1::BYTEA[]) AS request(hash)
+            "SELECT hash FROM UNNEST($1::BYTEA[]) AS request(hash)
              WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.request_hash = request.hash)",
         )
         .bind(requests)
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(unavailable)
     }
@@ -832,6 +835,29 @@ impl SellerRequests {
         .await
         .map(|_| ())
         .map_err(unavailable)
+    }
+
+    /// Records the transfers that Paykit has credited to these requests, if there is no order for them
+    /// here. They pay no other order then.
+    pub async fn take_transfers(
+        &self,
+        credited: &[([u8; 32], ProvenTransfer)],
+    ) -> Result<(), PersistenceError> {
+        if credited.is_empty() {
+            return Ok(());
+        }
+        let requests: Vec<_> = credited.iter().map(|(request, _)| *request).collect();
+        let without_order = self.without_order(&requests).await?;
+        for (request, transfer) in credited {
+            if !without_order.contains(request) {
+                continue;
+            }
+            let named = transfer.signed.identity.as_bytes();
+            let named = self.crypto.usdt_transfer_lookup_hash(named);
+            let mut database = self.pool.acquire().await.map_err(unavailable)?;
+            StoredProof::take_transfer(&mut database, named.as_bytes(), None).await?;
+        }
+        Ok(())
     }
 
     async fn record_answers(

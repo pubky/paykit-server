@@ -84,8 +84,8 @@ struct OpenApp {
     /// The buyers' answers that are on their orders, or get there along with their requests. After
     /// loading the app none is known to be, because the server can have stopped in between.
     recorded: Vec<Answer>,
-    /// The requests with a proof in USDT that has been read.
-    proven: HashSet<[u8; 32]>,
+    /// The requests with a proof in USDT that has been read, and whether they had a receipt then.
+    proven: HashMap<[u8; 32], bool>,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
 }
@@ -98,7 +98,7 @@ impl OpenApp {
             store,
             used_at: Instant::now(),
             recorded: Vec::new(),
-            proven: HashSet::new(),
+            proven: HashMap::new(),
             restoring: false,
         }
     }
@@ -422,7 +422,7 @@ impl SellerFeeds {
         }
         tracing::info!(
             event = "paykit_seller_restored",
-            requests_without_order = without_order,
+            requests_without_order = without_order.len(),
             "A seller goes on after the database was put back to an earlier copy"
         );
         Ok(())
@@ -682,7 +682,7 @@ fn read_news(
 
 /// Records what became of the `unclear` requests, and what the buyers have answered since the last
 /// time. The app can take an answer at any use, and doesn't tell of each. Returns `false` if trouble
-/// that can pass left one of those requests unclear.
+/// that can pass left one of those requests unclear, or the proof of a USDT payment unread.
 async fn record_news(
     app: &mut OpenApp,
     requests: &SellerRequests,
@@ -725,7 +725,9 @@ async fn record_news(
     let UsdtProofs {
         proven,
         unread,
+        come_later,
         transfers,
+        credited,
     } = usdt_proofs(app, &activity).await;
     // The transfer that a proof names is recorded together with the answer.
     let answers: Vec<_> = activity
@@ -738,26 +740,31 @@ async fn record_news(
     {
         app.recorded = answers;
     }
+    requests.take_transfers(&credited).await?;
     app.proven = proven;
     // Another app of the seller can have credited a transfer. And what waits in this one can still
     // become a credit, so until then a missing receipt says nothing.
     let credits: Vec<_> = activity
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
-        .filter(|(request, credited)| app.proven.contains(request) && (*credited || complete))
+        .filter(|(request, credited)| app.proven.contains_key(request) && (*credited || complete))
         .collect();
     requests.settle_credits(creator, &credits).await?;
-    decided.map(|(_, looked_up_all)| looked_up_all && recorded_all)
+    decided.map(|(_, looked_up_all)| looked_up_all && recorded_all && !come_later)
 }
 
 /// The requests that offer USDT and have a proof, also those that have ended.
 #[derive(Default)]
 struct UsdtProofs {
-    proven: HashSet<[u8; 32]>,
+    proven: HashMap<[u8; 32], bool>,
     /// Those whose proof can't be read now.
     unread: HashSet<[u8; 32]>,
+    /// Whether one of these can be read another time, without anybody doing something.
+    come_later: bool,
     /// The transfers that the new proofs name.
     transfers: Vec<([u8; 32], ProvenTransfer)>,
+    /// Those of them that Paykit has credited to their request.
+    credited: Vec<([u8; 32], ProvenTransfer)>,
 }
 
 /// A proof has to be read while the seller has the app: only it says which order a transfer is for.
@@ -774,16 +781,25 @@ async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
         if !offers_usdt || sale.attempt_id.is_none() {
             continue;
         }
-        if !app.proven.contains(&request) {
-            // Trouble with one order doesn't hold up the others. It is read again the next time.
-            let Ok(record) = seller_app::activity(&app.paykit, &sale.record).await else {
-                found.unread.insert(request);
-                continue;
+        let receipted = sale.status == PayeeStatus::Receipted;
+        if app.proven.get(&request) != Some(&receipted) {
+            let record = match seller_app::activity(&app.paykit, &sale.record).await {
+                Ok(record) => record,
+                // Trouble with one order doesn't hold up the others. It is read again the next time.
+                Err(error) => {
+                    found.unread.insert(request);
+                    found.come_later |= error.is_wait();
+                    continue;
+                }
             };
-            let transfer = usdt_transfer(&record).map(|transfer| (request, transfer));
-            found.transfers.extend(transfer);
+            if let Some(transfer) = usdt_transfer(&record) {
+                if receipted {
+                    found.credited.push((request, transfer.clone()));
+                }
+                found.transfers.push((request, transfer));
+            }
         }
-        found.proven.insert(request);
+        found.proven.insert(request, receipted);
     }
     found
 }
