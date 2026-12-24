@@ -530,6 +530,7 @@ impl InvoiceStore {
                     invoices.payment_expired_at IS NOT NULL
                     OR first_evidence.invoice_id IS NULL
                        AND invoices.first_amount_matched_outpoint_lookup_hash IS NOT NULL
+                       AND invoices.first_amount_matched_observed_at >= invoices.payment_deadline
                        AND NOT {TRANSFER_CREDITED}
                         AS payment_expired,
                     {REQUEST_STATE} AS request_state,
@@ -612,7 +613,8 @@ impl InvoiceStore {
         };
         // Locks counts only the confirmations that a Bitcoin payment has by the deadline. One that
         // settled the invoice later is expired for it, or else it would never delete a lock whose
-        // drain has waited for that payment. A credited USDT transfer pays the invoice all the same.
+        // drain has waited for that payment. A USDT transfer pays the invoice all the same: Paykit
+        // has credited it, or it settled the invoice before, on Paykit v0.1.
         let payment_state = if row.payment_expired {
             "expired"
         } else {

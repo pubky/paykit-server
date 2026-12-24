@@ -4,8 +4,12 @@
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
+use bitcoin::{Txid, hashes::Hash};
 use common::marketplace_rig::{ACTIVATE, CANCEL, PREPARE, STATUS};
-use orders::{BITCOIN, now, pay_request, pay_with, references};
+use orders::{
+    BITCOIN, HOUR, market, now, pay_request, pay_with, prepared_order, references, shop_order,
+    wait_for,
+};
 use paykit_server::{
     config::{Config, OPEN_USDT_ORDERS, UsdtConfig},
     crypto::{EncryptedEnvelope, EnvelopeContext},
@@ -14,9 +18,10 @@ use paykit_server::{
     startup::{StartupError, initialize_database},
 };
 use running::{Chain, Running};
-use sellers::{Buyer, SellerWallet, WAIT, World, account, run_in, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, run, run_in, stored_account};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use usdt::{Account, Arbitrum, PRICE, account_of, report_transfer};
 use uuid::Uuid;
 use v01::{LAST_MIGRATION, Left, Order, everything, old_migrator};
@@ -42,21 +47,25 @@ const LOCKS_REQUEST: &str = "/payment-requests/status";
 const DRAINED: &str = "/payment-request-drain-lookups";
 /// The orders that a buyer can still have paid in USDT without the server's knowledge. Locks
 /// invoices offer USDT whenever the seller takes it.
-const OPEN_IN_USDT: [&str; 9] = [
+const OPEN_IN_USDT: [&str; 10] = [
     "drained-accepted",
     "drained-proposed",
     "locks-proposed",
     "locks-sent",
     "locks-tried",
     "locks-usdt-open",
+    "usdt-expired",
     "usdt-open",
     "usdt-sent",
     "usdt-unproven",
 ];
 
-/// Runs `test` on the old database.
+/// Runs `test` on the old database. The order there that ended without a payment has ended just now.
 fn before<F: Future<Output = ()>>(test: impl FnOnce(World, Left) -> F + Send + 'static) {
-    run_in(v01::left, async |(world, left)| test(world, left).await);
+    run_in(v01::left, async |(world, left)| {
+        end_time_to_pay(&world, &left, &["usdt-expired"], "0 days").await;
+        test(world, left).await;
+    });
 }
 
 /// The new server's configuration. The operator has confirmed this many open USDT orders.
@@ -509,7 +518,7 @@ fn open_usdt_orders_stop_the_move_until_their_number_is_confirmed() {
             (Some(""), None),
             (Some("all"), None),
             (Some("0"), Some(0)),
-            (Some("8"), Some(8)),
+            (Some("9"), Some(9)),
         ] {
             let config = config(&world, &arbitrum, confirmed);
             let error = initialize(&config).await.unwrap_err();
@@ -522,8 +531,8 @@ fn open_usdt_orders_stop_the_move_until_their_number_is_confirmed() {
             let wanted = format!("{OPEN_USDT_ORDERS} to at least {}", OPEN_IN_USDT.len());
             assert!(message.contains(&wanted), "{message}");
             assert_eq!(
-                message.contains("only 8 are"),
-                number == Some(8),
+                message.contains("only 9 are"),
+                number == Some(9),
                 "{message}"
             );
             assert_eq!(everything(database).await, old);
@@ -539,23 +548,34 @@ fn open_usdt_orders_stop_the_move_until_their_number_is_confirmed() {
     });
 }
 
-/// Ends the time in which these orders can be paid.
-async fn end_time_to_pay(world: &World, left: &Left, names: &[&str]) {
+/// Makes it so that the time to pay these orders ended `ago`. The server reads a Shop order that is
+/// made older for this only until it has moved.
+async fn end_time_to_pay(world: &World, left: &Left, names: &[&str], ago: &str) {
     for name in names {
         let order = &left.orders[*name];
         let over = sqlx::query(match order.kind.as_str() {
             "shop" => {
                 "UPDATE marketplace_payment_preparations
-                 SET payment_deadline = activated_at + INTERVAL '1 second' WHERE id = $1"
+                 SET prepared_at = prepared_at - $2::INTERVAL,
+                     prepare_expires_at = prepare_expires_at - $2::INTERVAL,
+                     activated_at = activated_at - $2::INTERVAL,
+                     payment_deadline = NOW() - $2::INTERVAL
+                 WHERE id = $1"
             }
             _ => {
                 "UPDATE invoices
-                 SET payment_window_seconds = proposal_acceptance_seconds + 1,
-                     payment_deadline = proposal_expires_at + INTERVAL '1 second'
+                 SET invoice_created_at = invoice_created_at - $2::INTERVAL,
+                     proposal_expires_at = proposal_expires_at - $2::INTERVAL,
+                     payment_window_seconds = age,
+                     payment_deadline = invoice_created_at + age * INTERVAL '1 second'
+                                        - $2::INTERVAL
+                 FROM (SELECT EXTRACT(EPOCH FROM NOW() - invoice_created_at)::BIGINT AS age
+                       FROM invoices WHERE id = $1) AS invoice
                  WHERE id = $1"
             }
         })
         .bind(order.id)
+        .bind(ago)
         .execute(world.database.pool())
         .await
         .unwrap();
@@ -563,11 +583,34 @@ async fn end_time_to_pay(world: &World, left: &Left, names: &[&str]) {
     }
 }
 
+/// Changes one row that belongs to this order.
+async fn change(world: &World, left: &Left, name: &str, change: &str) {
+    let changed = sqlx::query(change)
+        .bind(left.orders[name].id)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 1, "{name}: {change}");
+}
+
+/// What the old server stored for every request of a buyer that it couldn't reach for a while,
+/// unless they had declined it.
+const OUT_OF_REACH: &str = "UPDATE payment_request_lifecycles
+    SET request_state = 'recovery_required' WHERE $1 IN (invoice_id, marketplace_preparation_id)";
+
+/// How many orders have to be confirmed. Finding that out changes nothing.
+async fn open_usdt_orders(world: &World, arbitrum: &Arbitrum) -> u64 {
+    match initialize(&config(world, arbitrum, None)).await {
+        Err(StartupError::OpenUsdtOrders { open, .. }) => open,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The number can only fall once the old server has stopped, so by now the operator's may be higher.
 #[test]
 fn a_number_above_that_of_the_open_usdt_orders_confirms_them() {
     before(async |world, left| {
-        end_time_to_pay(&world, &left, &OPEN_IN_USDT[..1]).await;
+        end_time_to_pay(&world, &left, &OPEN_IN_USDT[..1], "2 days").await;
         let arbitrum = Arbitrum::start().await;
         let config = config(&world, &arbitrum, Some(&OPEN_IN_USDT.len().to_string()));
         assert_eq!(initialize(&config).await, Ok(()));
@@ -578,19 +621,291 @@ fn a_number_above_that_of_the_open_usdt_orders_confirms_them() {
 #[test]
 fn a_number_without_an_open_usdt_order_stops_nothing() {
     before(async |world, left| {
-        end_time_to_pay(&world, &left, &OPEN_IN_USDT).await;
-        // Nobody waits for the payment of an order that the Shop has settled.
-        sqlx::query(
-            "UPDATE marketplace_payment_preparations
-             SET business_outcome = 'refunded', resolved_at = NOW() WHERE id = $1",
-        )
-        .bind(left.orders["usdt-unproven"].id)
-        .execute(world.database.pool())
-        .await
-        .unwrap();
+        for name in OPEN_IN_USDT {
+            if left.orders[name].kind == "shop" {
+                // Nobody waits for the payment of an order that the Shop has settled.
+                let settled = "UPDATE marketplace_payment_preparations
+                     SET business_outcome = 'refunded', resolved_at = NOW() WHERE id = $1";
+                change(&world, &left, name, settled).await;
+            } else {
+                end_time_to_pay(&world, &left, &[name], "2 days").await;
+            }
+        }
         let arbitrum = Arbitrum::start().await;
         let config = config(&world, &arbitrum, Some("9"));
         assert_eq!(initialize(&config).await, Ok(()));
+        world.database.cleanup().await;
+    });
+}
+
+/// The proof of a payment in time can come later than the deadline.
+#[test]
+fn an_order_is_open_until_a_day_after_its_deadline() {
+    before(async |world, left| {
+        let arbitrum = Arbitrum::start().await;
+        let mut open = OPEN_IN_USDT.len() as u64;
+        for name in ["usdt-open", "usdt-sent", "locks-usdt-open", "locks-sent"] {
+            end_time_to_pay(&world, &left, &[name], "23 hours").await;
+            assert_eq!(open_usdt_orders(&world, &arbitrum).await, open, "{name}");
+            end_time_to_pay(&world, &left, &[name], "25 hours").await;
+            open -= 1;
+            assert_eq!(open_usdt_orders(&world, &arbitrum).await, open, "{name}");
+        }
+        // Their buyers had not answered when the time to do so was over. The answer may still come.
+        for name in ["usdt-expired", "locks-proposed"] {
+            let expired = "UPDATE payment_request_lifecycles SET request_state = 'proposal_expired'
+                 WHERE $1 IN (invoice_id, marketplace_preparation_id)";
+            change(&world, &left, name, expired).await;
+            assert_eq!(open_usdt_orders(&world, &arbitrum).await, open, "{name}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The server knows of a payment in USDT only from the buyer's proof. One that it had, for a
+/// transfer that the node didn't show, may be of an order whose time is over. So may one that the
+/// old server had before it lost touch with the buyer.
+#[test]
+fn an_order_that_may_have_a_proof_counts_long_after_its_deadline() {
+    before(async |world, left| {
+        end_time_to_pay(&world, &left, &OPEN_IN_USDT, "2 days").await;
+        let arbitrum = Arbitrum::start().await;
+        // `usdt-unproven`.
+        assert_eq!(open_usdt_orders(&world, &arbitrum).await, 1);
+        for (name, open) in [
+            ("usdt-unproven", 1),
+            ("usdt-open", 2),
+            ("locks-usdt-open", 3),
+            // Paid, or not for USDT.
+            ("usdt-paid", 3),
+            ("locks-usdt-paid", 3),
+            ("usdt-paid-in-bitcoin", 3),
+            ("accepted", 3),
+        ] {
+            change(&world, &left, name, OUT_OF_REACH).await;
+            assert_eq!(open_usdt_orders(&world, &arbitrum).await, open, "{name}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// What the old server stored about a USDT transfer. The sender follows.
+#[derive(Serialize, Deserialize)]
+struct Found {
+    identity: String,
+    amount: u64,
+    timestamp: OffsetDateTime,
+}
+
+/// Makes the USDT transfer that the old server has found for this order another one.
+async fn change_transfer(world: &World, order: &Order, change: impl FnOnce(&mut Found)) {
+    let (transfer, stored): (Uuid, Vec<u8>) = sqlx::query_as(
+        "SELECT id, observation_envelope FROM usdt_observations
+         WHERE $1 IN (invoice_id, marketplace_preparation_id)",
+    )
+    .bind(order.id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap();
+    let creator = pubky(world, &order.seller);
+    let creator = world.crypto.lookup_hash(creator.as_bytes());
+    let context = match order.kind.as_str() {
+        "shop" => EnvelopeContext::usdt_observation_for_marketplace(creator, transfer, order.id),
+        _ => EnvelopeContext::usdt_observation(creator, transfer, order.id),
+    };
+    let stored = EncryptedEnvelope::from_bytes(stored);
+    let stored = world.crypto.decrypt(&context, &stored).unwrap();
+    let (mut found, sender): (Found, _) = postcard::take_from_bytes(&stored).unwrap();
+    change(&mut found);
+    let changed = [&postcard::to_allocvec(&found).unwrap(), sender].concat();
+    let changed = world.crypto.encrypt(&context, &changed).unwrap();
+    sqlx::query("UPDATE usdt_observations SET observation_envelope = $2 WHERE id = $1")
+        .bind(transfer)
+        .bind(changed.as_bytes())
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn only_a_payment_that_counts_makes_an_order_not_open() {
+    before(async |world, left| {
+        let arbitrum = Arbitrum::start().await;
+        let mut counted = vec![("as it was", open_usdt_orders(&world, &arbitrum).await)];
+
+        change_transfer(&world, &left.orders["usdt-paid"], |found| found.amount -= 1).await;
+        counted.push(("too little", open_usdt_orders(&world, &arbitrum).await));
+        let locks = &left.orders["locks-usdt-paid"];
+        change_transfer(&world, locks, |found| found.timestamp = now() + HOUR).await;
+        end_time_to_pay(&world, &left, &["locks-usdt-paid"], "0 days").await;
+        counted.push(("too late", open_usdt_orders(&world, &arbitrum).await));
+        for (name, step, sql) in [
+            (
+                "usdt-final",
+                "for a request of which it isn't known when it went out",
+                "UPDATE payment_request_lifecycles SET proposal_recorded_at = NULL
+                 WHERE marketplace_preparation_id = $1",
+            ),
+            (
+                "usdt-paid-in-bitcoin",
+                "Bitcoin that came too late",
+                "DELETE FROM marketplace_timely_amount_matched_outpoints WHERE preparation_id = $1",
+            ),
+            (
+                "locks-paid",
+                "the same for Locks",
+                "DELETE FROM invoice_timely_amount_matched_outpoints WHERE invoice_id = $1",
+            ),
+            (
+                "usdt-open",
+                "given up by the old server after it had arrived",
+                "UPDATE outbox SET status = 'permanently_failed', error_class = 'proposal_expired'
+                 WHERE marketplace_preparation_id = $1",
+            ),
+            (
+                "usdt-sent",
+                "given up by the Shop",
+                "UPDATE marketplace_payment_preparations
+                 SET business_outcome = 'abandoned', resolved_at = NOW() WHERE id = $1",
+            ),
+            (
+                "usdt-open",
+                "declined by the buyer",
+                "UPDATE payment_request_lifecycles SET request_state = 'rejected'
+                 WHERE marketplace_preparation_id = $1",
+            ),
+        ] {
+            change(&world, &left, name, sql).await;
+            counted.push((step, open_usdt_orders(&world, &arbitrum).await));
+        }
+        let open = OPEN_IN_USDT.len() as u64;
+        let expected = [0, 1, 2, 3, 4, 5, 5, 5, 4].map(|more| open + more);
+        let numbers: Vec<_> = counted.iter().map(|(_, number)| *number).collect();
+        assert_eq!(numbers, expected, "{counted:#?}");
+        world.database.cleanup().await;
+    });
+}
+
+/// Nobody asks the old server again once it has stopped.
+#[test]
+fn an_order_goes_on_if_the_old_server_had_lost_touch_with_its_buyer() {
+    before(async |world, left| {
+        for name in [
+            "accepted",
+            "paid",
+            "overdue",
+            "usdt-open",
+            "usdt-paid",
+            "locks-proposed",
+            "locks-paid",
+            "locks-usdt-paid",
+        ] {
+            change(&world, &left, name, OUT_OF_REACH).await;
+        }
+        let (server, _arbitrum) = switch(&world, &left).await;
+        for (name, request, payment, asset) in [
+            ("accepted", "proposed", "undetected", None),
+            ("paid", "accepted", "confirmed", Some("BTC")),
+            ("overdue", "proposal_expired", "expired", None),
+            ("usdt-open", "proposed", "undetected", None),
+            ("usdt-paid", "proof_submitted", "confirmed", Some("USDT")),
+        ] {
+            let expected =
+                json!({"request_state": request, "payment_state": payment, "paid_asset": asset});
+            server.says(&world, &left.orders[name], expected).await;
+        }
+        for (name, request, payment) in [
+            ("locks-proposed", "proposed", "undetected"),
+            ("locks-paid", "accepted", "confirmed"),
+            ("locks-usdt-paid", "accepted", "confirmed"),
+        ] {
+            let expected = json!({"request_state": request, "payment_state": payment});
+            server.says(&world, &left.orders[name], expected).await;
+        }
+        for name in ["accepted", "usdt-open", "locks-proposed"] {
+            let order = &left.orders[name];
+            server.chain.pay(address(order), order.sats());
+            let paid = json!({"request_state": "accepted", "payment_state": "confirmed"});
+            server.says(&world, order, paid).await;
+        }
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer paid twice, and the block of the Bitcoin payment comes after the deadline of Locks.
+#[test]
+fn a_late_bitcoin_payment_takes_nothing_from_an_invoice_that_was_paid_in_usdt() {
+    before(async |world, mut left| {
+        let set_by_locks = "INSERT INTO invoice_provider_v2
+                 (invoice_id, request_hash, deadline, minimum_confirmations, asset,
+                  proposal_expires_at)
+             SELECT id, payment_request_lookup_hash, payment_deadline, 1, 'USDT',
+                    proposal_expires_at
+             FROM invoices WHERE id = $1";
+        change(&world, &left, "locks-usdt-paid", set_by_locks).await;
+        let (server, _arbitrum) = switch(&world, &left).await;
+        let mut order = left.orders.remove("locks-usdt-paid").unwrap();
+        order.kind = "locks_v2".to_owned();
+        let paid = |confirmations: u32| {
+            json!({
+                "payment_state": "confirmed",
+                "bitcoin": {
+                    "confirmations": confirmations, "amount_matched": true, "paid_on_time": true,
+                },
+            })
+        };
+        let transaction = Txid::from_byte_array([99; 32]);
+        server
+            .chain
+            .show(address(&order), transaction, order.sats());
+        server.says(&world, &order, paid(0)).await;
+        let mut over = world.database.pool().begin().await.unwrap();
+        for deadline in [
+            "UPDATE invoices SET payment_deadline = NOW() WHERE id = $1",
+            "UPDATE invoice_provider_v2 SET deadline = NOW() WHERE invoice_id = $1",
+        ] {
+            let ended = sqlx::query(deadline).bind(order.id);
+            ended.execute(&mut *over).await.unwrap();
+        }
+        over.commit().await.unwrap();
+        server.chain.mine(address(&order));
+        server.says(&world, &order, paid(1)).await;
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// What sellers and their orders look like on a server that had Paykit v0.2 beside v0.1.
+const BESIDE_V01: &str = "
+    ALTER TABLE outbox ADD COLUMN lease_owner UUID, ADD COLUMN lease_expires_at TIMESTAMPTZ,
+        ADD COLUMN maybe_sent BOOLEAN NOT NULL DEFAULT FALSE;
+    ALTER TABLE creators ADD COLUMN setup_complete BOOLEAN NOT NULL DEFAULT TRUE;
+    CREATE TABLE buyer_contacts ();
+    DELETE FROM _sqlx_migrations WHERE version = 43;";
+
+#[test]
+fn a_seller_who_has_moved_before_keeps_the_orders_that_have_not_gone_out() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let queued = shop_order(&world, creator, &buyer, "queued", HOUR).await;
+        let prepared = prepared_order(&world, creator, &buyer, "prepared").await;
+        sqlx::raw_sql(BESIDE_V01)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        let seller = world.stored(creator).await;
+        initialize(&world.config()).await.unwrap();
+
+        assert_eq!(world.stored(creator).await, seller);
+        let server = Running::start(&world).await;
+        wait_for(&world, queued, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["queued"]);
+        let status = json!({"creator": creator.to_string(), "invoice_id": prepared});
+        let expected = json!({"state": "prepared"});
+        server.wait_for_answer(STATUS, status, expected).await;
+        server.stop().await;
         world.database.cleanup().await;
     });
 }
@@ -655,23 +970,6 @@ fn a_transfer_of_an_old_order_pays_no_new_one() {
             server.says(&world, &left.orders[name], paid).await;
         }
         server.stop().await;
-        world.database.cleanup().await;
-    });
-}
-
-/// The server knows of a payment in USDT only from the buyer's proof. One that it had, for a
-/// transfer that the node didn't show, may be of an order whose time is over.
-#[test]
-fn a_proof_without_its_transfer_counts_after_the_deadline() {
-    before(async |world, left| {
-        end_time_to_pay(&world, &left, &OPEN_IN_USDT).await;
-        let arbitrum = Arbitrum::start().await;
-        let error = initialize(&config(&world, &arbitrum, None)).await;
-        let expected = StartupError::OpenUsdtOrders {
-            open: 1,
-            confirmed: None,
-        };
-        assert_eq!(error, Err(expected));
         world.database.cleanup().await;
     });
 }

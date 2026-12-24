@@ -759,12 +759,6 @@ pub enum ConfigError {
     UnsupportedPaykitClientId,
     #[error("paykit.network must be mainnet or testnet")]
     InvalidPaykitNetwork,
-    #[error("paykit.receiver_path_priority entries must be canonical Paykit receiver app segments")]
-    InvalidReceiverPathPriority,
-    #[error("paykit.receiver_path_priority must not be empty")]
-    EmptyReceiverPathPriority,
-    #[error("paykit.receiver_path_priority must not contain duplicates")]
-    DuplicateReceiverPathPriority,
     #[error(
         "paykit windows must use whole seconds; Marketplace prepare TTL must be positive, and payment and conversion must be at least two seconds"
     )]

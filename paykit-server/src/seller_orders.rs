@@ -443,15 +443,10 @@ async fn give(
                 Receipt::Unclear => return Ok(Given::Later),
                 Receipt::None { given, elsewhere } => {
                     let over = matches!(given, Given::Done);
-                    if request.uncredited {
-                        if elsewhere {
-                            requests.credited_elsewhere(request).await?;
-                        }
-                        if over {
-                            requests.given(request).await?;
-                        }
-                    } else {
+                    if !request.uncredited {
                         in_time(requests.no_receipt(store, request, over).await?)?;
+                    } else if over {
+                        requests.given(request, elsewhere).await?;
                     }
                     return Ok(given);
                 }
@@ -466,7 +461,7 @@ async fn give(
     if waits(paykit, &message).await? {
         return Ok(Given::Later);
     }
-    requests.given(request).await?;
+    requests.given(request, false).await?;
     Ok(Given::Done)
 }
 
