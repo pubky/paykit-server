@@ -73,13 +73,13 @@ jobs:
         run: cargo test --locked -p paykit-server -- --test-threads=1
 
   postgres-e2e:
-    name: PostgreSQL E2E (${{ matrix.part }} of 5)
+    name: PostgreSQL E2E (${{ matrix.part }} of 6)
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        part: [1, 2, 3, 4, 5]
+        part: [1, 2, 3, 4, 5, 6]
     services:
       postgres:
         image: postgres:16-bookworm
@@ -109,7 +109,8 @@ jobs:
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         continue-on-error: true
 
-      # Cargo lists the unit tests and every test file, and each goes to one of the parts.
+      # Cargo lists the unit tests and every test file, and each goes to one of the parts. The last
+      # part has only seller_usdt, which takes longer than any other part.
       - name: Run PostgreSQL E2E tests
         shell: bash
         env:
@@ -118,7 +119,9 @@ jobs:
           targets=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '
             [.packages[] | select(.name == "paykit-server-e2e").targets[] | select(.test)
               | if .kind == ["lib"] then "--lib" else "--\(.kind[0])=\(.name)" end]
-            | sort | to_entries[] | select(.key % 5 + 1 == (env.PART | tonumber)) | .value')
+            | sort | to_entries[]
+            | select((if .value == "--test=seller_usdt" then 6 else .key % 5 + 1 end)
+              == (env.PART | tonumber)) | .value')
           cargo test --locked --no-fail-fast -p paykit-server-e2e $targets -- --test-threads=1
 
       - name: Print PostgreSQL logs after failure
