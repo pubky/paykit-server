@@ -7,16 +7,24 @@ use axum::http::StatusCode;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, damage_record, invoices, lock,
     locks_order, market, now, owed, pass_payment_deadlines, pay, receipted, references,
-    repeated_order, restarted, shop_order, shop_status,
+    repeated_order, restarted, shop, shop_order, shop_status,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
     PaymentReference, RequestDestination, RequestDraft, RequestStatus,
 };
 use paykit_server::{
-    application::payment_request_status::PaymentRequestStatusOperations,
-    domain::locks::{CreatorPubky, parse_bundle_id},
+    application::{
+        marketplace_preparation::{PrepareMarketplaceError, PrepareMarketplaceRequest},
+        payment_request_status::PaymentRequestStatusOperations,
+    },
+    config::BitcoinNetwork,
+    domain::{
+        invoice::CriterionAsset,
+        locks::{CreatorPubky, parse_bundle_id},
+    },
     persistence::{PersistenceError, RequestDelivery, SentRequest, identity_key},
+    seller_connections::seller_preparation,
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
     seller_setup::SellerSetupError,
@@ -111,6 +119,14 @@ async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
     .await;
     server.stop();
     order.rollback().await.unwrap();
+    assert_order(world, id, "sending", None).await;
+}
+
+/// The seller's Dispatch takes an order's request, and its answer gets lost.
+async fn lose_answer(world: &World, creator: &CreatorPubky, id: Uuid) {
+    world.dispatch.lose_answer("POST", "/ops");
+    restarted(world).send(creator).await.unwrap();
+    assert_eq!(world.dispatch.faults_left(), 0);
     assert_order(world, id, "sending", None).await;
 }
 
@@ -420,9 +436,7 @@ fn a_request_that_the_app_gave_up_is_withdrawn_or_never_went_out() {
         let (seller, mut buyer, _) = market(&world).await;
         let creator = &seller.creator;
         let sent = shop_order(&world, creator, &buyer, "sent", HOUR).await;
-        world.dispatch.lose_answer("POST", "/ops");
-        crash_before_saving(&world, creator, sent).await;
-        assert_eq!(world.dispatch.faults_left(), 0);
+        lose_answer(&world, creator, sent).await;
         // A payment doesn't undo that.
         let payment = Payment(1, &[("sent", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
@@ -451,6 +465,101 @@ fn a_request_that_the_app_gave_up_is_withdrawn_or_never_went_out() {
         );
         world.database.cleanup().await;
     });
+}
+
+/// Then nothing that follows a read is done, as when a restored app has caught up.
+#[test]
+fn a_read_in_which_the_store_closes_does_not_count() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        // A server with an app that has given up the order's request and hasn't canceled it yet.
+        let given_up = async |reference| {
+            let id = shop_order(&world, creator, &buyer, reference, HOUR).await;
+            lose_answer(&world, creator, id).await;
+            world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
+            let orders = restarted(&world);
+            let received = orders.feeds().with(creator, |paykit| {
+                Box::pin(async move {
+                    Box::pin(paykit.receive(None)).await?;
+                    Ok(())
+                })
+            });
+            received.await.unwrap();
+            (id, orders)
+        };
+        let (first, orders) = given_up("first").await;
+        let feeds = orders.feeds();
+        let (read, ()) = tokio::join!(feeds.read(creator), close_store_in_cancellation(&world));
+        assert!(!read.unwrap().0);
+        assert_order(&world, first, "permanently_failed", Some("canceled")).await;
+        assert!(feeds.read(creator).await.unwrap().0);
+
+        let (_, orders) = given_up("second").await;
+        let preparation = seller_preparation(
+            Arc::clone(orders.feeds()),
+            Arc::new(shop(&world)),
+            &world.config().paykit,
+            BitcoinNetwork::Regtest,
+        )
+        .with_request_deadline(HOUR);
+        let reference = Uuid::new_v4().to_string();
+        let new = || PrepareMarketplaceRequest {
+            creator: creator.clone(),
+            reader: buyer.reader.clone(),
+            reference: reference.clone(),
+            amount: AMOUNT,
+            asset: CriterionAsset::Btc,
+            accepted_assets: None,
+            operation_id: "new".to_owned(),
+            payment_window_seconds: HOUR.as_secs(),
+            description: None,
+        };
+        let order = preparation.prepare(new());
+        let (order, ()) = tokio::join!(order, close_store_in_cancellation(&world));
+        let unavailable = PrepareMarketplaceError::CreatorSessionUnavailable;
+        assert_eq!(order.unwrap_err(), unavailable);
+        preparation.prepare(new()).await.unwrap();
+        world.database.cleanup().await;
+    });
+}
+
+/// The app has just queued a cancellation, and loses its database at the next write.
+async fn close_store_in_cancellation(world: &World) {
+    let held = world.dispatch.held_back_now();
+    world.dispatch.hold_back_next("POST", "/ops");
+    until(async || world.dispatch.held_back_now() > held).await;
+    sqlx::raw_sql(
+        "CREATE SEQUENCE writes;
+         CREATE FUNCTION lose_second_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEXTVAL('writes') = 2 THEN
+                 PERFORM PG_TERMINATE_BACKEND(PG_BACKEND_PID());
+             END IF;
+             RETURN NULL;
+         END $$;
+         CREATE TRIGGER lose_second_write BEFORE INSERT ON seller_app_state
+             FOR EACH STATEMENT EXECUTE FUNCTION lose_second_write()",
+    )
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+    world.dispatch.let_go();
+    until(async || {
+        sqlx::query_scalar("SELECT LAST_VALUE >= 2 FROM writes")
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap()
+    })
+    .await;
+    sqlx::raw_sql(
+        "DROP TRIGGER lose_second_write ON seller_app_state;
+         DROP FUNCTION lose_second_write;
+         DROP SEQUENCE writes",
+    )
+    .execute(world.database.pool())
+    .await
+    .unwrap();
 }
 
 #[test]
@@ -643,8 +752,7 @@ fn what_an_app_reports_is_acknowledged_by_the_next_good_read() {
         let (seller, buyer, _) = market(&world).await;
         let creator = &seller.creator;
         let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
-        world.dispatch.lose_answer("POST", "/ops");
-        crash_before_saving(&world, creator, id).await;
+        lose_answer(&world, creator, id).await;
         world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
 
         let read = restarted(&world);

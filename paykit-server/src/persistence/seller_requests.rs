@@ -974,7 +974,8 @@ impl SellerRequests {
     /// stands for one that can't be canceled yet: it may have gone out, which has to be found out
     /// first, or its payment has been seen but is in no block, and may still be undone, or that was
     /// undone a moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more
-    /// doesn't count.
+    /// doesn't count, nor does an outdated one if the app can never tell what became of it: that one
+    /// stays open.
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
@@ -992,7 +993,8 @@ impl SellerRequests {
                              OR outbox.id IN (SELECT id FROM open_requests)
                                  AND outbox.paid_unproven_at IS NULL
                                  AND (outbox.outdated OR {PAYMENT_SEEN}))
-                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN}))"
+                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN})
+                    OR {UNDECIDED} AND outbox.outdated)"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .fetch_all(&self.pool)
@@ -1184,8 +1186,10 @@ impl SellerRequests {
              WHERE outbox.id = outbox_id AND outbox_id = $1
                AND canceled_at IS NULL AND NOT credited
                AND (NOT $3 OR (pays AND NOT EXISTS (
-                   SELECT 1 FROM usdt_proofs other
-                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash AND other.crediting
+                   SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                     AND (other.crediting OR theirs.creator_id <> outbox.creator_id
+                          AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
                )))",
         )
         .bind(id)

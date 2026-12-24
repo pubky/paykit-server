@@ -21,7 +21,7 @@ use paykit_server::{
 use pubky_dispatch_client::{
     app::{Alarm, AppError},
     store::StoreError,
-    transport::BoxFuture,
+    transport::{BoxFuture, TransportError},
 };
 use sellers::{SellerWallet, WAIT, World, run};
 use tokio::sync::Notify;
@@ -287,9 +287,14 @@ fn kept(error: AppError) -> AppError {
 }
 
 /// Fails a use of the app with `error`.
-async fn fail(feeds: &Arc<SellerFeeds>, seller: &SellerWallet, error: AppError) -> SellerFeedError {
+async fn fail(
+    feeds: &Arc<SellerFeeds>,
+    seller: &SellerWallet,
+    error: impl Into<SellerAppError>,
+) -> SellerFeedError {
+    let error = error.into();
     let failed = feeds.with(&seller.creator, |_| -> BoxFuture<'_, Result<(), _>> {
-        Box::pin(async { Err(error.into()) })
+        Box::pin(async { Err(error) })
     });
     failed.await.unwrap_err()
 }
@@ -302,12 +307,21 @@ fn what_ends_the_use_of_an_app_does_so_also_from_a_batch_it_has_kept() {
         let feeds = &world.setups.feeds;
         let (id, _) = world.apps().await[0].clone();
 
-        // The store takes nothing more, so the app is opened again.
-        feeds.read(&seller.creator).await.unwrap();
-        let first = opening(&world).await;
-        fail(feeds, &seller, kept(AppError::Store(StoreError::Unknown))).await;
-        feeds.read(&seller.creator).await.unwrap();
-        assert_ne!(opening(&world).await, first);
+        // The store takes nothing more, so the app is opened again. It can also fail while the app
+        // notes that a credit waits for room at the Dispatch.
+        let lost = || AppError::Store(StoreError::Unknown);
+        let no_notice = PaykitError::SettlementNoticeUnavailable {
+            bucket: 0,
+            submission: Box::new(kept(AppError::Transport(TransportError::Timeout))),
+            storage: Box::new(PaykitError::Client(lost())),
+        };
+        for closed in [PaykitError::Client(kept(lost())), no_notice] {
+            feeds.read(&seller.creator).await.unwrap();
+            let first = opening(&world).await;
+            fail(feeds, &seller, closed.clone()).await;
+            feeds.read(&seller.creator).await.unwrap();
+            assert_ne!(opening(&world).await, first, "{closed}");
+        }
 
         // This version can't read the app's state.
         for unreadable in [StoreError::Corrupt.into(), kept(StoreError::Corrupt.into())] {
@@ -362,6 +376,161 @@ fn a_seller_whose_app_has_a_certificate_that_paykit_refuses_has_to_connect_again
         assert_eq!(world.assert_one_working_app().await, id);
         world.database.cleanup().await;
     });
+}
+
+/// The seller has renewed the app themselves. Selling takes the three rights that the server asks
+/// for, and more of them are no trouble.
+#[test]
+fn a_seller_whose_app_has_no_right_to_sell_has_to_connect_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let app = world.app_id(id).await;
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let to_sell = format!("paykit_request:{label}");
+        let (settlements, contacts) = ("paykit_settlements", "paykit_contacts");
+        let gone = SetupStatus::ReconnectRequired;
+        for (rights, expected) in [
+            (&[settlements, contacts][..], gone),
+            (&[&to_sell, settlements, contacts], SetupStatus::Ready),
+            (&["paykit_request:other", settlements, contacts], gone),
+            (
+                &["paykit_request", settlements, contacts],
+                SetupStatus::Ready,
+            ),
+            (&[&to_sell, contacts], gone),
+            (
+                &[&to_sell, settlements, contacts, "paykit_manage_contacts"],
+                SetupStatus::Ready,
+            ),
+            (&[&to_sell, settlements], gone),
+        ] {
+            let certified = rights.iter().map(ToString::to_string).collect();
+            seller.set_rights(app, certified).await;
+            // The app takes its new certificate with this read, and has read to the end with the
+            // next.
+            feeds.read(&seller.creator).await.unwrap();
+            let (finished, _) = feeds.read(&seller.creator).await.unwrap();
+            let told = status(&world, &seller).await;
+            let sells = expected == SetupStatus::Ready;
+            assert_eq!((finished, told), (sells, expected), "{rights:?}");
+        }
+        assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let app = world.app_id(id).await;
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let rights = vec![format!("paykit_request:{label}")];
+        seller.set_rights(app, rights).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(feeds.unusable(), 1);
+
+        // The first look finds out, and the second one knows.
+        seller.remove(app).await;
+        for _ in 0..2 {
+            feeds.read_quiet_sellers().await.unwrap();
+            assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+            assert_eq!(feeds.unusable(), 0);
+        }
+        let told = status(&world, &seller).await;
+        assert_eq!(told, SetupStatus::ReconnectRequired);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller removes the app right after they have renewed it. No order is open that would find
+/// that out.
+#[test]
+fn a_renewal_that_finds_the_app_removed_ends_it() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        seller.remove(world.app_id(id).await).await;
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::AlreadyUsed));
+        assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        let told = status(&world, &seller).await;
+        assert_eq!(told, SetupStatus::ReconnectRequired);
+
+        world.connect_again(&mut seller).await;
+        assert_ne!(world.assert_one_working_app().await, id);
+        world.database.cleanup().await;
+    });
+}
+
+/// Nobody knows whether a commit went through whose connection broke, so the store takes nothing
+/// more. The use can end well all the same.
+#[test]
+fn an_app_whose_store_has_closed_is_opened_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        feeds.read(&seller.creator).await.unwrap();
+        let first = opening(&world).await;
+
+        // The app stores the certificate that it reads.
+        let app = seller.app();
+        let expiry = world.dispatch.now_ms() + 24 * 60 * 60 * 1_000;
+        seller.set_expiry(app, expiry).await;
+        let mut hold = world.database.pool().begin().await.unwrap();
+        sqlx::query("SELECT 1 FROM seller_apps FOR UPDATE")
+            .execute(&mut *hold)
+            .await
+            .unwrap();
+        let used = feeds.with(&seller.creator, |paykit| {
+            Box::pin(async move {
+                Box::pin(paykit.receive(None)).await.unwrap_err();
+                Ok(())
+            })
+        });
+        let (used, ()) = tokio::join!(used, async {
+            break_waiting_connection(&world).await;
+            hold.commit().await.unwrap();
+        });
+        used.unwrap();
+
+        feeds.read(&seller.creator).await.unwrap();
+        assert_ne!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+/// Ends the only connection that waits for a lock.
+async fn break_waiting_connection(world: &World) {
+    let broken = async {
+        loop {
+            let broken: Option<bool> = sqlx::query_scalar(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
+            )
+            .fetch_optional(world.database.pool())
+            .await
+            .unwrap();
+            if broken.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let broken = tokio::time::timeout(Duration::from_secs(30), broken).await;
+    broken.expect("a connection waits for a lock");
 }
 
 #[test]
@@ -568,8 +737,7 @@ fn a_server_that_is_out_of_date_doesnt_bring_an_app_back() {
         let (_, ending) = Box::pin(second.open(&app)).await.unwrap();
         assert!(ending.end().await.unwrap());
 
-        let same = |_, index| Ok(index);
-        let connected = first.apps().connected(&app, &connecting, &[], true, same);
+        let connected = first.apps().connected(&app, &connecting, &[], true, 0);
         assert!(!connected.await.unwrap());
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
         world.database.cleanup().await;

@@ -394,6 +394,50 @@ async fn send_unreachable(world: &World, orders: &Arc<SellerOrders>, creator: &C
     assert_eq!(world.dispatch.faults_left(), 0);
 }
 
+/// The app keeps a request that it couldn't send. If the seller removes another of their apps, which
+/// changes the keys, it may have to drop that one.
+#[test]
+fn a_request_that_the_app_has_dropped_is_sent_anew() {
+    for reaches_dispatch in [false, true] {
+        run(async move |world| {
+            let (mut seller, mut buyer, orders) = market(&world).await;
+            let creator = seller.creator.clone();
+            let feeds = &world.setups.feeds;
+            let bitkit = world.sellers_bitkit(&mut seller).await;
+            feeds.read(&creator).await.unwrap();
+            let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+            if reaches_dispatch {
+                world.dispatch.lose_answer("POST", "/ops");
+                orders.send(&creator).await.unwrap();
+                assert_eq!(world.dispatch.faults_left(), 0);
+            } else {
+                send_unreachable(&world, &orders, &creator).await;
+            }
+            assert_order(&world, id, "sending", None).await;
+            assert_eq!(buyer.requests().await, []);
+
+            seller.remove(bitkit.app().cert().app_id()).await;
+            feeds.read(&creator).await.unwrap();
+            // The Dispatch has the first one, and the app has dropped the other.
+            if reaches_dispatch {
+                assert_order(&world, id, "sent", Some("proposed")).await;
+            } else {
+                assert_order(&world, id, "queued", None).await;
+            }
+            for _ in 0..2 {
+                feeds.read(&creator).await.unwrap();
+                orders.send(&creator).await.unwrap();
+                let undelivered = feeds.host().requests().undelivered(&creator).await;
+                let sent = orders.send_again(&creator, undelivered.unwrap()).await;
+                sent.unwrap();
+            }
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+            assert_eq!(references(&buyer.requests().await), ["order"]);
+            world.database.cleanup().await;
+        });
+    }
+}
+
 /// What the Dispatch refuses the app concerns all of its orders.
 #[test]
 fn orders_whose_request_was_refused_go_out_in_the_next_round() {

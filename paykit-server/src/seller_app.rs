@@ -10,8 +10,9 @@ use std::{
 
 use async_trait::async_trait;
 use paykit_lib_v02::{
-    Label,
+    Label, PaykitScope,
     records::{ActivityRecord, ActivitySide},
+    scopes::holds,
 };
 use paykit_sdk_v02::{
     AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, ReconcileFinish,
@@ -69,8 +70,14 @@ pub enum SellerAppError {
 impl SellerAppError {
     /// What went wrong in the app, also with a batch that it keeps to send it again.
     fn in_app(&self) -> Option<&AppError> {
-        match self {
-            Self::Paykit(PaykitError::Client(error)) => Some(error.unkept()),
+        let error: &PaykitError = match self {
+            // The store has failed as well, while the app noted that a credit waits.
+            Self::Paykit(PaykitError::SettlementNoticeUnavailable { storage, .. }) => storage,
+            Self::Paykit(error) => error,
+            _ => return None,
+        };
+        match error {
+            PaykitError::Client(error) => Some(error.unkept()),
             _ => None,
         }
     }
@@ -195,7 +202,7 @@ impl SellerAppHost {
         let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read.
-        let read = read(&mut paykit).await;
+        let read = read(&mut paykit, &app.label).await;
         // To an app that is out of date, what a later opening did can look like trouble that only
         // the seller can end.
         if !store.is_writer().await? {
@@ -400,6 +407,17 @@ pub(crate) fn same_rights(approved: &[String], asked: &[String]) -> bool {
     approved.len() == asked.len() && asked.iter().all(|right| approved.contains(right))
 }
 
+/// Whether the app can sell under its `label` with its certificate. The seller can give it another
+/// one at any time, with fewer or more rights than the server asked for.
+///
+/// Selling takes the three of [`rights`]. Paykit refuses a certificate with a right to sell but
+/// without the two others, and takes one without a right to sell under this label.
+pub(crate) fn can_sell(paykit: &Paykit, label: &str) -> bool {
+    let held = paykit.app().cert().scopes();
+    let sells = |label| holds(held, &PaykitScope::RequestLabel(label));
+    paykit.certificate_refused().is_none() && Label::parse(label).is_ok_and(sells)
+}
+
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     let label = Label::parse(&app.label).map_err(PaykitError::Lib)?;
     Ok(PaykitConfig::default().with_selling_label(label))
@@ -432,13 +450,13 @@ fn has_expired(error: &PaykitError) -> bool {
     error.code() == Some(ErrorCode::CertExpired)
 }
 
-/// Reads an app's feed to its end, and until the app has taken its newest certificate and lists
-/// the seller's requests under it.
+/// Reads the feed of an app that sells under `label` to its end, and until the app has taken its
+/// newest certificate and lists the seller's requests under it.
 ///
 /// A read first sends again what the app couldn't send earlier. Returns whether all of that got
 /// through and the app has taken in all that it read. Until then something that its lists don't
 /// have may still exist.
-pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
+pub(crate) async fn read(paykit: &mut Paykit, label: &str) -> Result<bool, SellerAppError> {
     let mut read_again = false;
     // A long read comes in parts, and only one of them tells of a message that it left waiting.
     let mut waiting = false;
@@ -469,11 +487,11 @@ pub(crate) async fn read(paykit: &mut Paykit) -> Result<bool, SellerAppError> {
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
-            // With a certificate that Paykit refuses, the app does nothing until the seller
+            // With a certificate that it can't sell with, the app does nothing until the seller
             // renews it.
             if summary.records_unlisted.is_some()
                 || summary.scope_keys_awaited
-                || paykit.certificate_refused().is_some()
+                || !can_sell(paykit, label)
             {
                 return Err(SellerAppError::Unfinished);
             }

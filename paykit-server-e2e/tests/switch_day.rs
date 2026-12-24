@@ -990,14 +990,19 @@ fn a_crash_in_the_middle_leaves_the_old_database() {
         let mut killed = Vec::new();
         let kill = async {
             loop {
-                let waiting: Vec<(String, bool)> = sqlx::query_as(
-                    "SELECT query, PG_TERMINATE_BACKEND(pid) FROM pg_stat_activity
+                let waiting: Vec<(i32, String)> = sqlx::query_as(
+                    "SELECT pid, query FROM pg_stat_activity
                      WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock'",
                 )
                 .fetch_all(pool)
                 .await
                 .unwrap();
-                killed.extend(waiting.into_iter().map(|(query, _)| query));
+                // The start can fail before the answer to this is here.
+                for (pid, query) in waiting {
+                    killed.push(query);
+                    let end = sqlx::query("SELECT PG_TERMINATE_BACKEND($1)").bind(pid);
+                    end.execute(pool).await.unwrap();
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };

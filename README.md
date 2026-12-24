@@ -438,7 +438,9 @@ Ring, approves the server. The Creator has to have approved Bitkit before. See t
 A link can be approved for five minutes. If it was approved in an app that can't share an
 account, it stays open until Bitkit shares one or it expires. A pending setup lives in
 memory, so after a restart the Creator scans a new link. Once an approval is stored, the
-server finishes joining by itself, also after a restart.
+server finishes joining by itself, also after a restart. Before new orders use a new app or
+another account, the server asks its Electrum server for payments to that account. If it doesn't
+answer, the setup page goes on waiting and the server tries again.
 
 `GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
 it again. The approval renews the same app, so open requests stay payable. A Creator who removed
@@ -693,7 +695,9 @@ What the copy doesn't have stays lost:
   service that prepares and activates such an order again makes a new one, and its buyer gets a
   second request.
 - **A Creator who connected after the copy** connects again. First they remove the shop's app in
-  Bitkit.
+  Bitkit. The server then looks on the chain which addresses of their account were paid, and their
+  new orders go on 20 after the last one. It knows nothing of a lost request that nobody has paid:
+  a payment for it that comes later can count for a new order with the same address.
 - **Another account or USDT address** that a Creator has given since. New orders name the earlier
   one until they connect again.
 

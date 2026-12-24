@@ -159,6 +159,11 @@ impl SellerAppStore {
         rows.as_ref().map(read).map_err(StoreError::clone)
     }
 
+    /// Whether the store hasn't closed.
+    pub(crate) fn is_open(&self) -> bool {
+        self.read(|_| ()).is_ok()
+    }
+
     /// The mark of this opening.
     pub(super) const fn writer(&self) -> Uuid {
         self.writer
@@ -200,6 +205,20 @@ impl SellerAppStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         Ok(true)
+    }
+
+    /// Records that the app's feed was read to its end; `false`, and nothing recorded, if a later
+    /// opening has taken the app over or another one has taken its place.
+    pub async fn mark_read(&self) -> Result<bool, PersistenceError> {
+        sqlx::query(
+            "UPDATE seller_apps SET read_at = CLOCK_TIMESTAMP() WHERE id = $1 AND writer = $2",
+        )
+        .bind(self.seller_app_id)
+        .bind(self.writer)
+        .execute(&self.pool)
+        .await
+        .map(|read| read.rows_affected() == 1)
+        .map_err(|_| PersistenceError::Unavailable)
     }
 
     /// Records that the app can't go on; `false`, and nothing recorded, if a later opening has

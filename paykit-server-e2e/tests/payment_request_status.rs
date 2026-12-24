@@ -41,7 +41,7 @@ async fn locks_hears_what_became_of_a_request() {
     .await
     .unwrap();
     let invoice_id = Uuid::new_v4();
-    let created_at = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+    let created_at = OffsetDateTime::from_unix_timestamp(4_102_444_800).unwrap();
     let deadline = created_at + time::Duration::hours(24);
     let hash = |label: &str| crypto.lookup_hash(label.as_bytes()).as_bytes().to_vec();
     sqlx::query(
@@ -132,10 +132,10 @@ async fn locks_hears_what_became_of_a_request() {
     // The payment deadline has passed.
     sqlx::query(
         "UPDATE invoices
-         SET invoice_created_at = invoice_created_at - INTERVAL '10 years',
-             proposal_expires_at = proposal_expires_at - INTERVAL '10 years',
-             payment_deadline = payment_deadline - INTERVAL '10 years',
-             payment_expired_at = payment_deadline - INTERVAL '10 years'",
+         SET invoice_created_at = invoice_created_at - INTERVAL '100 years',
+             proposal_expires_at = proposal_expires_at - INTERVAL '100 years',
+             payment_deadline = payment_deadline - INTERVAL '100 years',
+             payment_expired_at = payment_deadline - INTERVAL '100 years'",
     )
     .execute(database.pool())
     .await
