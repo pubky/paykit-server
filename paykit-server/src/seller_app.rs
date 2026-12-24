@@ -70,8 +70,14 @@ pub enum SellerAppError {
 impl SellerAppError {
     /// What went wrong in the app, also with a batch that it keeps to send it again.
     fn in_app(&self) -> Option<&AppError> {
-        match self {
-            Self::Paykit(PaykitError::Client(error)) => Some(error.unkept()),
+        let error: &PaykitError = match self {
+            // The store has failed as well, while the app noted that a credit waits.
+            Self::Paykit(PaykitError::SettlementNoticeUnavailable { storage, .. }) => storage,
+            Self::Paykit(error) => error,
+            _ => return None,
+        };
+        match error {
+            PaykitError::Client(error) => Some(error.unkept()),
             _ => None,
         }
     }
