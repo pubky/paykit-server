@@ -2,7 +2,9 @@
 -- each seller, and counts the open orders for USDT.
 --
 -- Everything that a payment needs stays as it is: the addresses, what was seen on the chains, and
--- the sellers' accounts with their counters.
+-- the sellers' accounts with their counters. So does what waits for a seller who has an app of
+-- Paykit v0.2 already, on a server that had both versions: it still goes out. Only the old sender
+-- wrote `leased` and `retryable`, for them too.
 
 -- A request that may have gone out has no message to show for it.
 ALTER TABLE outbox
@@ -24,25 +26,43 @@ WHERE intent_kind = 'payment_request_proposal'
            WHERE payment.active AND payment.present
              AND (payment.marketplace_preparation_id = outbox.marketplace_preparation_id
                   OR payment.invoice_id = outbox.invoice_id)
-       ));
+       ))
+  AND NOT (status = 'queued'
+           AND EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = outbox.creator_id));
 
 -- Everything else that is still waiting never goes out. Its order has ended.
 UPDATE outbox
 SET status = 'permanently_failed',
     canceled_at = CASE WHEN intent_kind = 'payment_request_proposal' THEN NOW() END,
     updated_at = NOW()
-WHERE status IN ('queued', 'retryable', 'leased');
+WHERE status IN ('queued', 'retryable', 'leased')
+  AND NOT (status = 'queued'
+           AND EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = outbox.creator_id));
 
-UPDATE marketplace_payment_preparations SET state = 'voided', voided_at = NOW()
-WHERE state = 'prepared';
+UPDATE marketplace_payment_preparations preparation
+SET state = 'voided', voided_at = NOW(), updated_at = NOW()
+WHERE state = 'prepared'
+  AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE creator_id = preparation.creator_id);
+
+-- While the server couldn't reach a buyer, it kept this instead of what they had answered, and
+-- replaced it later. Nobody does that any more. A USDT transfer was only found with their proof.
+UPDATE payment_request_lifecycles lifecycle
+SET request_state = CASE WHEN EXISTS (
+        SELECT 1 FROM usdt_observations transfer
+        WHERE transfer.marketplace_preparation_id = lifecycle.marketplace_preparation_id
+           OR transfer.invoice_id = lifecycle.invoice_id
+    ) THEN 'proof_submitted' ELSE 'proposed' END,
+    updated_at = NOW()
+WHERE request_state = 'recovery_required';
 
 -- Nobody reads the buyers' answers any more, so an open request ends with its order.
 UPDATE payment_request_lifecycles lifecycle
 SET proposal_expires_at = COALESCE(
-    (SELECT payment_deadline FROM marketplace_payment_preparations
-     WHERE id = lifecycle.marketplace_preparation_id),
-    (SELECT payment_deadline FROM invoices WHERE id = lifecycle.invoice_id)
-)
+        (SELECT payment_deadline FROM marketplace_payment_preparations
+         WHERE id = lifecycle.marketplace_preparation_id),
+        (SELECT payment_deadline FROM invoices WHERE id = lifecycle.invoice_id)
+    ),
+    updated_at = NOW()
 WHERE request_state = 'proposed' AND proposal_expires_at IS NULL;
 
 -- The seller's Bitkit adds the buyers to their contacts now.
