@@ -247,6 +247,38 @@ impl SellerOrders {
                 break;
             }
         }
+        self.send_left_out(creator, &waiting).await
+    }
+
+    /// Tries those of the `waiting` requests whose buyer hasn't allowed the seller, and which Paykit
+    /// leaves out when it sends everything: after some minutes it tries them only once an hour. The
+    /// buyer can allow the seller at any time, and an order can end before that hour is over.
+    async fn send_left_out(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        waiting: &[UndeliveredRequest],
+    ) -> Result<(), SellerFeedError> {
+        let messages: Vec<_> = waiting
+            .iter()
+            .filter(|request| request.delivery == RequestDelivery::WaitingForBuyer)
+            .map(|request| request.message_id.clone())
+            .collect();
+        for messages in messages.chunks(MESSAGES_PER_FLUSH) {
+            let messages = messages.to_vec();
+            let sent = self.feeds.with(creator, move |paykit| {
+                Box::pin(async move {
+                    let tried = paykit.app().queued_for_flush(PAYKIT).await?;
+                    let left_out = messages
+                        .iter()
+                        .filter(|message| tried.iter().all(|queued| queued.msg_id != **message));
+                    for message in left_out {
+                        Box::pin(paykit.flush_message_in_delivery(message)).await?;
+                    }
+                    Ok(())
+                })
+            });
+            sent.await?;
+        }
         Ok(())
     }
 

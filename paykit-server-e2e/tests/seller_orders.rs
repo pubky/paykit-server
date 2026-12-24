@@ -707,6 +707,33 @@ fn a_buyer_who_can_be_reached_again_gets_the_request_at_the_next_try() {
     });
 }
 
+/// A buyer has half an hour to pay, and can take some of it to allow the seller.
+#[test]
+fn a_buyer_who_allows_the_seller_late_gets_the_request_at_the_next_try() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let requests = world.setups.feeds.host().requests();
+        let after_a_minute = async || {
+            world.dispatch.advance_ms(60_000);
+            let waiting = requests.undelivered(creator).await.unwrap();
+            orders.send_again(creator, waiting).await.unwrap();
+        };
+        for _ in 0..10 {
+            after_a_minute().await;
+        }
+        assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        stranger.allow(&seller).await;
+        after_a_minute().await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert_eq!(references(&stranger.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_request_nobody_accepted_in_time_expires() {
     run(async |world| {
