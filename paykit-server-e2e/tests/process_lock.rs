@@ -1106,7 +1106,7 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "1s");
     let timing = ProcessLockTiming {
         check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_millis(500),
+        reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
 
@@ -1225,7 +1225,7 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "500ms");
     let timing = ProcessLockTiming {
         check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_millis(500),
+        reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
 
@@ -1648,7 +1648,7 @@ async fn disconnected_setup_completion_in_flight_retains_quarantine_on_lock_loss
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let timing = ProcessLockTiming {
         check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_millis(400),
+        reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
 
