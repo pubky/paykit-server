@@ -33,7 +33,7 @@ humantime-serde.workspace = true
 locks-core.workspace = true
 paykit-lib.workspace = true
 paykit-lib-v02.workspace = true
-paykit-sdk-v02.workspace = true
+paykit-sdk-v02 = { workspace = true, features = ["test-support"] }
 pubky.workspace = true
 pubky-dispatch-client.workspace = true
 pubky-dispatch-core.workspace = true
