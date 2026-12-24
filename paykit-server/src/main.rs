@@ -2,7 +2,7 @@ use std::{env, fs, time::Duration};
 
 use paykit_server::{
     Server,
-    config::{Config, ConfigEnvironment},
+    config::{Config, ConfigEnvironment, OPEN_USDT_ORDERS},
     persistence::ProcessLockTiming,
     startup::{acquire_process_lock, initialize_database_holding_process_lock_with_owner},
 };
@@ -56,19 +56,20 @@ async fn run() -> anyhow::Result<()> {
         env::var("PAYKIT_CONFIG").map_err(|_| anyhow::anyhow!("PAYKIT_CONFIG is required"))?;
     let source = fs::read_to_string(config_path)
         .map_err(|_| anyhow::anyhow!("configuration could not be read"))?;
-    let config = Config::from_toml_and_environment(
+    let mut config = Config::from_toml_and_environment(
         &source,
         ConfigEnvironment {
             database_url: env::var("PAYKIT_DATABASE_URL").ok(),
             master_key: env::var("PAYKIT_MASTER_KEY").ok(),
         },
     )?;
+    config.open_usdt_orders = env::var(OPEN_USDT_ORDERS).ok();
     if check_config {
         println!("configuration valid");
         return Ok(());
     }
-    if config.paykit.marketplace_seller_receipts {
-        tracing::info!("paykit.marketplace_seller_receipts has no effect any more");
+    for key in &config.unused_keys {
+        tracing::warn!("{key} has no effect any more");
     }
     let shutdown = paykit_server::runtime::ShutdownSignal::install();
     let mut process_lock = {

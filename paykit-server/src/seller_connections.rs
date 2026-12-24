@@ -9,8 +9,8 @@ use crate::{
     application::{
         connection_status::ConnectionStatusService,
         create_invoice::{
-            CreateInvoiceService, CreatorReceivingProvider, LockFetcher, PaykitIntentBuilder,
-            ReceivingDetails, SessionValidationError, SessionValidator,
+            CreateInvoiceService, LockFetcher, PaykitIntentBuilder, SessionValidationError,
+            SessionValidator,
         },
         marketplace_preparation::PrepareMarketplaceService,
         provider_v2::ProviderV2Service,
@@ -161,8 +161,8 @@ struct KnownSellers(Arc<SellerFeeds>);
 
 /// `POST /setup/status` for sellers on Paykit v0.2.
 pub fn seller_status(feeds: Arc<SellerFeeds>, usdt: bool) -> SetupStatusService {
-    let sellers = Arc::new(KnownSellers(feeds));
-    SetupStatusService::new(Arc::clone(&sellers) as _).with_receiving(sellers, usdt)
+    let sellers = Arc::new(feeds.host().apps().clone());
+    SetupStatusService::new(Arc::new(KnownSellers(feeds))).with_receiving(sellers, usdt)
 }
 
 /// `POST /connections/status` for creators on Paykit v0.2.
@@ -181,7 +181,7 @@ pub fn seller_preparation(
     network: BitcoinNetwork,
 ) -> PrepareMarketplaceService {
     let buyers = Arc::new(feeds.host().clone());
-    let sellers = Arc::new(KnownSellers(Arc::clone(&feeds)));
+    let sellers = Arc::new(feeds.host().apps().clone());
     PrepareMarketplaceService::new(
         Arc::new(SellingSellers(feeds)),
         buyers,
@@ -209,7 +209,7 @@ pub fn seller_invoices(
         locks,
         Arc::new(feeds.host().clone()),
         paykit.app_id.clone(),
-        Arc::new(KnownSellers(Arc::clone(feeds))),
+        Arc::new(feeds.host().apps().clone()),
         network.clone(),
         Arc::new(invoices),
         Arc::new(PaykitIntentBuilder::new(network)),
@@ -230,7 +230,7 @@ pub fn seller_invoices_v2(
     ProviderV2Service::new(
         Arc::new(SellingSellers(Arc::clone(feeds))),
         Arc::new(feeds.host().clone()),
-        Arc::new(KnownSellers(Arc::clone(feeds))),
+        Arc::new(feeds.host().apps().clone()),
         invoices,
         paykit.app_id.clone(),
         network,
@@ -276,16 +276,5 @@ impl SessionValidator for KnownSellers {
             Some((_, SellerAppStage::Ready)) if !self.0.is_unusable(creator) => Ok(()),
             _ => Err(SessionValidationError::ReconnectRequired),
         }
-    }
-}
-
-#[async_trait]
-impl CreatorReceivingProvider for KnownSellers {
-    async fn receiving(
-        &self,
-        creator: &CreatorPubky,
-    ) -> Result<ReceivingDetails, PersistenceError> {
-        let receiving = self.0.host().apps().receiving(creator).await?;
-        receiving.ok_or(PersistenceError::InvalidInput)
     }
 }

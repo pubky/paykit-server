@@ -4,15 +4,12 @@
 //! repository persists those complete SDK inputs inside Creator-bound AEAD
 //! envelopes before reporting invoice success.
 
-mod buyer_contacts;
 mod provider_v2;
-mod readers;
 mod settlement;
 mod usdt;
 
 use usdt::TRANSFER_PENDING;
 
-pub use buyer_contacts::PendingBuyerContact;
 pub use provider_v2::{ProviderV2AtomicInvoiceInput, ProviderV2CreateResult, ProviderV2Status};
 
 use std::sync::Arc;
@@ -40,13 +37,12 @@ use crate::{
     bitcoin::{DirectBinding, ObservationAction, ObservationTarget, TrackedOutput},
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
-        locks::{BundleId, CreatorPubky, ReaderPubky, parse_reader},
+        locks::{BundleId, CreatorPubky, ReaderPubky},
         payment::BitcoinOutpoint,
         payment_request_lifecycle::PaymentRequestLifecycleState,
     },
     persistence::{
-        PaymentRequestLifecycleStore, PersistenceError, RequiredReceiveTarget,
-        bitcoin_orders::PAID_ORDERS, marketplace_preparations::LATE_USDT_PROOF,
+        PersistenceError, bitcoin_orders::PAID_ORDERS, marketplace_preparations::LATE_USDT_PROOF,
     },
 };
 
@@ -215,18 +211,21 @@ impl InvoicePaymentRecordV1 {
         Ok(record)
     }
 
-    /// Reads the stored record of an invoice.
-    pub(super) fn of_invoice(
+    /// Reads the stored record of an invoice of Locks or of the Shop's order.
+    pub(super) fn of_order(
         crypto: &Crypto,
         creator_hash: LookupHash,
-        invoice: Uuid,
+        order: Uuid,
+        is_invoice: bool,
         envelope: Vec<u8>,
     ) -> Result<Self, PersistenceError> {
+        let context = if is_invoice {
+            EnvelopeContext::invoice_payment_record(creator_hash, order)
+        } else {
+            EnvelopeContext::marketplace_settlement_payment_record(creator_hash, order)
+        };
         let record = crypto
-            .decrypt(
-                &EnvelopeContext::invoice_payment_record(creator_hash, invoice),
-                &EncryptedEnvelope::from_bytes(envelope),
-            )
+            .decrypt(&context, &EncryptedEnvelope::from_bytes(envelope))
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
         postcard::from_bytes(&record).map_err(|_| PersistenceError::CorruptOrMissing)
     }
@@ -420,7 +419,6 @@ impl AtomicInvoiceResult {
 pub struct InvoiceStore {
     pool: PgPool,
     crypto: Arc<Crypto>,
-    admitted: Arc<tokio::sync::Notify>,
 }
 
 impl InvoiceStore {
@@ -428,14 +426,7 @@ impl InvoiceStore {
         Self {
             pool: pool.clone(),
             crypto,
-            admitted: Arc::new(tokio::sync::Notify::new()),
         }
-    }
-
-    /// Waits for a coalesced hint that this store committed new outbox work.
-    /// Clones share the hint; periodic polling remains necessary after restart.
-    pub async fn wait_for_admission(&self) {
-        self.admitted.notified().await;
     }
 
     /// The payment reference of a Creator's invoice for a Locks bundle.
@@ -949,88 +940,6 @@ impl InvoiceStore {
         .fetch_one(&self.pool)
         .await
         .map_err(|_| PersistenceError::Unavailable)
-    }
-
-    pub async fn payment_request_status_after_receive(
-        &self,
-        lifecycles: &PaymentRequestLifecycleStore,
-        creator: &CreatorPubky,
-        bundle_id: &BundleId,
-        evidence: &[RequiredReceiveTarget],
-    ) -> Result<Option<PaymentRequestStatusSummary>, PersistenceError> {
-        let creator_hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
-        let bundle_hash = self.crypto.lookup_hash(bundle_id.to_string().as_bytes());
-        let mut transaction = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        let creator_id: Option<Uuid> = sqlx::query_scalar(
-            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR NO KEY UPDATE",
-        )
-        .bind(creator_hash.as_bytes().as_slice())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        let Some(creator_id) = creator_id else {
-            transaction
-                .commit()
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
-            return Ok(None);
-        };
-        let invoice: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
-            "SELECT id, lock_resource_lookup_hash
-             FROM invoices
-             WHERE creator_id = $1 AND bundle_lookup_hash = $2",
-        )
-        .bind(creator_id)
-        .bind(bundle_hash.as_bytes().as_slice())
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        let Some((invoice_id, lock_hash)) = invoice else {
-            transaction
-                .commit()
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
-            return Ok(None);
-        };
-        let _: i64 = sqlx::query_scalar(
-            "SELECT current_generation
-             FROM lock_payment_generations
-             WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
-             FOR UPDATE",
-        )
-        .bind(creator_id)
-        .bind(&lock_hash)
-        .fetch_one(&mut *transaction)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        let _: Uuid = sqlx::query_scalar("SELECT id FROM invoices WHERE id = $1 FOR UPDATE")
-            .bind(invoice_id)
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-
-        let current = lifecycles
-            .required_receive_targets_for_bundle_in_transaction(
-                &mut transaction,
-                creator_id,
-                &bundle_hash,
-            )
-            .await?;
-        if !PaymentRequestLifecycleStore::receive_evidence_covers(&current, evidence) {
-            return Err(PersistenceError::Unavailable);
-        }
-        let summary = self
-            .payment_request_status_by_invoice(&mut transaction, invoice_id)
-            .await?;
-        transaction
-            .commit()
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        Ok(summary)
     }
 
     async fn payment_request_status(
@@ -1873,7 +1782,6 @@ impl InvoiceStore {
         tx.commit()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
-        self.admitted.notify_one();
         Ok(AtomicInvoiceResult {
             invoice_id,
             payment_request_outbox_id,

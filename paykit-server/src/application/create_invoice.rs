@@ -31,8 +31,8 @@ use crate::{
         payment::time_to_start,
     },
     persistence::{
-        AtomicInvoiceInput, AtomicInvoiceResult, CreatorStore, InvoicePayloadFactory,
-        InvoicePayloads, InvoicePreflight, InvoiceStore, PersistenceError,
+        AtomicInvoiceInput, AtomicInvoiceResult, InvoicePayloadFactory, InvoicePayloads,
+        InvoicePreflight, InvoiceStore, PersistenceError, SellerApps,
     },
     seller_orders::SellerOrders,
 };
@@ -124,37 +124,23 @@ pub trait ReaderWallets: Send + Sync {
     async fn wallet(&self, reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError>;
 }
 
-/// Admission-time state of a Reader's signed Noise Key Authorization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReaderAuthorization {
-    /// Present, signed by the Reader's identity key and owned by the Reader.
-    Verified,
-    /// Cleanly not found: the Reader's wallet has not published one yet.
-    Missing,
-    /// Present but unreadable, wrongly signed, or owned by another identity.
-    Invalid,
-}
-
 #[async_trait]
 pub trait CreatorReceivingProvider: Send + Sync {
     async fn receiving(&self, creator: &CreatorPubky)
     -> Result<ReceivingDetails, PersistenceError>;
 }
+
 #[async_trait]
-impl CreatorReceivingProvider for CreatorStore {
+impl CreatorReceivingProvider for SellerApps {
     async fn receiving(
         &self,
         creator: &CreatorPubky,
     ) -> Result<ReceivingDetails, PersistenceError> {
-        let (credentials, bitcoin_account_generation) =
-            self.load_with_bitcoin_account_generation(creator).await?;
-        Ok(ReceivingDetails {
-            bitcoin: credentials.bitcoin_account().cloned(),
-            usdt: credentials.usdt_address().cloned(),
-            bitcoin_account_generation,
-        })
+        let receiving = SellerApps::receiving(self, creator).await?;
+        receiving.ok_or(PersistenceError::InvalidInput)
     }
 }
+
 #[async_trait]
 pub trait InvoicePersistence: Send + Sync {
     async fn preflight(

@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, Asset, Decimal, JoinRequest, MessageDelivery, PayOptions, PayOutcome, PayeeStatus,
     Paykit, PaykitConfig, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -17,9 +16,7 @@ use paykit_sdk_v02::{
 use paykit_server::{
     crypto::Crypto,
     domain::locks::{CreatorPubky, parse_creator},
-    persistence::{
-        CreatorCredentials, CreatorStore, PersistenceError, SellerAppStore, run_migrations,
-    },
+    persistence::{PersistenceError, SellerAppStore, SellerApps, run_migrations},
 };
 use paykit_server_e2e::postgres::TestDatabase;
 use pubky_dispatch_client::{
@@ -51,16 +48,10 @@ impl World {
         let database = TestDatabase::create().await;
         run_migrations(database.pool()).await.unwrap();
         let crypto = Arc::new(Crypto::from_master_key(&[1; 32]).unwrap());
-        let creators = CreatorStore::new(database.pool(), Arc::clone(&crypto));
+        let creators = SellerApps::new(database.pool(), Arc::clone(&crypto));
         for seller in [SELLER, OTHER_SELLER] {
             creators
-                .create(&CreatorCredentials::new(
-                    creator(seller),
-                    "session".into(),
-                    PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
-                    None,
-                    None,
-                ))
+                .add_seller(&creator(seller), None, None)
                 .await
                 .unwrap();
         }

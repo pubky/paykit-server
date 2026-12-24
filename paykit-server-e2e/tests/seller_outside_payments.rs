@@ -1,7 +1,7 @@
 //! Orders that are paid from another wallet than the one that got the request.
 #![recursion_limit = "256"]
 
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use orders::{
@@ -9,10 +9,8 @@ use orders::{
     pass_pause, pass_payment_deadlines, pass_proposal_expiry, pay, proof, prove_payment_of,
     receipted, references, restarted, shop_order, shop_status, waiting,
 };
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{PayOutcome, RequestStatus, rail::Behaviour};
-use paykit_server::persistence::{CreatorCredentials, CreatorStore, PaymentRequestLifecycleStore};
-use sellers::{Buyer, World, account, run, stored_account};
+use sellers::{Buyer, World, run};
 use uuid::Uuid;
 
 mod common;
@@ -226,7 +224,7 @@ fn orders_from_before_a_seller_moved_are_still_credited() {
     run(async |world| {
         let mut buyer = world.buyer("buyer").await;
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         let creator = seller.creator.clone();
         let mut ids = Vec::new();
         for reference in ["proposed", "unread", "declined", "unpaid"] {
@@ -905,36 +903,6 @@ fn an_invoice_can_be_asked_for_again_while_its_payment_is_recorded() {
         let id = locks_order(&world, creator, &buyer, &lock, "order").await;
         let asked = locks_order(&world, creator, &buyer, &lock, "order");
         assert_eq!(asked_meanwhile(&world, asked).await, id);
-        world.database.cleanup().await;
-    });
-}
-
-#[test]
-fn a_creator_on_paykit_v01_can_change_the_account_while_a_payment_is_recorded() {
-    run(async |world| {
-        let seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
-        let buyer = world.buyer("buyer").await;
-        let creator = &seller.creator;
-        locks_order(&world, creator, &buyer, &lock(creator, 'G'), "order").await;
-        let (pool, crypto) = (world.database.pool(), &world.crypto);
-        // As for every invoice that the server makes: it names the seller's first account.
-        sqlx::query("UPDATE invoices SET bitcoin_account_generation = 0")
-            .execute(pool)
-            .await
-            .unwrap();
-        let creators = CreatorStore::new(pool, Arc::clone(crypto));
-        let lifecycles = PaymentRequestLifecycleStore::new(pool, Arc::clone(crypto));
-        let changed = CreatorCredentials::new(
-            creator.clone(),
-            "session".into(),
-            PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
-            Some(stored_account(&account(1))),
-            None,
-        );
-        let changed = creators.rotate_bitcoin_account_after_receive(&lifecycles, &changed, &[]);
-        let changed = asked_meanwhile(&world, changed).await;
-        assert_eq!(changed.unwrap().generation, 1);
         world.database.cleanup().await;
     });
 }

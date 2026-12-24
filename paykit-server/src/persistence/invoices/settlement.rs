@@ -22,7 +22,7 @@ impl ObservedPayment {
 
 impl InvoiceStore {
     /// Call with the invoice row locked. Rebuild from both chains so one observer cannot erase the other.
-    pub(super) async fn project_payments(
+    pub(in crate::persistence) async fn project_payments(
         &self,
         tx: &mut Transaction<'_, Postgres>,
         invoice: Uuid,
@@ -31,7 +31,7 @@ impl InvoiceStore {
         now: OffsetDateTime,
     ) -> Result<(), PersistenceError> {
         let row: super::usdt::UsdtInvoiceRow = sqlx::query_as(
-            "SELECT i.id, c.creator_lookup_hash, i.payment_record_envelope, i.invoice_envelope,
+            "SELECT i.id, c.creator_lookup_hash, i.payment_record_envelope,
                 i.invoice_created_at, i.payment_deadline FROM invoices i JOIN creators c ON c.id = i.creator_id WHERE i.id = $1")
             .bind(invoice).fetch_one(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;
         let mut bitcoin = ObservedPayment {
@@ -105,40 +105,6 @@ impl InvoiceStore {
             .bind(invoice).bind(status).bind(bitcoin.confirmations).bind(bitcoin.matched)
             .bind(received_at).bind(eligible).bind(now)
             .execute(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;
-        if eligible {
-            // One contact per buyer. An open one held on another invoice whose
-            // payment no longer qualifies moves to this one; one whose invoice
-            // still qualifies stays where it is.
-            let held: Option<Uuid> = sqlx::query_scalar(
-                "SELECT contact.invoice_id FROM buyer_contacts contact
-                 JOIN invoices invoice ON invoice.id = $1
-                 WHERE contact.creator_id = invoice.creator_id
-                   AND contact.reader_lookup_hash = invoice.reader_lookup_hash
-                   AND contact.completed_at IS NULL AND contact.invoice_id <> $1
-                 FOR UPDATE OF contact",
-            )
-            .bind(invoice)
-            .fetch_optional(&mut **tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-            let move_held = match held {
-                Some(held) => !self.contact_payment_qualifies(tx, held).await?,
-                None => false,
-            };
-            sqlx::query(
-                "INSERT INTO buyer_contacts (invoice_id, creator_id, reader_lookup_hash)
-                 SELECT id, creator_id, reader_lookup_hash FROM invoices WHERE id = $1
-                 ON CONFLICT (creator_id, reader_lookup_hash) DO UPDATE
-                 SET invoice_id = EXCLUDED.invoice_id, next_attempt_at = NOW()
-                 WHERE $2 AND buyer_contacts.completed_at IS NULL
-                   AND buyer_contacts.invoice_id <> EXCLUDED.invoice_id",
-            )
-            .bind(invoice)
-            .bind(move_held)
-            .execute(&mut **tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        }
         Ok(())
     }
 }

@@ -7,7 +7,7 @@ Paykit Server is pre-production. Small, focused changes with explicit verificati
 - Git
 - the Rust toolchain pinned by `rust-toolchain.toml`
 - PostgreSQL for database-backed E2E tests
-- Docker with BuildKit only for the optional local Locks demo image
+- Docker with BuildKit only for the image
 
 All Git dependencies are pinned and anonymously readable over HTTPS.
 
@@ -42,7 +42,7 @@ TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres \
   cargo test --locked -p paykit-server-e2e -- --test-threads=1
 ```
 
-Two live-adapter tests are ignored by default. They require external Pubky or Electrum infrastructure and are documented in `docs/live-adapter-smoke.md`. Do not claim those paths passed unless they were run explicitly against the documented environment.
+The live Electrum test is ignored by default. It requires an external server and is documented in `docs/live-adapter-smoke.md`. Do not claim that it passed unless it was run explicitly against the documented environment.
 
 ## Continuous integration
 

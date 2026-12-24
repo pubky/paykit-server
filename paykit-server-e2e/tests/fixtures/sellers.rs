@@ -11,7 +11,6 @@ use bitcoin::{
 };
 use http_relay::HttpRelay;
 use paykit_lib_v02::{Label, signer::PaykitProtocol};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_sdk_v02::{
     AppScopes, PayOptions, PayOutcome, Paykit, PaykitConfig, PaykitError, Refusal, RequestStatus,
     RequestView, RequestedScopes, Timer,
@@ -24,7 +23,7 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
         receiving::{BitcoinAccount, UsdtAddress},
     },
-    persistence::{CreatorCredentials, CreatorStore, Seller, run_migrations},
+    persistence::{Seller, SellerApps, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost},
     seller_feeds::SellerFeeds,
     seller_payments::SellerPayments,
@@ -82,6 +81,10 @@ impl World {
     pub async fn new() -> Self {
         let database = TestDatabase::create().await;
         run_migrations(database.pool()).await.unwrap();
+        Self::on(database).await
+    }
+
+    pub async fn on(database: TestDatabase) -> Self {
         let crypto = Arc::new(Crypto::from_master_key(&[1; 32]).unwrap());
         let dispatch = DispatchWorld::start(Backend::Scripted).unwrap().unwrap();
         let clock = Arc::clone(dispatch.clock()) as Arc<dyn Clock>;
@@ -493,26 +496,20 @@ signed_burst = 5000
             .unwrap()
     }
 
-    /// Adds a seller as Paykit v0.1 connected them.
-    pub async fn add_v01_seller(&self, seller: &SellerWallet) {
-        self.add_v01_seller_in(seller, None).await;
+    /// Adds a seller whom the server knows, and who hasn't connected.
+    pub async fn add_seller(&self, seller: &SellerWallet) {
+        self.add_seller_in(seller, None).await;
     }
 
     /// The same for a seller who takes USDT too.
-    pub async fn add_v01_seller_with_usdt(&self, seller: &SellerWallet, address: &str) {
+    pub async fn add_seller_with_usdt(&self, seller: &SellerWallet, address: &str) {
         let address = address.to_owned().try_into().unwrap();
-        self.add_v01_seller_in(seller, Some(address)).await;
+        self.add_seller_in(seller, Some(address)).await;
     }
 
-    async fn add_v01_seller_in(&self, seller: &SellerWallet, usdt: Option<UsdtAddress>) {
-        CreatorStore::new(self.database.pool(), Arc::clone(&self.crypto))
-            .create(&CreatorCredentials::new(
-                seller.creator.clone(),
-                "session".into(),
-                PaykitIdentitySecretKey::new([7; 32], 1).unwrap(),
-                Some(stored_account(&seller.account)),
-                usdt,
-            ))
+    async fn add_seller_in(&self, seller: &SellerWallet, usdt: Option<UsdtAddress>) {
+        SellerApps::new(self.database.pool(), Arc::clone(&self.crypto))
+            .add_seller(&seller.creator, Some(stored_account(&seller.account)), usdt)
             .await
             .unwrap();
     }
@@ -734,6 +731,14 @@ pub fn stored_account(account: &Account) -> BitcoinAccount {
 /// Runs `test` on a runtime with several threads, as the server's, whose stacks hold the SDK's
 /// futures in a debug build.
 pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'static) {
+    run_in(World::new, test);
+}
+
+/// The same with the world that `create` returns.
+pub fn run_in<W, C: Future<Output = W>, F: Future<Output = ()>>(
+    create: impl FnOnce() -> C + Send + 'static,
+    test: impl FnOnce(W) -> F + Send + 'static,
+) {
     std::thread::Builder::new()
         .stack_size(16 << 20)
         .spawn(move || {
@@ -743,7 +748,7 @@ pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'stati
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(async { test(World::new().await).await });
+                .block_on(async { test(create().await).await });
         })
         .unwrap()
         .join()

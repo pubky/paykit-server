@@ -296,23 +296,18 @@ fn a_drain_waits_for_requests_from_before_the_creator_moved() {
     run(async |world| {
         let mut reader = world.buyer("reader").await;
         let mut seller = world.seller("seller", 0).await;
-        world.add_v01_seller(&seller).await;
+        world.add_seller(&seller).await;
         let creator = seller.creator.clone();
         let lock = lock(&creator, 'G');
         // The first request went out, and the second one may have.
-        for (bundle, status, sent, maybe_sent) in [
-            (FIRST, "handed_off", Some("1"), false),
-            (SECOND, "retryable", None, true),
-        ] {
+        for (bundle, sent) in [(FIRST, Some("1")), (SECOND, None)] {
             let id = locks_order(&world, &creator, &reader, &lock, bundle).await;
             sqlx::query(
-                "UPDATE outbox SET status = $2, sdk_outbound_message_id = $3, maybe_sent = $4
+                "UPDATE outbox SET status = 'handed_off', sdk_outbound_message_id = $2
                  WHERE invoice_id = $1",
             )
             .bind(id)
-            .bind(status)
             .bind(sent)
-            .bind(maybe_sent)
             .execute(world.database.pool())
             .await
             .unwrap();
@@ -408,6 +403,49 @@ fn a_drain_waits_for_the_requests_that_a_removed_app_has_sent() {
         watched(&world).await;
         assert_eq!(told(&world, &creator, SECOND).await, "proposal_expired");
         assert_eq!(progress(&drain(&world, &lock).await), (0, 3, true));
+        world.database.cleanup().await;
+    });
+}
+
+/// A lock can be drained before that and after it.
+#[test]
+fn locks_hears_which_requests_end_when_a_creator_changes_the_account() {
+    run(async |world| {
+        let (mut seller, mut reader, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let [first, second] = ['G', '0'].map(|last| lock(&creator, last));
+        for (lock, bundle) in [(&first, FIRST), (&first, SECOND), (&second, THIRD)] {
+            locks_order(&world, &creator, &reader, lock, bundle).await;
+        }
+        orders.send(&creator).await.unwrap();
+        reader.requests().await;
+        Payment(1, &[(SECOND, AMOUNT)])
+            .seen(&world, Some(1), now())
+            .await;
+
+        // The creator removes the app, gives up the second lock, and comes back.
+        seller.remove(seller.app()).await;
+        assert!(world.setups.feeds.read(&creator).await.is_err());
+        assert_eq!(progress(&drain(&world, &second).await), (1, 0, false));
+        seller.account = account(1);
+        world.connect_again(&mut seller).await;
+        let states = [
+            (FIRST, "canceled"),
+            (SECOND, "accepted"),
+            (THIRD, "canceled"),
+        ];
+        for (bundle, state) in states {
+            assert_eq!(told(&world, &creator, bundle).await, state);
+        }
+        // A new drain counts a paid invoice only the next time.
+        for expected in [(1, 1, false), (0, 2, true)] {
+            assert_eq!(progress(&drain(&world, &first).await), expected);
+        }
+        // A drain that already waits for an invoice does so until its deadline.
+        assert_eq!(progress(&drain(&world, &second).await), (1, 0, false));
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(progress(&drain(&world, &second).await), (0, 1, true));
         world.database.cleanup().await;
     });
 }

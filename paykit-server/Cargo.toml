@@ -33,7 +33,6 @@ humantime-serde.workspace = true
 locks-core.workspace = true
 paykit-lib.workspace = true
 paykit-lib-v02.workspace = true
-paykit-sdk.workspace = true
 paykit-sdk-v02.workspace = true
 pubky.workspace = true
 pubky-dispatch-client.workspace = true
@@ -61,5 +60,4 @@ zeroize.workspace = true
 
 [dev-dependencies]
 pubky-dispatch-client = { workspace = true, features = ["test-support"] }
-http-relay = { version = "0.7", default-features = false, features = ["server"] }
 tower = { version = "0.5", features = ["util"] }

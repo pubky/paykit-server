@@ -2,7 +2,6 @@ use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     bitcoin::{ObservationTarget, ObservedOutput, TrackedOutput},
     config::BitcoinNetwork,
@@ -12,9 +11,9 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     },
     persistence::{
-        CreatorCredentials, CreatorStore, MarketplaceActivationInput, MarketplacePreparationInput,
+        MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, PersistenceError, run_migrations,
+        MarketplacePreparationStore, PersistenceError, SellerApps, run_migrations,
     },
     workers::observer::{
         ElectrumPort, ObserverError, observe_marketplace_once, observe_marketplace_once_at,
@@ -68,17 +67,15 @@ impl MarketplacePreparationPayloadFactory for Payloads {
 
 async fn store(database: &TestDatabase) -> MarketplacePreparationStore {
     run_migrations(database.pool()).await.unwrap();
-    CreatorStore::new(database.pool(), crypto())
-        .create(&CreatorCredentials::new(
-            creator(),
-            "session-secret".into(),
-            PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto())
+        .add_seller(
+            &creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "xpub-secret".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
     MarketplacePreparationStore::new(database.pool(), crypto())

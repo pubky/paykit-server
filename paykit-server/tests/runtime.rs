@@ -386,9 +386,10 @@ async fn setup_authorization_relay(server: Server) -> String {
         .map(|(url, _)| url)
         .expect("the setup page carries the authorization URL");
     let authorization_url = escaped.replace("&amp;", "&");
-    paykit_sdk::parse_pubky_auth_url(&authorization_url)
-        .unwrap()
-        .relay_url
+    let authorization_url = url::Url::parse(&authorization_url).unwrap();
+    let mut query = authorization_url.query_pairs();
+    let (_, relay) = query.find(|(name, _)| name == "relay").unwrap();
+    relay.into_owned()
 }
 
 #[tokio::test]

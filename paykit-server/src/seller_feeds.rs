@@ -399,6 +399,14 @@ impl SellerFeeds {
         runtime.is_none_or(|runtime| runtime.owns_process_lock())
     }
 
+    /// Tells the operators whether the sellers' orders can be looked up and sent.
+    pub(crate) fn report_available(&self, available: bool) {
+        if let Some(runtime) = &self.runtime {
+            runtime.set_outbox_available(available);
+            runtime.set_paykit_delivery_available(available);
+        }
+    }
+
     /// Waits for the work under way on the apps to end. New work must have stopped before.
     pub(crate) async fn settle(&self) {
         self.work.wait_until_empty().await;

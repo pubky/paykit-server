@@ -10,8 +10,6 @@ pub mod bitcoin;
 pub mod bitcoin_proof;
 /// Bitkit's server-owned companion claim receiver protocol.
 pub mod bitkit_claim;
-/// SDK-owned normal AUTH initiation bound to the Bitkit claim query pair.
-pub mod bitkit_setup;
 pub mod config;
 /// Versioned authenticated encryption for persisted private state.
 pub mod crypto;
@@ -22,12 +20,8 @@ pub mod domain;
 pub mod http;
 /// Identifier-free operational metrics.
 pub mod metrics;
-/// Concrete per-Creator public Paykit SDK adapter.
-pub mod paykit;
 /// PostgreSQL persistence primitives and migrations.
 pub mod persistence;
-/// Concrete normal-AUTH, companion-claim, app publication, and credential setup flow.
-pub mod real_setup;
 /// Server lifecycle, dependency checks, admission control, and shutdown.
 pub mod runtime;
 /// The sellers' Paykit v0.2 apps.
@@ -53,7 +47,7 @@ mod setup_diagnostics;
 pub mod setup_orchestration;
 /// Fail-closed database and Creator-state initialization before HTTP bind.
 pub mod startup;
-/// Durable, at-least-once background workers.
+/// Looking up the orders' Bitcoin payments.
 pub mod workers;
 
 pub use server::Server;

@@ -1,7 +1,6 @@
 //! Direct Arbitrum USDT0 receipts and Paykit ERC-20 account attestations.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
     str::FromStr,
     sync::Arc,
     time::{Duration, Instant},
@@ -9,7 +8,6 @@ use std::{
 
 use alloy_primitives::{Address, B256, U256};
 use alloy_sol_types::{SolStruct, eip712_domain, sol};
-use paykit_sdk::PaymentProofRecord;
 use secp256k1::{
     Message, Secp256k1,
     ecdsa::{RecoverableSignature, RecoveryId},
@@ -19,7 +17,7 @@ use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
 use tokio::sync::Mutex;
 
-use crate::domain::receiving::{USDT_CHAIN_ID, USDT_ENDPOINT, USDT_TOKEN, UsdtAddress};
+use crate::domain::receiving::{USDT_CHAIN_ID, USDT_TOKEN, UsdtAddress};
 
 sol! {
     struct RequestBinding {
@@ -38,15 +36,6 @@ sol! {
         uint256 receiptLogIndex;
         RequestBinding request;
     }
-}
-
-/// Context resolved from the authenticated request and persisted invoice.
-pub struct PaymentContext<'a> {
-    pub payer: &'a str,
-    pub payee: &'a str,
-    pub request_id: &'a str,
-    pub reference: &'a str,
-    pub recipient: &'a UsdtAddress,
 }
 
 /// Unknown members are ignored.
@@ -134,7 +123,6 @@ pub struct ArbitrumVerifier {
     client: reqwest::Client,
     url: url::Url,
     chain_tip: Arc<Mutex<Option<(Instant, ChainTip)>>>,
-    scans: Arc<Mutex<ScanCache>>,
 }
 
 const CHAIN_TIP_TTL: Duration = Duration::from_secs(5);
@@ -166,93 +154,20 @@ struct ChainTip {
     finalized: Option<u64>,
 }
 
-const MAX_REQUEST_PROOFS: usize = 128;
-pub(crate) const MAX_SCAN_CANDIDATES: usize = 8;
-const MAX_SCAN_REQUESTS: usize = 1024;
-const UNMATCHED_RETRY_DELAY: Duration = Duration::from_secs(15);
-const SCAN_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
-
-struct ScanState {
-    fingerprint: blake3::Hash,
-    // None reserves a slot whose first scan has not run.
-    cursor: Option<usize>,
-    sweep_complete: bool,
-    retry_at: Instant,
-    last_used: Instant,
-}
-
-#[derive(Default)]
-struct ScanCache {
-    requests: HashMap<blake3::Hash, ScanState>,
-    waiting: Option<(blake3::Hash, blake3::Hash)>,
-    last_admitted: Option<blake3::Hash>,
-}
-
-impl ScanCache {
-    fn oldest_ready(&self, now: Instant, current: blake3::Hash) -> Option<blake3::Hash> {
-        self.requests
-            .iter()
-            .filter(|(key, state)| {
-                **key != current
-                    && state.retry_at <= now
-                    && (state.cursor.is_none()
-                        || state.sweep_complete
-                        || now.duration_since(state.last_used) >= SCAN_IDLE_TTL)
-            })
-            .min_by_key(|(_, state)| state.last_used)
-            .map(|(key, _)| *key)
-    }
-
-    fn defer(&mut self, key: blake3::Hash, fingerprint: blake3::Hash) {
-        // Circular key order prevents a stable reconciliation order from starving later requests.
-        let rank = |key: blake3::Hash| {
-            (
-                self.last_admitted
-                    .is_some_and(|last| key.as_bytes() <= last.as_bytes()),
-                *key.as_bytes(),
-            )
-        };
-        if self
-            .waiting
-            .is_none_or(|(waiting, _)| rank(key) <= rank(waiting))
-        {
-            self.waiting = Some((key, fingerprint));
-        }
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct PaymentCandidate {
     pub(crate) identity: String,
     hash: B256,
     index: usize,
-    senders: BTreeSet<Address>,
+    sender: Option<Address>,
 }
 
 impl PaymentCandidate {
-    pub(crate) fn from_proofs(
-        context: &PaymentContext<'_>,
-        proofs: &[PaymentProofRecord],
-    ) -> Option<BTreeMap<String, Self>> {
-        if proofs.len() > MAX_REQUEST_PROOFS {
-            return None;
-        }
-        let mut candidates = BTreeMap::<String, PaymentCandidate>::new();
-        for record in proofs {
-            if let Ok(candidate) = parse_proof(context, record) {
-                candidates
-                    .entry(candidate.identity.clone())
-                    .and_modify(|known| known.senders.extend(&candidate.senders))
-                    .or_insert(candidate);
-            }
-        }
-        Some(candidates)
-    }
-
-    /// Uses the sender authenticated when the owned observation was recorded.
+    /// `sender` is the account that signed the proof. Without it, any account may have sent the
+    /// transfer.
     pub(crate) fn from_observation(
         identity: &str,
-        sender: [u8; 20],
+        sender: Option<[u8; 20]>,
     ) -> Result<Self, VerificationError> {
         let mut parts = identity.split(':');
         let (Some(chain), Some(hash), Some(index), None) =
@@ -275,15 +190,9 @@ impl PaymentCandidate {
             identity: identity.to_owned(),
             hash,
             index,
-            senders: BTreeSet::from([Address::from(sender)]),
+            sender: sender.map(Address::from),
         })
     }
-}
-
-pub(crate) struct PaymentScan {
-    key: blake3::Hash,
-    fingerprint: blake3::Hash,
-    pub(crate) candidates: Vec<PaymentCandidate>,
 }
 
 impl ArbitrumVerifier {
@@ -297,119 +206,7 @@ impl ArbitrumVerifier {
             client,
             url,
             chain_tip: Arc::new(Mutex::new(None)),
-            scans: Arc::new(Mutex::new(ScanCache::default())),
         })
-    }
-
-    pub(crate) async fn payment_scan(
-        &self,
-        context: &PaymentContext<'_>,
-        proofs: &[PaymentProofRecord],
-    ) -> Option<PaymentScan> {
-        self.payment_scan_at(context, proofs, Instant::now()).await
-    }
-
-    async fn payment_scan_at(
-        &self,
-        context: &PaymentContext<'_>,
-        proofs: &[PaymentProofRecord],
-        now: Instant,
-    ) -> Option<PaymentScan> {
-        // Keep all attestations for an event together; partial sets can hide its valid signer.
-        if proofs.len() > MAX_REQUEST_PROOFS {
-            return None;
-        }
-        let key = blake3::hash(
-            &serde_json::to_vec(&(
-                context.payer,
-                context.payee,
-                context.request_id,
-                context.reference,
-                context.recipient,
-            ))
-            .expect("payment context is serializable"),
-        );
-        let fingerprint = proof_fingerprint(proofs);
-        let mut scan = PaymentScan {
-            key,
-            fingerprint,
-            candidates: Vec::new(),
-        };
-        if proofs.is_empty() {
-            return Some(scan);
-        }
-        let mut cache = self.scans.lock().await;
-        if cache
-            .requests
-            .get(&key)
-            .is_none_or(|state| state.cursor.is_some())
-            && let Some((waiting, fingerprint)) = cache.waiting
-            && let Some(oldest) = cache.oldest_ready(now, key)
-        {
-            cache.requests.remove(&oldest);
-            cache.requests.insert(
-                waiting,
-                ScanState {
-                    fingerprint,
-                    cursor: None,
-                    sweep_complete: false,
-                    retry_at: now + UNMATCHED_RETRY_DELAY,
-                    last_used: now,
-                },
-            );
-            cache.waiting = None;
-            cache.last_admitted = Some(waiting);
-        }
-        if !cache.requests.contains_key(&key) && cache.requests.len() >= MAX_SCAN_REQUESTS {
-            let Some(oldest) = cache.oldest_ready(now, key) else {
-                cache.defer(key, fingerprint);
-                return Some(scan);
-            };
-            cache.requests.remove(&oldest);
-        }
-        let state = cache.requests.entry(key).or_insert(ScanState {
-            fingerprint,
-            cursor: None,
-            sweep_complete: false,
-            retry_at: now,
-            last_used: now,
-        });
-        if state.fingerprint != fingerprint {
-            state.fingerprint = fingerprint;
-            state.retry_at = now;
-            state.cursor = None;
-            state.sweep_complete = false;
-        }
-        state.last_used = now;
-        if state.retry_at > now && state.cursor.is_some() {
-            return Some(scan);
-        }
-        let cursor = state.cursor.unwrap_or(0);
-        // Proof count bounds a full sweep even when several proofs share one event.
-        state.sweep_complete |= cursor.saturating_add(MAX_SCAN_CANDIDATES) >= proofs.len();
-        state.cursor = Some(cursor.wrapping_add(MAX_SCAN_CANDIDATES));
-        state.retry_at = now + UNMATCHED_RETRY_DELAY;
-        drop(cache);
-
-        let candidates = PaymentCandidate::from_proofs(context, proofs)?;
-        let candidates: Vec<_> = candidates.into_values().collect();
-        if !candidates.is_empty() {
-            let cursor = cursor % candidates.len();
-            scan.candidates = (0..candidates.len().min(MAX_SCAN_CANDIDATES))
-                .map(|offset| candidates[(cursor + offset) % candidates.len()].clone())
-                .collect();
-        }
-        Some(scan)
-    }
-
-    pub(crate) async fn finish_payment_scan(&self, scan: &PaymentScan, all_observed: bool) {
-        if all_observed
-            && !scan.candidates.is_empty()
-            && let Some(state) = self.scans.lock().await.requests.get_mut(&scan.key)
-            && state.fingerprint == scan.fingerprint
-        {
-            state.retry_at = Instant::now();
-        }
     }
 
     async fn chain_tip(&self, minimum_block: u64) -> Result<ChainTip, VerificationError> {
@@ -477,23 +274,13 @@ impl ArbitrumVerifier {
             .ok_or(VerificationError::Unavailable)
     }
 
-    /// Missing receipts and reorgs are pending observations, never payment failures.
-    pub async fn verify(
-        &self,
-        context: &PaymentContext<'_>,
-        record: &PaymentProofRecord,
-    ) -> Result<Option<VerifiedTransfer>, VerificationError> {
-        self.verify_candidate(context.recipient, &parse_proof(context, record)?)
-            .await
-    }
-
-    /// As [`Self::verify`], for a proof whose signature was checked before.
+    /// `None`: the transfer isn't in the chain, or not any more. It can still come.
     pub async fn verify_signed(
         &self,
         recipient: &UsdtAddress,
         signed: &SignedTransfer,
     ) -> Result<Option<VerifiedTransfer>, VerificationError> {
-        let candidate = PaymentCandidate::from_observation(&signed.identity, signed.sender)?;
+        let candidate = PaymentCandidate::from_observation(&signed.identity, Some(signed.sender))?;
         self.verify_candidate(recipient, &candidate).await
     }
 
@@ -548,7 +335,10 @@ impl ArbitrumVerifier {
             return Ok(None);
         }
         let (sender, paid_to, amount) = transfer_event(log)?;
-        if !candidate.senders.contains(&sender) || paid_to != recipient.address() || amount == 0 {
+        if candidate.sender.is_some_and(|known| known != sender)
+            || paid_to != recipient.address()
+            || amount == 0
+        {
             return Err(VerificationError::InvalidProof);
         }
         let confirmations = tip
@@ -569,63 +359,8 @@ impl ArbitrumVerifier {
     }
 }
 
-fn proof_fingerprint(proofs: &[PaymentProofRecord]) -> blake3::Hash {
-    let bindings: Vec<_> = proofs
-        .iter()
-        .map(|proof| {
-            (
-                &proof.payment_app_id,
-                &proof.payment_endpoint_identifier,
-                &proof.payment_reference,
-                &proof.billing_period,
-                &proof.conversion_quote_id,
-                &proof.proof,
-            )
-        })
-        .collect();
-    blake3::hash(&serde_json::to_vec(&bindings).expect("payment proofs are serializable"))
-}
-
-/// Validates account attestation before looking up a durable observation.
-pub fn payment_identity(
-    context: &PaymentContext<'_>,
-    record: &PaymentProofRecord,
-) -> Result<String, VerificationError> {
-    Ok(parse_proof(context, record)?.identity)
-}
-
 fn transfer_identity(hash: B256, index: usize) -> String {
     format!("{USDT_CHAIN_ID}:{hash:#x}:{index}")
-}
-
-fn parse_proof(
-    context: &PaymentContext<'_>,
-    record: &PaymentProofRecord,
-) -> Result<PaymentCandidate, VerificationError> {
-    let invalid = VerificationError::InvalidProof;
-    if record.payment_app_id.as_str() != crate::config::PAYKIT_APP_ID
-        || record.payment_endpoint_identifier != USDT_ENDPOINT
-        || record.payment_reference != context.reference
-        || record.billing_period.is_some()
-        || record.conversion_quote_id.is_some()
-    {
-        return Err(invalid);
-    }
-    let signed = signed_transfer(
-        &record.proof,
-        RequestBinding {
-            payer: context.payer.into(),
-            payee: context.payee.into(),
-            paymentAppId: crate::config::PAYKIT_APP_ID.into(),
-            paymentRequestId: context.request_id.into(),
-            paymentReference: context.reference.into(),
-            paymentEndpointIdentifier: USDT_ENDPOINT.into(),
-            periodStartsAt: String::new(),
-            periodEndsAt: String::new(),
-            conversionQuoteId: String::new(),
-        },
-    )?;
-    PaymentCandidate::from_observation(&signed.identity, signed.sender)
 }
 
 /// The transfer a proof names, before its signature is checked.
@@ -783,63 +518,6 @@ fn quantity(value: &Value) -> Result<u64, VerificationError> {
 mod tests {
     use super::*;
 
-    /// Byte length of the largest Payment Proof a reader's wallet can send for
-    /// this server's USDT method, as `submit_payment_proof` would queue it.
-    /// Variable fields take their longest values: the reader's App ID, the
-    /// Allowance ID an automatic payment may add, the transaction hash and
-    /// signature lengths of the ERC-20 profile, and the 78 digits of the
-    /// largest uint256 receipt log index.
-    fn largest_usdt_payment_proof_len(payment_reference: &str) -> usize {
-        let proof = json!({
-            "type": "erc20-transfer-eip712",
-            "chain_id": USDT_CHAIN_ID,
-            "transaction_hash": format!("0x{}", "f".repeat(64)),
-            "receipt_log_index": U256::MAX.to_string(),
-            "signature": format!("0x{}", "f".repeat(130)),
-        });
-        let Value::Object(proof) = proof else {
-            unreachable!("the proof is a JSON object")
-        };
-        paykit_sdk::payment_proof_event_len(
-            &paykit_lib::PaykitAppId::new("a".repeat(64)).unwrap(),
-            &paykit_lib::PaymentReference::new(payment_reference.to_owned()).unwrap(),
-            paykit_sdk::PaymentProofSubmission {
-                billing_period: None,
-                payment_app_id: paykit_lib::PaykitAppId::new(crate::config::PAYKIT_APP_ID).unwrap(),
-                payment_endpoint_identifier: paykit_lib::PaymentEndpointIdentifier::new(
-                    USDT_ENDPOINT,
-                )
-                .unwrap(),
-                conversion_quote_id: None,
-                proof,
-                allowance_id: Some(paykit_lib::AllowanceId::new_v4()),
-            },
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn the_largest_usdt_payment_proof_fits_one_private_message() {
-        // The server's Payment References are hyphenated UUIDs.
-        let reference = uuid::Uuid::new_v4().hyphenated().to_string();
-        let len = largest_usdt_payment_proof_len(&reference);
-        assert!(
-            len <= paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN,
-            "{len} bytes"
-        );
-        assert_eq!(U256::MAX.to_string().len(), 78);
-    }
-
-    #[test]
-    fn the_usdt_payment_proof_budget_catches_a_proof_that_does_not_fit() {
-        let longest_reference = "r".repeat(paykit_lib::PAYMENT_REFERENCE_MAX_LEN);
-        let len = largest_usdt_payment_proof_len(&longest_reference);
-        assert!(
-            len > paykit_lib::pubky_noise::snow_crypto::PUBKY_NOISE_MSG_LEN,
-            "{len} bytes"
-        );
-    }
-
     /// An address in a topic of an event is padded with zeros.
     #[test]
     fn a_transfer_between_anything_but_two_addresses_is_none() {
@@ -885,225 +563,6 @@ mod tests {
         assert_eq!(fit(5, 3_601), Fit::Fails);
         assert_eq!(fit(4, 0), Fit::Fails);
         assert_eq!(fit(6, 0), Fit::Pays);
-    }
-
-    fn recoverable_proof() -> PaymentProofRecord {
-        let signature = Secp256k1::new().sign_ecdsa_recoverable(
-            &Message::from_digest([1; 32]),
-            &secp256k1::SecretKey::from_slice(&[1; 32]).unwrap(),
-        );
-        let (recovery, compact) = signature.serialize_compact();
-        let mut signature = compact.to_vec();
-        signature.push(27 + recovery.to_i32() as u8);
-        serde_json::from_value(json!({
-            "event_id": "00000000-0000-4000-8000-000000000001", "stream_item_id": 1,
-            "payment_reference": "payment", "payment_app_id": "paykit-server",
-            "payment_endpoint_identifier": USDT_ENDPOINT,
-            "recorded_at": "2026-10-07T00:00:00Z",
-            "proof": {
-                "type": "erc20-transfer-eip712", "chain_id": USDT_CHAIN_ID,
-                "transaction_hash": format!("0x{}", "11".repeat(32)),
-                "receipt_log_index": "0",
-                "signature": format!("0x{}", alloy_primitives::hex::encode(signature)),
-            }
-        }))
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn scan_capacity_preserves_active_retry_delays() {
-        let verifier = ArbitrumVerifier::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
-        let recipient =
-            UsdtAddress::try_from("0x2222222222222222222222222222222222222222".to_owned()).unwrap();
-        let context = PaymentContext {
-            payer: "payer",
-            payee: "payee",
-            request_id: "0",
-            reference: "payment",
-            recipient: &recipient,
-        };
-        let proofs = [recoverable_proof()];
-        let mut admitted = Vec::new();
-        for _ in 0..2 {
-            let mut candidates = 0;
-            for index in 0..=MAX_SCAN_REQUESTS {
-                let request_id = index.to_string();
-                let scan = verifier
-                    .payment_scan(
-                        &PaymentContext {
-                            request_id: &request_id,
-                            ..context
-                        },
-                        &proofs,
-                    )
-                    .await
-                    .unwrap();
-                candidates += scan.candidates.len();
-                verifier.finish_payment_scan(&scan, false).await;
-            }
-            admitted.push(candidates);
-        }
-        assert_eq!(admitted, [MAX_SCAN_REQUESTS, 0]);
-        assert_eq!(
-            verifier.scans.lock().await.requests.len(),
-            MAX_SCAN_REQUESTS
-        );
-
-        // A retained request keeps its slot even when it is the only eligible victim.
-        let retained = verifier.payment_scan(&context, &proofs).await.unwrap();
-        verifier
-            .scans
-            .lock()
-            .await
-            .requests
-            .get_mut(&retained.key)
-            .unwrap()
-            .retry_at = Instant::now();
-        let mut corrected = proofs.clone();
-        corrected[0]
-            .proof
-            .insert("receipt_log_index".into(), json!("1"));
-        let corrected_scan = verifier.payment_scan(&context, &corrected).await.unwrap();
-        assert_eq!(corrected_scan.candidates.len(), 1);
-        verifier.finish_payment_scan(&corrected_scan, true).await;
-
-        // A completed scan releases its slot without evicting any active cooldown.
-        let pending_id = MAX_SCAN_REQUESTS.to_string();
-        let pending = PaymentContext {
-            request_id: &pending_id,
-            ..context
-        };
-        let scan = verifier.payment_scan(&pending, &proofs).await.unwrap();
-        assert_eq!(scan.candidates.len(), 1);
-        assert_eq!(
-            verifier.scans.lock().await.requests.len(),
-            MAX_SCAN_REQUESTS
-        );
-        assert!(
-            verifier
-                .payment_scan(&pending, &proofs)
-                .await
-                .unwrap()
-                .candidates
-                .is_empty()
-        );
-
-        // Once its delay expires, an unchanged request can retry normally.
-        verifier
-            .scans
-            .lock()
-            .await
-            .requests
-            .get_mut(&scan.key)
-            .unwrap()
-            .retry_at = Instant::now();
-        assert_eq!(
-            verifier
-                .payment_scan(&pending, &proofs)
-                .await
-                .unwrap()
-                .candidates
-                .len(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn deferred_requests_progress_in_stable_reconciliation_order() {
-        let verifier = ArbitrumVerifier::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
-        let recipient =
-            UsdtAddress::try_from("0x2222222222222222222222222222222222222222".to_owned()).unwrap();
-        let proof = recoverable_proof();
-        let proofs: Vec<_> = (0..MAX_SCAN_CANDIDATES + 1)
-            .map(|index| {
-                let mut proof = proof.clone();
-                proof
-                    .proof
-                    .insert("receipt_log_index".into(), json!(index.to_string()));
-                proof
-            })
-            .collect();
-        let mut seen = vec![BTreeSet::new(); MAX_SCAN_REQUESTS + 3];
-        let mut now = Instant::now();
-        for _ in 0..16 {
-            now += UNMATCHED_RETRY_DELAY + Duration::from_secs(1);
-            let mut admitted = 0;
-            for (index, candidates) in seen.iter_mut().enumerate() {
-                let request_id = index.to_string();
-                let context = PaymentContext {
-                    payer: "payer",
-                    payee: "payee",
-                    request_id: &request_id,
-                    reference: "payment",
-                    recipient: &recipient,
-                };
-                let scan = verifier
-                    .payment_scan_at(&context, &proofs, now + Duration::from_nanos(index as u64))
-                    .await
-                    .unwrap();
-                if !scan.candidates.is_empty() {
-                    candidates.extend(scan.candidates.iter().map(|candidate| candidate.index));
-                    admitted += 1;
-                }
-                verifier.finish_payment_scan(&scan, false).await;
-            }
-            assert!(admitted <= MAX_SCAN_REQUESTS);
-            assert!(verifier.scans.lock().await.requests.len() <= MAX_SCAN_REQUESTS);
-            if seen
-                .iter()
-                .all(|candidates| candidates.len() == proofs.len())
-            {
-                break;
-            }
-        }
-        for (index, candidates) in seen.iter().enumerate() {
-            assert_eq!(candidates.len(), proofs.len(), "request {index}");
-        }
-    }
-
-    #[tokio::test]
-    async fn inactive_partial_scans_release_capacity() {
-        let verifier = ArbitrumVerifier::new("http://127.0.0.1:1".parse().unwrap()).unwrap();
-        let recipient =
-            UsdtAddress::try_from("0x2222222222222222222222222222222222222222".to_owned()).unwrap();
-        let context = PaymentContext {
-            payer: "payer",
-            payee: "payee",
-            request_id: "pending",
-            reference: "payment",
-            recipient: &recipient,
-        };
-        let proofs = vec![recoverable_proof(); MAX_SCAN_CANDIDATES + 1];
-        let now = Instant::now();
-        for index in 0..MAX_SCAN_REQUESTS {
-            verifier.scans.lock().await.requests.insert(
-                blake3::hash(&index.to_le_bytes()),
-                ScanState {
-                    fingerprint: proof_fingerprint(&proofs),
-                    cursor: Some(MAX_SCAN_CANDIDATES),
-                    sweep_complete: false,
-                    retry_at: now,
-                    last_used: now,
-                },
-            );
-        }
-        assert!(
-            verifier
-                .payment_scan_at(&context, &proofs, now)
-                .await
-                .unwrap()
-                .candidates
-                .is_empty()
-        );
-        let scan = verifier
-            .payment_scan_at(&context, &proofs, now + SCAN_IDLE_TTL)
-            .await
-            .unwrap();
-        assert_eq!(scan.candidates.len(), 1);
-        assert_eq!(
-            verifier.scans.lock().await.requests.len(),
-            MAX_SCAN_REQUESTS
-        );
     }
 
     #[test]

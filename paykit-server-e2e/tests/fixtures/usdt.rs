@@ -121,6 +121,17 @@ pub struct Transfer {
     index: u32,
 }
 
+impl Transfer {
+    /// The transfer with this receipt, which has it where [`Arbitrum::transfer`] has it too.
+    pub fn in_receipt(receipt: &Value) -> Self {
+        let hash = receipt["transactionHash"].as_str().unwrap();
+        Self {
+            hash: hash.parse().unwrap(),
+            index: 1,
+        }
+    }
+}
+
 type Chain = Arc<Mutex<Value>>;
 
 /// A node that shows a chain as Paykit's USDT test cases write it: `chain_id`, `finalized_block`,

@@ -2,7 +2,7 @@
 
 A PostgreSQL-backed, receiver-side Paykit service for Locks invoices. It observes invoice-specific Bitcoin addresses and optionally verifies direct USDT0 payments on Arbitrum One using authenticated Paykit ERC-20 proofs. Locks makes the access decision; the server never spends funds.
 
-This repository is pre-production. Persisted-data compatibility, stable releases, and production deployment support are not yet provided.
+This repository is pre-production: stable releases and production deployment support are not yet provided. A new version always takes over the database of the version before it.
 
 ## Development quickstart
 
@@ -35,7 +35,7 @@ The gate starts PostgreSQL and tests whole servers with signed HTTP requests: dr
 refused invoices for a drained lock, and restarts on one durable database. It then runs the complete
 invoice, drain, and migration integration targets, where a delayed create races a drain.
 
-The two live-adapter tests remain ignored by default because they require either a local Pubky static testnet or a recorded public Electrum fixture. See [`docs/live-adapter-smoke.md`](docs/live-adapter-smoke.md) before running them explicitly.
+The live Electrum test is ignored by default because it needs a recorded output on a public server. See [`docs/live-adapter-smoke.md`](docs/live-adapter-smoke.md) before running it.
 
 For a complete local SDK payment without a frontend or Bitkit, run
 [`sdk-example/run.sh`](sdk-example/README.md). It starts disposable Docker
@@ -44,36 +44,19 @@ it with regtest Bitcoin.
 
 Before submitting changes, read [`CONTRIBUTING.md`](CONTRIBUTING.md). Report security problems through the private process in [`SECURITY.md`](SECURITY.md), not a public issue.
 
-The [architecture contract](docs/architecture.md) describes shared identity,
-credential ownership, and immutable invoice attribution. Rust dependencies pin
-`paykit-lib` and `paykit-sdk` to the paykit-rs `v0.1.1-rc9` release tag in
-`Cargo.toml`, and `Cargo.lock` records its commit
-`0b9c63d25dbd0cd5e7cf6ec577bc170732d350be`. Paykit release candidates are
-published as Git tags, not on crates.io. The server does not count payment
-evidence earlier than its own Payment Request proposal record time, less a
-payment-method tolerance, as paying the request
-([Payment time and attribution](https://github.com/pubky/paykit-rs/blob/v0.1.1-rc9/specs/payment-requests.md#payment-time-and-attribution)).
-Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
+The [architecture contract](docs/architecture.md) describes who owns which state and how payments
+find their order. Rust dependencies pin
+`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc5` release tag in `Cargo.toml`, as
+`paykit-sdk-v02` and `paykit-lib-v02`. `paykit-lib` `v0.1.1-rc9` is there for the types in which
+orders are stored. Paykit release candidates are published as Git tags, not on crates.io. Direct
+`pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
-The server is moving to Paykit v0.2, which the workspace pins beside v0.1 as
-`paykit-sdk-v02` (`v0.2.0-rc5`). Setup, Marketplace orders and Locks invoices run on v0.2:
-each seller or Creator has an app of their own on their Dispatch, and new orders and invoices
-need one who connected that way. The helpers of the
-[local Locks demo image](#local-locks-demo-image) still speak v0.1 and don't work with this
-version.
-
-Shared-state recovery requires Homeserver `0.16.2` or newer with the required GCS
-behavior on every serving instance. Drain older writes and coordinate all
-writers before adopting this release; updating the dependency does not deploy
-Homeservers or establish operational readiness. See the
-[Paykit 0.1.0 integration requirements](https://github.com/pubky/paykit-rs/releases/tag/v0.1.0)
-and the [Paykit v0.1.1-rc9 release](https://github.com/pubky/paykit-rs/releases/tag/v0.1.1-rc9).
-Before deploying this release, read [Persistence, startup, and upgrades](#persistence-startup-and-upgrades):
-Paykit `v0.1.1-rc6` and later store hosted state in a format earlier Paykit releases cannot read.
+A deployment that still runs a server on Paykit v0.1 moves to this version
+[in these steps](#from-paykit-v01-to-v02).
 
 ## Executable boundary
 
-`paykit-server` composes and supervises the production HTTP routes, Paykit delivery workers, and BDK Electrum observer in one process.
+`paykit-server` composes and supervises the production HTTP routes, Paykit workers, and BDK Electrum observer in one process.
 
 Public operational routes:
 
@@ -406,9 +389,7 @@ the link becomes an intent URL naming the Bitkit build for `bitcoin.network`
 handles `pubkyauth://` links; signet has no Bitkit build and keeps the plain
 link. The QR always carries the plain `pubkyauth://` request, and clicking it
 copies that request to the clipboard; in Chromium browsers the embedding iframe
-needs `allow="clipboard-write"` for the copy. Production
-has no companion handle, helper endpoint or state, helper UI, or helper in the
-production package/runtime surface.
+needs `allow="clipboard-write"` for the copy.
 
 The iframe continues polling `POST /setup/{flow_id}/complete`. Completion runs
 in a server-owned task, so a dropped poll does not fail the flow: on a touch
@@ -478,29 +459,9 @@ the app has the renewed approval and has read its feed to the end, all of this h
   reach their buyers. If it turns out that one of all these never reached its buyer, it isn't sent
   any more, and ends as soon as no payment for it is seen.
 
-The local Locks demo substitutes a Paykit-owned Cargo example for Bitkit. That
-example is built and installed only by `Dockerfile.local`; it is not a normal
-package binary or production server surface. It accepts exactly one closed
-version-1 JSON object on stdin containing `auth_url`, `creator_secret`,
-`account_xpub`, `account_index`, and `key_generation`, invokes the canonical `paykit-sdk`
-companion-approval operation, and returns only a coarse result. It accepts no
-URL, secret, or xpub through argv or `postMessage` and never writes those values
-to output. It does not accept a Paykit Server URL or perform a helper-to-server
-exchange. See [`docs/local-locks-demo.md`](docs/local-locks-demo.md) for the
-local-only logging and trust boundary. The helper still approves the older way, so it
-can't connect a Creator to this version.
-
-The composed PostgreSQL tests cover two independent Creators across restart and
-ephemeral Pubky AUTH/shared-state integration. Separate external adapter tests
-remain opt-in; see [`docs/live-adapter-smoke.md`](docs/live-adapter-smoke.md).
-
 ## Deployment model and Creator cardinality
 
-Run exactly **one Paykit Server process** for a deployment. Horizontal replicas and active-active operation are unsupported because setup flows are memory-only, Creator SDK runtimes are process-cached, and receive/project/status/drain SDK operations share only an in-process per-Creator mutation fence. PostgreSQL locks, constraints, and leases provide concurrency control and crash recovery inside this one-process model, not multi-replica coordination.
-
-Setup publication and workers share the cached Creator session handle. Restoring
-the same Pubky grant independently mints a new bearer and invalidates the prior
-one; do not restore a live server grant in a separate diagnostic process.
+Run exactly **one Paykit Server process** for a deployment. Horizontal replicas and active-active operation are unsupported, because setup flows live in memory and a Creator's app can be open in one process only. PostgreSQL locks and constraints provide concurrency control and crash recovery inside this one-process model, not multi-replica coordination.
 
 The server enforces the one-process rule per database. Before migrating, each
 process takes a PostgreSQL session advisory lock on a dedicated connection and
@@ -511,7 +472,7 @@ PostgreSQL never answered, with `postgres connection failed`.
 
 Before mutating database startup state (`DeploymentStore::initialize`, legacy
 USDT receipt attribution, integrity scans, and post-0030 migrations), opening
-business HTTP admission, spawning workers, or restoring Creator grants, the
+business HTTP admission, spawning workers, or opening the Creators' apps, the
 server claims a durable monotonic generation lease in `process_ownership`. On a
 fresh or pre-0030 database where `process_ownership` does not yet exist,
 migrations create the table first and ownership is claimed immediately before
@@ -527,7 +488,7 @@ lease, or until the previous lease expires.
 
 If the lock session ends while serving, for example because PostgreSQL restarted
 or failed over, the process immediately revokes HTTP business admission, worker
-claims, readiness, and Creator session access before attempting to retake the
+claims, readiness, and work on the Creators' apps before attempting to retake the
 lock (permanent worker loops stay alive while paused and skip claims until
 ownership is reconfirmed or shutdown begins). It resumes serving only if it
 retakes the advisory lock and PostgreSQL confirms the same unfenced ownership
@@ -578,39 +539,18 @@ seconds, then exits.
 
 One process may own multiple Creator accounts. Each Creator has independent:
 
-- Pubky session and generation-bound delegated Paykit key;
+- Paykit app on their Dispatch, with its keys and its state;
 - one BIP84 account xpub and hardened account index;
 - external-chain address derivation counter;
-- identity-wide hosted Paykit state and Encrypted Links shared with authorized apps;
-- encrypted invoices, assignments, outbox work, and payment observations.
+- encrypted invoices, requests, and payment observations.
 
-Different Creators may use the same numeric child index because their xpubs and derivation sequences are isolated. There is no configured Creator-count limit, but all loaded runtimes remain cached until process exit; practical cardinality is therefore bounded by process and database capacity.
+Different Creators may use the same numeric child index because their xpubs and derivation sequences are isolated. There is no configured Creator-count limit, but an open app stays in memory; practical cardinality is therefore bounded by process and database capacity.
 
 ## Persistence, startup, and upgrades
 
-PostgreSQL stores server credentials, address allocation, invoices, and delivery intents. The Paykit SDK stores encrypted identity-wide state on the Creator's homeserver under WebDAV locks; it is not cached as an authoritative PostgreSQL SDK blob. Other authorized apps can advance the same links and delivery queue. A background worker receives private messages by polling each linked peer and processes outbound work without executing wallet payments. The [architecture contract](docs/architecture.md#state-ownership) explains why the server does not use Paykit's SSE-assisted private intake.
+PostgreSQL holds everything the server knows: the keys and the state of each Creator's app, receiving details, address counters, orders, requests, and payment observations. The [architecture contract](docs/architecture.md#state-ownership) says what else lives on the Creator's Dispatch.
 
-Paykit `v0.1.1-rc6` and later store that identity-wide state as SDK state blob version 4. The
-server reads state written by earlier Paykit releases, and its first write to a
-Creator's hosted state stores it in the new format. Paykit releases before
-`v0.1.1-rc6` cannot read version 4 and fail every operation on that state, and
-there is no way back to the old format. Before deploying, confirm that every other
-app that uses a Creator's hosted state, such as that Creator's Bitkit, runs a Paykit
-build from `v0.1.1-rc6` or later. For Bitkit, this requires **3.1.1 or later** on
-both iOS and Android. Bitkit 3.1.1 includes Paykit rc8; Bitkit 3.1.0 and older
-include Paykit releases that cannot read version 4. Updating the server does not
-update those apps.
-
-Shared hosted-state deployments require Pubky Homeserver **0.16.2 or newer**
-with the required GCS behavior on every serving instance.
-Upgrade the deployed homeserver separately; updating Server's client dependencies
-does not upgrade that service. The SDK still requires commit-time fencing of
-expired lock holders and durable publication of complete files. It reconciles
-uncertain writes using exact ciphertext and per-attempt markers. Drain older
-writes and coordinate all writers before adoption; recovery does not replace
-those storage guarantees.
-
-Startup holds a session advisory lock while applying the single schema baseline. Before binding HTTP it verifies immutable deployment metadata and authenticates every persisted Creator credential, invoice payment record, and payment observation. Missing, corrupt, swapped, conflicting, or wrong-key database state aborts startup with a secret-free error. Hosted Paykit state is checked during SDK operations and setup readiness; failures do not create a replacement local state.
+Startup holds a session advisory lock while it applies the migrations that are missing. Before binding HTTP it verifies immutable deployment metadata and authenticates every persisted Creator, invoice payment record, and payment observation. Missing, corrupt, swapped, conflicting, or wrong-key database state aborts startup with a secret-free error.
 
 Immutable deployment values are:
 
@@ -618,28 +558,96 @@ Immutable deployment values are:
 - Paykit Pubky client ID;
 - Paykit app ID (`paykit-server`).
 
-Changing any of them after database initialization requires resetting the database.
+They can't be changed once the database exists; another value needs a deployment of its own.
 Trusted service keys are credentials rather than immutable deployment identity.
 Adding, removing, or replacing allowlisted keys does not alter persisted replay
-identity and does not require database reset. During rotation, deploy overlapping
+identity. During rotation, deploy overlapping
 old and new public keys before removing old key. The allowlist is read at startup,
 so restart the server after each rotation step: add the new key, switch the signer,
 then remove the old key.
 
-Persisted application and schema compatibility across releases is intentionally unsupported during this pre-production phase. The `0.1.0-rc6` Paykit Server and `0.1.0-rc6` Locks rollout is coordinated: stop both services, deploy both versions, then start each service and let its one-time SQLx reset migration clear only its dedicated disposable prototype database while preserving `_sqlx_migrations`. Verify both migrations and services before allowing new invoice or verification work, then reacquire any required prototype state. Do not manually drop/recreate either database. Never run these reset migrations against production, staging, an unidentified database, or a database shared with unrelated applications.
+A new version takes over the database of the version before it: its first start applies the migrations that are missing. Back up the database before every upgrade. An older version refuses a database that a newer one has migrated.
 
 The cryptographic envelope version, domain-separated KDF/AAD labels, and private payload format discriminators remain enforced. They detect unsupported or corrupt bytes; they are not compatibility readers.
 
+### From Paykit v0.1 to v0.2
+
+A server from before Paykit v0.2 has its database moved once, at the first start of this version.
+That is one transaction: if anything goes wrong, the database is as before and the last version on
+Paykit v0.1 can go on with it. An older one can't: the migrations that it lacks, up to `0030`, come
+first and stay.
+
+What becomes of the stored records:
+
+| Before | After |
+| --- | --- |
+| A Creator | Keeps the Bitcoin account, its address counter and the USDT address, and has to connect again: `reconnect_required`. The secrets of the old connection are deleted. |
+| A request that went out, or may have gone out | Stays payable in Bitcoin, and its address is watched as before. The buyer gets no Receipt, and it can't be withdrawn. |
+| A request that never went out | Never does: `failed` and `canceled`. |
+| A prepared order | Is voided. |
+| A USDT transfer that the old version had found | Stays with its order, and is looked at until its block is final. |
+| An order in USDT that isn't paid | Can't be paid in USDT any more, because only the old version receives the buyer's proof. |
+| A request of a buyer whom the old version couldn't reach at the end | Is open until its order's deadline, because it isn't known whether they had accepted. A payment settles it. |
+| What waits for a Creator who has an app of Paykit v0.2 already | Still goes out. Only a server that had both versions has such Creators. |
+
+So let the USDT orders end first, and do the rest in this order:
+
+1. **Have the last version on Paykit v0.1 running**, also without USDT. Its newest migration is
+   `0030`, and `SELECT MAX(version) FROM _sqlx_migrations` tells which one the database has.
+2. **Stop new USDT orders.** On the old server set `new_invoices = false` in `[usdt]` and restart it.
+   Keep it running until the last USDT order can't be paid any more, as
+   [Direct USDT0 invoices](#direct-usdt0-invoices) describes, and then for one more day, in which it
+   still takes proofs that arrive late.
+3. **Look for old USDT payments that the old server still has to judge.** On its database, this has
+   to give `0`:
+
+   ```sql
+   SELECT count(*) FROM invoices
+   WHERE usdt_credit_reconcile AND NOT EXISTS (
+       SELECT 1 FROM payment_request_lifecycles request
+       WHERE request.invoice_id = invoices.id AND request.proposal_recorded_at IS NOT NULL
+   );
+   ```
+
+   These are Locks invoices from before migration `0023`. The old server judges them once it can read
+   their Creator's requests, and the new one never can. If some are left, have their Creator connect
+   again on the old server. Otherwise a drain of their lock may never end.
+4. **Stop the old server** and wait until it has exited.
+5. **Back up the database**, see [Backup and recovery](#backup-and-recovery). The master key stays
+   the same.
+6. **Start the new version** with the same database, master key and config file.
+   If there are still open USDT orders, it stops with their number and hasn't moved the database:
+   `4 open orders can no longer be paid in USDT after this upgrade`. Then either start the old
+   version again and wait, or let them go: start the new one with `PAYKIT_OPEN_USDT_ORDERS` set to at
+   least this number. A USDT payment for one of these orders then shows only in the Creator's wallet.
+   To know the number in advance, start the new version on a copy of the database without network
+   access.
+
+   An order counts until one day after its deadline, unless it was paid in time, its buyer has
+   declined, or it is resolved as `paid_manually` or `refunded`. A transfer that doesn't pay it
+   changes nothing. However long ago its deadline was, an unpaid order also counts if its buyer has
+   sent a proof, or may have sent one because the old server couldn't reach them at the end. Every
+   open Locks invoice of a Creator with a USDT address counts, also when its Reader means to pay in
+   Bitcoin, which stays possible.
+7. **Check** that `GET /health/ready` answers `200`, and that signed `POST /setup/status` without an
+   asset says `reconnect_required` for a Creator you know. Remove `PAYKIT_OPEN_USDT_ORDERS`: it has
+   no effect any more.
+8. **Have every Creator connect again**, with a Bitkit version that has Paykit v0.2. Until then their
+   new orders are refused.
+9. **Allow USDT again** by removing `new_invoices = false` and restarting. If you let open orders go,
+   wait until two hours after the last of them could be paid. Until then a buyer could name a
+   transfer for one of them in the proof for a new order.
+
+Once the new version has started, the old one refuses the database with `postgres migration failed`.
+Don't go back by restoring the backup: it knows nothing of the addresses given out and the payments
+seen since.
+
 ## Configuration and secrets
 
-Copy [`config/paykit-server.example.toml`](config/paykit-server.example.toml) to an operator-controlled path. The TOML schema is closed: unknown sections and keys are rejected. Durations are strings such as `"10s"` and `"5m"`. The exception is `outbox.rapid_link_retry_interval_ms`, an integer millisecond count so operators can configure subsecond Encrypted Link retries.
+Copy [`config/paykit-server.example.toml`](config/paykit-server.example.toml) to an operator-controlled path. The TOML schema is closed: unknown sections and keys are rejected. Durations are strings such as `"10s"` and `"5m"`.
 
-`outbox.rapid_link_retry_attempts` defaults to `120` and accepts integers from
-`1` through `2147483647`. `outbox.rapid_link_retry_interval_ms` defaults to
-`1000` and accepts integers from `1` through `4294967295`; `500` selects a
-half-second rapid interval. Omitting both keys preserves these defaults. General
-`outbox.retry_initial` and `outbox.retry_max` remain duration strings and still
-control later capped backoff and all non-link retry classes.
+A file from a server on Paykit v0.1 still loads: the keys that only that version used have no
+effect, and the server names each of them in a warning when it starts.
 
 Configuration rollout is explicit: replace legacy
 `locks.trusted_public_key = "pubky..."` with non-empty
@@ -651,6 +659,8 @@ Required environment variables:
 - `PAYKIT_CONFIG` — path to the TOML file;
 - `PAYKIT_DATABASE_URL` — PostgreSQL connection URL;
 - `PAYKIT_MASTER_KEY` — unpadded base64url encoding of exactly 32 bytes.
+
+`PAYKIT_OPEN_USDT_ORDERS` counts only [when a database leaves Paykit v0.1](#from-paykit-v01-to-v02).
 
 Do not put database credentials or the master key in TOML, logs, shell history, or source control. Effective-config debug output redacts secret values.
 
@@ -680,7 +690,7 @@ request reaches Paykit Server cannot produce this application event and must be
 diagnosed from proxy telemetry.
 
 `setup.log_authorization_url` defaults to `false` and must remain false for
-production. When explicitly enabled in the generated local-demo config, each
+production. When explicitly enabled in a local test setup, each
 new setup flow emits one labeled authorization URL log line for operator
 retrieval. The URL is a bearer secret; the local operator owns access to and
 retention of those logs.
@@ -755,57 +765,45 @@ Both commands must receive the same `PAYKIT_CONFIG`, `PAYKIT_DATABASE_URL`, and
 
 Startup fails before bind if configuration, secrets, PostgreSQL, migrations, authenticated persisted state, or immutable deployment values are invalid. Electrum need not be reachable at construction time; its worker reports degraded health and retries.
 
-### Local Locks demo image
+### Image for local Compose projects
 
-`Dockerfile.local` packages this repository for the Locks Compose stack. It
-accepts pinned public Git sources or deliberate local-worktree overrides through
-named BuildKit contexts, then produces an unprivileged local image containing
-the server, the existing reader-demo binary, and the local companion Cargo
-example installed as `paykit-companion-auth`.
-
-Build command, image contract, source-rewrite behavior, and generated config contract live in [`docs/local-locks-demo.md`](docs/local-locks-demo.md).
+`Dockerfile.local` builds the server alone, from the sources that `Cargo.lock` pins, as an
+unprivileged image that listens on port 3001. It needs no named build contexts, and ignores them if
+a project still passes some.
 
 ## Health, readiness, metrics, and shutdown
 
 - `GET /health/live` returns `200` with `{ "status": "live" }` while the process serves; it performs no dependency check.
 - `GET /health/ready` reports `postgres`, `electrum`, `paykit_delivery`, and `outbox` states. Overall `ready` and `degraded` return `200`; `not_ready` returns `503`.
-- PostgreSQL loss is `not_ready`. Electrum or Paykit delivery trouble is `degraded`.
-- Individual Reader setup/link progress, handed-off queue progress, expired proposals, and retained terminal delivery failures do not degrade global `paykit_delivery`; systemic adapter, dependency-read, SDK execution, link dependency, reconciliation, and transport failures do.
-- Shared transport contention retries on the next poll and preserves prior transport health. Actual failures still degrade health, and outstanding undelivered invoices remain unavailable; only a clean pass clears transport failures.
+- PostgreSQL loss is `not_ready`. Electrum trouble is `degraded`, and so is it if the orders that wait to go out can't be looked up, which both `paykit_delivery` and `outbox` show.
+- Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders.
 - `GET /metrics` exports identifier-free Prometheus/OpenMetrics data.
 
 Health and metrics do not expose Creator/reader identities, addresses, URLs,
 payloads, signatures, credentials, or protocol correlations. Normal production
-logs have the same boundary. The sole exception is the explicitly enabled local
-demo authorization-URL event described above. Policy rate limiting returns
+logs have the same boundary. The sole exception is the authorization-URL event described above,
+which has to be enabled. Policy rate limiting returns
 `429`; exhausted runtime admission returns `503` with `Retry-After: 1`.
 
 Setup completion emits secret-free structured events with
 `event="paykit_setup_completion"` and closed `stage`, `outcome`, and `class`
-fields. Stages cover AUTH completion, identity/session handling, companion relay
-receive, claim verification, xpub validation, setup locking, App Registry
-publish/readback, persistence, lock release, and relay ACK. These
-events intentionally omit flow IDs, Creator identities, authorization and relay
-URLs, sessions, xpubs, payloads, and raw error text; correlate them by timestamp
-and request access logs. Closed failure classes preserve typed SDK, registry-data,
-and persistence distinctions without formatting their source errors. Pubky's
-URL-bearing AUTH relay targets are disabled at every log level; application-owned
-setup stages provide the safe replacement diagnostics.
+fields. The stages are `link_create` and `seller_connect`. These events intentionally omit flow IDs,
+Creator identities, authorization and relay URLs, xpubs, payloads, and raw error text; correlate
+them by timestamp and request access logs. Pubky's URL-bearing AUTH relay targets are disabled at
+every log level.
 
-On SIGTERM or SIGINT, readiness changes first, normal admission and new worker claims stop, and admitted work drains for at most `shutdown.drain_timeout` while the lock supervisor continues renewing the durable ownership lease (supporting `shutdown.drain_timeout` longer than the initial 40-second lease TTL). If process-lock ownership is already suspended when shutdown arrives or is lost at any point during graceful drain, the server immediately escalates to bounded lock-loss termination (`min(shutdown.drain_timeout, 5s)`) and leaves durable ownership quarantined until lease expiry. Remaining work is cancelled at the deadline, except Allowance intake: it starts no new read once shutdown begins, but during clean shutdown (while this process still holds the database process lock) a read already running holds the shared-state lock and is awaited past the deadline before ownership and the advisory lock are released. On database process-lock loss, active settling work gets up to `min(shutdown.drain_timeout, 5s)` to finish cleanly; if it outlives that deadline, its tasks are aborted and joined so termination stays bounded, durable ownership is left quarantined until lease expiry, and the SDK's uncertain-write reconciliation recovers any interrupted homeserver write. For Allowance intake, each Creator has at most one read running; it waits at most 20 seconds for the Creator lock, its work is bounded by the SDK's per-link record cap, and each of its Pubky requests times out after 30 seconds. Durable leases can be reclaimed after restart; pending memory-only setup flows are lost.
+On SIGTERM or SIGINT, readiness changes first, normal admission and new worker claims stop, and admitted work drains for at most `shutdown.drain_timeout` while the lock supervisor continues renewing the durable ownership lease (supporting `shutdown.drain_timeout` longer than the initial 40-second lease TTL). If process-lock ownership is already suspended when shutdown arrives or is lost at any point during graceful drain, the server immediately escalates to bounded lock-loss termination (`min(shutdown.drain_timeout, 5s)`) and leaves durable ownership quarantined until lease expiry. Remaining work is cancelled at the deadline, except what is under way on a Creator's app, because it can be a request going out: during clean shutdown (while this process still holds the database process lock) it is awaited past the deadline before ownership and the advisory lock are released. On database process-lock loss, active settling work gets up to `min(shutdown.drain_timeout, 5s)` to finish cleanly; if it outlives that deadline, its tasks are aborted and joined so termination stays bounded, and durable ownership is left quarantined until lease expiry. After a restart the server looks in the Creator's app whether a request that was just going out did; pending memory-only setup flows are lost.
 
 ## Invoice and delivery semantics
 
-A successful new invoice transaction atomically allocates an address and persists the Creator/reader assignment, invoice, and complete Payment Request intent. Its terms bind that invoice's address in `payment_endpoints` and require the `paykit-server` app. The request is immediately eligible for handoff without publishing a Private Payment List. Exact replay preserves the address and complete terms; conflicting replay is rejected. Concurrent invoices for the same Reader receive distinct addresses.
+A successful new invoice transaction atomically allocates an address and persists the invoice with its complete Payment Request. The terms name that invoice's address in `payment_endpoints`. The request goes out right away. Exact replay preserves the address and complete terms; conflicting replay is rejected. Concurrent invoices for the same Reader receive distinct addresses.
 
-Payment Request proposal creation is idempotent; transport delivery remains at least once:
+A request goes out at most once. The server saves that it is sending it before it hands it to the
+Creator's app, and after a crash it looks in the app for a request with the same payment reference
+before it sends one. A Reader who hasn't allowed the Creator yet keeps the request waiting. The
+Creator's Bitkit adds the Readers of their locks to the contacts, this server can't.
 
-- the durable outbox row UUID is the Payment Request ID, bound by the SDK to the Creator identity, app, Reader, and exact original terms;
-- a crash after SDK commit but before PostgreSQL association retries that ID and recovers the original Event and outbound-message IDs without enqueueing another proposal;
-- conflicting reuse of the ID is rejected; retries preserve the invoice's bound address and complete terms and still require current authorization and link readiness;
-- marking server work delivered means the exact SDK outbound record reached SDK `Sent`, not that the remote application acknowledged it.
-
-The invoice API returns after durable intent commit. It does not wait for Encrypted Link establishment or remote delivery.
+The invoice API returns after durable intent commit. It does not wait for the request to go out.
 
 The rest of this section is about Locks invoices. For Marketplace orders see `prepare` above.
 
@@ -817,7 +815,7 @@ right to pay. The Creator's app on this server doesn't count as one. A Reader wi
 an identity document that isn't the Reader's own or can't be verified `502`
 `reader_registry_malformed`, and a request that takes longer than 15 seconds `503`
 `dependency_timeout`. Invalid Reader identifiers return `400` `invalid_request`.
-These failures occur before address allocation, invoice persistence, or outbox insertion. Exact
+These failures occur before an address is allocated or anything is stored. Exact
 replay is checked first and returns its existing invoice without looking for a wallet.
 
 Locks caller policy is code-specific, not status-class-wide. Its backend may
@@ -883,9 +881,9 @@ terminal response fixtures for Locks are published under `docs/fixtures/payment-
 
 ## Payer, proof, and receipt exclusions
 
-The server receives and durably projects Paykit Payment Request acceptance, rejection, proof, and cancellation records from the seller's Dispatch feed. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
+The server receives and stores the Reader's answers, proofs and cancellations from the seller's Dispatch feed. It exposes no payer inbox or proof-submission API. Direct invoice-address observation remains the only Bitcoin payment-attribution input; Paykit Server never decides Locks access.
 
-Paykit Server sends Receipts only for a seller with a Paykit v0.2 app. It checks each
+Paykit Server checks each
 Bitcoin proof against its own record of the order, its buyer and its seller, and sends the
 Receipt once the order is paid. An order that is paid before its request goes out isn't asked for,
 unless the payment is undone. A request that is paid in time without a proof, as from another
@@ -895,7 +893,7 @@ comes later still gets its Receipt.
 
 ## Retention and data lifecycle
 
-There is no payload-retention or pruning contract, retention worker, runtime idle eviction, or SDK compaction contract. Operators must treat encrypted Creator, SDK, invoice, assignment, outbox, internal relay, and Bitcoin observation records as retained according to current database/SDK behavior. Any deletion policy requires a separate product and migration decision.
+There is no payload-retention or pruning contract and no retention worker. Operators must treat encrypted Creator, app, invoice, request, internal relay, and payment observation records as retained. Any deletion policy requires a separate product and migration decision.
 
 ### Seller app state
 
@@ -923,50 +921,38 @@ every request, so the memory and the time to open an app grow with the Creator's
 
 ### Backup and recovery
 
-Back up the whole PostgreSQL database as one consistent snapshot, including
-deployment metadata, Creator credentials and address counters, assignments,
-invoices, observations, outbox, and internal relay records.
-
-Encrypted identity-wide SDK state lives on each Creator's homeserver, not in
-PostgreSQL. A database backup does not include it, and public homeserver files
-alone are not a backup of it. Any separately retained SDK backup contains private
-state and must be encrypted and access-controlled. The server does not create a
-coordinated database-and-homeserver backup.
+Back up the whole PostgreSQL database as one consistent snapshot. It holds everything that the
+server knows, also the keys and the state of the Creators' apps.
 
 Keep the matching `PAYKIT_MASTER_KEY` recoverable in the deployment secret store,
 separately from database dumps. The database alone cannot decrypt its records.
 Also retain the deployment configuration and exact server release/commit and
-`Cargo.lock`: SDK state decoding depends on the pinned Paykit version. Restrict
+`Cargo.lock`: reading the state of the apps depends on the pinned Paykit version. Restrict
 access to backup files and never include credentials in logs or support bundles.
 
 Test recovery into a separate database with the original release, key, and
 deployment configuration. Block outbound network access and do not direct Locks
 traffic to the test instance: a running server starts delivery workers. Startup
-checks deployment invariants and authenticates Creator credentials and encrypted
-payment records before binding. Hosted SDK state is checked by
-SDK operations, not database startup. `--check-config` alone does not read or
+checks deployment invariants and authenticates the Creators' and the payments' encrypted
+records before binding. `--check-config` alone does not read or
 verify stored data. Confirm record counts and address counters as well;
-successful startup does not prove the backup is complete or the hosted state
-is usable.
+successful startup does not prove the backup is complete.
 
 For a live recovery, stop the old instance before starting its replacement.
-Other authorized apps can still change hosted state while the server is stopped.
 Do not reset a database or generate a new master key to bypass a decode or
 integrity failure; retain the original data and investigate with its matching
 release. Restoring an older snapshot is not automatically safe to resume:
-addresses may have been allocated, invoices paid, or Noise messages sent since
+addresses may have been allocated, invoices paid, or messages sent since
 the snapshot. Those differences need reconciliation before delivery resumes to
-avoid address reuse, duplicate requests, or stale Encrypted Link state. Backup
-preservation does not implement that reconciliation. Do not overwrite current
-hosted state with an older blob; coordinate recovery with the identity owner and
-other authorized apps through the SDK's recovery flow.
+avoid address reuse, duplicate requests, or an app whose keys are older than what its peers
+have seen. Backup preservation does not implement that reconciliation.
 
 ## Known limitations
 
 - One process only; no replicas or active-active deployment. A second process on the same database exits at startup.
 - One Electrum endpoint; no failover pool.
 - `tcp://` Electrum has no transport authentication; use a CA-valid `ssl://` endpoint for production.
-- No configured Creator-count bound or runtime eviction.
+- No configured Creator-count bound.
 - One xpub/account index per Creator at a time; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
@@ -983,8 +969,7 @@ other authorized apps through the SDK's recovery flow.
   up to 1,000 addresses past the last one it knows, so after about 1,000 unpaid orders in
   a row a seller's Bitkit no longer shows new payments. The server still observes them.
 - No retention/pruning contract.
-- Shared-state safety inherits the pinned SDK's homeserver lock contract and pending-write cooldown. The cooldown does not guarantee safety if a stale homeserver write finalizes after lock ownership is lost.
-- Live Pubky evidence uses a local static testnet, not a remote production homeserver or the complete Bitkit user-approval journey.
+- End-to-end tests run against a local Pubky testnet and a scripted Dispatch, not a remote production homeserver or the complete Bitkit user-approval journey.
 - Live Electrum evidence proves one exact mainnet Fulcrum snapshot over plaintext protocol; it is not a production TLS endorsement.
 
 ## Direct USDT0 invoices
@@ -995,6 +980,33 @@ Bitcoin receiving details and rejects new USDT invoices. RPC credentials stay on
 the server. A standard Arbitrum JSON-RPC endpoint must support `eth_chainId`,
 `eth_getTransactionReceipt`, `eth_getBlockByNumber` (including `finalized`) and
 `eth_blockNumber`; archive history scanning is unnecessary.
+
+Removing `[usdt]` also stops the observation of open USDT invoices. To stop only new
+ones, for example before maintenance, set `new_invoices = false` in `[usdt]` and restart.
+New invoices are then answered as without `[usdt]`: they offer only Bitcoin, a lock priced
+in USDT is `400 invalid_request`, and a Marketplace request that accepts only USDT is
+`409 asset_unsupported`. Open invoices, repeated calls for them, setup and setup status go
+on as before.
+
+Before work that ends the observation of USDT invoices, turn new ones off early enough for
+the open ones to finish. How long one can still be paid depends on the call that made it:
+
+- `POST /invoices`: at most `paykit.conversion_payment_window` after its creation if it
+  converts to or from BTC, else at most `paykit.payment_window`.
+- `POST /marketplace/payment-requests/prepare`: as long, but counted from the activation,
+  which can come up to `paykit.marketplace_prepare_ttl` later.
+- `POST /v2/invoices`: until the `deadline` in the call. If the seller has no Bitcoin
+  account, nothing limits how late that is.
+
+So restart with `new_invoices = false` and keep `[usdt]` for at least `paykit.payment_window`
+plus `paykit.marketplace_prepare_ttl`. Also keep it until the latest `POST /v2/invoices`
+deadline has passed. After the restart that date no longer changes:
+
+```sql
+SELECT max(deadline) FROM invoice_provider_v2 WHERE asset = 'USDT';
+```
+
+Leave some hours more for proofs that arrive late.
 
 With `[usdt]`, every setup link also asks for the seller's USDT address, see
 [Setup iframe](#setup-iframe).
@@ -1027,11 +1039,10 @@ Payment criteria use integer units: satoshis for `BTC`, cents for `USD`, and
 millionths for `USDT`. For example, `asset: "USD", amount: "500"` requests $5.
 Each request includes every enabled receiving option approved by the creator: a
 unique Bitcoin address and/or the shared Arbitrum address, chain 42161, and token
-`0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9`. Requests require the `paykit-server`
-receiving app. A payer with both options can choose either; this changes the
-payment asset, not the requested value.
+`0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9`. A payer with both options can choose
+either; this changes the payment asset, not the requested value.
 
-BTC conversions use Bitkit's feed, `https://api1.blocktank.to/api/fx/rates/btc`,
+BTC conversions use Bitkit's feed, `https://rates.bitkit.to/api/fx/rates/btc`,
 unless `[exchange_rate]` names another source. Its `url` must be `https` without
 credentials, query or fragment, and requests to it follow no redirects. `format`
 selects the response shape:

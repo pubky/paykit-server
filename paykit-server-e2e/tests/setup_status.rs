@@ -9,7 +9,6 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
-use paykit_sdk::{PaykitIdentitySecretKey, PubkyPublicKey};
 use paykit_server::{
     application::{
         create_invoice::{SessionValidationError, SessionValidator},
@@ -22,7 +21,7 @@ use paykit_server::{
         receiving::{BitcoinAccount, UsdtAddress},
     },
     http::{auth::SignedServiceAuth, setup_status::setup_status_router},
-    persistence::{CreatorCredentials, CreatorStore, run_migrations},
+    persistence::{SellerApps, run_migrations},
 };
 use paykit_server_e2e::postgres::TestDatabase;
 use tower::ServiceExt;
@@ -31,16 +30,15 @@ const READY: &str = r#"{"status":"ready"}"#;
 const SETUP_REQUIRED: &str = r#"{"status":"setup_required"}"#;
 const USDT_ADDRESS: &str = "0x2222222222222222222222222222222222222222";
 
-/// Authority is whatever the store recorded as completed setup, so each seller's
-/// receiving details and authority come from the same PostgreSQL rows.
-struct StoredAuthority(CreatorStore);
+/// Every seller that the server knows is connected, so what it stores about them decides.
+struct Known(SellerApps);
 
 #[async_trait]
-impl SessionValidator for StoredAuthority {
+impl SessionValidator for Known {
     async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
-        match self.0.setup_complete(creator).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(SessionValidationError::Invalid),
+        match self.0.seller(creator).await {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(SessionValidationError::Invalid),
             Err(_) => Err(SessionValidationError::Unavailable),
         }
     }
@@ -48,25 +46,22 @@ impl SessionValidator for StoredAuthority {
 
 fn random_creator() -> CreatorPubky {
     let key = pubky::Keypair::random().public_key();
-    parse_creator(&PubkyPublicKey::from_public_key(&key).to_app_key()).unwrap()
+    parse_creator(&format!("pubky{}", key.z32())).unwrap()
 }
 
-async fn seller(creators: &CreatorStore, bitcoin: bool, usdt: bool) -> CreatorPubky {
+async fn seller(creators: &SellerApps, bitcoin: bool, usdt: bool) -> CreatorPubky {
     let creator = random_creator();
     creators
-        .create(&CreatorCredentials::new(
-            creator.clone(),
-            "session-secret".to_owned(),
-            PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+        .add_seller(
+            &creator,
             bitcoin.then(|| BitcoinAccount {
                 xpub: "xpub-sentinel".to_owned().into(),
                 account_index: 0,
             }),
             usdt.then(|| UsdtAddress::try_from(USDT_ADDRESS.to_owned()).unwrap()),
-        ))
+        )
         .await
         .unwrap();
-    creators.mark_setup_complete(&creator).await.unwrap();
     creator
 }
 
@@ -111,12 +106,12 @@ signed_burst = 200
 
 struct Route {
     signer: SigningKey,
-    creators: CreatorStore,
+    creators: SellerApps,
     usdt_enabled: bool,
 }
 
 impl Route {
-    fn new(creators: &CreatorStore, usdt_enabled: bool) -> Self {
+    fn new(creators: &SellerApps, usdt_enabled: bool) -> Self {
         Self {
             signer: SigningKey::from_bytes(&[7; 32]),
             creators: creators.clone(),
@@ -125,7 +120,7 @@ impl Route {
     }
 
     async fn ask(&self, body: String) -> (StatusCode, String) {
-        let service = SetupStatusService::new(Arc::new(StoredAuthority(self.creators.clone())))
+        let service = SetupStatusService::new(Arc::new(Known(self.creators.clone())))
             .with_receiving(Arc::new(self.creators.clone()), self.usdt_enabled);
         let router = setup_status_router(Arc::new(service)).layer(Extension(Arc::new(
             SignedServiceAuth::from_config(&config(&self.signer)),
@@ -171,7 +166,7 @@ fn both(creator: &CreatorPubky, asset: &str, accepted_asset: &str) -> String {
 async fn accepted_asset_checks_the_receiving_details_stored_for_the_seller() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let creators = CreatorStore::new(
+    let creators = SellerApps::new(
         database.pool(),
         Arc::new(Crypto::from_master_key(&[1; 32]).unwrap()),
     );
@@ -220,7 +215,7 @@ async fn accepted_asset_checks_the_receiving_details_stored_for_the_seller() {
 async fn asset_denomination_answers_are_unchanged_for_every_seller() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let creators = CreatorStore::new(
+    let creators = SellerApps::new(
         database.pool(),
         Arc::new(Crypto::from_master_key(&[1; 32]).unwrap()),
     );
@@ -286,7 +281,7 @@ async fn asset_denomination_answers_are_unchanged_for_every_seller() {
 async fn both_fields_together_and_unknown_accepted_assets() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let creators = CreatorStore::new(
+    let creators = SellerApps::new(
         database.pool(),
         Arc::new(Crypto::from_master_key(&[1; 32]).unwrap()),
     );
@@ -336,7 +331,7 @@ async fn both_fields_together_and_unknown_accepted_assets() {
 async fn explicit_null_accepted_asset_is_an_invalid_request_not_an_omission() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let creators = CreatorStore::new(
+    let creators = SellerApps::new(
         database.pool(),
         Arc::new(Crypto::from_master_key(&[1; 32]).unwrap()),
     );

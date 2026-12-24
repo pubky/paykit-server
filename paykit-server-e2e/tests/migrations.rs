@@ -5,7 +5,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgConnectOptions};
 use uuid::Uuid;
 
-const REQUIRED_TABLES: [&str; 18] = [
+const REQUIRED_TABLES: [&str; 17] = [
     "deployment_metadata",
     "creators",
     "reader_assignments",
@@ -13,7 +13,6 @@ const REQUIRED_TABLES: [&str; 18] = [
     "outbox",
     "bitcoin_observations",
     "usdt_observations",
-    "buyer_contacts",
     "marketplace_payment_preparations",
     "marketplace_settlements",
     "bitcoin_address_owners",
@@ -364,7 +363,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=42).chain([44]).collect();
+    let expected: Vec<i64> = (1..=44).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
@@ -1241,7 +1240,7 @@ async fn outbox_sdk_identifier_constraints_reject_unattributable_terminal_rows()
     assert_check_violation(
         sqlx::query(
             "INSERT INTO outbox (creator_id, intent_envelope, intent_kind, status)
-             VALUES ($1, $2, 'endpoint_publication', 'handed_off')",
+             VALUES ($1, $2, 'endpoint_publication', 'sent')",
         )
         .bind(creator_id)
         .bind(b"encrypted-intent".as_slice())
@@ -1292,10 +1291,6 @@ async fn maybe_sent_migration_marks_requests_whose_earlier_tries_are_unknown() {
     let database = TestDatabase::create().await;
     let pool = database.pool();
     run_migrations(pool).await.unwrap();
-    sqlx::query("ALTER TABLE outbox DROP COLUMN maybe_sent")
-        .execute(pool)
-        .await
-        .unwrap();
     let creator_id = insert_creator(pool).await;
     let mut requests = Vec::new();
     for (status, tries, error, maybe_sent) in [

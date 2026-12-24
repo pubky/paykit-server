@@ -45,15 +45,30 @@ impl ElectrumPort for Chain {
 impl Chain {
     /// A block with a payment to this address.
     pub fn pay(&self, address: &str, sats: u64) {
-        let mut outputs = self.0.lock().unwrap();
-        let transaction = u8::try_from(outputs.len() + 1).unwrap();
-        outputs.push(ObservedOutput {
+        let transaction = u8::try_from(self.0.lock().unwrap().len() + 1).unwrap();
+        self.show(address, Txid::from_byte_array([transaction; 32]), sats);
+        self.mine(address);
+    }
+
+    /// A block with everything that was sent to this address.
+    pub fn mine(&self, address: &str) {
+        for output in self.0.lock().unwrap().iter_mut() {
+            if output.address == address && output.confirmations == 0 {
+                output.confirmations = 1;
+                output.block_time = Some(now());
+            }
+        }
+    }
+
+    /// This payment, in no block yet.
+    pub fn show(&self, address: &str, transaction: Txid, sats: u64) {
+        self.0.lock().unwrap().push(ObservedOutput {
             network: BitcoinNetwork::Regtest,
             address: address.to_owned(),
-            outpoint: OutPoint::new(Txid::from_byte_array([transaction; 32]), 0),
+            outpoint: OutPoint::new(transaction, 0),
             sats,
-            confirmations: 1,
-            block_time: Some(now()),
+            confirmations: 0,
+            block_time: None,
             present: true,
         });
     }

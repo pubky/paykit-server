@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// How long after an order's deadline the chain is still asked about its transfer.
-const LAST_CHECK: Duration = Duration::days(7);
+pub(super) const LAST_CHECK: Duration = Duration::days(7);
 
 /// A proof whose transfer has to be looked up.
 #[derive(sqlx::FromRow)]
@@ -122,11 +122,13 @@ impl MarketplacePreparationStore {
             &due.transfer_lookup_hash,
         )?;
         let (order, record) = (due.order_id, due.payment_record_envelope);
-        let order = if due.is_invoice {
-            InvoicePaymentRecordV1::of_invoice(&self.crypto, creator_hash, order, record)?
-        } else {
-            self.decrypt_settlement_payment_record(creator_hash, order, record)?
-        };
+        let order = InvoicePaymentRecordV1::of_order(
+            &self.crypto,
+            creator_hash,
+            order,
+            due.is_invoice,
+            record,
+        )?;
         let recipient = order
             .usdt_address()?
             .ok_or(PersistenceError::CorruptOrMissing)?;
