@@ -596,7 +596,7 @@ impl Network {
     }
 
     async fn join(&self, party: &Party, store: Arc<dyn StateStore>) -> Paykit {
-        Box::pin(Paykit::join(
+        let mut app = Box::pin(Paykit::join(
             self.env(party, store),
             PaykitConfig::default(),
             party.join.clone(),
@@ -604,11 +604,13 @@ impl Network {
             Arc::new(TestTimer(Arc::clone(&self.clock))),
         ))
         .await
-        .unwrap()
+        .unwrap();
+        app.send_apart(false);
+        app
     }
 
     async fn load(&self, party: &Party, store: Arc<dyn StateStore>) -> Paykit {
-        Box::pin(Paykit::load(
+        let mut app = Box::pin(Paykit::load(
             self.env(party, store),
             PaykitConfig::default(),
             party.join.keys.app_id_bytes(),
@@ -616,7 +618,9 @@ impl Network {
             Arc::new(TestTimer(Arc::clone(&self.clock))),
         ))
         .await
-        .unwrap()
+        .unwrap();
+        app.send_apart(false);
+        app
     }
 }
 

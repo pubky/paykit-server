@@ -281,6 +281,8 @@ signed_burst = 5000
         ))
         .await
         .unwrap();
+        // Nobody else uses it, so each call can send what it queues.
+        app.send_apart(false);
         read_all(&mut app).await;
         app
     }

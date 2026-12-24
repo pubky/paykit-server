@@ -34,6 +34,7 @@ use pubky_dispatch_core::{
 };
 use sqlx::PgPool;
 use thiserror::Error;
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::{
@@ -215,7 +216,7 @@ impl SellerAppHost {
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read. What waits for a buyer who has written goes out
         // at its usual time.
-        let read = read(&mut paykit, &app.label, &mut HashSet::new()).await;
+        let read = read(&mut paykit, &app.label, &mut HashSet::new(), true).await;
         // To an app that is out of date, what a later opening did can look like trouble that only
         // the seller can end.
         if !store.is_writer().await? {
@@ -481,6 +482,9 @@ fn has_expired(error: &PaykitError) -> bool {
 /// newest certificate and lists the seller's requests under it. Adds everybody who has written to the
 /// app to `heard`.
 ///
+/// Some of these people have to be looked up before the app takes in what they wrote. With `look_up`,
+/// the read does that itself. Otherwise somebody else has to, and the next read takes it in.
+///
 /// A read first sends again what the app couldn't send earlier. Returns whether all of that got
 /// through and the app has taken in all that it read. Until then something that its lists don't
 /// have may still exist.
@@ -488,6 +492,7 @@ pub(crate) async fn read(
     paykit: &mut Paykit,
     label: &str,
     heard: &mut HashSet<[u8; 32]>,
+    look_up: bool,
 ) -> Result<bool, SellerAppError> {
     let mut read_again = false;
     // A long read comes in parts, and only one of them tells of a message that it left waiting.
@@ -520,6 +525,13 @@ pub(crate) async fn read(
             }
             return Err(SellerAppError::Unfinished);
         }
+        if look_up && paykit.app().awaits_first_answers() {
+            if started.elapsed() < LONGEST_READ {
+                look_up_senders(paykit).await?;
+                continue;
+            }
+            return Err(SellerAppError::Unfinished);
+        }
         // An app that already knows of its renewal when the certificate arrives takes it only
         // at the start of its next read.
         if listed == Some(app.cert().hash()) {
@@ -534,7 +546,7 @@ pub(crate) async fn read(
             if paykit.finish_reconcile().await? != ReconcileFinish::Later {
                 events.extend(summary.report.events);
                 acknowledge(paykit, &events).await?;
-                return Ok(!waiting);
+                return Ok(!waiting && !paykit.app().awaits_first_answers());
             }
         }
         if read_again {
@@ -542,6 +554,26 @@ pub(crate) async fn read(
         }
         read_again = true;
         waiting = false;
+    }
+}
+
+/// Looks up everybody whose message waits for that, all at the same time.
+async fn look_up_senders(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+    let mut asked = JoinSet::new();
+    loop {
+        for work in paykit.work_due() {
+            if work.looks_up()
+                && let Some(ask) = Box::pin(paykit.peer_step(&work, None)).await?
+            {
+                asked.spawn(async move { (work, ask.ask().await) });
+            }
+        }
+        let Some(answered) = asked.join_next().await else {
+            return Ok(());
+        };
+        if let Ok((work, answer)) = answered {
+            Box::pin(paykit.peer_step(&work, Some(answer))).await?;
+        }
     }
 }
 

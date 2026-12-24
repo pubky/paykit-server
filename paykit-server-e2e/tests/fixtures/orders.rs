@@ -534,6 +534,14 @@ impl Orders {
         Self(Arc::new(SellerOrders::new(feeds)))
     }
 
+    /// Reads the seller's feed, and then what has waited there until its sender was looked up. Returns
+    /// whether that was all of it.
+    pub async fn read(&self, creator: &CreatorPubky) -> bool {
+        self.feeds().read(creator).await.unwrap();
+        self.feeds().wait_until_sent().await;
+        self.feeds().read(creator).await.unwrap().0
+    }
+
     pub async fn send(&self, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         let sent = self.0.send(creator).await;
         self.feeds().wait_until_sent().await;

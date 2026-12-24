@@ -13,6 +13,7 @@ use paykit_server::{
     domain::{locks::CreatorPubky, receiving::USDT_ENDPOINT},
     seller_app::SellerAppError,
     seller_feeds::SellerFeedError,
+    seller_orders::SellerOrders,
 };
 use pubky_dispatch_client::{app::AppError, store::StoreError};
 use sellers::{Buyer, World, run};
@@ -160,6 +161,7 @@ fn an_order_canceled_while_its_request_goes_out_is_withdrawn() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             cancel(&world, creator, id).await;
+            SellerOrders::give(&orders, creator).await.unwrap();
             assert_order(&world, id, "sent", Some("proposed")).await;
             assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
             world.dispatch.let_go();
@@ -167,6 +169,7 @@ fn an_order_canceled_while_its_request_goes_out_is_withdrawn() {
         sent.unwrap();
         assert_order(&world, id, "delivered", Some("proposed")).await;
         assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
+        pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_eq!(owed(&world, id).await, None);
         let canceled = ("order".to_owned(), RequestStatus::Cancelled);

@@ -1532,7 +1532,7 @@ fn a_usdt_proof_waits_during(change: Change) {
 
         *away.lock().unwrap() = None;
         let settle = async || {
-            world.setups.feeds.read(&creator).await.unwrap();
+            orders.read(&creator).await;
             look(&world, &arbitrum).await;
             give(&world, &orders, &creator).await;
         };

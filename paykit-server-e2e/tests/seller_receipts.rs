@@ -321,7 +321,6 @@ fn a_receipt_that_did_not_get_through_goes_out_again() {
     });
 }
 
-/// The app sends everything that waits only four at a time.
 #[test]
 fn a_receipt_that_is_tried_again_does_not_wait_for_what_others_are_sent() {
     run(async |world| {
@@ -369,7 +368,7 @@ fn a_receipt_that_waits_does_not_hold_up_another_order_of_the_same_buyer() {
         world.setups.feeds.read(creator).await.unwrap();
 
         // Only the first of the two receipts doesn't get through.
-        world.dispatch.unreachable("POST", "/inbox");
+        world.dispatch.refuse("POST", "/inbox", 503, "unavailable");
         orders.give(creator).await.unwrap();
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_eq!(receipted(&mut buyer).await.len(), 1);

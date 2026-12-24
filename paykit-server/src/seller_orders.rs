@@ -39,9 +39,9 @@ const SOON: Duration = Duration::from_secs(10);
 /// How often it tries a request that is older than [`YOUNG`].
 const LATER: Duration = Duration::from_secs(30);
 const YOUNG: Duration = Duration::from_secs(120);
-/// One call sends at most this many waiting messages. A use of an app also gives at most this
-/// many buyers what they are owed, so that others get to use it in between.
-const MESSAGES_PER_FLUSH: usize = 4;
+/// A use of an app gives at most this many buyers what they are owed, so that others get to use it in
+/// between.
+const BUYERS_PER_USE: usize = 4;
 /// How long after an order's deadline the block with its Bitcoin payment can come. An order is paid
 /// in time if the server first sees that payment before the deadline, but Paykit goes by the
 /// block's time: the payment can be mined much later, and a block can be dated two hours ahead. For
@@ -210,91 +210,38 @@ impl SellerOrders {
     pub async fn send_again(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-        mut waiting: Vec<UndeliveredRequest>,
+        waiting: Vec<UndeliveredRequest>,
     ) -> Result<(), SellerFeedError> {
-        // Before the first try: once a buyer takes a message, Paykit leaves out none of theirs.
-        let mut left_out = self.left_out(creator, &waiting).await?;
-        while !waiting.is_empty() {
-            let (requests, seller) = (self.requests.clone(), creator.clone());
-            // Each call is a use of its own, so that the seller's feed and new orders come in
-            // between. The next one goes on after the last message that this one tried.
-            let sent = self.feeds.with(creator, move |paykit| {
-                Box::pin(async move {
-                    let more = send_waiting(paykit, &requests, &seller).await?;
-                    let mut left = Vec::new();
-                    for mut request in waiting {
-                        // The app forgets a message after 30 days, and a canceled request that
-                        // never went out at once.
-                        let Some(at) = paykit.message_delivery(&request.message_id).await? else {
-                            continue;
-                        };
-                        let at = RequestDelivery::from(&at);
-                        if at != request.delivery {
-                            requests.set_delivery(request.id, at).await?;
-                            request.delivery = at;
-                        }
-                        if matches!(
-                            at,
-                            RequestDelivery::OnItsWay | RequestDelivery::WaitingForBuyer
-                        ) {
-                            left.push(request);
-                        }
-                    }
-                    Ok((left, more))
-                })
-            });
-            let more;
-            (waiting, more) = sent.await?;
-            if !more {
-                break;
-            }
+        if waiting.is_empty() {
+            return Ok(());
         }
-        left_out.retain(|message| {
-            waiting.iter().any(|request| {
-                request.message_id == *message
-                    && request.delivery == RequestDelivery::WaitingForBuyer
-            })
-        });
-        for messages in left_out.chunks(MESSAGES_PER_FLUSH) {
-            let messages = messages.to_vec();
-            let sent = self.feeds.with(creator, move |paykit| {
-                Box::pin(async move {
-                    for message in &messages {
+        let (requests, seller) = (self.requests.clone(), creator.clone());
+        let sent = self.feeds.with(creator, move |paykit| {
+            Box::pin(async move {
+                send_waiting(paykit, &requests, &seller).await?;
+                let next = paykit.messages_to_send();
+                for request in waiting {
+                    let message = &request.message_id;
+                    // The app forgets a message after 30 days, and a canceled request that
+                    // never went out at once.
+                    let Some(at) = paykit.message_delivery(message).await? else {
+                        continue;
+                    };
+                    let at = RequestDelivery::from(&at);
+                    if at != request.delivery {
+                        requests.set_delivery(request.id, at).await?;
+                    }
+                    // While a buyer hasn't allowed the seller, Paykit tries this only for some
+                    // minutes, and then once an hour. They can allow the seller at any time, and
+                    // an order can end before that hour is over.
+                    if at == RequestDelivery::WaitingForBuyer && !next.contains(message) {
                         Box::pin(paykit.retry_delivery(message)).await?;
                     }
-                    Ok(())
-                })
-            });
-            sent.await?;
-        }
-        Ok(())
-    }
-
-    /// The messages of those `waiting` requests whose buyer hasn't allowed the seller, and which
-    /// Paykit leaves out when it sends everything: after some minutes it tries them only once an
-    /// hour. The buyer can allow the seller at any time, and an order can end before that hour is
-    /// over.
-    async fn left_out(
-        self: &Arc<Self>,
-        creator: &CreatorPubky,
-        waiting: &[UndeliveredRequest],
-    ) -> Result<Vec<String>, SellerFeedError> {
-        let mut messages: Vec<_> = waiting
-            .iter()
-            .filter(|request| request.delivery == RequestDelivery::WaitingForBuyer)
-            .map(|request| request.message_id.clone())
-            .collect();
-        if messages.is_empty() {
-            return Ok(messages);
-        }
-        let left_out = self.feeds.with(creator, move |paykit| {
-            Box::pin(async move {
-                let tried = paykit.app().queued_for_flush(PAYKIT).await?;
-                messages.retain(|message| tried.iter().all(|queued| queued.msg_id != *message));
-                Ok(messages)
+                }
+                Ok(())
             })
         });
-        left_out.await
+        sent.await
     }
 
     /// Gives the seller's buyers what they are owed. What fails is tried again later.
@@ -317,7 +264,7 @@ impl SellerOrders {
         } else {
             None
         };
-        for due in owed.chunks(MESSAGES_PER_FLUSH) {
+        for due in owed.chunks(BUYERS_PER_USE) {
             let due = due.iter().map(|request| request.id).collect();
             self.give_some(creator, due, read).await?;
         }
@@ -335,6 +282,8 @@ impl SellerOrders {
         let (requests, seller) = (self.requests.clone(), creator.clone());
         let given = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
+                // A proof can be in what waits until its sender has been looked up.
+                let read = read.filter(|_| !paykit.app().awaits_first_answers());
                 let mut owed = requests.owed(&seller).await?;
                 owed.retain(|request| {
                     due.contains(&request.id)
@@ -511,7 +460,13 @@ async fn give(
                 }
             }
         }
-        Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
+        Owed::Cancellation | Owed::Closing => {
+            // If the app gave up a request that is on its way, nobody would learn that it has arrived.
+            if is_being_sent(paykit, sale).await? {
+                return Ok(Given::Later);
+            }
+            cancel(paykit, sale, request.canceled).await?
+        }
     };
     // The earlier try has failed or was cut off. What waits for others has nothing to do with it.
     if known && waits(paykit, &message).await? {
@@ -587,7 +542,9 @@ pub(crate) async fn note_sent(
             requests.set_delivery(id, (&at).into()).await?;
         }
     }
-    for (request, message) in owed {
+    // The rest is still on its way.
+    let tried = |(_, message): &(_, String)| !is_next(paykit, message);
+    for (request, message) in owed.into_iter().filter(tried) {
         if let Given::Later = note_given(paykit, requests, &request, &message).await? {
             in_time(requests.give_later(store, &request).await?)?;
         }
@@ -661,8 +618,7 @@ async fn cancel(
     }
 }
 
-/// Sends everything that waits in the app, except to the buyers who have to be looked up first: they
-/// come next, each in a task of their own. Returns whether there is more to send now.
+/// Has everything that waits in the app sent next, to each buyer in a task of their own.
 ///
 /// The request of an order that has been canceled or paid may be among it, and must not arrive any
 /// more. So all of those are canceled first, and as long as one of them can't be, nothing is sent.
@@ -676,16 +632,14 @@ async fn send_waiting(
     paykit: &mut Paykit,
     requests: &SellerRequests,
     creator: &CreatorPubky,
-) -> Result<bool, SellerAppError> {
-    if !cancel_ended(paykit, requests, creator, None).await? {
-        return Err(SellerAppError::Unfinished);
-    }
+) -> Result<(), SellerAppError> {
+    cancel_ended(paykit, requests, creator, None).await?;
     Ok(Box::pin(paykit.flush()).await?)
 }
 
 /// Cancels the requests that still wait in the app although their order has been canceled or paid.
-/// With a `buyer`, only those that would be sent to them next. Returns `false` if one can't be
-/// canceled yet.
+/// With a `buyer`, only those that would be sent to them next. Returns whether there were any.
+/// [`SellerAppError::Unfinished`] if one can't be canceled yet.
 pub(crate) async fn cancel_ended(
     paykit: &mut Paykit,
     requests: &SellerRequests,
@@ -699,19 +653,19 @@ pub(crate) async fn cancel_ended(
         ended.retain(|(message, _)| message.as_ref().is_none_or(is_next));
     }
     if ended.is_empty() {
-        return Ok(true);
+        return Ok(false);
     }
     let sales = paykit.payee_activity().await?;
     for (_, request) in ended {
         let Some(mut request) = request else {
-            return Ok(false);
+            return Err(SellerAppError::Unfinished);
         };
         let Some(sale) = sale(&sales, &request.request_hash) else {
-            return Ok(false);
+            return Err(SellerAppError::Unfinished);
         };
         // Its payment may have left its block, or a proof has come.
         if request.owed == Owed::Closing && !requests.close(&mut request).await? {
-            return Ok(false);
+            return Err(SellerAppError::Unfinished);
         }
         cancel(paykit, sale, request.canceled).await?;
     }
@@ -724,9 +678,16 @@ fn sale<'a>(sales: &'a [PayeeActivity], request: &[u8; 32]) -> Option<&'a PayeeA
         .find(|sale| sale.request_hash.as_ref() == Some(request))
 }
 
-/// Whether this message is to be sent next, so that nobody knows yet what comes of it.
+/// Whether this message is being sent, or is to be next, so that nobody knows yet what comes of it.
 fn is_next(paykit: &Paykit, message: &str) -> bool {
-    paykit.sending_to(message).is_some()
+    paykit.messages_to_send().contains(message)
+}
+
+/// Whether the request of this `sale` is being sent, or is to be next. If its order has ended, the next
+/// step of that cancels it, unless it has arrived by then.
+async fn is_being_sent(paykit: &Paykit, sale: &PayeeActivity) -> Result<bool, SellerAppError> {
+    let request = activity(paykit, &sale.record).await?.request;
+    Ok(request.is_some_and(|request| is_next(paykit, &request.message().msg_id)))
 }
 
 /// Whether this message still waits in the app.
@@ -740,7 +701,6 @@ const fn is_for_the_seller(refusal: &Refusal) -> bool {
     matches!(
         refusal,
         Refusal::MaybeCredited
-            | Refusal::CreditHistoryLost
             | Refusal::SettlementBucketFull { .. }
             | Refusal::HeldForUser(_)
             | Refusal::Divergent { .. }

@@ -129,6 +129,7 @@ async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
     let host = world.host();
     let app = host.apps().load(world.apps().await[0].0).await.unwrap();
     let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
+    paykit.send_apart(false);
     Box::pin(paykit.flush()).await.unwrap();
     assert_order(world, id, "sending", None).await;
 }
@@ -516,15 +517,9 @@ fn a_read_in_which_the_store_closes_does_not_count() {
             lose_answer(&world, creator, id).await;
             world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
             let orders = restarted(&world);
-            let buyer = identity_key(&buyer.reader).unwrap();
             let received = orders.feeds().with(creator, move |paykit| {
                 Box::pin(async move {
                     Box::pin(paykit.receive(None)).await?;
-                    // So that the cancellation goes out in the same use.
-                    let app = paykit.app_mut();
-                    if let Some(lookup) = app.recipient_lookup(&buyer).await? {
-                        let _ = app.take_recipient(lookup.read().await).await?;
-                    }
                     Ok(())
                 })
             });
@@ -535,8 +530,9 @@ fn a_read_in_which_the_store_closes_does_not_count() {
         let feeds = orders.feeds();
         let (read, ()) = tokio::join!(feeds.read(creator), close_store_in_cancellation(&world));
         assert!(read.is_err());
-        assert_order(&world, first, "permanently_failed", Some("canceled")).await;
+        assert_order(&world, first, "sending", None).await;
         assert!(feeds.read(creator).await.unwrap().0);
+        assert_order(&world, first, "permanently_failed", Some("canceled")).await;
 
         let (_, orders) = given_up("second").await;
         let preparation = seller_preparation(
@@ -567,37 +563,37 @@ fn a_read_in_which_the_store_closes_does_not_count() {
     });
 }
 
-/// The app has just queued a cancellation, and loses its database at the next write.
+/// The app has just made a cancellation, and loses its database when it notes that.
 async fn close_store_in_cancellation(world: &World) {
     let held = world.dispatch.held_back_now();
     world.dispatch.hold_back_next("POST", "/ops");
     until(async || world.dispatch.held_back_now() > held).await;
     sqlx::raw_sql(
         "CREATE SEQUENCE writes;
-         CREATE FUNCTION lose_second_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         CREATE FUNCTION lose_first_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$
          BEGIN
-             IF NEXTVAL('writes') = 2 THEN
+             IF NEXTVAL('writes') = 1 THEN
                  PERFORM PG_TERMINATE_BACKEND(PG_BACKEND_PID());
              END IF;
              RETURN NULL;
          END $$;
-         CREATE TRIGGER lose_second_write BEFORE INSERT ON seller_app_state
-             FOR EACH STATEMENT EXECUTE FUNCTION lose_second_write()",
+         CREATE TRIGGER lose_first_write BEFORE INSERT ON seller_app_state
+             FOR EACH STATEMENT EXECUTE FUNCTION lose_first_write()",
     )
     .execute(world.database.pool())
     .await
     .unwrap();
     world.dispatch.let_go();
     until(async || {
-        sqlx::query_scalar("SELECT LAST_VALUE >= 2 FROM writes")
+        sqlx::query_scalar("SELECT IS_CALLED FROM writes")
             .fetch_one(world.database.pool())
             .await
             .unwrap()
     })
     .await;
     sqlx::raw_sql(
-        "DROP TRIGGER lose_second_write ON seller_app_state;
-         DROP FUNCTION lose_second_write;
+        "DROP TRIGGER lose_first_write ON seller_app_state;
+         DROP FUNCTION lose_first_write;
          DROP SEQUENCE writes",
     )
     .execute(world.database.pool())
