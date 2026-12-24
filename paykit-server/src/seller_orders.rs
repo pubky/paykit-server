@@ -337,7 +337,7 @@ impl SellerOrders {
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
-                    match give(paykit, store, &requests, &seller, sale, &request).await {
+                    match give(paykit, store, &requests, sale, &request).await {
                         Ok(Given::Done) => {}
                         Ok(Given::Queued) => {
                             in_time(requests.being_given(store, &request).await?)?;
@@ -452,7 +452,6 @@ async fn give(
     paykit: &mut Paykit,
     store: &SellerAppStore,
     requests: &SellerRequests,
-    creator: &CreatorPubky,
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<Given, SellerAppError> {
@@ -499,9 +498,9 @@ async fn give(
         }
         Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
-    // The earlier try has failed or was cut off. The app leaves alone what is still on its way.
+    // The earlier try has failed or was cut off. What waits for others has nothing to do with it.
     if known && waits(paykit, &message).await? {
-        send_waiting(paykit, requests, creator).await?;
+        Box::pin(paykit.retry_delivery(&message)).await?;
     }
     note_given(paykit, requests, request, &message).await
 }
@@ -655,8 +654,9 @@ async fn cancel(
 ///
 /// That includes an order whose payment is in no block yet: its buyer would pay twice, but the
 /// payment can still be replaced, and a cancellation is final. So a payment with a very low fee
-/// holds up everything else that waits in this seller's app, until it is in a block, is gone, or
-/// its order's payment deadline has passed. What is new still goes out, each message on its own.
+/// holds up all requests that wait in this seller's app, until it is in a block, is gone, or its
+/// order's payment deadline has passed. What is new still goes out, each message on its own, and so
+/// does what a buyer is owed.
 async fn send_waiting(
     paykit: &mut Paykit,
     requests: &SellerRequests,

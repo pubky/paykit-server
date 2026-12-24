@@ -321,6 +321,38 @@ fn a_receipt_that_did_not_get_through_goes_out_again() {
     });
 }
 
+/// The app sends everything that waits only four at a time.
+#[test]
+fn a_receipt_that_is_tried_again_does_not_wait_for_what_others_are_sent() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let stranger = world.buyer("stranger").await;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        for number in 0..6 {
+            shop_order(&world, creator, &stranger, &format!("other-{number}"), HOUR).await;
+        }
+        orders.send(creator).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        // The oldest come first, so the receipt would be the last.
+        world.dispatch.advance_ms(1_000);
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert!(receipted(&mut buyer).await.is_empty());
+
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_receipt_that_waits_does_not_hold_up_another_order_of_the_same_buyer() {
     run(async |world| {
