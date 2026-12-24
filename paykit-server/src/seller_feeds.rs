@@ -86,8 +86,8 @@ struct OpenApp {
     /// The buyers' answers that are on their orders, or get there along with their requests. After
     /// loading the app none is known to be, because the server can have stopped in between.
     recorded: Vec<Answer>,
-    /// The requests with a proof in USDT that has been read.
-    proven: HashSet<[u8; 32]>,
+    /// The requests with a proof in USDT that has been read, and whether they had a receipt then.
+    proven: HashMap<[u8; 32], bool>,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
 }
@@ -101,8 +101,17 @@ impl OpenApp {
             store,
             used_at: Instant::now(),
             recorded: Vec::new(),
-            proven: HashSet::new(),
+            proven: HashMap::new(),
             restoring: false,
+        }
+    }
+
+    /// Records that its feed was read to the end.
+    async fn mark_read(&self) -> Result<(), SellerAppError> {
+        if self.store.mark_read().await? {
+            Ok(())
+        } else {
+            Err(seller_app::in_use())
         }
     }
 }
@@ -246,6 +255,7 @@ impl SellerFeeds {
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
+                lock(&self.unusable).remove(creator);
             }
             _ if app.store.is_writer().await? => {
                 // A use can end well although the store has closed on the way.
@@ -299,18 +309,26 @@ impl SellerFeeds {
         let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
+        let apps = self.host.apps();
         // If the database was put back, the seller can have sold to this account before, and the
         // server doesn't know. An order that is on its way can ask for an address as soon as the
         // account counts, so the used ones have to be left out by then.
-        let next_index = |account, index| {
-            let Some((_, network)) = &self.chain else {
-                return Ok(index);
-            };
+        let mut next_index = 0;
+        if let Some((chain, network)) = &self.chain
+            && let Some((account, index)) = apps.next_account(&app, &open.store).await?
+        {
             let mut next = NextAddress::new(account, network, index);
             next.skip_asked(&activity)?;
-            Ok(next.index())
-        };
-        let apps = self.host.apps();
+            let asked = next.index();
+            next.skip_paid(chain.as_ref())
+                .await
+                .map_err(|_| SellerAppError::Unfinished)?;
+            next_index = next.index();
+            // The app doesn't know what was sold there. Some of those buyers can still pay.
+            if next_index > asked {
+                next_index += MARGIN;
+            }
+        }
         let connected = apps.connected(&app, &open.store, &unpaid, complete, next_index);
         if !connected.await? {
             return Err(seller_app::in_use());
@@ -377,13 +395,20 @@ impl SellerFeeds {
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
         let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
-        let (finished, wait) = read.await?;
-        match seat {
-            Some(app) if finished && app.restoring => self.end_restore(creator, seat).await?,
-            Some(_) if finished => self.host.apps().mark_read(creator).await?,
-            // It isn't read to its end, or its store has closed on the way.
-            _ => {}
-        }
+        let (finished, complete, wait) = read.await?;
+        let finished = match seat {
+            // It can still tell that a request went out.
+            Some(app) if app.restoring && !complete => false,
+            Some(app) if app.restoring => {
+                self.end_restore(creator, app).await?;
+                true
+            }
+            Some(app) if finished => {
+                app.mark_read().await?;
+                true
+            }
+            _ => false,
+        };
         Ok((finished, wait))
     }
 
@@ -409,12 +434,9 @@ impl SellerFeeds {
     async fn end_restore(
         &self,
         creator: &CreatorPubky,
-        seat: &mut Option<OpenApp>,
-    ) -> Result<(), SellerFeedError> {
-        let sales = self.use_app(creator, seat, |app| {
-            Box::pin(async { Ok(app.paykit.payee_activity().await?.entries) })
-        });
-        let sales = sales.await?;
+        app: &mut OpenApp,
+    ) -> Result<(), SellerAppError> {
+        let sales = app.paykit.payee_activity().await?.entries;
         let requests: Vec<_> = sales.iter().filter_map(|sale| sale.request_hash).collect();
         let without_order = self.host.requests().without_order(&requests).await?;
         let (chain, network) = self.chain.as_ref().ok_or(SellerAppError::Unfinished)?;
@@ -426,13 +448,11 @@ impl SellerFeeds {
             unpaid.map_err(|_| SellerAppError::Unfinished)?;
             apps.skip_addresses(creator, next.index() + MARGIN).await?;
         }
-        apps.mark_read(creator).await?;
-        if let Some(app) = seat {
-            app.restoring = false;
-        }
+        app.mark_read().await?;
+        app.restoring = false;
         tracing::info!(
             event = "paykit_seller_restored",
-            requests_without_order = without_order,
+            requests_without_order = without_order.len(),
             "A seller goes on after the database was put back to an earlier copy"
         );
         Ok(())
@@ -582,7 +602,8 @@ impl SellerFeeds {
         lock(&self.unusable).insert(creator.clone(), why);
     }
 
-    /// Closes every app that nobody has used for `idle`, and forgets the seats without one.
+    /// Closes every app that nobody has used for `idle`, unless it is still being restored, and
+    /// forgets the seats without one.
     pub fn close_idle(&self, idle: Duration) {
         // They are dropped after the lock, because the others wait for it.
         let mut closed = Vec::new();
@@ -592,13 +613,14 @@ impl SellerFeeds {
                 return true;
             };
             let open = seat.get_mut();
-            let used = open
+            // One that is still being restored would begin again.
+            let stays = open
                 .as_ref()
-                .is_some_and(|open| open.used_at.elapsed() < idle);
-            if !used {
+                .is_some_and(|open| open.restoring || open.used_at.elapsed() < idle);
+            if !stays {
                 closed.extend(open.take());
             }
-            used
+            stays
         });
     }
 
@@ -667,13 +689,13 @@ impl SellerFeeds {
     }
 }
 
-/// Reads an app's feed, and records what is in it. Returns whether that was all of it, and a
-/// wait for more.
+/// Reads an app's feed, and records what is in it. Returns whether that was all of it, whether
+/// also nothing waits in the app and everything is recorded, and a wait for more.
 fn read_news(
     app: &mut OpenApp,
     requests: SellerRequests,
     creator: CreatorPubky,
-) -> BoxFuture<'_, Result<(bool, FeedWait), SellerAppError>> {
+) -> BoxFuture<'_, Result<(bool, bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let read = seller_app::read(&mut app.paykit, &app.label).await;
         let (unclear, complete) = match &read {
@@ -691,14 +713,15 @@ fn read_news(
             Err(SellerAppError::Unfinished) => false,
             Err(error) => return Err(error),
         };
-        recorded?;
-        Ok((finished, app.paykit.app().feed_wait(WAIT_SECONDS)))
+        let complete = recorded? && complete;
+        let wait = app.paykit.app().feed_wait(WAIT_SECONDS);
+        Ok((finished, complete, wait))
     })
 }
 
 /// Records what became of the `unclear` requests, and what the buyers have answered since the last
 /// time. The app can take an answer at any use, and doesn't tell of each. Returns `false` if trouble
-/// that can pass left one of those requests unclear.
+/// that can pass left one of those requests unclear, or the proof of a USDT payment unread.
 async fn record_news(
     app: &mut OpenApp,
     requests: &SellerRequests,
@@ -741,7 +764,9 @@ async fn record_news(
     let UsdtProofs {
         proven,
         unread,
+        come_later,
         transfers,
+        credited,
     } = usdt_proofs(app, &activity).await;
     // The transfer that a proof names is recorded together with the answer.
     let answers: Vec<_> = activity
@@ -754,26 +779,31 @@ async fn record_news(
     {
         app.recorded = answers;
     }
+    requests.take_transfers(&credited).await?;
     app.proven = proven;
     // Another app of the seller can have credited a transfer. And what waits in this one can still
     // become a credit, so until then a missing receipt says nothing.
     let credits: Vec<_> = activity
         .iter()
         .filter_map(|sale| Some((sale.request_hash?, sale.status == PayeeStatus::Receipted)))
-        .filter(|(request, credited)| app.proven.contains(request) && (*credited || complete))
+        .filter(|(request, credited)| app.proven.contains_key(request) && (*credited || complete))
         .collect();
     requests.settle_credits(creator, &credits).await?;
-    decided.map(|(_, looked_up_all)| looked_up_all && recorded_all)
+    decided.map(|(_, looked_up_all)| looked_up_all && recorded_all && !come_later)
 }
 
 /// The requests that offer USDT and have a proof, also those that have ended.
 #[derive(Default)]
 struct UsdtProofs {
-    proven: HashSet<[u8; 32]>,
+    proven: HashMap<[u8; 32], bool>,
     /// Those whose proof can't be read now.
     unread: HashSet<[u8; 32]>,
+    /// Whether one of these can be read another time, without anybody doing something.
+    come_later: bool,
     /// The transfers that the new proofs name.
     transfers: Vec<([u8; 32], ProvenTransfer)>,
+    /// Those of them that Paykit has credited to their request.
+    credited: Vec<([u8; 32], ProvenTransfer)>,
 }
 
 /// A proof has to be read while the seller has the app: only it says which order a transfer is for.
@@ -790,16 +820,25 @@ async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
         if !offers_usdt || sale.attempt_id.is_none() {
             continue;
         }
-        if !app.proven.contains(&request) {
-            // Trouble with one order doesn't hold up the others. It is read again the next time.
-            let Ok(record) = seller_app::activity(&app.paykit, &sale.record).await else {
-                found.unread.insert(request);
-                continue;
+        let receipted = sale.status == PayeeStatus::Receipted;
+        if app.proven.get(&request) != Some(&receipted) {
+            let record = match seller_app::activity(&app.paykit, &sale.record).await {
+                Ok(record) => record,
+                // Trouble with one order doesn't hold up the others. It is read again the next time.
+                Err(error) => {
+                    found.unread.insert(request);
+                    found.come_later |= error.is_wait();
+                    continue;
+                }
             };
-            let transfer = usdt_transfer(&record).map(|transfer| (request, transfer));
-            found.transfers.extend(transfer);
+            if let Some(transfer) = usdt_transfer(&record) {
+                if receipted {
+                    found.credited.push((request, transfer.clone()));
+                }
+                found.transfers.push((request, transfer));
+            }
         }
-        found.proven.insert(request);
+        found.proven.insert(request, receipted);
     }
     found
 }

@@ -21,7 +21,7 @@ use paykit_server::{
 use pubky_dispatch_client::{
     app::{Alarm, AppError},
     store::StoreError,
-    transport::BoxFuture,
+    transport::{BoxFuture, TransportError},
 };
 use sellers::{SellerWallet, WAIT, World, run};
 use tokio::sync::Notify;
@@ -287,9 +287,14 @@ fn kept(error: AppError) -> AppError {
 }
 
 /// Fails a use of the app with `error`.
-async fn fail(feeds: &Arc<SellerFeeds>, seller: &SellerWallet, error: AppError) -> SellerFeedError {
+async fn fail(
+    feeds: &Arc<SellerFeeds>,
+    seller: &SellerWallet,
+    error: impl Into<SellerAppError>,
+) -> SellerFeedError {
+    let error = error.into();
     let failed = feeds.with(&seller.creator, |_| -> BoxFuture<'_, Result<(), _>> {
-        Box::pin(async { Err(error.into()) })
+        Box::pin(async { Err(error) })
     });
     failed.await.unwrap_err()
 }
@@ -302,12 +307,21 @@ fn what_ends_the_use_of_an_app_does_so_also_from_a_batch_it_has_kept() {
         let feeds = &world.setups.feeds;
         let (id, _) = world.apps().await[0].clone();
 
-        // The store takes nothing more, so the app is opened again.
-        feeds.read(&seller.creator).await.unwrap();
-        let first = opening(&world).await;
-        fail(feeds, &seller, kept(AppError::Store(StoreError::Unknown))).await;
-        feeds.read(&seller.creator).await.unwrap();
-        assert_ne!(opening(&world).await, first);
+        // The store takes nothing more, so the app is opened again. It can also fail while the app
+        // notes that a credit waits for room at the Dispatch.
+        let lost = || AppError::Store(StoreError::Unknown);
+        let no_notice = PaykitError::SettlementNoticeUnavailable {
+            bucket: 0,
+            submission: Box::new(kept(AppError::Transport(TransportError::Timeout))),
+            storage: Box::new(PaykitError::Client(lost())),
+        };
+        for closed in [PaykitError::Client(kept(lost())), no_notice] {
+            feeds.read(&seller.creator).await.unwrap();
+            let first = opening(&world).await;
+            fail(feeds, &seller, closed.clone()).await;
+            feeds.read(&seller.creator).await.unwrap();
+            assert_ne!(opening(&world).await, first, "{closed}");
+        }
 
         // This version can't read the app's state.
         for unreadable in [StoreError::Corrupt.into(), kept(StoreError::Corrupt.into())] {
@@ -427,8 +441,8 @@ fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
         for _ in 0..2 {
             feeds.read_quiet_sellers().await.unwrap();
             assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+            assert_eq!(feeds.unusable(), 0);
         }
-        assert_eq!(feeds.unusable(), 0);
         let told = status(&world, &seller).await;
         assert_eq!(told, SetupStatus::ReconnectRequired);
         world.database.cleanup().await;
@@ -723,8 +737,7 @@ fn a_server_that_is_out_of_date_doesnt_bring_an_app_back() {
         let (_, ending) = Box::pin(second.open(&app)).await.unwrap();
         assert!(ending.end().await.unwrap());
 
-        let same = |_, index| Ok(index);
-        let connected = first.apps().connected(&app, &connecting, &[], true, same);
+        let connected = first.apps().connected(&app, &connecting, &[], true, 0);
         assert!(!connected.await.unwrap());
         assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
         world.database.cleanup().await;
