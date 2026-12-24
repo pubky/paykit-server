@@ -435,6 +435,31 @@ fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
     });
 }
 
+/// The seller removes the app right after they have renewed it. No order is open that would find
+/// that out.
+#[test]
+fn a_renewal_that_finds_the_app_removed_ends_it() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        seller.remove(world.app_id(id).await).await;
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+
+        let failed = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(failed, Err(SellerSetupError::AlreadyUsed));
+        assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        let told = status(&world, &seller).await;
+        assert_eq!(told, SetupStatus::ReconnectRequired);
+
+        world.connect_again(&mut seller).await;
+        assert_ne!(world.assert_one_working_app().await, id);
+        world.database.cleanup().await;
+    });
+}
+
 /// Nobody knows whether a commit went through whose connection broke, so the store takes nothing
 /// more. The use can end well all the same.
 #[test]

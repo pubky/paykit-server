@@ -270,12 +270,14 @@ impl SellerFeeds {
                 *seat = None;
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_usable(creator, &connected, true);
-                // An app that is in use ends at its next use. Nobody uses one that never joined.
                 if let Err(error) = &connected
                     && error.needs_reconnect()
                     && !error.is_unreadable()
                 {
                     feeds.host.apps().never_joins(&app).await?;
+                    // An app that has joined ends with a use, which first records what the buyers have
+                    // answered. The next one could be the daily read.
+                    let _ = Box::pin(feeds.read_app(creator, seat)).await;
                 }
                 connected.map_err(SellerFeedError::App)
             })
