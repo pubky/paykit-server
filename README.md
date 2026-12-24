@@ -282,7 +282,9 @@ small, and otherwise one of:
 - `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
   A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
-  order that isn't paid otherwise can still be canceled then.
+  order that isn't paid otherwise can still be canceled then. It is the same if another seller here
+  with the same address tried to credit the transfer, and nobody knows how that ended, or if one
+  [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
 The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
@@ -290,13 +292,15 @@ That is so if:
 
 - Paykit has credited the transfer to something else, here or in another app of the seller;
 - another seller here with the same address has it;
+- Paykit had credited it to an order when that was canceled, and the server didn't know yet: only the
+  canceled order shows it, with `request_ended`;
 - the server saw it for an order or an invoice on Paykit v0.1;
 - the buyer reported it for several orders and it pays none of them: only the first one that the
   server found it for shows it.
 
 Paykit doesn't say what it has credited a transfer to. So if only another order of the seller got that
-answer, an order that the transfer could have paid still shows it, also after a cancellation: it can
-be the one that Paykit has credited.
+answer, every order that the transfer could have paid shows it, also after a cancellation: it can be
+the one that Paykit has credited.
 
 A transfer that is shown can still turn out to belong to something else: one that was too late for
 one order can pay a later one, and then the first order shows `null`.
@@ -662,8 +666,9 @@ It then restores each Creator's app before it goes on with it.
 4. **Wait until every Creator is restored.** The log says at the start how many there are
    (`paykit_database_restored`), then `paykit_seller_restored` for each of them, and once a minute
    how many still wait (`paykit_sellers_not_restored`). One who waits, because their Dispatch or the
-   Electrum server doesn't answer, holds up nobody else, but can't get new orders until then. One
-   whose app can't go on has to connect again.
+   Electrum server doesn't answer, can't get new orders until then. They hold up nobody else, except
+   the USDT payments of a Creator with the same address, see below. One whose app can't go on has to
+   connect again.
 5. **Remove `PAYKIT_DATABASE_RESTORED_AT`.** A further start with the same time restores nobody
    again. The next time that the database is put back needs a time of its own.
 
@@ -674,6 +679,7 @@ What becomes of the orders:
 | A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
 | A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
 | A prepared order | Is voided. |
+| A USDT payment that isn't credited yet | Waits for every other Creator with the same USDT address to be restored: only their app knows whether the transfer has paid them since the copy. Until then the order stays `detected`, and can't expire or be canceled. If one of them still isn't restored one day after its payment deadline, the order stays unpaid and shows the transfer with `seller_disconnected`, so the seller decides. |
 | The next address of a Creator | Is 20 after the last one that the copy, a request in the Creator's app or a payment on the chain knows, so no two orders share one. |
 
 What the copy doesn't have stays lost:
@@ -682,11 +688,12 @@ What the copy doesn't have stays lost:
   buyer can still pay it: the money reaches the Creator, but no order shows it and the buyer gets no
   Receipt. A reader who paid for a lock like this sees it as pending until the deadline. It never
   opens by itself, and to buy it again is to pay twice. So tell the Creators concerned: they can see
-  the payment in their wallet, and refund it or send the content some other way.
-  `requests_without_order` in `paykit_seller_restored` says how many requests of a Creator have no
-  order here, but the log names no Creator. Whose they are shows in the orders for which Locks or
-  the shop now gets a `404`. A service that prepares and activates such an order again makes a new
-  one, and its buyer gets a second request.
+  the payment in their wallet, and refund it or send the content some other way. A USDT transfer
+  that Paykit has credited to it pays no other order. `requests_without_order` in
+  `paykit_seller_restored` says how many requests of a Creator have no order here, but the log names
+  no Creator. Whose they are shows in the orders for which Locks or the shop now gets a `404`. A
+  service that prepares and activates such an order again makes a new one, and its buyer gets a
+  second request.
 - **A Creator who connected after the copy** connects again. First they remove the shop's app in
   Bitkit. The server then looks on the chain which addresses of their account were paid, and their
   new orders go on 20 after the last one. It looks no further than 1,000 unpaid ones in a row. And
@@ -1016,8 +1023,11 @@ paid and requests sent since, and it would do some of that again. Follow
 - One xpub/account index per Creator at a time; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
-- Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
-  has read the proof, the order shows no payment.
+- Only the apps that the seller has at that time can read a buyer's USDT proof. If the seller
+  removes the server's app before it has read the proof, the order shows no payment until the
+  seller's Bitkit has read it.
+- A Reader who pays for a lock in USDT at the moment the Creator changes their payout or removes
+  the lock gets no access by itself.
 - If two sellers of a deployment have the same USDT address, a transfer that fits an open order of
   one of them never pays an order of the other.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is

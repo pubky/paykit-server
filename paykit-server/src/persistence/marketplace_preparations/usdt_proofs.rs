@@ -44,6 +44,9 @@ struct ProofStatusRow {
     pays: bool,
     /// Whether the transfer belongs to something else.
     elsewhere: bool,
+    /// Whether Paykit has credited it to this order, and the server heard of that only after the order
+    /// was canceled.
+    taken: bool,
     /// Whether Paykit has said so about another order of the seller.
     elsewhere_for_another: bool,
     /// Whether the transfer may have paid for something, or can still pay an order here.
@@ -169,15 +172,7 @@ impl MarketplacePreparationStore {
         }
         // Two sellers can have the same address, and a buyer can sign one transfer for both. It pays
         // only one of them, also when both are checked at the same time.
-        sqlx::query(
-            "SELECT 1 FROM usdt_proofs WHERE transfer_lookup_hash = (
-                 SELECT transfer_lookup_hash FROM usdt_proofs WHERE outbox_id = $1
-             ) ORDER BY outbox_id FOR UPDATE",
-        )
-        .bind(due.outbox_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(unavailable)?;
+        StoredProof::lock_transfer(&mut tx, due.outbox_id).await?;
         // The order keeps this while a reorg has removed the transfer, as long as it can come back.
         // An invoice of Locks names no account, so an order can still do it.
         proof.found_first = match proof.transfer {
@@ -205,8 +200,12 @@ impl MarketplacePreparationStore {
                      JOIN outbox ours ON ours.id = proof.outbox_id
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
+                       -- After a refusal nobody may ever know whether Paykit made the credit.
                        AND (other.pays OR other.crediting OR other.credited
-                            OR other.credited_elsewhere)
+                            OR other.credited_elsewhere OR other.refusals > 0)
+                 ) AND NOT EXISTS (
+                     SELECT 1 FROM usdt_transfers_taken taken
+                     WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
                  ) AND NOT EXISTS (
                      -- Orders and invoices on Paykit v0.1.
                      SELECT 1 FROM usdt_observations
@@ -293,7 +292,9 @@ impl MarketplacePreparationStore {
                         -- Orders and invoices on Paykit v0.1.
                         SELECT 1 FROM usdt_observations
                         WHERE transfer_lookup_hash = proof.transfer_lookup_hash
-                    ) AS elsewhere,
+                    ) OR taken.transfer_lookup_hash IS NOT NULL
+                         AND taken.outbox_id IS DISTINCT FROM proof.outbox_id AS elsewhere,
+                    (taken.outbox_id = proof.outbox_id) IS TRUE AS taken,
                     others.credited_elsewhere AS elsewhere_for_another,
                     EXISTS (
                         SELECT 1 FROM usdt_proofs same
@@ -308,6 +309,8 @@ impl MarketplacePreparationStore {
                           AND lifecycle.request_state IN ('rejected', 'canceled')
                     ) AS ended
              FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
+             LEFT JOIN usdt_transfers_taken taken
+                    ON taken.transfer_lookup_hash = proof.transfer_lookup_hash
              CROSS JOIN LATERAL (
                  SELECT BOOL_OR(
                             other.credited OR theirs.creator_id <> outbox.creator_id
@@ -339,12 +342,20 @@ impl MarketplacePreparationStore {
         };
         let waits = row.waits;
         let pays = row.credited || waits;
-        // Paykit doesn't say what it has credited the transfer to. When it was asked about another
-        // order of the seller, that can be this one, if the transfer could have paid it.
-        let elsewhere = row.elsewhere || row.elsewhere_for_another && !row.pays && !row.ended;
-        // The buyer can name one transfer for several orders. One that pays none of them belongs to
-        // the order that it was found for first, so the seller decides about it once.
-        if !row.credited && (elsewhere || !waits && !proof.found_first) {
+        let is_enough = transfer.amount >= payment.usdt_required_amount()?;
+        // The buyer can name one transfer for several orders.
+        let shown = if row.taken {
+            true
+        } else if row.elsewhere_for_another {
+            // Paykit doesn't say what it has credited the transfer to. It can be this order, if the
+            // transfer could have paid it.
+            is_enough && (row.pays || row.ended)
+        } else {
+            // One that pays none of them belongs to the order that it was found for first, so the
+            // seller decides about it once.
+            proof.found_first
+        };
+        if !row.credited && (row.elsewhere || !waits && !shown) {
             return Ok(Some(None));
         }
         let status = MarketplaceUsdtStatus::new(
@@ -356,17 +367,15 @@ impl MarketplacePreparationStore {
             pays,
             transfer.finalized && !waits,
         );
-        let not_credited = if pays || transfer.amount < payment.usdt_required_amount()? {
+        let not_credited = if pays || !is_enough {
             None
         } else if transfer.timestamp > payment_deadline {
             Some(NotCredited::Late)
         } else if row.ended {
             Some(NotCredited::RequestEnded)
-        } else if row.pays {
-            Some(NotCredited::SellerDisconnected)
         } else {
-            // It pays another seller with the same address.
-            return Ok(Some(None));
+            // Also if it may have paid another seller with the same address.
+            Some(NotCredited::SellerDisconnected)
         };
         // The Shop offers it for a refund, so it is left out in any doubt.
         let refundable = row.credited || !row.claimed;

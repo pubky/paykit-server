@@ -274,6 +274,24 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
+    /// Where the sellers whose app still has to be restored take USDT. One who has removed the app
+    /// isn't among them: nothing says that they come back.
+    pub(super) async fn usdt_addresses_to_restore(
+        &self,
+    ) -> Result<Vec<UsdtAddress>, PersistenceError> {
+        let sellers: Vec<CreatorRow> = sqlx::query_as(&format!(
+            "SELECT id, creator_lookup_hash, credential_envelope FROM creators
+             WHERE id IN (SELECT creator_id FROM seller_apps WHERE stage <> 'ended' AND {RESTORE_DUE})"
+        ))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let sellers = sellers.iter().map(|seller| self.open_seller(seller));
+        sellers
+            .filter_map(|seller| seller.map(|seller| seller.usdt_address).transpose())
+            .collect()
+    }
+
     /// The seller's account and the index of its next address; `None` without an account.
     pub async fn next_address(
         &self,

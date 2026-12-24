@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use paykit_sdk_v02::{Decimal, PaymentAmount, PaymentEndpointPayload};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -99,6 +99,61 @@ impl StoredProof {
             return Err(PersistenceError::CorruptOrMissing);
         }
         Ok(proof)
+    }
+
+    /// Locks the proof of this order and every other one that names the same transfer, also those of
+    /// other sellers with the same address: it pays only one of them. The order is locked before.
+    pub(super) async fn lock_transfer(
+        tx: &mut Transaction<'_, Postgres>,
+        outbox_id: Uuid,
+    ) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "SELECT 1 FROM usdt_proofs WHERE transfer_lookup_hash = (
+                 SELECT transfer_lookup_hash FROM usdt_proofs WHERE outbox_id = $1
+             ) ORDER BY outbox_id FOR UPDATE",
+        )
+        .bind(outbox_id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|_| PersistenceError::Unavailable)
+    }
+
+    /// Records that Paykit has credited this transfer, named by its hash, to a request that no order
+    /// here is paid with: that of a canceled `order`, or one without an order. No other order gets it
+    /// any more, also not one whose credit has just started: Paykit still asks the server whether the
+    /// transfer pays that one.
+    ///
+    /// Outside of a transaction, or with the transfer locked by [`Self::lock_transfer`]. Otherwise an
+    /// order that is looked at meanwhile misses this.
+    pub(super) async fn take_transfer(
+        database: &mut PgConnection,
+        transfer: &[u8],
+        order: Option<Uuid>,
+    ) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "INSERT INTO usdt_transfers_taken AS taken (transfer_lookup_hash, outbox_id)
+             VALUES ($1, $2) ON CONFLICT (transfer_lookup_hash)
+             DO UPDATE SET outbox_id = COALESCE(taken.outbox_id, EXCLUDED.outbox_id)",
+        )
+        .bind(transfer)
+        .bind(order)
+        .execute(&mut *database)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        sqlx::query(
+            "WITH proofs AS (
+                 SELECT outbox_id FROM usdt_proofs WHERE transfer_lookup_hash = $1
+                 ORDER BY outbox_id FOR UPDATE
+             )
+             UPDATE usdt_proofs SET pays = FALSE FROM proofs
+             WHERE usdt_proofs.outbox_id = proofs.outbox_id",
+        )
+        .bind(transfer)
+        .execute(database)
+        .await
+        .map(|_| ())
+        .map_err(|_| PersistenceError::Unavailable)
     }
 }
 
