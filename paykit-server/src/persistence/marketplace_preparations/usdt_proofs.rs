@@ -205,8 +205,9 @@ impl MarketplacePreparationStore {
                      JOIN outbox ours ON ours.id = proof.outbox_id
                      WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                        AND theirs.creator_id <> ours.creator_id
+                       -- After a refusal nobody may ever know whether Paykit made the credit.
                        AND (other.pays OR other.crediting OR other.credited
-                            OR other.credited_elsewhere)
+                            OR other.credited_elsewhere OR other.refusals > 0)
                  ) AND NOT EXISTS (
                      -- Orders and invoices on Paykit v0.1.
                      SELECT 1 FROM usdt_observations
@@ -362,11 +363,9 @@ impl MarketplacePreparationStore {
             Some(NotCredited::Late)
         } else if row.ended {
             Some(NotCredited::RequestEnded)
-        } else if row.pays {
-            Some(NotCredited::SellerDisconnected)
         } else {
-            // It pays another seller with the same address.
-            return Ok(Some(None));
+            // Also if it may have paid another seller with the same address.
+            Some(NotCredited::SellerDisconnected)
         };
         // The Shop offers it for a refund, so it is left out in any doubt.
         let refundable = row.credited || !row.claimed;

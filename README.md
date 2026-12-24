@@ -282,7 +282,8 @@ small, and otherwise one of:
 - `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
   A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
-  order that isn't paid otherwise can still be canceled then.
+  order that isn't paid otherwise can still be canceled then. It is the same if another seller here
+  with the same address tried to credit the transfer, and nobody knows how that ended.
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
 The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.

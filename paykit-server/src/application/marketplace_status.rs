@@ -72,7 +72,7 @@ pub enum NotCredited {
     Late,
     /// The order was canceled or declined before.
     RequestEnded,
-    /// The seller's app can't credit it: they have removed it, or Paykit can't rule out that the
+    /// The seller's app can't credit it: they have removed it, or nobody can rule out that the
     /// transfer has paid for something else.
     SellerDisconnected,
 }
