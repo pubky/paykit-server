@@ -7,8 +7,13 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    PersistenceError, bitcoin_orders::PAID_ORDERS, identity_key, invoices::InvoicePaymentRecordV1,
-    seller_app_state::SellerAppStore, seller_apps::READ_BEFORE, usdt_orders::StoredProof,
+    PersistenceError,
+    bitcoin_orders::PAID_ORDERS,
+    identity_key,
+    invoices::InvoicePaymentRecordV1,
+    seller_app_state::SellerAppStore,
+    seller_apps::{READ_BEFORE, SellerApps},
+    usdt_orders::StoredProof,
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -306,15 +311,18 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// How many of these requests belong to no order.
-    pub async fn without_order(&self, requests: &[[u8; 32]]) -> Result<i64, PersistenceError> {
+    /// Which of these requests belong to no order.
+    pub async fn without_order(
+        &self,
+        requests: &[[u8; 32]],
+    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
         let requests: Vec<_> = requests.iter().map(<[u8; 32]>::as_slice).collect();
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM UNNEST($1::BYTEA[]) AS request(hash)
+            "SELECT hash FROM UNNEST($1::BYTEA[]) AS request(hash)
              WHERE NOT EXISTS (SELECT 1 FROM outbox WHERE outbox.request_hash = request.hash)",
         )
         .bind(requests)
-        .fetch_one(&self.pool)
+        .fetch_all(&self.pool)
         .await
         .map_err(unavailable)
     }
@@ -829,6 +837,29 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
+    /// Records the transfers that Paykit has credited to these requests, if there is no order for them
+    /// here. They pay no other order then.
+    pub async fn take_transfers(
+        &self,
+        credited: &[([u8; 32], ProvenTransfer)],
+    ) -> Result<(), PersistenceError> {
+        if credited.is_empty() {
+            return Ok(());
+        }
+        let requests: Vec<_> = credited.iter().map(|(request, _)| *request).collect();
+        let without_order = self.without_order(&requests).await?;
+        for (request, transfer) in credited {
+            if !without_order.contains(request) {
+                continue;
+            }
+            let named = transfer.signed.identity.as_bytes();
+            let named = self.crypto.usdt_transfer_lookup_hash(named);
+            let mut database = self.pool.acquire().await.map_err(unavailable)?;
+            StoredProof::take_transfer(&mut database, named.as_bytes(), None).await?;
+        }
+        Ok(())
+    }
+
     async fn record_answers(
         &self,
         database: impl PgExecutor<'_>,
@@ -1038,9 +1069,46 @@ impl SellerRequests {
 
     /// Records that Paykit is asked now to credit a USDT transfer to its order. From here on it may
     /// have done so, until something shows how that ended. `false`: the transfer doesn't pay the order
-    /// any more, or it isn't known yet how an earlier try with it ended, for this order or another.
+    /// any more, or it isn't known yet how an earlier try with it ended, for this order or another, or
+    /// whether it has paid a seller who still has to be restored.
     pub async fn start_credit(&self, request: &OwedRequest) -> Result<bool, PersistenceError> {
+        if self.awaits_restore(request).await? {
+            return Ok(false);
+        }
         self.set_credit(request.id, false, true).await
+    }
+
+    /// Whether another seller still has to be restored who takes USDT at the address of this order:
+    /// only their app knows what they were paid for after the copy of the database was made. They may
+    /// never come back, so once the server no longer waits for a proof of the order either, it is
+    /// left to its seller.
+    async fn awaits_restore(&self, request: &OwedRequest) -> Result<bool, PersistenceError> {
+        let apps = SellerApps::new(&self.pool, Arc::clone(&self.crypto));
+        let addresses = apps.usdt_addresses_to_restore().await?;
+        if addresses.is_empty() {
+            return Ok(false);
+        }
+        let (envelope, named, creator, counts): (Vec<u8>, Vec<u8>, Vec<u8>, bool) = sqlx::query_as(
+            "SELECT proof.proof_envelope, proof.transfer_lookup_hash,
+                    creators.creator_lookup_hash, (outbox.usdt_proof_until > NOW()) IS TRUE
+             FROM usdt_proofs proof
+             JOIN outbox ON outbox.id = proof.outbox_id
+             JOIN creators ON creators.id = outbox.creator_id
+             WHERE proof.outbox_id = $1",
+        )
+        .bind(request.id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let creator = creator.as_slice().try_into().map(LookupHash::from_bytes);
+        let creator = creator.map_err(|_| PersistenceError::CorruptOrMissing)?;
+        let proof = StoredProof::open(&self.crypto, creator, request.id, envelope, &named)?;
+        let to = proof.transfer.map(|transfer| transfer.recipient);
+        let waits = to.is_some_and(|to| addresses.contains(&to));
+        if waits && !counts {
+            self.given(request, false).await?;
+        }
+        Ok(waits)
     }
 
     /// Records that Paykit has credited a USDT transfer to its order, which makes the order paid.
@@ -1050,7 +1118,7 @@ impl SellerRequests {
 
     /// Records for the requests with a USDT proof whether the seller's app has a receipt for them:
     /// from a try whose end wasn't clear, or from another app of the seller. An order that has none
-    /// stays unpaid.
+    /// stays unpaid, and so does a canceled one, but its transfer pays no other order then.
     pub async fn settle_credits(
         &self,
         creator: &CreatorPubky,
@@ -1069,8 +1137,14 @@ impl SellerRequests {
              JOIN outbox ON outbox.request_hash = settled.request
              JOIN creators ON creators.id = outbox.creator_id
              JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
-             WHERE creators.creator_lookup_hash = $1 AND outbox.canceled_at IS NULL
-               AND NOT proof.credited AND (settled.credited OR proof.crediting)",
+             WHERE creators.creator_lookup_hash = $1 AND NOT proof.credited
+               AND CASE WHEN outbox.canceled_at IS NULL THEN settled.credited OR proof.crediting
+                        ELSE settled.credited AND NOT EXISTS (
+                            SELECT 1 FROM usdt_transfers_taken taken
+                            WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
+                              AND taken.outbox_id IS NOT NULL
+                        )
+                   END",
         )
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
@@ -1113,8 +1187,10 @@ impl SellerRequests {
              WHERE outbox.id = outbox_id AND outbox_id = $1
                AND canceled_at IS NULL AND NOT credited
                AND (NOT $3 OR (pays AND NOT EXISTS (
-                   SELECT 1 FROM usdt_proofs other
-                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash AND other.crediting
+                   SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                     AND (other.crediting OR theirs.creator_id <> outbox.creator_id
+                          AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
                )))",
         )
         .bind(id)
@@ -1152,6 +1228,18 @@ impl SellerRequests {
             .execute(&mut *tx)
             .await
             .map_err(unavailable)?;
+        } else if credited {
+            let of_canceled: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT transfer_lookup_hash FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+                 WHERE outbox_id = $1 AND canceled_at IS NOT NULL",
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            if let Some(transfer) = of_canceled {
+                StoredProof::take_transfer(&mut tx, &transfer, Some(id)).await?;
+            }
         }
         tx.commit().await.map_err(unavailable)?;
         Ok(changed)

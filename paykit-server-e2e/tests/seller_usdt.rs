@@ -11,28 +11,28 @@ use orders::{
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::{
-    Asset, Decimal, ListVersion, Paykit, PaymentAmount, PaymentEndpointIdentifier,
-    PaymentEndpointPayload, RequestDestination, rail::RailError,
+    Asset, Decimal, ListVersion, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    RequestDestination, rail::RailError,
 };
 use paykit_server::{
     domain::{
         locks::CreatorPubky,
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
-    persistence::SellerRequests,
+    persistence::{PaymentDrainStore, SellerRequests},
     seller_orders::SellerOrders,
     usdt::{Fit, OrderTerms, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
 use pubky_dispatch_client::app::OpBatch;
-use sellers::{Buyer, SellerWallet, World, read_all, run};
+use sellers::{Buyer, SellerWallet, World, run};
 use serde_json::Value;
 use sqlx::{Postgres, Transaction};
 use time::OffsetDateTime;
 use tokio::task::JoinSet;
 use usdt::{
-    Account, Arbitrum, BitkitRail, PRICE, Seen, SeenTransfer, Transfer, account_of, look,
-    payable_account, report, report_transfer, request_of, seen,
+    Account, Arbitrum, BitkitRail, PRICE, Seen, SeenTransfer, Transfer, account_of, credit_in,
+    look, payable_account, record_of, report, report_transfer, request_of, seen,
 };
 use uuid::Uuid;
 
@@ -235,24 +235,6 @@ async fn damage(world: &World, creator: &CreatorPubky, reference: &str) {
         })
     });
     damaged.await.unwrap();
-}
-
-/// The record of the order with this reference in one of the seller's apps.
-async fn record_of(paykit: &mut Paykit, reference: &str) -> [u8; 32] {
-    let sales = paykit.payee_activity().await.unwrap();
-    let sale = sales.iter().find(|sale| {
-        let of_sale = sale.payment_reference.as_ref();
-        of_sale.is_some_and(|of_sale| of_sale.as_str() == reference)
-    });
-    sale.unwrap().record
-}
-
-/// The seller's Bitkit credits the transfer of the order with this reference, and sends the receipt.
-async fn credit_in(bitkit: &mut Paykit, reference: &str) -> String {
-    read_all(bitkit).await;
-    let record = record_of(bitkit, reference).await;
-    let credited = Box::pin(bitkit.confirm_payment(&record)).await;
-    credited.unwrap().expect("a receipt")
 }
 
 /// As if the seller had sold this with their Bitkit alone: the server doesn't know what was paid.
@@ -1472,8 +1454,7 @@ fn a_late_order_does_not_show_a_transfer_that_has_paid_for_something_else() {
     });
 }
 
-/// Paykit doesn't say what it has credited the transfer to. It can be the canceled order, and nobody
-/// else tells the seller that.
+/// The buyer has a receipt for the canceled order, and nobody else tells the seller that.
 #[test]
 fn a_canceled_order_that_the_sellers_bitkit_has_credited_is_for_the_seller_to_decide() {
     run(async |world| {
@@ -1503,7 +1484,7 @@ fn a_canceled_order_that_the_sellers_bitkit_has_credited_is_for_the_seller_to_de
 /// The buyer has a receipt for the canceled order, although the transfer was found for another one
 /// first. So one of the orders has to show it.
 #[test]
-fn a_canceled_order_that_may_have_the_credit_shows_a_transfer_that_was_found_for_another() {
+fn a_canceled_order_that_has_the_credit_shows_a_transfer_that_was_found_for_another() {
     run(async |world| {
         let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let rail = BitkitRail::new(&world, &arbitrum);
@@ -1523,10 +1504,8 @@ fn a_canceled_order_that_may_have_the_credit_shows_a_transfer_that_was_found_for
         credit_in(&mut bitkit, "canceled").await;
         assert_eq!(cancel(&world, creator, canceled_id).await, StatusCode::OK);
         settle(&world, &orders, &arbitrum, creator).await;
-        // Until Paykit says that the transfer is credited, the seller decides at the first one.
-        let for_the_seller = for_the_seller("expired", PRICE, Some("late"));
-        assert_eq!(seen(&world, creator, late).await, for_the_seller);
-        assert_eq!(seen(&world, creator, canceled_id).await, nothing());
+        assert_eq!(seen(&world, creator, late).await, expired());
+        assert_eq!(seen(&world, creator, canceled_id).await, canceled());
 
         report_transfer(&world, &mut buyer, &seller, "other", &account, sent).await;
         settle(&world, &orders, &arbitrum, creator).await;
@@ -1983,6 +1962,79 @@ fn a_transfer_that_the_bitkit_of_one_seller_has_credited_pays_no_other_seller() 
     });
 }
 
+/// The seller's Bitkit credited it, the order ended, and only then did the server hear of the credit.
+/// The order doesn't become paid by it.
+#[test]
+fn a_transfer_that_an_ended_order_has_pays_no_other_seller() {
+    run(async |world| {
+        let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let rail = BitkitRail::new(&world, &arbitrum);
+        let mut bitkit = world.sellers_bitkit_on(&mut first, rail).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let account = Account::new(1);
+        let (mut states, mut expected, mut credited) = (Vec::new(), Vec::new(), Vec::new());
+        for (ended, reported) in [
+            ("canceled", "before the credit"),
+            ("canceled", "after it"),
+            ("drained", "before the credit"),
+            ("drained", "after it"),
+        ] {
+            let [order, other] =
+                ["order", "other"].map(|name| format!("{name}, {ended}, {reported}"));
+            let last = if reported == "after it" { 'G' } else { '0' };
+            let lock = lock(&first.creator, last);
+            let order_id = if ended == "drained" {
+                let id = locks_usdt_order_v2(&world, &first.creator, &buyer, &lock, &order).await;
+                orders.send(&first.creator).await.unwrap();
+                id
+            } else {
+                offer(&world, &orders, &first, &buyer, &order).await
+            };
+            let other_id = offer(&world, &orders, &second, &buyer, &other).await;
+            let sent = transfer(&arbitrum, &mut buyer, &order, &account, PRICE, now()).await;
+            if reported == "before the credit" {
+                report_transfer(&world, &mut buyer, &second, &other, &account, sent).await;
+                world.setups.feeds.read(&second.creator).await.unwrap();
+                look(&world, &arbitrum).await;
+                assert_eq!(proof_of(&world, other_id).await, (true, false));
+            }
+            report_transfer(&world, &mut buyer, &first, &order, &account, sent).await;
+            credit_in(&mut bitkit, &order).await;
+            if ended == "drained" {
+                assert!(drains.create(&lock, true).await.unwrap().completed());
+            } else {
+                let canceled = cancel(&world, &first.creator, order_id).await;
+                assert_eq!(canceled, StatusCode::OK);
+            }
+            // Each read tells of the credit again.
+            for _ in 0..2 {
+                settle(&world, &orders, &arbitrum, &first.creator).await;
+            }
+            if reported == "after it" {
+                report_transfer(&world, &mut buyer, &second, &other, &account, sent).await;
+            }
+            settle(&world, &orders, &arbitrum, &second.creator).await;
+            let case = (ended, reported);
+            states.push((case, seen(&world, &second.creator, other_id).await));
+            expected.push((case, nothing()));
+            if ended == "canceled" {
+                states.push((case, seen(&world, &first.creator, order_id).await));
+                expected.push((case, canceled()));
+            }
+            credited.push(order);
+        }
+        assert_eq!(states, expected);
+        let mut receipts = receipted(&mut buyer).await;
+        receipts.sort();
+        credited.sort();
+        assert_eq!(receipts, credited);
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller of the canceled order has nothing to decide as long as the other one can be paid with
 /// it.
 #[test]
@@ -2210,6 +2262,47 @@ fn a_credit_that_starts_while_another_seller_gets_theirs_does_not_count() {
         let state = seen(&world, &first.creator, credited).await;
         assert_eq!(state, paid(PRICE, false));
         assert_eq!(seen(&world, &second.creator, waits).await, nothing());
+        world.database.cleanup().await;
+    });
+}
+
+/// Something was recorded for the order of another seller after the check of the chain.
+#[test]
+fn a_credit_does_not_start_if_another_seller_may_have_the_transfer() {
+    run(async |world| {
+        let (first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let account = Account::new(1);
+        offer(&world, &orders, &first, &buyer, "order").await;
+        offer(&world, &orders, &second, &buyer, "other").await;
+        let sent = transfer(&arbitrum, &mut buyer, "order", &account, PRICE, now()).await;
+        for (seller, reference) in [(&first, "order"), (&second, "other")] {
+            report_transfer(&world, &mut buyer, seller, reference, &account, sent).await;
+            world.setups.feeds.read(&seller.creator).await.unwrap();
+            look(&world, &arbitrum).await;
+        }
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        let owed = requests.owed(&first.creator).await.unwrap().remove(0);
+        let mut starts = Vec::new();
+        for others in [
+            "credited = TRUE",
+            "credited = FALSE, credited_elsewhere = TRUE",
+            "credited_elsewhere = FALSE, refusals = 1",
+            "refusals = 0",
+        ] {
+            let change = format!("UPDATE usdt_proofs SET {others} WHERE NOT pays");
+            let changed = sqlx::query(&change).execute(world.database.pool()).await;
+            assert_eq!(changed.unwrap().rows_affected(), 1);
+            starts.push(requests.start_credit(&owed).await.unwrap());
+            let ended = "UPDATE usdt_proofs SET crediting = FALSE";
+            sqlx::query(ended)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+        }
+        assert_eq!(starts, [false, false, false, true]);
         world.database.cleanup().await;
     });
 }

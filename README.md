@@ -283,7 +283,8 @@ small, and otherwise one of:
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
   A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
   order that isn't paid otherwise can still be canceled then. It is the same if another seller here
-  with the same address tried to credit the transfer, and nobody knows how that ended.
+  with the same address tried to credit the transfer, and nobody knows how that ended, or if one
+  [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
 The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
@@ -291,6 +292,8 @@ That is so if:
 
 - Paykit has credited the transfer to something else, here or in another app of the seller;
 - another seller here with the same address has it;
+- Paykit had credited it to an order when that was canceled, and the server didn't know yet: only the
+  canceled order shows it, with `request_ended`;
 - the server saw it for an order or an invoice on Paykit v0.1;
 - the buyer reported it for several orders and it pays none of them: only the first one that the
   server found it for shows it.
@@ -435,7 +438,9 @@ Ring, approves the server. The Creator has to have approved Bitkit before. See t
 A link can be approved for five minutes. If it was approved in an app that can't share an
 account, it stays open until Bitkit shares one or it expires. A pending setup lives in
 memory, so after a restart the Creator scans a new link. Once an approval is stored, the
-server finishes joining by itself, also after a restart.
+server finishes joining by itself, also after a restart. Before new orders use a new app or
+another account, the server asks its Electrum server for payments to that account. If it doesn't
+answer, the setup page goes on waiting and the server tries again.
 
 `GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
 it again. The approval renews the same app, so open requests stay payable. A Creator who removed
@@ -661,8 +666,9 @@ It then restores each Creator's app before it goes on with it.
 4. **Wait until every Creator is restored.** The log says at the start how many there are
    (`paykit_database_restored`), then `paykit_seller_restored` for each of them, and once a minute
    how many still wait (`paykit_sellers_not_restored`). One who waits, because their Dispatch or the
-   Electrum server doesn't answer, holds up nobody else, but can't get new orders until then. One
-   whose app can't go on has to connect again.
+   Electrum server doesn't answer, can't get new orders until then. They hold up nobody else, except
+   the USDT payments of a Creator with the same address, see below. One whose app can't go on has to
+   connect again.
 5. **Remove `PAYKIT_DATABASE_RESTORED_AT`.** A further start with the same time restores nobody
    again. The next time that the database is put back needs a time of its own.
 
@@ -673,6 +679,7 @@ What becomes of the orders:
 | A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
 | A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
 | A prepared order | Is voided. |
+| A USDT payment that isn't credited yet | Waits for every other Creator with the same USDT address to be restored: only their app knows whether the transfer has paid them since the copy. Until then the order stays `detected`, and can't expire or be canceled. If one of them still isn't restored one day after its payment deadline, the order stays unpaid and shows the transfer with `seller_disconnected`, so the seller decides. |
 | The next address of a Creator | Is 20 after the last one that the copy, a request in the Creator's app or a payment on the chain knows, so no two orders share one. |
 
 What the copy doesn't have stays lost:
@@ -681,13 +688,16 @@ What the copy doesn't have stays lost:
   buyer can still pay it: the money reaches the Creator, but no order shows it and the buyer gets no
   Receipt. A reader who paid for a lock like this sees it as pending until the deadline. It never
   opens by itself, and to buy it again is to pay twice. So tell the Creators concerned: they can see
-  the payment in their wallet, and refund it or send the content some other way.
-  `requests_without_order` in `paykit_seller_restored` says how many requests of a Creator have no
-  order here, but the log names no Creator. Whose they are shows in the orders for which Locks or
-  the shop now gets a `404`. A service that prepares and activates such an order again makes a new
-  one, and its buyer gets a second request.
+  the payment in their wallet, and refund it or send the content some other way. A USDT transfer
+  that Paykit has credited to it pays no other order. `requests_without_order` in
+  `paykit_seller_restored` says how many requests of a Creator have no order here, but the log names
+  no Creator. Whose they are shows in the orders for which Locks or the shop now gets a `404`. A
+  service that prepares and activates such an order again makes a new one, and its buyer gets a
+  second request.
 - **A Creator who connected after the copy** connects again. First they remove the shop's app in
-  Bitkit.
+  Bitkit. The server then looks on the chain which addresses of their account were paid, and their
+  new orders go on 20 after the last one. It knows nothing of a lost request that nobody has paid:
+  a payment for it that comes later can count for a new order with the same address.
 - **Another account or USDT address** that a Creator has given since. New orders name the earlier
   one until they connect again.
 
