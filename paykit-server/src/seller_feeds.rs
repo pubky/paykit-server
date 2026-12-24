@@ -255,6 +255,7 @@ impl SellerFeeds {
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
+                lock(&self.unusable).remove(creator);
             }
             _ if app.store.is_writer().await? => {
                 // A use can end well although the store has closed on the way.

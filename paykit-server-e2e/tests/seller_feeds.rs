@@ -427,8 +427,8 @@ fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
         for _ in 0..2 {
             feeds.read_quiet_sellers().await.unwrap();
             assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+            assert_eq!(feeds.unusable(), 0);
         }
-        assert_eq!(feeds.unusable(), 0);
         let told = status(&world, &seller).await;
         assert_eq!(told, SetupStatus::ReconnectRequired);
         world.database.cleanup().await;
