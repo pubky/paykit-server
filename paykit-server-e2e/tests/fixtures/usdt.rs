@@ -130,6 +130,11 @@ impl Transfer {
             index: 1,
         }
     }
+
+    /// Its name in a proof and in the records of the server.
+    pub fn identity(&self) -> String {
+        format!("42161:{:#x}:{}", self.hash, self.index)
+    }
 }
 
 type Chain = Arc<Mutex<Value>>;
@@ -221,14 +226,23 @@ impl Arbitrum {
 /// itself.
 pub struct BitkitRail {
     payments: SellerPayments,
-    chain: ArbitrumVerifier,
+    /// `None`: it believes every proof.
+    chain: Option<ArbitrumVerifier>,
 }
 
 impl BitkitRail {
     pub fn new(world: &World, arbitrum: &Arbitrum) -> Self {
         Self {
             payments: SellerPayments::new(world.database.pool(), Arc::clone(&world.crypto)),
-            chain: arbitrum.verifier(),
+            chain: Some(arbitrum.verifier()),
+        }
+    }
+
+    /// For the app of a seller who credits whatever a proof says.
+    pub fn unchecked(world: &World) -> Self {
+        Self {
+            payments: SellerPayments::new(world.database.pool(), Arc::clone(&world.crypto)),
+            chain: None,
         }
     }
 }
@@ -273,12 +287,17 @@ impl Rail for BitkitRail {
 
     fn verify(&self, check: ProofCheck) -> BoxFuture<'_, Result<Option<u64>, RailError>> {
         Box::pin(async move {
+            let milliseconds =
+                |time: OffsetDateTime| u64::try_from(time.unix_timestamp()).unwrap() * 1000;
+            let Some(chain) = &self.chain else {
+                return Ok(Some(milliseconds(OffsetDateTime::now_utc())));
+            };
             let (payer, payee) = (&check.payer, &check.payee);
             let signed = signed_by(&check.endpoint_id, &check.proof, payer, payee).unwrap();
             let address = check.payload.unwrap().as_str().to_owned();
             let address = UsdtAddress::try_from(address).unwrap();
-            let sent = self.chain.verify_signed(&address, &signed).await.unwrap();
-            Ok(sent.map(|sent| u64::try_from(sent.timestamp.unix_timestamp()).unwrap() * 1000))
+            let sent = chain.verify_signed(&address, &signed).await.unwrap();
+            Ok(sent.map(|sent| milliseconds(sent.timestamp)))
         })
     }
 

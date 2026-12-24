@@ -7,7 +7,7 @@ use alloy_primitives::Address;
 use crate::{
     application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
     persistence::usdt_orders::{StoredProof, TransferFacts},
-    usdt::{ArbitrumVerifier, Fit, OrderTerms, VerificationError},
+    usdt::{ArbitrumVerifier, Fit, OrderTerms, SignedTransfer, VerificationError},
 };
 
 /// How long after an order's deadline the chain is still asked about its transfer.
@@ -185,6 +185,7 @@ impl MarketplacePreparationStore {
             }
             None => proof.found_first && !last,
         };
+        let pays = pays && !self.seen_on_v01(&mut tx, &proof.signed).await?;
         let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         sqlx::query(
             "UPDATE usdt_proofs proof
@@ -206,10 +207,6 @@ impl MarketplacePreparationStore {
                  ) AND NOT EXISTS (
                      SELECT 1 FROM usdt_transfers_taken taken
                      WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
-                 ) AND NOT EXISTS (
-                     -- Orders and invoices on Paykit v0.1.
-                     SELECT 1 FROM usdt_observations
-                     WHERE transfer_lookup_hash = proof.transfer_lookup_hash
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
@@ -227,6 +224,23 @@ impl MarketplacePreparationStore {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)
+    }
+
+    /// Whether an order or an invoice on Paykit v0.1 has this transfer.
+    async fn seen_on_v01(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &SignedTransfer,
+    ) -> Result<bool, PersistenceError> {
+        let named = transfer.identity.as_bytes();
+        let named = self.crypto.usdt_transfer_lookup_hash(named);
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM usdt_observations WHERE transfer_lookup_hash = $1)",
+        )
+        .bind(named.as_bytes().as_slice())
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(unavailable)
     }
 
     /// Whether the `transfer` of this order was found for another one first.
@@ -288,12 +302,9 @@ impl MarketplacePreparationStore {
         let row: Option<ProofStatusRow> = sqlx::query_as(&format!(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.transfer_lookup_hash,
                     proof.credited, proof.pays OR proof.crediting AS pays, {waits} AS waits,
-                    proof.credited_elsewhere OR others.have_it OR EXISTS (
-                        -- Orders and invoices on Paykit v0.1.
-                        SELECT 1 FROM usdt_observations
-                        WHERE transfer_lookup_hash = proof.transfer_lookup_hash
-                    ) OR taken.transfer_lookup_hash IS NOT NULL
-                         AND taken.outbox_id IS DISTINCT FROM proof.outbox_id AS elsewhere,
+                    proof.credited_elsewhere OR others.have_it
+                        OR taken.transfer_lookup_hash IS NOT NULL
+                           AND taken.outbox_id IS DISTINCT FROM proof.outbox_id AS elsewhere,
                     (taken.outbox_id = proof.outbox_id) IS TRUE AS taken,
                     others.credited_elsewhere AS elsewhere_for_another,
                     EXISTS (
@@ -355,7 +366,8 @@ impl MarketplacePreparationStore {
             // seller decides about it once.
             proof.found_first
         };
-        if !row.credited && (row.elsewhere || !waits && !shown) {
+        let elsewhere = row.elsewhere || self.seen_on_v01(tx, &proof.signed).await?;
+        if !row.credited && (elsewhere || !waits && !shown) {
             return Ok(Some(None));
         }
         let status = MarketplaceUsdtStatus::new(
