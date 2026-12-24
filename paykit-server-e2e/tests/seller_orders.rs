@@ -605,10 +605,11 @@ fn others_use_the_app_while_many_requests_go_out_again() {
             let left = feeds.with(creator, |paykit| {
                 Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
             });
-            let (left, ()) = tokio::join!(left, async {
+            let (left, new_sent, ()) = tokio::join!(left, orders.send(creator), async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 world.dispatch.let_go();
             });
+            new_sent.unwrap();
             (new, left.unwrap())
         });
         sent.unwrap();

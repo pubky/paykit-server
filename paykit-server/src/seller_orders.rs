@@ -149,21 +149,23 @@ impl SellerOrders {
                     // The seller has to connect again.
                     () = orders.feeds.follow(creator) => {}
                     () = orders.deliver(creator, &new_order) => {}
+                    // Beside the new orders, which don't wait for it.
+                    () = orders.keep_trying(creator) => {}
                 }
             });
         }
         Ok(())
     }
 
-    /// Sends the seller's requests, tries the waiting ones again, and gives the buyers what
-    /// they are owed, until nothing is left to do.
+    /// Sends the seller's requests, and gives the buyers what they are owed, until nothing is left
+    /// to do.
     async fn deliver(self: &Arc<Self>, creator: &CreatorPubky, new_order: &Notify) {
-        let mut tried_at = Instant::now();
         loop {
-            let pause = self.deliver_once(creator, &mut tried_at).await;
+            // What fails is tried again later.
+            let _ = tokio::join!(self.send(creator), self.give(creator));
             tokio::select! {
                 () = new_order.notified() => {}
-                () = tokio::time::sleep(pause.unwrap_or(SOON)) => {}
+                () = tokio::time::sleep(SOON) => {}
             }
             if matches!(self.requests.has_work(creator).await, Ok(false)) {
                 return;
@@ -171,24 +173,23 @@ impl SellerOrders {
         }
     }
 
-    /// Returns how long to wait until the next look.
-    async fn deliver_once(
-        self: &Arc<Self>,
-        creator: &CreatorPubky,
-        tried_at: &mut Instant,
-    ) -> Result<Duration, SellerFeedError> {
-        self.send(creator).await?;
-        self.give(creator).await?;
-        let waiting = self.requests.undelivered(creator).await?;
-        if !waiting.is_empty() {
-            let due = pause(&waiting).saturating_sub(tried_at.elapsed());
-            if !due.is_zero() {
-                return Ok(due.min(SOON));
+    /// Tries the seller's waiting requests again from time to time.
+    async fn keep_trying(self: &Arc<Self>, creator: &CreatorPubky) {
+        let mut tried_at = Instant::now();
+        loop {
+            let mut next = SOON;
+            if let Ok(waiting) = self.requests.undelivered(creator).await {
+                let due = pause(&waiting).saturating_sub(tried_at.elapsed());
+                if waiting.is_empty() {
+                    tried_at = Instant::now();
+                } else if !due.is_zero() {
+                    next = due.min(SOON);
+                } else if self.send_again(creator, waiting).await.is_ok() {
+                    tried_at = Instant::now();
+                }
             }
-            self.send_again(creator, waiting).await?;
+            tokio::time::sleep(next).await;
         }
-        *tried_at = Instant::now();
-        Ok(SOON)
     }
 
     /// Sends the request of each new order of the seller. First withdraws those that name an account
@@ -244,7 +245,6 @@ impl SellerOrders {
             if waiting.is_empty() {
                 break;
             }
-            self.send(creator).await?;
         }
         Ok(())
     }
