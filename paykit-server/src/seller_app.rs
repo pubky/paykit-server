@@ -3,6 +3,7 @@
 //! The SDK's futures are large, so each is boxed instead of growing its caller's.
 
 use std::{
+    collections::HashSet,
     fmt::Display,
     sync::Arc,
     time::{Duration, Instant},
@@ -208,8 +209,9 @@ impl SellerAppHost {
         let app = self.apps.load(id).await?;
         let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
-        // earlier requests only after its first read.
-        let read = read(&mut paykit, &app.label).await;
+        // earlier requests only after its first read. What waits for a buyer who has written goes out
+        // at its usual time.
+        let read = read(&mut paykit, &app.label, &mut HashSet::new()).await;
         // To an app that is out of date, what a later opening did can look like trouble that only
         // the seller can end.
         if !store.is_writer().await? {
@@ -472,12 +474,17 @@ fn has_expired(error: &PaykitError) -> bool {
 }
 
 /// Reads the feed of an app that sells under `label` to its end, and until the app has taken its
-/// newest certificate and lists the seller's requests under it.
+/// newest certificate and lists the seller's requests under it. Adds everybody who has written to the
+/// app to `heard`.
 ///
 /// A read first sends again what the app couldn't send earlier. Returns whether all of that got
 /// through and the app has taken in all that it read. Until then something that its lists don't
 /// have may still exist.
-pub(crate) async fn read(paykit: &mut Paykit, label: &str) -> Result<bool, SellerAppError> {
+pub(crate) async fn read(
+    paykit: &mut Paykit,
+    label: &str,
+    heard: &mut HashSet<[u8; 32]>,
+) -> Result<bool, SellerAppError> {
     let mut read_again = false;
     // A long read comes in parts, and only one of them tells of a message that it left waiting.
     let mut waiting = false;
@@ -490,6 +497,10 @@ pub(crate) async fn read(paykit: &mut Paykit, label: &str) -> Result<bool, Selle
         let app = paykit.app();
         let listed = app.own_identity().listed_cert(&app.app_id());
         let report = &summary.report;
+        heard.extend(report.events.iter().filter_map(|event| match event {
+            AppEvent::MessageReceived { sender, .. } => Some(*sender),
+            _ => None,
+        }));
         // The app reports this only once.
         let differ = |event: &&AppEvent| matches!(event, AppEvent::ListsDiffer { .. });
         report.events.iter().filter(differ).for_each(note);

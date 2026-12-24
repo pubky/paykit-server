@@ -465,7 +465,7 @@ impl SellerFeeds {
             if apart {
                 app.paykit.send_apart();
             }
-            read_news(app, requests, seller)
+            read_news(app, requests, seller, apart)
         });
         let (finished, complete, wait) = read.await?;
         let finished = match seat {
@@ -797,13 +797,18 @@ async fn send_to_buyer(
 
 /// Reads an app's feed, and records what is in it. Returns whether that was all of it, whether
 /// also nothing waits in the app and everything is recorded, and a wait for more.
+///
+/// If `apart`, what waits for a buyer who has written is sent after this. A buyer can allow the seller
+/// long after their order, and their app then writes to the seller's.
 fn read_news(
     app: &mut OpenApp,
     requests: SellerRequests,
     creator: CreatorPubky,
+    apart: bool,
 ) -> BoxFuture<'_, Result<(bool, bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
-        let read = seller_app::read(&mut app.paykit, &app.label).await;
+        let mut heard = HashSet::new();
+        let read = seller_app::read(&mut app.paykit, &app.label, &mut heard).await;
         let (unclear, complete) = match &read {
             // Nothing is being sent now, because that takes the app as well.
             Ok(complete) => (requests.unclear(&creator).await?, *complete),
@@ -813,6 +818,13 @@ fn read_news(
         };
         // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, complete).await;
+        for buyer in heard.iter().filter(|_| apart) {
+            // What fails here is tried again with everything else.
+            for (_, message) in (requests.undelivered_to(&creator, buyer).await).unwrap_or_default()
+            {
+                let _ = Box::pin(app.paykit.flush_message_in_delivery(&message)).await;
+            }
+        }
         let finished = match read {
             Ok(_) => true,
             // The wait says when it's worth reading on.
