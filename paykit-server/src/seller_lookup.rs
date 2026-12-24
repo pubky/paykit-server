@@ -11,7 +11,9 @@
 //! The app doesn't list a record that it can't open, and only counts it. That can be of any order
 //! whose request it doesn't show. Nobody can tell then whether the request went out.
 
-use paykit_sdk_v02::{PayeeActivity, PayeeStatus, Paykit, PaykitError, PaymentReference, Refusal};
+use paykit_sdk_v02::{
+    ActivityList, PayeeActivity, PayeeStatus, Paykit, PaykitError, PaymentReference, Refusal,
+};
 use time::OffsetDateTime;
 
 use crate::{
@@ -38,9 +40,9 @@ pub(crate) enum Outcome {
 pub(crate) async fn look_up(
     paykit: &mut Paykit,
     unclear: Vec<UnclearRequest>,
-    sales: &mut [PayeeActivity],
+    sales: &mut ActivityList<PayeeActivity>,
 ) -> Result<(Vec<(UnclearRequest, Outcome)>, bool), SellerAppError> {
-    let lists_all = paykit.payee_activity_left_out().await? == 0;
+    let lists_all = sales.left_out == 0;
     let mut decided = Vec::new();
     let mut looked_up_all = true;
     for order in &unclear {
@@ -48,7 +50,10 @@ pub(crate) async fn look_up(
             other.buyer == order.buyer && other.payment_reference == order.payment_reference
         };
         let alone = unclear.iter().filter(like_it).count() == 1;
-        let mut found = sales.iter_mut().filter(|sale| may_be_of(sale, order));
+        let mut found = sales
+            .entries
+            .iter_mut()
+            .filter(|sale| may_be_of(sale, order));
         let outcome = match (found.next(), found.next()) {
             (Some(sale), None) if alone => match recorded(paykit, order, sale).await {
                 Ok(request) => Outcome::Sent(request),

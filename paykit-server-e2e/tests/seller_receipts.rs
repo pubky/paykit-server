@@ -4,14 +4,15 @@
 use std::{sync::Arc, time::Duration};
 
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Payment, assert_order, lock, locks_order, market, now, order, owed,
-    pass_pause, pass_payment_deadlines, pay, proof, receipted, receipts, report_changed, restarted,
-    shop_order, shop_status,
+    AMOUNT, BITCOIN, HOUR, Payment, assert_order, lock, locks_order, market, now, order, orders,
+    owed, pass_pause, pass_payment_deadlines, pay, pay_with, proof, receipted, receipts,
+    report_changed, restarted, shop_order, shop_status,
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_server::{
     domain::payment_request_lifecycle::PaymentRequestLifecycleState, seller_orders::SellerOrders,
 };
+use pubky_dispatch::limits::Limits;
 use sellers::run;
 use serde_json::json;
 use tokio::task::JoinSet;
@@ -21,6 +22,9 @@ mod common;
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+
+/// A Dispatch keeps what an app has missed for 30 days.
+const MONTH_MS: u64 = 31 * 24 * 60 * 60 * 1000;
 
 #[test]
 fn a_proof_gets_a_receipt_once_the_order_is_paid() {
@@ -116,6 +120,40 @@ fn an_order_stays_paid_without_a_receipt_when_its_block_comes_more_than_a_day_la
         pass_payment_deadlines(&world).await;
         let requests = world.setups.feeds.host().requests();
         assert!(!requests.has_work(creator).await.unwrap());
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller's Dispatch has dropped a part of its history that the server never read, so the app
+/// can't tell for a while what it has missed.
+#[test]
+fn a_payment_gets_a_receipt_also_after_the_server_was_away_for_a_month() {
+    run(async |world| {
+        pay_with(&world, BITCOIN);
+        let limits = Limits {
+            checkpoint_behind: 1,
+            ..Limits::default()
+        };
+        let mut seller = world.seller_on("seller", 0, limits).await;
+        world.connect(&mut seller).await;
+        let mut buyer = world.buyer("buyer").await;
+        buyer.allow(&seller).await;
+        let (creator, orders) = (seller.creator.clone(), orders(&world));
+
+        let mut bitkit = world.sellers_bitkit(&mut seller).await;
+        world.dispatch.advance_ms(MONTH_MS);
+        let contact = world.dispatch.identity("contact").unwrap().public();
+        bitkit.app_mut().invite(&contact).await.unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
+
+        shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(&creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
         world.database.cleanup().await;
     });
 }
