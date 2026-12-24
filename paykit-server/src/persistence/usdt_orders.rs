@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use paykit_sdk_v02::{Decimal, PaymentAmount, PaymentEndpointPayload};
 use serde::{Deserialize, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -99,6 +99,24 @@ impl StoredProof {
             return Err(PersistenceError::CorruptOrMissing);
         }
         Ok(proof)
+    }
+
+    /// Locks the proof of this order and every other one that names the same transfer, also those of
+    /// other sellers with the same address: it pays only one of them. The order is locked before.
+    pub(super) async fn lock_transfer(
+        tx: &mut Transaction<'_, Postgres>,
+        outbox_id: Uuid,
+    ) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "SELECT 1 FROM usdt_proofs WHERE transfer_lookup_hash = (
+                 SELECT transfer_lookup_hash FROM usdt_proofs WHERE outbox_id = $1
+             ) ORDER BY outbox_id FOR UPDATE",
+        )
+        .bind(outbox_id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|_| PersistenceError::Unavailable)
     }
 }
 

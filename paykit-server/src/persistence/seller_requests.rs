@@ -1107,22 +1107,7 @@ impl SellerRequests {
                 .await
                 .map_err(unavailable)?;
         }
-        if starts {
-            // Since the last look at the transfer, another seller with the same address can have
-            // credited it in their Bitkit.
-            sqlx::query(
-                "UPDATE usdt_proofs proof SET pays = FALSE
-                 FROM outbox ours, usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
-                 WHERE proof.outbox_id = $1 AND ours.id = proof.outbox_id
-                   AND other.transfer_lookup_hash = proof.transfer_lookup_hash
-                   AND theirs.creator_id <> ours.creator_id
-                   AND (other.credited OR other.credited_elsewhere)",
-            )
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-        }
+        StoredProof::lock_transfer(&mut tx, id).await?;
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
@@ -1148,6 +1133,20 @@ impl SellerRequests {
                          LEAST(first_amount_matched_observed_at, payment_deadline, NOW()),
                      payment_expired_at = NULL, updated_at = NOW()
                  FROM outbox WHERE outbox.id = $1 AND invoices.id = outbox.invoice_id",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            // The seller's Bitkit doesn't ask whether an order of another seller with the same
+            // address waits for the transfer. That one no longer gets it, also if its credit has
+            // just started: Paykit still asks the server whether the transfer pays it.
+            sqlx::query(
+                "UPDATE usdt_proofs other SET pays = FALSE
+                 FROM usdt_proofs proof JOIN outbox ours ON ours.id = proof.outbox_id, outbox theirs
+                 WHERE proof.outbox_id = $1 AND theirs.id = other.outbox_id
+                   AND other.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND theirs.creator_id <> ours.creator_id",
             )
             .bind(id)
             .execute(&mut *tx)

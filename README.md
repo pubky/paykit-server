@@ -282,7 +282,8 @@ small, and otherwise one of:
 - `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
   A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
-  order that isn't paid otherwise can still be canceled then.
+  order that isn't paid otherwise can still be canceled then. It is the same if another seller here
+  with the same address tried to credit the transfer, and nobody knows how that ended.
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
 The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
@@ -295,8 +296,8 @@ That is so if:
   server found it for shows it.
 
 Paykit doesn't say what it has credited a transfer to. So if only another order of the seller got that
-answer, an order that the transfer could have paid still shows it, also after a cancellation: it can
-be the one that Paykit has credited.
+answer, every order that the transfer could have paid shows it, also after a cancellation: it can be
+the one that Paykit has credited.
 
 A transfer that is shown can still turn out to belong to something else: one that was too late for
 one order can pay a later one, and then the first order shows `null`.
@@ -1008,8 +1009,11 @@ paid and requests sent since, and it would do some of that again. Follow
 - One xpub/account index per Creator at a time; no master-key or immutable-invariant rotation.
 - BTC and optional direct USDT0 on Arbitrum One, with fixed denomination conversion; no bridging or asset swaps.
 - No public payer inbox or proof-submission API.
-- Only the seller's app can read a buyer's USDT proof. If the seller removes it before the server
-  has read the proof, the order shows no payment.
+- Only the apps that the seller has at that time can read a buyer's USDT proof. If the seller
+  removes the server's app before it has read the proof, the order shows no payment until the
+  seller's Bitkit has read it.
+- A Reader who pays for a lock in USDT at the moment the Creator changes their payout or removes
+  the lock gets no access by itself.
 - If two sellers of a deployment have the same USDT address, a transfer that fits an open order of
   one of them never pays an order of the other.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is

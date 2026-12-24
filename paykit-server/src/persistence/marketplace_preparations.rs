@@ -1583,8 +1583,9 @@ impl MarketplacePreparationStore {
             // A request that may have gone out through Paykit v0.1 can't be withdrawn.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
-        // From now on its transfer can pay an order of another seller with the same address. If the
-        // seller has removed the app during a credit, nobody learns any more how that ended.
+        // From now on its transfer can pay an order of another seller with the same address, unless
+        // Paykit was asked to credit it. If the seller has removed the app during that, nobody learns
+        // any more how it ended.
         sqlx::query(
             "UPDATE usdt_proofs
              SET pays = FALSE, crediting = FALSE,

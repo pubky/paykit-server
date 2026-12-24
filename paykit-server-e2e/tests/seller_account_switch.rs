@@ -1,7 +1,10 @@
 //! Sellers who connect again with another account or USDT address, or with a new app.
 #![recursion_limit = "256"]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use orders::{
     AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, locks_order_v2,
@@ -17,13 +20,21 @@ use paykit_server::{
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
     persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore},
+    seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
     seller_setup::SellerSetupError,
 };
 use paykit_server_e2e::bitkit::{post_message, signed_account};
-use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
+use pubky_dispatch_client::{
+    app::HomeserverReader,
+    transport::{BoxFuture, TransportError},
+};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, read_all, run, stored_account};
 use time::OffsetDateTime;
-use usdt::{Account, Arbitrum, PRICE, account_of, look, report_transfer, request_of, seen};
+use usdt::{
+    Account, Arbitrum, PRICE, Seen, SeenTransfer, account_of, look, report_transfer, request_of,
+    seen,
+};
 use uuid::Uuid;
 
 mod common;
@@ -1331,6 +1342,165 @@ fn a_usdt_payment_that_crosses_the_switch_can_be_paid_back() {
         assert_eq!(status["usdt_arbitrum"]["payment_address"], sender);
         world.database.cleanup().await;
     });
+}
+
+/// Everybody's Homeserver. That of one identity can be away.
+struct Homeservers {
+    files: Arc<dyn HomeserverReader>,
+    away: Arc<Mutex<Option<[u8; 32]>>>,
+}
+
+impl HomeserverReader for Homeservers {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if *self.away.lock().unwrap() == Some(identity) {
+            return Box::pin(async { Err(TransportError::Timeout) });
+        }
+        self.files.get(identity, path)
+    }
+}
+
+/// How a seller ends their open requests.
+enum Change {
+    UsdtAddress,
+    BitcoinAccount,
+    NewApp,
+    /// Of the lock alone.
+    Drain,
+}
+
+/// The app can't take in a proof while the Homeserver of the buyer is away. They paid before the
+/// change, so the seller has the money and decides. A lock doesn't open by itself.
+fn a_usdt_proof_waits_during(change: Change) {
+    run(async move |mut world| {
+        let away = Arc::<Mutex<_>>::default();
+        let homeservers = Homeservers {
+            files: Arc::clone(world.dispatch.files()) as _,
+            away: Arc::clone(&away),
+        };
+        let host = world.host_reading(Arc::new(homeservers));
+        world.setups.feeds = Arc::new(SellerFeeds::new(host));
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let app = seller.app();
+        let arbitrum = Arbitrum::start().await;
+        pay_with(&world, USDT_ENDPOINT);
+        world.setups.usdt = true;
+        let mut bitkit = world.sellers_bitkit(&mut seller).await;
+        connect_in(&world, &bitkit, &mut seller, Some([0x22; 20])).await;
+        let order = usdt_order(&world, &creator, &buyer, "order").await;
+        let lock = lock(&creator, 'G');
+        locks_usdt_order_v2(&world, &creator, &buyer, &lock, PROPOSED).await;
+        orders.send(&creator).await.unwrap();
+        let invoices = orders::invoices(&world);
+        let told = async || {
+            let bundle = parse_bundle_id(PROPOSED).unwrap();
+            let status = invoices.provider_v2_status(&creator, &bundle).await;
+            let status = status.unwrap().unwrap();
+            let paid_on_time = status.usdt_arbitrum.map(|usdt| usdt.paid_on_time);
+            let request = status.request_state.as_str();
+            (request, status.payment_state, paid_on_time)
+        };
+
+        let payers = [1, 2].map(Account::new);
+        let mut sent = Vec::new();
+        for (payer, reference) in payers.iter().zip(["order", PROPOSED]) {
+            let request = request_of(&mut buyer, reference).await;
+            sent.push(arbitrum.transfer(payer, account_of(&request), PRICE, now()));
+        }
+        // The app knows the buyer's identity document for ten minutes.
+        world.dispatch.advance_ms(11 * 60_000);
+        *away.lock().unwrap() = Some(buyer.app.identity());
+        for ((payer, reference), transfer) in payers.iter().zip(["order", PROPOSED]).zip(sent) {
+            report_transfer(&world, &mut buyer, &seller, reference, payer, transfer).await;
+        }
+        let (finished, _) = world.setups.feeds.read(&creator).await.unwrap();
+        assert_states(&world, &creator, &[(order, "proposed")]).await;
+        assert_eq!(told().await, ("proposed", "undetected", None));
+
+        match change {
+            Change::UsdtAddress => {
+                connect_in(&world, &bitkit, &mut seller, Some([0x33; 20])).await;
+            }
+            Change::BitcoinAccount => {
+                seller.account = account(1);
+                connect_in(&world, &bitkit, &mut seller, None).await;
+            }
+            Change::NewApp => {
+                seller.remove(app).await;
+                connect_in(&world, &bitkit, &mut seller, None).await;
+            }
+            Change::Drain => {
+                let pool = world.database.pool();
+                let drains = PaymentDrainStore::new(pool, Arc::clone(&world.crypto));
+                let drain = drains.create(&lock, finished).await.unwrap();
+                assert!(drain.completed());
+            }
+        }
+        assert_eq!(told().await, ("canceled", "undetected", None));
+
+        *away.lock().unwrap() = None;
+        let settle = async || {
+            world.setups.feeds.read(&creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            give(&world, &orders, &creator).await;
+        };
+        settle().await;
+        if let Change::NewApp = change {
+            // The new app can't read what the buyer sent before. The seller's Bitkit can, and puts
+            // it into the records that all of their apps share.
+            assert_eq!(seen(&world, &creator, order).await.usdt, None);
+            read_all(&mut bitkit).await;
+            settle().await;
+        }
+        assert_eq!(told().await, ("canceled", "confirmed", Some(false)));
+        let receipts = receipted(&mut buyer).await;
+        if let Change::Drain = change {
+            assert_eq!(receipts, ["order"]);
+        } else {
+            assert!(receipts.is_empty());
+            let for_the_seller = Seen {
+                payment_state: "confirmed".into(),
+                paid: false,
+                usdt: Some(SeenTransfer {
+                    units: PRICE.to_string(),
+                    confirmed: true,
+                    amount_matched: false,
+                    paid_on_time: false,
+                    finalized: false,
+                    not_credited: Some("request_ended".into()),
+                }),
+            };
+            assert_eq!(seen(&world, &creator, order).await, for_the_seller);
+            let (_, status) = ask(&world, &creator, order, "status").await;
+            let sender = format!("{:#x}", payers[0].address());
+            assert_eq!(status["usdt_arbitrum"]["payment_address"], sender);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_usdt_proof_that_waits_during_a_change_of_the_address_is_for_the_seller_to_decide() {
+    a_usdt_proof_waits_during(Change::UsdtAddress);
+}
+
+#[test]
+fn a_usdt_proof_that_waits_during_a_change_of_the_account_is_for_the_seller_to_decide() {
+    a_usdt_proof_waits_during(Change::BitcoinAccount);
+}
+
+#[test]
+fn a_usdt_proof_that_waits_during_a_change_of_the_app_is_for_the_seller_to_decide() {
+    a_usdt_proof_waits_during(Change::NewApp);
+}
+
+#[test]
+fn a_usdt_proof_that_waits_during_a_drain_opens_no_lock() {
+    a_usdt_proof_waits_during(Change::Drain);
 }
 
 /// It sells for the seller under its own label, and holds no right to say where money goes.
