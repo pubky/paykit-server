@@ -3,14 +3,15 @@
 
 use std::{sync::Arc, time::Duration};
 
+use homeservers::Homeservers;
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Payment, assert_order, lock, locks_order, market, now, order, orders,
-    owed, pass_pause, pass_payment_deadlines, pay, pay_with, proof, receipted, receipts,
+    AMOUNT, BITCOIN, HOUR, Orders, Payment, assert_order, lock, locks_order, market, now, order,
+    orders, owed, pass_pause, pass_payment_deadlines, pay, pay_with, proof, receipted, receipts,
     report_changed, restarted, shop_order, shop_status,
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_server::{
-    domain::payment_request_lifecycle::PaymentRequestLifecycleState, seller_orders::SellerOrders,
+    domain::payment_request_lifecycle::PaymentRequestLifecycleState, seller_feeds::SellerFeeds,
 };
 use pubky_dispatch::limits::Limits;
 use sellers::run;
@@ -18,6 +19,8 @@ use serde_json::json;
 use tokio::task::JoinSet;
 
 mod common;
+#[path = "fixtures/homeservers.rs"]
+mod homeservers;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/sellers.rs"]
@@ -171,7 +174,7 @@ fn a_receipt_comes_after_a_restart_when_nobody_reads_the_feed_any_more() {
         payment.seen(&world, Some(0), now()).await;
         pass_payment_deadlines(&world).await;
 
-        let serve = async |orders: Arc<SellerOrders>, served: &mut JoinSet<()>| {
+        let serve = async |orders: Orders, served: &mut JoinSet<()>| {
             let look = Duration::from_secs(1);
             let _ = tokio::time::timeout(look, orders.serve(served)).await;
         };
@@ -211,13 +214,12 @@ fn an_order_gets_one_receipt() {
         world.setups.feeds.read(creator).await.unwrap();
 
         // The server stops after the receipt went out and before that is on the order.
-        let confirmed = world.setups.feeds.with(creator, |paykit| {
-            Box::pin(async move {
-                let sale = paykit.payee_activity().await?[0].record;
-                Ok(paykit.confirm_payment(&sale).await?)
-            })
-        });
-        let receipt = confirmed.await.unwrap().unwrap();
+        let stopped = world.host();
+        let app = stopped.apps().load(world.apps().await[0].0).await.unwrap();
+        let (mut paykit, _) = Box::pin(stopped.open(&app)).await.unwrap();
+        let sale = paykit.payee_activity().await.unwrap()[0].record;
+        let receipt = Box::pin(paykit.confirm_payment(&sale)).await.unwrap();
+        let receipt = receipt.unwrap();
         assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
         let restarted = restarted(&world);
         restarted.give(creator).await.unwrap();
@@ -344,6 +346,47 @@ fn a_receipt_that_waits_does_not_hold_up_another_order_of_the_same_buyer() {
         pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["one", "two"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_receipt_waits_for_no_other_buyer() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let mut silent = world.buyer("silent").await;
+        silent.allow(&seller).await;
+        let homeservers = Homeservers::new(&world);
+        let host = world.host_reading(Arc::clone(&homeservers) as _);
+        let orders = Orders::new(Arc::new(SellerFeeds::new(host)));
+        for (buyer, reference) in [(&mut silent, "silent"), (&mut buyer, "order")] {
+            shop_order(&world, creator, buyer, reference, HOUR).await;
+            orders.send(creator).await.unwrap();
+            pay(&world, buyer, reference).await;
+        }
+        orders.feeds().read(creator).await.unwrap();
+        let outputs = [("silent", AMOUNT), ("order", AMOUNT)];
+        Payment(1, &outputs).seen(&world, Some(1), now()).await;
+
+        // The app knows them for ten minutes without another look-up.
+        world.dispatch.advance_ms(11 * 60 * 1_000);
+        homeservers.silence(&silent);
+        let receipt = async {
+            homeservers.until(true).await;
+            while receipted(&mut buyer).await.is_empty() {
+                assert!(homeservers.keep_waiting());
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            receipt = tokio::time::timeout(Duration::from_secs(30), receipt) => {
+                receipt.expect("the receipt waits for another buyer");
+            }
+        }
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
         world.database.cleanup().await;
     });
 }

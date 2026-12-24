@@ -15,7 +15,7 @@ use std::{sync::Arc, time::Duration};
 
 use bitcoin::bip32::Xpub;
 use ed25519_dalek::VerifyingKey;
-use paykit_lib_v02::{Label, scopes::check_certificate};
+use paykit_lib_v02::{Label, scopes::check_own_certificate};
 use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
 use pubky::{
     Capabilities, ClientId, Keypair,
@@ -420,7 +420,7 @@ impl SellerSetup {
         .map_err(invalid)?;
         // An app can't use another certificate, so nothing may be stored for one.
         if !same_rights(approved.cert.scopes(), &self.link.request().body().scopes)
-            || check_certificate(&approved.cert).is_err()
+            || check_own_certificate(&approved.cert).is_err()
         {
             return Err(SellerSetupError::OtherRights);
         }
@@ -676,14 +676,12 @@ mod tests {
         let setup = setup(Some("one"));
         let rights = setup.link.request().body().scopes.clone();
         let needed = permissions_for(&rights);
-        for permissions in [&needed[1..], &Permission::ALL] {
+        let check = |permissions| {
             let approval = approval_with(&signer("seller", &rights), &setup, &rights, permissions);
-            assert_eq!(
-                setup.check_approval(&approval, START_MS).err(),
-                Some(SellerSetupError::OtherRights),
-                "{permissions:?}"
-            );
-        }
+            setup.check_approval(&approval, START_MS).err()
+        };
+        assert_eq!(check(&needed[1..]), Some(SellerSetupError::OtherRights));
+        assert_eq!(check(&Permission::ALL), None);
 
         let approval = approval(&setup, "seller", &rights);
         assert!(setup.check_approval(&approval, START_MS).is_ok());

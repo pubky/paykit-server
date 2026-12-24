@@ -7,10 +7,10 @@ use std::{
 };
 
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, damage_record, lock, locks_order, locks_order_v2,
-    locks_usdt_order, locks_usdt_order_v2, market, now, order, owed, pay_with, prepared_order,
-    receipted, references, restarted, shop_order, shop_status, usdt_only_order, usdt_order,
-    waiting,
+    AMOUNT, HOUR, Orders, Payment, ask, assert_order, damage_record, lock, locks_order,
+    locks_order_v2, locks_usdt_order, locks_usdt_order_v2, market, now, order, owed, pay_with,
+    prepared_order, receipted, references, restarted, shop_order, shop_status, usdt_only_order,
+    usdt_order, waiting,
 };
 use paykit_sdk_v02::{Paykit, RequestStatus};
 use paykit_server::{
@@ -21,7 +21,6 @@ use paykit_server::{
     },
     persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore},
     seller_feeds::SellerFeeds,
-    seller_orders::SellerOrders,
     seller_setup::SellerSetupError,
 };
 use paykit_server_e2e::bitkit::{post_message, signed_account};
@@ -82,7 +81,7 @@ async fn shown(buyer: &mut Buyer, reference: &str) -> RequestStatus {
 /// Activates Shop orders and sends their requests.
 async fn offer<const N: usize>(
     world: &World,
-    orders: &Arc<SellerOrders>,
+    orders: &Orders,
     creator: &CreatorPubky,
     buyer: &Buyer,
     references: [&str; N],
@@ -108,7 +107,7 @@ async fn assert_states(world: &World, creator: &CreatorPubky, expected: &[(Uuid,
 
 /// The server gives the buyers what they are owed, also after a restart, and then nobody is owed
 /// anything.
-async fn give(world: &World, orders: &Arc<SellerOrders>, creator: &CreatorPubky) {
+async fn give(world: &World, orders: &Orders, creator: &CreatorPubky) {
     orders.give(creator).await.unwrap();
     restarted(world).give(creator).await.unwrap();
     let owed = orders.feeds().host().requests().owed(creator).await;
@@ -572,7 +571,7 @@ fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
         // It holds up no other order, and a payment at its address counts.
         offer(&world, &orders, &creator, &buyer, ["new"]).await;
         let requests = world.setups.feeds.host().requests();
-        let ended = requests.ended_undelivered(&creator).await;
+        let ended = requests.ended_undelivered(&creator, None).await;
         assert!(ended.unwrap().is_empty());
         let payment = Payment(1, &[("order", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
@@ -737,8 +736,8 @@ fn a_request_that_the_app_keeps_does_not_arrive_after_the_switch() {
         assert!(!is_canceled(&world, kept).await);
 
         payment.seen(&world, None, now()).await;
+        // It holds up what this buyer gets next.
         let next = shop_order(&world, &creator, &buyer, "next", HOUR).await;
-        world.dispatch.unreachable("POST", "/inbox");
         orders.send(&creator).await.unwrap();
         assert_order(&world, next, "sent", Some("proposed")).await;
         let requests = world.setups.feeds.host().requests();

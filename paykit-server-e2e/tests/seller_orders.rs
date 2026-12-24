@@ -1,28 +1,39 @@
 //! One Paykit v0.2 request for each order, and what the buyer answers to it.
+#![recursion_limit = "256"]
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::marketplace_rig::Batch;
+use homeservers::Homeservers;
 use orders::{
-    HOUR, address, assert_order, lock, locks_order, market, pass_pause, pass_payment_deadlines,
-    pass_proposal_expiry, payable_script, references, shop_order, wait_for,
+    HOUR, Orders, address, assert_order, lock, locks_order, market, pass_pause,
+    pass_payment_deadlines, pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
+use paykit_sdk_v02::{MessageDelivery, ResendSelection};
 use paykit_server::{
     Server,
     domain::locks::CreatorPubky,
+    persistence::identity_key,
     seller_app::SellerAppError,
-    seller_feeds::SellerFeedError,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     startup::{StartupError, initialize_database},
 };
+use pubky_dispatch_client::clock::Clock;
+use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::UserConfirmed;
-use sellers::{Buyer, World, run};
+use sellers::{Buyer, SellerWallet, World, run};
 use time::OffsetDateTime;
 use tokio::{sync::oneshot, task::JoinSet};
 use uuid::Uuid;
 
 mod common;
+#[path = "fixtures/homeservers.rs"]
+mod homeservers;
 #[path = "fixtures/orders.rs"]
 mod orders;
 #[path = "fixtures/sellers.rs"]
@@ -388,7 +399,7 @@ fn a_send_with_an_unclear_end_holds_up_no_other_order() {
 
 /// Sends the seller's new order while their Dispatch can't be reached. The app keeps its request,
 /// and has to get it through before it can send another one.
-async fn send_unreachable(world: &World, orders: &Arc<SellerOrders>, creator: &CreatorPubky) {
+async fn send_unreachable(world: &World, orders: &Orders, creator: &CreatorPubky) {
     world.dispatch.unreachable("POST", "/ops");
     orders.send(creator).await.unwrap();
     assert_eq!(world.dispatch.faults_left(), 0);
@@ -605,10 +616,11 @@ fn others_use_the_app_while_many_requests_go_out_again() {
             let left = feeds.with(creator, |paykit| {
                 Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?.len()) })
             });
-            let (left, ()) = tokio::join!(left, async {
+            let (left, new_sent, ()) = tokio::join!(left, orders.send(creator), async {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 world.dispatch.let_go();
             });
+            new_sent.unwrap();
             (new, left.unwrap())
         });
         sent.unwrap();
@@ -637,6 +649,203 @@ fn a_buyer_who_cannot_be_reached_holds_up_nobody_else() {
         assert_order(&world, reachable, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["buyer"]);
         assert_order(&world, unreachable, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn two_calls_for_an_order_send_its_request_once() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let homeservers = Homeservers::new(&world);
+        let host = world.host_reading(Arc::clone(&homeservers) as _);
+        let feeds = Arc::new(SellerFeeds::new(host));
+        let orders = Orders::new(Arc::clone(&feeds));
+        // This one doesn't know what the first one works on.
+        let others = Orders::new(feeds);
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        homeservers.silence(&buyer);
+        let restored = async {
+            homeservers.until(true).await;
+            // Long enough for the other call to get as far.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            SellerOrders::send(&orders, creator).await.unwrap();
+            homeservers.restore(&buyer);
+            homeservers.give_up();
+        };
+        let (first, second, ()) =
+            tokio::join!(orders.send(creator), others.send(creator), restored);
+        first.unwrap();
+        second.unwrap();
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = wait_for(&world, id, "delivered", Some("proposed")) => {}
+        }
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_who_can_be_reached_again_gets_the_request_at_the_next_try() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        let files = world.dispatch.files();
+        let key = identity_key(&buyer.reader).unwrap();
+        let identity = files.file(key, IDENTITY_PATH).unwrap();
+        files.remove(key, IDENTITY_PATH);
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                wait_for(&world, id, "sent", Some("proposed")).await;
+                files.put(key, IDENTITY_PATH, identity);
+                wait_for(&world, id, "delivered", Some("proposed")).await;
+            } => {}
+        }
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// A buyer has half an hour to pay, and can take some of it to allow the seller.
+#[test]
+fn a_buyer_who_allows_the_seller_late_gets_the_request_at_the_next_try() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let requests = world.setups.feeds.host().requests();
+        let after_a_minute = async || {
+            world.dispatch.advance_ms(60_000);
+            let waiting = requests.undelivered(creator).await.unwrap();
+            orders.send_again(creator, waiting).await.unwrap();
+        };
+        for _ in 0..10 {
+            after_a_minute().await;
+        }
+        assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        stranger.allow(&seller).await;
+        after_a_minute().await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert_eq!(references(&stranger.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Makes an order for a buyer who hasn't allowed the seller, and lets ten minutes pass.
+async fn refused_for_long(
+    world: &World,
+    orders: &Orders,
+    creator: &CreatorPubky,
+    buyer: &Buyer,
+) -> Uuid {
+    let id = shop_order(world, creator, buyer, "order", HOUR).await;
+    orders.send(creator).await.unwrap();
+    let requests = world.setups.feeds.host().requests();
+    for _ in 0..10 {
+        world.dispatch.advance_ms(60_000);
+        let waiting = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, waiting).await.unwrap();
+    }
+    sqlx::query(
+        "UPDATE payment_request_lifecycles
+         SET proposal_recorded_at = proposal_recorded_at - INTERVAL '10 minutes'",
+    )
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+    assert_order(world, id, "waiting_for_buyer", Some("proposed")).await;
+    id
+}
+
+/// Asks the seller's app for what it has sent the buyer in this very moment, which is nothing. That
+/// only tells it that the buyer is there.
+async fn write_to(world: &World, buyer: &mut Buyer, seller: &SellerWallet) {
+    let now = world.dispatch.clock().now_ms();
+    let nothing = ResendSelection::default()
+        .with_accepted_from_ms(now)
+        .with_accepted_until_ms(now);
+    let asked = buyer.app.request_resend(seller.identity.public(), nothing);
+    let asked = Box::pin(asked).await.unwrap();
+    let there = buyer.app.message_delivery(&asked).await.unwrap();
+    assert!(
+        matches!(there, Some(MessageDelivery::Accepted { .. })),
+        "{there:?}"
+    );
+}
+
+/// The server tries the request again only every half a minute.
+#[test]
+fn a_buyer_who_allows_the_seller_and_writes_gets_the_request_at_once() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let mut stranger = world.buyer("stranger").await;
+        let id = refused_for_long(&world, &orders, &seller.creator, &stranger).await;
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+                stranger.allow(&seller).await;
+                write_to(&world, &mut stranger, &seller).await;
+                let written = Instant::now();
+                wait_for(&world, id, "delivered", Some("proposed")).await;
+                let time = written.elapsed();
+                println!("delivered after {time:.1?}");
+                assert!(time < Duration::from_secs(10), "{time:?}");
+            } => {}
+        }
+        assert_eq!(references(&stranger.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_buyer_who_writes_and_still_refuses_the_seller_is_tried_once() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let id = refused_for_long(&world, &orders, creator, &stranger).await;
+        let tries = async || {
+            let message: String = sqlx::query_scalar("SELECT message_id FROM outbox")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+            let there = world.setups.feeds.with(creator, move |paykit| {
+                Box::pin(async move { Ok(paykit.message_delivery(&message).await?) })
+            });
+            match there.await.unwrap() {
+                Some(MessageDelivery::WaitingForAdmission { tries, .. }) => tries,
+                there => panic!("{there:?}"),
+            }
+        };
+        let before = tries().await;
+        write_to(&world, &mut stranger, &seller).await;
+        let mut served = JoinSet::new();
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = async {
+                let tried = async {
+                    while tries().await == before {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(10), tried).await.unwrap();
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                assert_eq!(tries().await, before + 1);
+            } => {}
+        }
+        assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        assert!(stranger.requests().await.is_empty());
         world.database.cleanup().await;
     });
 }

@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use orders::{
-    AMOUNT, HOUR, Payment, ask, invoices, lock, locks_usdt_order, locks_usdt_order_v2, market, now,
-    pass_pause, pay_with, receipted, usdt_order,
+    AMOUNT, HOUR, Orders, Payment, ask, invoices, lock, locks_usdt_order, locks_usdt_order_v2,
+    market, now, pass_pause, pay_with, receipted, usdt_order,
 };
 use paykit_server::{
     application::payment_request_status::{PaymentRequestStatusOperations, UsdtPaymentStatus},
@@ -15,7 +15,6 @@ use paykit_server::{
         receiving::USDT_ENDPOINT,
     },
     persistence::PaymentDrainStore,
-    seller_orders::SellerOrders,
 };
 use sellers::{Buyer, SellerWallet, World, run};
 use serde_json::Value;
@@ -57,7 +56,7 @@ struct Shop {
     creator: SellerWallet,
     reader: Buyer,
     lock: PubkyLockResource,
-    orders: Arc<SellerOrders>,
+    orders: Orders,
     arbitrum: Arbitrum,
 }
 

@@ -148,7 +148,7 @@ fn an_order_canceled_while_its_request_goes_out_is_withdrawn() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             cancel(&world, creator, id).await;
-            assert_order(&world, id, "sending", None).await;
+            assert_order(&world, id, "sent", Some("proposed")).await;
             assert_eq!(shop_status(&world, creator, id).await[0], "canceled");
             world.dispatch.let_go();
         });

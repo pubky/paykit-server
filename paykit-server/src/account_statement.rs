@@ -112,14 +112,13 @@ fn refused<E>(_: E) -> ClaimError {
 
 #[cfg(test)]
 mod tests {
-    use paykit_lib_v02::scopes::{check_certificate, permissions_for};
+    use paykit_lib_v02::scopes::{check_own_certificate, permissions_for};
     use pubky_dispatch_client::testing::{AppSpec, START_MS, Seeds, TestIdentity, issue_cert};
     use pubky_dispatch_core::{
         keys::AppKeys,
         records::{
             AppCert, IdentityBody, IdentityPolicy, Inbox, ListedApp, RemovedApp, RenewedCert,
         },
-        scopes::Permission,
     };
 
     use super::*;
@@ -153,13 +152,9 @@ mod tests {
     impl Seller {
         fn new(name: &str, rights: &[&str]) -> Self {
             let names: Vec<_> = rights.iter().map(|right| (*right).to_owned()).collect();
-            Self::with_permissions(name, rights, &permissions_for(&names))
-        }
-
-        fn with_permissions(name: &str, rights: &[&str], permissions: &[Permission]) -> Self {
             let identity = TestIdentity::new(&Seeds::default(), name);
             let keys = identity.app_keys("bitkit");
-            let app = AppSpec::new(rights).with_permissions(permissions);
+            let app = AppSpec::new(rights).with_permissions(&permissions_for(&names));
             let certificate = issue_cert(identity.key(), &keys, &app, START_MS).unwrap();
             Self {
                 identity,
@@ -314,14 +309,8 @@ mod tests {
             &[scopes::PAY, scopes::CONTACTS],
         ] {
             let shop = Seller::new("seller", rights);
-            assert!(check_certificate(&shop.certificate).is_ok());
+            assert!(check_own_certificate(&shop.certificate).is_ok());
             assert_eq!(shop.read(&shop.message()), NOT_SIGNED, "{rights:?}");
-        }
-
-        // Paykit takes no certificate whose permissions aren't those of its rights.
-        for permissions in [&[][..], &Permission::ALL] {
-            let seller = Seller::with_permissions("seller", &WALLET, permissions);
-            assert_eq!(seller.read(&seller.message()), NOT_SIGNED);
         }
     }
 

@@ -1,4 +1,5 @@
 //! Keeping sellers' Paykit v0.2 apps open, and reading their feeds.
+#![recursion_limit = "256"]
 
 use std::{
     sync::{

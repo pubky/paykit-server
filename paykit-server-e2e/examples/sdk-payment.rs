@@ -1,5 +1,6 @@
 //! A creator connects to the server, and a reader pays for one of the creator's locks.
 //! Run through sdk-example/run.sh, which supplies disposable regtest infrastructure.
+#![recursion_limit = "256"]
 
 use std::{env, sync::Arc, time::Duration};
 

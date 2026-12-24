@@ -1,5 +1,6 @@
 //! The day on which a live server moves from Paykit v0.1 to v0.2: this server starts on the
 //! database that the last one on v0.1 left.
+#![recursion_limit = "256"]
 
 use std::{collections::BTreeSet, future::Future, sync::Arc, time::Duration};
 

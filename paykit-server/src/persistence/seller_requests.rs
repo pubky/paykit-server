@@ -9,7 +9,7 @@ use uuid::Uuid;
 use super::{
     PersistenceError,
     bitcoin_orders::PAID_ORDERS,
-    identity_key,
+    identity_key, identity_lookup_hash,
     invoices::InvoicePaymentRecordV1,
     seller_app_state::SellerAppStore,
     seller_apps::{READ_BEFORE, SellerApps},
@@ -233,8 +233,6 @@ pub struct OwedRequest {
     pub owed: Owed,
     /// Whether the seller has canceled the order.
     pub canceled: bool,
-    /// Whether an earlier try failed.
-    pub tried: bool,
     /// Whether Paykit still has to credit a USDT transfer to it.
     pub uncredited: bool,
 }
@@ -246,11 +244,14 @@ pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
 /// went out, and what is owed also until the order is canceled or paid.
-type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, i32, bool);
+type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, bool);
+
+/// The stored form of a request that has ended, with the message that it went out with.
+type EndedRow = (Option<String>, Uuid, Option<Vec<u8>>, Option<String>, bool);
 
 impl OwedRequest {
     fn read(row: OwedRow) -> Result<Option<Self>, PersistenceError> {
-        let (id, Some(request_hash), Some(owed), canceled, failures, uncredited) = row else {
+        let (id, Some(request_hash), Some(owed), canceled, uncredited) = row else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -258,7 +259,6 @@ impl OwedRequest {
             request_hash: request_hash.try_into().map_err(corrupt)?,
             owed: Owed::parse(&owed)?,
             canceled,
-            tried: failures > 0,
             uncredited,
         }))
     }
@@ -751,6 +751,30 @@ impl SellerRequests {
             .collect()
     }
 
+    /// The requests that haven't arrived at this buyer as far as is known, each with its message. Also
+    /// those of orders that have been canceled or paid meanwhile.
+    pub(crate) async fn undelivered_to(
+        &self,
+        creator: &CreatorPubky,
+        buyer: &[u8; 32],
+    ) -> Result<Vec<(Uuid, String)>, PersistenceError> {
+        let buyer = identity_lookup_hash(&self.crypto, buyer);
+        sqlx::query_as(&format!(
+            "WITH {OPEN_REQUESTS}
+             SELECT outbox.id, outbox.message_id
+             FROM open_orders
+             JOIN outbox ON outbox.id = open_orders.id
+             JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1 AND buyer = $2
+               AND outbox.status IN ('sent', 'waiting_for_buyer')"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(buyer.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
     pub async fn set_delivery(
         &self,
         id: Uuid,
@@ -953,10 +977,9 @@ impl SellerRequests {
 
     /// The seller's requests whose buyer is owed something that can be sent now.
     pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
-        let rows: Vec<OwedRow> = sqlx::query_as(&format!(
+        let rows = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
-             SELECT owed_requests.id, request_hash, owed, canceled, failure_count,
-                    COALESCE(uncredited, FALSE)
+             SELECT owed_requests.id, request_hash, owed, canceled, COALESCE(uncredited, FALSE)
              FROM owed_requests JOIN creators ON creators.id = creator_id
              WHERE creators.creator_lookup_hash = $1
              ORDER BY owed_requests.next_attempt_at, owed_requests.id"
@@ -965,13 +988,40 @@ impl SellerRequests {
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;
-        rows.into_iter()
-            .map(|row| OwedRequest::read(row)?.ok_or(PersistenceError::CorruptOrMissing))
-            .collect()
+        read_owed(rows)
     }
 
-    /// The requests of the seller's canceled and paid orders that may still wait in the app. `None`
-    /// stands for one that can't be canceled yet: it may have gone out, which has to be found out
+    /// What this buyer is owed, also if it isn't tried again yet.
+    pub(crate) async fn owed_to(
+        &self,
+        creator: &CreatorPubky,
+        buyer: &[u8; 32],
+    ) -> Result<Vec<OwedRequest>, PersistenceError> {
+        let buyer = identity_lookup_hash(&self.crypto, buyer);
+        let rows = sqlx::query_as(&format!(
+            "WITH {PAID_ORDERS}, {OWED_REQUESTS}
+             SELECT due_requests.id, due_requests.request_hash, due_requests.owed, canceled,
+                    COALESCE(uncredited, FALSE)
+             FROM due_requests
+             JOIN outbox ON outbox.id = due_requests.id
+             JOIN creators ON creators.id = outbox.creator_id
+             LEFT JOIN invoices invoice ON invoice.id = outbox.invoice_id
+             LEFT JOIN marketplace_payment_preparations preparation
+                    ON preparation.id = outbox.marketplace_preparation_id
+             WHERE creators.creator_lookup_hash = $1
+               AND COALESCE(invoice.reader_lookup_hash, preparation.reader_lookup_hash) = $2"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(buyer.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        read_owed(rows)
+    }
+
+    /// The requests of the seller's canceled and paid orders that may still wait in the app, each with
+    /// its message once that is known. With a `buyer`, only theirs. `None` instead of a request stands
+    /// for one that can't be canceled yet: it may have gone out, which has to be found out
     /// first, or its payment has been seen but is in no block, and may still be undone, or that was
     /// undone a moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more
     /// doesn't count, nor does an outdated one if the app can never tell what became of it: that one
@@ -979,15 +1029,17 @@ impl SellerRequests {
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
-    ) -> Result<Vec<Option<OwedRequest>>, PersistenceError> {
-        let rows: Vec<OwedRow> = sqlx::query_as(&format!(
+        buyer: Option<&[u8; 32]>,
+    ) -> Result<Vec<(Option<String>, Option<OwedRequest>)>, PersistenceError> {
+        let buyer = buyer.map(|buyer| identity_lookup_hash(&self.crypto, buyer));
+        let rows: Vec<EndedRow> = sqlx::query_as(&format!(
             "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
-             SELECT outbox.id, outbox.request_hash, outbox.owed, outbox.canceled_at IS NOT NULL,
-                    outbox.failure_count, FALSE
+             SELECT outbox.message_id, outbox.id, outbox.request_hash, outbox.owed,
+                    outbox.canceled_at IS NOT NULL
              FROM open_orders
              JOIN outbox ON outbox.id = open_orders.id
              JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1
+             WHERE creators.creator_lookup_hash = $1 AND ($2::BYTEA IS NULL OR buyer = $2)
                AND (outbox.status IN ('sent', 'waiting_for_buyer')
                         AND (outbox.owed IN ('cancellation', 'closing')
                              OR outbox.id IN (SELECT id FROM open_requests)
@@ -997,10 +1049,18 @@ impl SellerRequests {
                     OR {UNDECIDED} AND outbox.outdated)"
         ))
         .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(buyer.as_ref().map(|buyer| buyer.as_bytes().as_slice()))
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;
-        rows.into_iter().map(OwedRequest::read).collect()
+        rows.into_iter()
+            .map(|(message, id, hash, owed, canceled)| {
+                Ok((
+                    message,
+                    OwedRequest::read((id, hash, owed, canceled, false))?,
+                ))
+            })
+            .collect()
     }
 
     /// Records that a request that was paid without a proof is being closed. From here on its
@@ -1319,6 +1379,27 @@ impl SellerRequests {
         store.commit_changes(tx).await
     }
 
+    /// Records that what a buyer is owed is being sent, so that nobody tries the same meanwhile. After
+    /// a minute they do, because the server may have stopped. `false`, and nothing recorded, if a later
+    /// opening than `store` has taken over the seller's app.
+    pub(crate) async fn being_given(
+        &self,
+        store: &SellerAppStore,
+        request: &OwedRequest,
+    ) -> Result<bool, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        sqlx::query(
+            "UPDATE outbox SET next_attempt_at = NOW() + INTERVAL '1 minute', updated_at = NOW()
+             WHERE id = $1 AND owed = $2",
+        )
+        .bind(request.id)
+        .bind(request.owed.as_str())
+        .execute(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        store.commit_changes(tx).await
+    }
+
     /// Whether the buyer of one of the seller's orders can still answer or pay, or send the proof
     /// of a payment, or is owed something, or it is unclear whether they have the request.
     pub async fn has_work(&self, creator: &CreatorPubky) -> Result<bool, PersistenceError> {
@@ -1498,6 +1579,12 @@ async fn put_off(
     .await
     .map(|_| ())
     .map_err(unavailable)
+}
+
+fn read_owed(rows: Vec<OwedRow>) -> Result<Vec<OwedRequest>, PersistenceError> {
+    rows.into_iter()
+        .map(|row| OwedRequest::read(row)?.ok_or(PersistenceError::CorruptOrMissing))
+        .collect()
 }
 
 fn unavailable<E>(_: E) -> PersistenceError {

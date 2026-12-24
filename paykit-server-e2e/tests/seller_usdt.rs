@@ -6,7 +6,7 @@ use std::{cell::Cell, sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    HOUR, ask, lock, locks_usdt_order_v2, make_it, market, now, owed, pass_pause, pay_with,
+    HOUR, Orders, ask, lock, locks_usdt_order_v2, make_it, market, now, owed, pass_pause, pay_with,
     receipted, receipts, report_changed, restarted, shop, usdt_order, wait_for, waiting,
 };
 use paykit_lib_v02::bodies::PaymentProof;
@@ -20,7 +20,6 @@ use paykit_server::{
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
     persistence::{PaymentDrainStore, SellerRequests, identity_key},
-    seller_orders::SellerOrders,
     usdt::{Fit, OrderTerms, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
@@ -47,7 +46,7 @@ mod usdt;
 const MINUTE: Duration = Duration::from_secs(60);
 
 /// As [`market`], with an empty chain and buyers who pay in USDT.
-async fn usdt_market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>, Arbitrum) {
+async fn usdt_market(world: &World) -> (SellerWallet, Buyer, Orders, Arbitrum) {
     let (seller, buyer, orders) = market(world).await;
     pay_with(world, USDT_ENDPOINT);
     (seller, buyer, orders, Arbitrum::start().await)
@@ -56,7 +55,7 @@ async fn usdt_market(world: &World) -> (SellerWallet, Buyer, Arc<SellerOrders>, 
 /// Sends the buyer the request of a new order over 5 USDT.
 async fn offer(
     world: &World,
-    orders: &Arc<SellerOrders>,
+    orders: &Orders,
     seller: &SellerWallet,
     buyer: &Buyer,
     reference: &str,
@@ -94,7 +93,7 @@ async fn pay(
 
 /// Sends the buyer a request that no order here has, as after a restore of the database.
 async fn request_without_order(
-    orders: &SellerOrders,
+    orders: &Orders,
     seller: &SellerWallet,
     buyer: &Buyer,
     reference: &str,
@@ -116,6 +115,7 @@ async fn request_without_order(
         Box::pin(async move { Ok(Box::pin(paykit.send_request(buyer, draft)).await?) })
     });
     sent.await.unwrap();
+    orders.feeds().wait_until_sent().await;
 }
 
 /// The payment window of every order so far ends now.
@@ -127,12 +127,7 @@ async fn end_payment(world: &World) {
 }
 
 /// The server reads the buyers' proofs, asks the chain about them, and gives the receipts.
-async fn settle(
-    world: &World,
-    orders: &Arc<SellerOrders>,
-    arbitrum: &Arbitrum,
-    creator: &CreatorPubky,
-) {
+async fn settle(world: &World, orders: &Orders, arbitrum: &Arbitrum, creator: &CreatorPubky) {
     world.setups.feeds.read(creator).await.unwrap();
     look(world, arbitrum).await;
     orders.give(creator).await.unwrap();
@@ -310,7 +305,7 @@ async fn take_back(world: &World, arbitrum: &Arbitrum) -> Value {
 /// Gives what is owed, and does `meanwhile` while the answer to the first credit is on its way.
 async fn during_a_credit(
     world: &World,
-    orders: &Arc<SellerOrders>,
+    orders: &Orders,
     creator: &CreatorPubky,
     meanwhile: impl Future<Output = ()>,
 ) {
@@ -821,7 +816,7 @@ fn an_order_with_a_proof_is_not_asked_for_again() {
             assert!(requests.undelivered(creator).await.unwrap().is_empty());
             assert!(
                 requests
-                    .ended_undelivered(creator)
+                    .ended_undelivered(creator, None)
                     .await
                     .unwrap()
                     .is_empty()

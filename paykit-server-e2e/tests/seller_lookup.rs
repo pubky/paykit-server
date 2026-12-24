@@ -5,8 +5,8 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Payment, address, ask, assert_order, damage_record, invoices, lock,
-    locks_order, market, now, owed, pass_payment_deadlines, pay, receipted, references,
+    AMOUNT, BITCOIN, HOUR, Orders, Payment, address, ask, assert_order, damage_record, invoices,
+    lock, locks_order, market, now, owed, pass_payment_deadlines, pay, receipted, references,
     repeated_order, restarted, shop, shop_order, shop_status,
 };
 use paykit_sdk_v02::{
@@ -26,7 +26,6 @@ use paykit_server::{
     persistence::{PersistenceError, RequestDelivery, SentRequest, identity_key},
     seller_connections::seller_preparation,
     seller_feeds::SellerFeeds,
-    seller_orders::SellerOrders,
     seller_setup::SellerSetupError,
 };
 use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
@@ -58,7 +57,7 @@ impl Server {
         let _entered = runtime.enter();
         let pool = PgPool::connect_lazy(world.database.database_url()).unwrap();
         let feeds = SellerFeeds::new(world.host_on(&pool));
-        let orders = Arc::new(SellerOrders::new(Arc::new(feeds)));
+        let orders = Orders::new(Arc::new(feeds));
         let creator = creator.clone();
         runtime.spawn(async move { orders.send(&creator).await });
         Self(runtime)
@@ -98,8 +97,9 @@ async fn crash_while_sending(world: &World, creator: &CreatorPubky, id: Uuid) {
     assert_order(world, id, "sending", None).await;
 }
 
-/// A server stops when it has sent an order's request and before that is on the order.
-async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
+/// A server stops when its app has an order's request and before that is on the order. Its buyer
+/// hasn't got it yet.
+async fn crash_before_sending(world: &World, creator: &CreatorPubky, id: Uuid) {
     let server = sending(world, creator, id).await;
     let mut order = world.database.pool().begin().await.unwrap();
     let row =
@@ -119,6 +119,17 @@ async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
     .await;
     server.stop();
     order.rollback().await.unwrap();
+    assert_order(world, id, "sending", None).await;
+}
+
+/// A server stops when it has sent an order's request and before that is on the order.
+async fn crash_before_saving(world: &World, creator: &CreatorPubky, id: Uuid) {
+    crash_before_sending(world, creator, id).await;
+    // As when the next one stops too, once it has sent what waits in the app.
+    let host = world.host();
+    let app = host.apps().load(world.apps().await[0].0).await.unwrap();
+    let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
+    Box::pin(paykit.flush()).await.unwrap();
     assert_order(world, id, "sending", None).await;
 }
 
@@ -183,6 +194,7 @@ async fn ask_elsewhere(world: &World, creator: &CreatorPubky, buyer: &Buyer, ref
         })
     });
     sent.await.unwrap();
+    world.setups.feeds.wait_until_sent().await;
 }
 
 async fn reject(buyer: &mut Buyer, reference: &str) {
@@ -248,6 +260,31 @@ fn a_request_that_a_crash_left_waiting_goes_out_once() {
         orders.send(creator).await.unwrap();
         assert_order(&world, id, "sending", None).await;
         assert_arrives_once(&world, creator, &mut buyer, id, &["order"]).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A server first notes on the order that the app has its request, and then sends it.
+#[test]
+fn a_request_goes_out_once_after_a_crash_before_or_after_it_is_on_its_order() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let before = shop_order(&world, creator, &buyer, "before", HOUR).await;
+        crash_before_sending(&world, creator, before).await;
+        assert!(buyer.requests().await.is_empty());
+        assert_arrives_once(&world, creator, &mut buyer, before, &["before"]).await;
+
+        let after = shop_order(&world, creator, &buyer, "after", HOUR).await;
+        let held = world.dispatch.held_back_now();
+        world.dispatch.hold_back_next("POST", "/inbox");
+        let server = Server::start(&world, creator);
+        until(async || world.dispatch.held_back_now() > held).await;
+        server.stop();
+        assert_order(&world, after, "sent", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["before"]);
+        world.dispatch.let_go();
+        assert_arrives_once(&world, creator, &mut buyer, after, &["after", "before"]).await;
         world.database.cleanup().await;
     });
 }
@@ -368,12 +405,10 @@ fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
                 cancel(&world, creator, id).await;
             }
 
-            // Another order's request waits, and the server doesn't know yet about the first one.
+            // The server doesn't know yet about the first one, so the buyer's next request waits.
             let orders = restarted(&world);
             let next = shop_order(&world, creator, &buyer, next, HOUR).await;
-            world.dispatch.unreachable("POST", "/inbox");
             orders.send(creator).await.unwrap();
-            assert_eq!(world.dispatch.faults_left(), 0);
             assert_order(&world, next, "sent", Some("proposed")).await;
             let requests = orders.feeds().host().requests();
             let undelivered = requests.undelivered(creator).await.unwrap();
@@ -441,7 +476,9 @@ fn a_request_that_the_app_gave_up_is_withdrawn_or_never_went_out() {
         let payment = Payment(1, &[("sent", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
         world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
-        restarted(&world).feeds().read(creator).await.unwrap();
+        let orders = restarted(&world);
+        orders.feeds().read(creator).await.unwrap();
+        orders.feeds().wait_until_sent().await;
         assert_order(&world, sent, "permanently_failed", Some("canceled")).await;
         assert_eq!(owed(&world, sent).await, None);
         assert_eq!(shop_status(&world, creator, sent).await[0], "canceled");
@@ -479,9 +516,15 @@ fn a_read_in_which_the_store_closes_does_not_count() {
             lose_answer(&world, creator, id).await;
             world.dispatch.advance_ms(KEPT_BATCH_ANSWER_MS);
             let orders = restarted(&world);
-            let received = orders.feeds().with(creator, |paykit| {
+            let buyer = identity_key(&buyer.reader).unwrap();
+            let received = orders.feeds().with(creator, move |paykit| {
                 Box::pin(async move {
                     Box::pin(paykit.receive(None)).await?;
+                    // So that the cancellation goes out in the same use.
+                    let app = paykit.app_mut();
+                    if let Some(lookup) = app.recipient_lookup(&buyer).await? {
+                        let _ = app.take_recipient(lookup.read().await).await?;
+                    }
                     Ok(())
                 })
             });
@@ -491,7 +534,7 @@ fn a_read_in_which_the_store_closes_does_not_count() {
         let (first, orders) = given_up("first").await;
         let feeds = orders.feeds();
         let (read, ()) = tokio::join!(feeds.read(creator), close_store_in_cancellation(&world));
-        assert!(!read.unwrap().0);
+        assert!(read.is_err());
         assert_order(&world, first, "permanently_failed", Some("canceled")).await;
         assert!(feeds.read(creator).await.unwrap().0);
 
@@ -742,7 +785,7 @@ fn a_paid_request_whose_record_the_app_cannot_open_is_not_closed() {
 /// The app keeps what it reports until that is acknowledged, also if the server stops in between.
 #[test]
 fn what_an_app_reports_is_acknowledged_by_the_next_good_read() {
-    async fn kept(orders: &SellerOrders, creator: &CreatorPubky) -> usize {
+    async fn kept(orders: &Orders, creator: &CreatorPubky) -> usize {
         let kept = orders.feeds().with(creator, |paykit| {
             Box::pin(async move { Ok(paykit.app_mut().pending_duty_events().await?.len()) })
         });
