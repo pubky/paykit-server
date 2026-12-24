@@ -384,7 +384,7 @@ impl SellerFeeds {
             // It isn't read to its end, or its store has closed on the way.
             _ => {}
         }
-        Ok((finished, wait))
+        Ok((finished && seat.is_some(), wait))
     }
 
     /// Like [`Self::read`], but leaves the app open only if it was so before, or still has to be
