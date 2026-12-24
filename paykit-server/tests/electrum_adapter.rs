@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     str::FromStr,
@@ -13,7 +14,11 @@ use std::{
 use bdk_electrum::electrum_client::{ScriptHash, ToElectrumScriptHash};
 use bitcoin::{
     Address, Amount, CompressedPublicKey, Network, OutPoint, ScriptBuf, Transaction, TxMerkleNode,
-    TxOut, absolute, consensus::encode::serialize_hex, hashes::Hash, transaction,
+    TxOut, absolute,
+    consensus::encode::serialize_hex,
+    hashes::Hash,
+    secp256k1::{Secp256k1, SecretKey},
+    transaction,
 };
 use paykit_server::{
     bitcoin::{ObservationTarget, TrackedOutput},
@@ -104,6 +109,40 @@ async fn emits_absence_when_a_tracked_prefinal_outpoint_disappears_from_history(
     assert!(!observations[0].present);
 }
 
+/// Also if it takes more than one request.
+#[tokio::test]
+async fn tells_which_of_many_addresses_were_paid() {
+    let address = |index: u8| {
+        let key = SecretKey::from_slice(&[index; 32]).unwrap();
+        let key = CompressedPublicKey(key.public_key(&Secp256k1::new()));
+        Address::p2wpkh(&key, Network::Regtest)
+    };
+    let paid = address(150);
+    let transaction = Transaction {
+        version: transaction::Version::TWO,
+        lock_time: absolute::LockTime::ZERO,
+        input: Vec::new(),
+        output: Vec::new(),
+    };
+    let script = paid.script_pubkey();
+    let server = ProtocolServer::start(Network::Regtest, 120, script, transaction, 118).await;
+    let adapter = ElectrumAdapter::connect(
+        server.endpoint(),
+        BitcoinNetwork::Regtest,
+        Duration::from_secs(1),
+        1,
+    )
+    .await
+    .unwrap();
+
+    let targets: Vec<_> = (1..=250)
+        .map(|index| ObservationTarget::new(address(index).to_string(), None))
+        .collect();
+    let found = adapter.paid(&targets).await.unwrap();
+    assert_eq!(found, HashSet::from([paid.to_string()]));
+    assert_eq!(adapter.paid(&targets[..149]).await, Ok(HashSet::new()));
+}
+
 #[tokio::test]
 async fn rejects_remote_genesis_for_another_network_before_observing_targets() {
     let server = ProtocolServer::start_empty(Network::Signet, 120, ScriptBuf::new()).await;
@@ -118,6 +157,10 @@ async fn rejects_remote_genesis_for_another_network_before_observing_targets() {
 
     assert_eq!(
         adapter.observations(&[]).await,
+        Err(paykit_server::workers::observer::ObserverError::WrongNetwork)
+    );
+    assert_eq!(
+        adapter.paid(&[]).await,
         Err(paykit_server::workers::observer::ObserverError::WrongNetwork)
     );
 }
@@ -416,13 +459,15 @@ fn serve_connection(mut stream: TcpStream, fixture: Arc<ProtocolFixture>) {
             "blockchain.scripthash.get_history" => {
                 let requested_hash: ScriptHash =
                     serde_json::from_value(request["params"][0].clone()).unwrap();
-                assert_eq!(requested_hash, fixture.script.to_electrum_scripthash());
+                let is_known = requested_hash == fixture.script.to_electrum_scripthash();
                 match (&fixture.transaction_id, fixture.transaction_height) {
-                    (Some(transaction_id), Some(transaction_height)) => serde_json::json!([{
-                        "height": transaction_height,
-                        "tx_hash": transaction_id,
-                        "fee": null,
-                    }]),
+                    (Some(transaction_id), Some(transaction_height)) if is_known => {
+                        serde_json::json!([{
+                            "height": transaction_height,
+                            "tx_hash": transaction_id,
+                            "fee": null,
+                        }])
+                    }
                     _ => serde_json::json!([]),
                 }
             }

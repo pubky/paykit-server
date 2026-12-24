@@ -696,8 +696,12 @@ What the copy doesn't have stays lost:
   second request.
 - **A Creator who connected after the copy** connects again. First they remove the shop's app in
   Bitkit. The server then looks on the chain which addresses of their account were paid, and their
-  new orders go on 20 after the last one. It knows nothing of a lost request that nobody has paid:
-  a payment for it that comes later can count for a new order with the same address.
+  new orders go on 20 after the last one. It looks no further than 1,000 unpaid ones in a row. And
+  it knows nothing of a lost request that nobody has paid: a payment for it that comes later can
+  count for a new order with the same address.
+- **A Creator who was connecting when the copy was made** is connected once the server runs again.
+  If their app can't go on from the copy, no setup link can be made for them. They remove the shop's
+  app in Bitkit and connect again.
 - **Another account or USDT address** that a Creator has given since. New orders name the earlier
   one until they connect again.
 
