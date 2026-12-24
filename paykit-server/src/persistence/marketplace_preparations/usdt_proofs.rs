@@ -366,8 +366,9 @@ impl MarketplacePreparationStore {
             // seller decides about it once.
             proof.found_first
         };
-        let elsewhere = row.elsewhere || self.seen_on_v01(tx, &proof.signed).await?;
-        if !row.credited && (elsewhere || !waits && !shown) {
+        if !row.credited
+            && (!waits && !shown || row.elsewhere || self.seen_on_v01(tx, &proof.signed).await?)
+        {
             return Ok(Some(None));
         }
         let status = MarketplaceUsdtStatus::new(
