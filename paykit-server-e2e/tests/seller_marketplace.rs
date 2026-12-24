@@ -21,6 +21,7 @@ use sellers::{Buyer, SellerWallet, WAIT, World, run, stored_account};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use usdt::{Account, Arbitrum, account_of, report_transfer};
+use uuid::Uuid;
 
 mod common;
 #[path = "fixtures/orders.rs"]
@@ -550,6 +551,31 @@ fn a_seller_who_gives_the_app_its_rights_back_is_ready_again() {
         ready.expect("the seller has to connect again");
         let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// This version can't read that state, however often it tries.
+#[test]
+fn a_new_order_does_not_load_an_unreadable_state_again() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        let shop = Shop::start(&world).await;
+        world.write_other_version(world.apps().await[0].0).await;
+        let mut openings = Vec::new();
+        for _ in 0..2 {
+            let reader = buyer.reader.to_string();
+            let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], error("creator_session_invalid"));
+            let opening: Uuid = sqlx::query_scalar("SELECT writer FROM seller_apps")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+            openings.push(opening);
+        }
+        assert_eq!(openings[0], openings[1]);
         shop.stop().await;
         world.database.cleanup().await;
     });

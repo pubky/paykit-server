@@ -545,6 +545,11 @@ impl SellerFeeds {
         lock(&self.unusable).len()
     }
 
+    /// Whether the seller's app couldn't sell with its certificate the last time.
+    pub(crate) fn is_refused(&self, creator: &CreatorPubky) -> bool {
+        lock(&self.unusable).get(creator) == Some(&Unusable::Certificate)
+    }
+
     /// Whether the seller is one of [`Self::unusable`].
     pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
         lock(&self.unusable).contains_key(creator)
@@ -634,6 +639,7 @@ impl SellerFeeds {
         seat: &mut Option<OpenApp>,
     ) -> Result<OpenApp, SellerFeedError> {
         let Some((id, SellerAppStage::Ready)) = self.host.apps().app_of(creator).await? else {
+            lock(&self.unusable).remove(creator);
             return Err(SellerFeedError::ReconnectRequired);
         };
         // The app that took the place of a removed one is another.

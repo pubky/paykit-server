@@ -409,6 +409,33 @@ fn a_seller_whose_app_has_no_right_to_sell_has_to_connect_again() {
 }
 
 #[test]
+fn a_removed_app_is_no_longer_one_with_a_refused_certificate() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        let app = world.app_id(id).await;
+        let label = world.stored(&seller.creator).await.unwrap().label.unwrap();
+        let rights = vec![format!("paykit_request:{label}")];
+        seller.set_rights(app, rights).await;
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(feeds.unusable(), 1);
+
+        // The first look finds out, and the second one knows.
+        seller.remove(app).await;
+        for _ in 0..2 {
+            feeds.read_quiet_sellers().await.unwrap();
+            assert_eq!(world.apps().await, [(id, "ended".to_owned())]);
+        }
+        assert_eq!(feeds.unusable(), 0);
+        let told = status(&world, &seller).await;
+        assert_eq!(told, SetupStatus::ReconnectRequired);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_app_with_an_expired_certificate_goes_on_after_a_reconnect() {
     run(async |world| {
         let mut seller = world.seller("seller", 0).await;
