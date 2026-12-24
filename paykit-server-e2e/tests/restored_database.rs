@@ -1,9 +1,12 @@
 //! A server whose database was put back to an earlier copy.
 #![recursion_limit = "256"]
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -858,6 +861,7 @@ fn an_app_stays_open_until_it_is_restored() {
         };
         orders.feeds().read_quiet_sellers().await.unwrap();
         let first = opening().await;
+        orders.feeds().close_idle(Duration::ZERO);
         orders.feeds().read_quiet_sellers().await.unwrap();
         assert_eq!(restores_due(&world).await, 1);
         chain.set_away(false);

@@ -587,7 +587,8 @@ impl SellerFeeds {
         lock(&self.unusable).insert(creator.clone(), why);
     }
 
-    /// Closes every app that nobody has used for `idle`, and forgets the seats without one.
+    /// Closes every app that nobody has used for `idle`, unless it is still being restored, and
+    /// forgets the seats without one.
     pub fn close_idle(&self, idle: Duration) {
         // They are dropped after the lock, because the others wait for it.
         let mut closed = Vec::new();
@@ -597,13 +598,14 @@ impl SellerFeeds {
                 return true;
             };
             let open = seat.get_mut();
-            let used = open
+            // One that is still being restored would begin again.
+            let stays = open
                 .as_ref()
-                .is_some_and(|open| open.used_at.elapsed() < idle);
-            if !used {
+                .is_some_and(|open| open.restoring || open.used_at.elapsed() < idle);
+            if !stays {
                 closed.extend(open.take());
             }
-            used
+            stays
         });
     }
 
