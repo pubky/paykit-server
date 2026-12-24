@@ -547,8 +547,8 @@ impl SellerApps {
     /// If the seller approved another account or USDT address, new orders use it from here on, and
     /// the orders that name the one before end. So do those whose requests an app sent that this
     /// one replaces. [`SellerRequests::withdraw`] says which ones stay. The new orders go on with
-    /// the address that `next_index` returns for their account and the index of its next address as
-    /// the server knows it, or with a later one. All of this happens at once or not at all.
+    /// the address of `next_index`, or a later one if the server has already used that for the same
+    /// account. All of this happens at once or not at all.
     ///
     /// An app that had ended and is in use again counts as a new one from then on, because the
     /// payments of the orders that it was sending have counted without it.
@@ -563,7 +563,7 @@ impl SellerApps {
         store: &SellerAppStore,
         unpaid: &[[u8; 32]],
         complete: bool,
-        next_index: impl FnOnce(BitcoinAccount, i64) -> Result<i64, PersistenceError>,
+        next_index: i64,
     ) -> Result<bool, PersistenceError> {
         let hash = self.crypto.lookup_hash(app.creator.to_string().as_bytes());
         let envelope = self.seal(
@@ -575,41 +575,20 @@ impl SellerApps {
             },
         )?;
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let seller = self.creator_row(&mut tx, &app.creator, true).await?;
-        let seller = seller.ok_or(PersistenceError::CorruptOrMissing)?;
-        // An approval waits for the lock above. The app's own row is locked last, because whoever
-        // records what the app has done with an order waits for it with that order locked.
-        let stored: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
-            "SELECT next_credential_envelope, stage = 'approved' FROM seller_apps
-             WHERE id = $1 AND writer = $2 AND certified_at = $3",
-        )
-        .bind(app.id)
-        .bind(store.writer())
-        .bind(i64::try_from(app.certified_at).map_err(corrupt)?)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        let Some((next, new_app)) = stored else {
+        let Some(switched) = self.switch(&mut tx, app, store).await? else {
             return Ok(false);
         };
-        let (bitcoin, usdt) = match next {
-            Some(next) => self.switch(&mut tx, &seller, next).await?,
-            None => (false, false),
-        };
-        if let Some((account, index)) = self.next_address_in(&mut *tx, &app.creator).await? {
-            let index = next_index(account, index)?;
-            self.skip_addresses_in(&mut *tx, &app.creator, index)
-                .await?;
-        }
+        self.skip_addresses_in(&mut *tx, &app.creator, next_index)
+            .await?;
         let reconnection = Reconnection {
-            new_app,
-            bitcoin,
-            usdt,
+            new_app: switched.new_app,
+            bitcoin: switched.bitcoin,
+            usdt: switched.usdt,
             unpaid,
             complete,
         };
         SellerRequests::new(&self.pool, Arc::clone(&self.crypto))
-            .withdraw(&mut tx, &app.creator, seller.id, &reconnection)
+            .withdraw(&mut tx, &app.creator, switched.creator_id, &reconnection)
             .await?;
         let connected = sqlx::query(
             "UPDATE seller_apps
@@ -632,26 +611,72 @@ impl SellerApps {
         Ok(true)
     }
 
-    /// Puts the `next` details in the place of the seller's present ones, and voids the prepared
-    /// orders. Returns whether the account and the USDT address are others than before.
+    /// The account that the seller's new orders use once `app` is [`Self::connected`], and the index
+    /// of its next address as the server knows it; `None` if they go on with the same account and
+    /// app, or without an account.
+    pub async fn next_account(
+        &self,
+        app: &SellerApp,
+        store: &SellerAppStore,
+    ) -> Result<Option<(BitcoinAccount, i64)>, PersistenceError> {
+        // It isn't committed.
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        match self.switch(&mut tx, app, store).await? {
+            Some(switched) if switched.new_app || switched.bitcoin => {
+                self.next_address_in(&mut *tx, &app.creator).await
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Locks the seller. If they have approved other details with `app`, puts those in the place of
+    /// the present ones, and voids the prepared orders. `None` if a later opening than `store` has
+    /// taken the app over or the seller has approved again since it was loaded.
     async fn switch(
         &self,
         tx: &mut Transaction<'_, Postgres>,
-        seller: &CreatorRow,
-        next: Vec<u8>,
-    ) -> Result<(bool, bool), PersistenceError> {
-        let before = self.open_seller(seller)?;
+        app: &SellerApp,
+        store: &SellerAppStore,
+    ) -> Result<Option<Switched>, PersistenceError> {
+        let seller = self.creator_row(tx, &app.creator, true).await?;
+        let seller = seller.ok_or(PersistenceError::CorruptOrMissing)?;
+        // An approval waits for the lock above. The app's own row is locked last, because whoever
+        // records what the app has done with an order waits for it with that order locked.
+        let stored: Option<(Option<Vec<u8>>, bool)> = sqlx::query_as(
+            "SELECT next_credential_envelope, stage = 'approved' FROM seller_apps
+             WHERE id = $1 AND writer = $2 AND certified_at = $3",
+        )
+        .bind(app.id)
+        .bind(store.writer())
+        .bind(i64::try_from(app.certified_at).map_err(corrupt)?)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((next, new_app)) = stored else {
+            return Ok(None);
+        };
+        let mut switched = Switched {
+            creator_id: seller.id,
+            new_app,
+            bitcoin: false,
+            usdt: false,
+        };
+        let Some(next) = next else {
+            return Ok(Some(switched));
+        };
+        let before = self.open_seller(&seller)?;
         let seller = CreatorRow {
-            id: seller.id,
-            creator_lookup_hash: seller.creator_lookup_hash.clone(),
             credential_envelope: next,
+            ..seller
         };
         let now = self.open_seller(&seller)?;
-        let bitcoin = replaced(&before.bitcoin_account, &now.bitcoin_account);
-        let usdt = replaced(&before.usdt_address, &now.usdt_address);
-        if let (true, Some(left), Some(account)) =
-            (bitcoin, before.bitcoin_account, now.bitcoin_account)
-        {
+        switched.bitcoin = replaced(&before.bitcoin_account, &now.bitcoin_account);
+        switched.usdt = replaced(&before.usdt_address, &now.usdt_address);
+        if let (true, Some(left), Some(account)) = (
+            switched.bitcoin,
+            before.bitcoin_account,
+            now.bitcoin_account,
+        ) {
             self.change_account(tx, seller.id, &left, &account).await?;
         }
         // The generation refuses an order that is being prepared with the details from before.
@@ -675,7 +700,7 @@ impl SellerApps {
         .execute(&mut **tx)
         .await
         .map_err(unavailable)?;
-        Ok((bitcoin, usdt))
+        Ok(Some(switched))
     }
 
     /// Goes on with the addresses of `account` where they stopped, or begins with its first one if
@@ -861,6 +886,17 @@ pub(super) struct StoredSeller {
     pub(super) label: String,
     pub(super) bitcoin_account: Option<BitcoinAccount>,
     pub(super) usdt_address: Option<UsdtAddress>,
+}
+
+/// What changes for a seller when their app is connected.
+struct Switched {
+    creator_id: Uuid,
+    /// The app has only joined now.
+    new_app: bool,
+    /// The account is another than before.
+    bitcoin: bool,
+    /// So is the USDT address.
+    usdt: bool,
 }
 
 #[derive(Serialize, Deserialize)]

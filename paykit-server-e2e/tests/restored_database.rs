@@ -8,6 +8,7 @@ use std::sync::{
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
+use bitcoin::{OutPoint, Txid, hashes::Hash};
 use orders::{
     AMOUNT, BITCOIN, HOUR, Payment, ask, assert_order, damage_record, invoices, lock, locks_order,
     locks_order_v2, market, now, pay_with, prepared_order, prove_payment_of, receipted, references,
@@ -20,7 +21,7 @@ use paykit_sdk_v02::{
 use paykit_server::{
     application::{
         create_invoice::derive_bip84_p2wpkh_address,
-        marketplace_preparation::PrepareMarketplaceRequest,
+        marketplace_preparation::{PrepareMarketplaceRequest, PrepareMarketplaceService},
         payment_request_status::PaymentRequestStatusOperations,
     },
     bitcoin::{ObservationTarget, ObservedOutput},
@@ -30,19 +31,20 @@ use paykit_server::{
         locks::{CreatorPubky, parse_bundle_id},
         receiving::USDT_ENDPOINT,
     },
-    persistence::identity_key,
+    persistence::{MarketplaceActivationInput, identity_key},
     seller_app::SellerAppError,
     seller_connections::seller_preparation,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
+    seller_setup::SellerSetupError,
     startup::initialize_database,
-    workers::observer::{ElectrumPort, ObserverError},
+    workers::observer::{ElectrumPort, ObserverError, observe_marketplace_once_at},
 };
 use pubky_dispatch_client::{
     app::HomeserverReader,
     transport::{BoxFuture, TransportError},
 };
-use sellers::{Buyer, SellerWallet, World, account, run, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Notify;
@@ -60,32 +62,109 @@ mod usdt;
 const BUNDLE: &str = "000G40R40M30E209185GR38E1W";
 const DAY_MS: u64 = 24 * 60 * 60 * 1_000;
 
-/// A chain on which nobody has paid. It can be away.
+/// A chain with a payment to each of these addresses. It can be away.
 #[derive(Default)]
-struct Chain(AtomicBool);
+struct Chain {
+    paid: Mutex<Vec<String>>,
+    away: AtomicBool,
+}
 
 #[async_trait]
 impl ElectrumPort for Chain {
     async fn observations(
         &self,
-        _: &[ObservationTarget],
+        targets: &[ObservationTarget],
     ) -> Result<Vec<ObservedOutput>, ObserverError> {
-        if self.0.load(Ordering::SeqCst) {
+        if self.away.load(Ordering::SeqCst) {
             return Err(ObserverError::Unavailable);
         }
-        Ok(Vec::new())
+        let paid = self.paid.lock().unwrap();
+        let asked = |address: &&String| targets.iter().any(|target| target.address() == *address);
+        let paid = (1..).zip(paid.iter()).filter(|(_, paid)| asked(paid));
+        let outputs = paid.map(|(transaction, address)| ObservedOutput {
+            network: BitcoinNetwork::Regtest,
+            address: address.clone(),
+            outpoint: OutPoint::new(Txid::from_byte_array([transaction; 32]), 0),
+            sats: AMOUNT,
+            confirmations: 1,
+            block_time: Some(now()),
+            present: true,
+        });
+        Ok(outputs.collect())
     }
 }
 
-/// The server starts again, and the operator says that the database was put back by this time.
-async fn start(world: &mut World, chain: &Arc<Chain>, restored_at: &str) -> Arc<SellerOrders> {
-    let mut config = world.config();
-    config.set_database_restored_at(restored_at).unwrap();
-    initialize_database(&config).await.unwrap();
+impl Chain {
+    fn pay(&self, address: String) {
+        self.paid.lock().unwrap().push(address);
+    }
+
+    fn set_away(&self, away: bool) {
+        self.away.store(away, Ordering::SeqCst);
+    }
+}
+
+/// An address of the seller's account.
+fn address_of(seller: &SellerWallet, index: i64) -> String {
+    let account = stored_account(&seller.account);
+    let network = &BitcoinNetwork::Regtest;
+    derive_bip84_p2wpkh_address(&account.xpub, account.account_index, network, index).unwrap()
+}
+
+/// The buyer orders something at the shop, with the next address of the seller's account.
+async fn order_something(world: &World, seller: &SellerWallet, buyer: &Buyer) -> Uuid {
+    let creator = &seller.creator;
+    let preparation = preparation(world, Arc::clone(&world.setups.feeds));
+    let order = preparation.prepare(purchase(creator, buyer, Uuid::new_v4()));
+    let order = MarketplaceActivationInput {
+        creator,
+        invoice_id: order.await.unwrap().invoice_id(),
+        amount: AMOUNT,
+        asset: CriterionAsset::Btc,
+    };
+    let activated = shop(world).activate(order).await.unwrap();
+    activated.unwrap().invoice_id()
+}
+
+fn preparation(world: &World, feeds: Arc<SellerFeeds>) -> PrepareMarketplaceService {
+    let network = BitcoinNetwork::Regtest;
+    seller_preparation(
+        feeds,
+        Arc::new(shop(world)),
+        &world.config().paykit,
+        network,
+    )
+    .with_request_deadline(HOUR)
+}
+
+fn purchase(creator: &CreatorPubky, buyer: &Buyer, id: Uuid) -> PrepareMarketplaceRequest {
+    PrepareMarketplaceRequest {
+        creator: creator.clone(),
+        reader: buyer.reader.clone(),
+        reference: id.to_string(),
+        amount: AMOUNT,
+        asset: CriterionAsset::Btc,
+        accepted_assets: None,
+        operation_id: id.to_string(),
+        payment_window_seconds: HOUR.as_secs(),
+        description: None,
+    }
+}
+
+/// The server starts again.
+fn start_on(world: &mut World, chain: &Arc<Chain>) -> Arc<SellerOrders> {
     let feeds = SellerFeeds::new(world.host());
     let feeds = feeds.with_chain(Arc::clone(chain) as _, BitcoinNetwork::Regtest);
     world.setups.feeds = Arc::new(feeds);
     orders::orders(world)
+}
+
+/// The same, and the operator says that the database was put back by this time.
+async fn start(world: &mut World, chain: &Arc<Chain>, restored_at: &str) -> Arc<SellerOrders> {
+    let mut config = world.config();
+    config.set_database_restored_at(restored_at).unwrap();
+    initialize_database(&config).await.unwrap();
+    start_on(world, chain)
 }
 
 /// The database is put back to the last copy, and the server starts with it.
@@ -212,7 +291,7 @@ fn a_seller_sends_nothing_until_they_are_restored() {
         world.put_back().await;
         let restored_at = now().format(&Rfc3339).unwrap();
         let chain = Arc::<Chain>::default();
-        chain.0.store(true, Ordering::SeqCst);
+        chain.set_away(true);
         // Whether an address is used isn't known, also after another start.
         for _ in 0..2 {
             let orders = start(&mut world, &chain, &restored_at).await;
@@ -233,7 +312,7 @@ fn a_seller_sends_nothing_until_they_are_restored() {
         ));
         assert_order(&world, new, "queued", None).await;
 
-        chain.0.store(false, Ordering::SeqCst);
+        chain.set_away(false);
         orders.feeds().read_quiet_sellers().await.unwrap();
         assert_eq!(restores_due(&world).await, 0);
         assert_eq!(world.next_address().await, 1 + 20);
@@ -300,15 +379,8 @@ async fn market_with_a_lost_account(world: &mut World) -> (SellerWallet, Buyer) 
     world.back_up().await;
     seller.account = account(1);
     world.connect_again(&mut seller).await;
-    let now_theirs = stored_account(&seller.account);
-    let address = derive_bip84_p2wpkh_address(
-        &now_theirs.xpub,
-        now_theirs.account_index,
-        &BitcoinNetwork::Regtest,
-        2,
-    );
     let orders = orders::orders(world);
-    lost_order(&orders, &seller.creator, &buyer, &address.unwrap()).await;
+    lost_order(&orders, &seller.creator, &buyer, &address_of(&seller, 2)).await;
     (seller, buyer)
 }
 
@@ -346,6 +418,97 @@ fn an_account_that_the_copy_lacks_uses_no_address_again_either() {
         let indexes = sqlx::query_scalar("SELECT DISTINCT index FROM next_addresses");
         let indexes: Vec<i64> = indexes.fetch_all(world.database.pool()).await.unwrap();
         assert_eq!(indexes, [2 + 1]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The app doesn't know every payment to such an account either.
+#[test]
+fn a_paid_address_of_an_account_that_the_copy_lacks_is_left_out() {
+    run(async |mut world| {
+        let (mut seller, _) = market_with_a_lost_account(&mut world).await;
+        world.put_back().await;
+        let restored_at = now().format(&Rfc3339).unwrap();
+        let chain = Arc::<Chain>::default();
+        chain.pay(address_of(&seller, 4));
+        let orders = start(&mut world, &chain, &restored_at).await;
+        assert!(orders.feeds().read(&seller.creator).await.unwrap().0);
+        assert_eq!(world.next_address().await, 20);
+        world.connect_again(&mut seller).await;
+        assert_eq!(world.next_address().await, 4 + 1 + 20);
+        world.database.cleanup().await;
+    });
+}
+
+/// They get a new label, so their app knows none of the lost orders. That can also be long after
+/// everybody else was restored.
+#[test]
+fn a_seller_whom_the_copy_lacks_uses_no_paid_address_again() {
+    run(async |mut world| {
+        world.back_up().await;
+        let (mut seller, buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        for _ in 0..3 {
+            order_something(&world, &seller, &buyer).await;
+        }
+        orders.send(&creator).await.unwrap();
+        let chain = Arc::<Chain>::default();
+        chain.pay(address_of(&seller, 1));
+
+        world.put_back().await;
+        start_on(&mut world, &chain);
+        seller.remove(seller.app()).await;
+        world.connect(&mut seller).await;
+        let mut new = Vec::new();
+        for _ in 0..2 {
+            new.push(order_something(&world, &seller, &buyer).await);
+        }
+        let shop = shop(&world);
+        let targets = shop.observation_targets_at(now()).await.unwrap();
+        let network = &BitcoinNetwork::Regtest;
+        observe_marketplace_once_at(chain.as_ref(), &shop, network, &targets, now())
+            .await
+            .unwrap();
+        for id in new {
+            let [_, payment] = shop_status(&world, &creator, id).await;
+            assert_eq!(payment, "undetected");
+        }
+        assert_eq!(world.next_address().await, 1 + 1 + 20 + 2);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_connects_only_once_the_chain_can_be_read() {
+    run(async |mut world| {
+        let chain = Arc::<Chain>::default();
+        chain.set_away(true);
+        let feeds = Arc::clone(start_on(&mut world, &chain).feeds());
+        let mut seller = world.seller("seller", 0).await;
+        let creator = seller.creator.clone();
+        let mut setup = world.begin(None).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+        assert_eq!(feeds.resume().await.unwrap(), 1);
+        chain.set_away(false);
+        // Also without the seller.
+        assert_eq!(feeds.resume().await.unwrap(), 0);
+        world.assert_one_working_app().await;
+
+        // A renewal alone changes no address.
+        chain.set_away(true);
+        world.connect_again(&mut seller).await;
+        let accounts = [0, 1].map(|index| Some(stored_account(&account(index))));
+        seller.account = account(1);
+        let mut setup = world.begin(Some(&creator)).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+        let stored = async || world.stored(&creator).await.unwrap().bitcoin_account;
+        assert_eq!(stored().await, accounts[0]);
+        chain.set_away(false);
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        assert_eq!(stored().await, accounts[1]);
         world.database.cleanup().await;
     });
 }
@@ -407,21 +570,8 @@ fn an_order_whose_buyer_is_looked_up_while_the_seller_connects_uses_no_address_a
         .execute(world.database.pool())
         .await
         .unwrap();
-        let config = world.config();
-        let network = BitcoinNetwork::Regtest;
-        let shop = seller_preparation(feeds, Arc::new(shop(&world)), &config.paykit, network)
-            .with_request_deadline(HOUR);
-        let order = shop.prepare(PrepareMarketplaceRequest {
-            creator: creator.clone(),
-            reader: buyer.reader.clone(),
-            reference: Uuid::new_v4().to_string(),
-            amount: 50_000,
-            asset: CriterionAsset::Btc,
-            accepted_assets: None,
-            operation_id: "order".to_owned(),
-            payment_window_seconds: HOUR.as_secs(),
-            description: None,
-        });
+        let shop = preparation(&world, feeds);
+        let order = shop.prepare(purchase(&creator, &buyer, Uuid::new_v4()));
         let connected = async {
             homeserver.asked.notified().await;
             let connecting = world.connect_again(&mut seller);
@@ -619,7 +769,7 @@ fn an_app_stays_open_until_it_is_restored() {
         world.put_back().await;
         let restored_at = now().format(&Rfc3339).unwrap();
         let chain = Arc::<Chain>::default();
-        chain.0.store(true, Ordering::SeqCst);
+        chain.set_away(true);
         let orders = start(&mut world, &chain, &restored_at).await;
         let opening = async || {
             sqlx::query_scalar::<_, Uuid>("SELECT writer FROM seller_apps")
@@ -631,7 +781,7 @@ fn an_app_stays_open_until_it_is_restored() {
         let first = opening().await;
         orders.feeds().read_quiet_sellers().await.unwrap();
         assert_eq!(restores_due(&world).await, 1);
-        chain.0.store(false, Ordering::SeqCst);
+        chain.set_away(false);
         orders.feeds().read_quiet_sellers().await.unwrap();
         assert_eq!(restores_due(&world).await, 0);
         assert_eq!(opening().await, first);
