@@ -49,6 +49,8 @@ const UPKEEP: Duration = Duration::from_secs(60);
 const TURN: Duration = Duration::from_secs(15);
 /// After how long an app is tried again of which the server couldn't tell whether it can be used.
 const TRIED_AGAIN: Duration = Duration::from_secs(10);
+/// How long the server does nothing for the orders of an app whose state it couldn't read.
+const UNREADABLE_FOR: Duration = Duration::from_secs(10 * 60);
 /// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
 /// take 15 seconds.
 const FAILED_READS: u32 = 5;
@@ -143,13 +145,20 @@ enum Unusable {
     Certificate,
 }
 
+/// An app that could do nothing the last time.
+struct Noted {
+    seller: CreatorPubky,
+    why: Unusable,
+    at: Instant,
+}
+
 pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
     sendings: Sendings,
-    /// The apps that could do nothing the last time, and their sellers. It isn't stored, so another
-    /// version still serves them.
-    unusable: StdMutex<HashMap<Uuid, (CreatorPubky, Unusable)>>,
+    /// The apps that could do nothing the last time. It isn't stored, so another version still serves
+    /// them.
+    unusable: StdMutex<HashMap<Uuid, Noted>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -733,8 +742,8 @@ impl SellerFeeds {
         let unusable = lock(&self.unusable);
         let refused = unusable
             .values()
-            .filter(|(_, why)| *why == Unusable::Certificate);
-        refused.map(|(creator, _)| creator.clone()).collect()
+            .filter(|noted| noted.why == Unusable::Certificate);
+        refused.map(|noted| noted.seller.clone()).collect()
     }
 
     /// How many sellers have to connect again because this version can't use the state or the
@@ -754,7 +763,15 @@ impl SellerFeeds {
     }
 
     fn why_unusable(&self, app: Uuid) -> Option<Unusable> {
-        lock(&self.unusable).get(&app).map(|(_, why)| *why)
+        lock(&self.unusable).get(&app).map(|noted| noted.why)
+    }
+
+    /// Whether this version couldn't read the state of this app a moment ago, so that it's no use to try
+    /// again already.
+    pub(crate) fn was_unreadable(&self, app: Uuid) -> bool {
+        lock(&self.unusable).get(&app).is_some_and(|noted| {
+            noted.why == Unusable::State && noted.at.elapsed() < UNREADABLE_FOR
+        })
     }
 
     /// Drops what is noted about apps that have ended, or whose place another one has taken.
@@ -784,11 +801,16 @@ impl SellerFeeds {
         } else {
             if result.is_ok() {
                 // Whatever app the seller had before, they have this one now.
-                lock(&self.unusable).retain(|_, (seller, _)| seller != creator);
+                lock(&self.unusable).retain(|_, noted| noted.seller != *creator);
             }
             return;
         };
-        lock(&self.unusable).insert(app, (creator.clone(), why));
+        let noted = Noted {
+            seller: creator.clone(),
+            why,
+            at: Instant::now(),
+        };
+        lock(&self.unusable).insert(app, noted);
     }
 
     /// Closes every app that nobody has used for `idle`, unless it is still being restored, and

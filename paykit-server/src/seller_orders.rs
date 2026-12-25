@@ -122,7 +122,8 @@ impl SellerOrders {
     ) -> Result<(), PersistenceError> {
         self.requests.expire().await?;
         for app in self.requests.apps_with_work().await? {
-            if self.served().values().any(|seller| seller.app == app) {
+            let served = self.served().values().any(|seller| seller.app == app);
+            if served || self.feeds.was_unreadable(app) {
                 continue;
             }
             // One seller who can't be loaded holds up nobody else.
