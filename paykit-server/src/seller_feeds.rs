@@ -1004,7 +1004,7 @@ async fn record_news(
     {
         app.recorded = answers;
     }
-    requests.take_transfers(&credited).await?;
+    requests.take_transfers(creator, &credited).await?;
     app.proven = proven;
     // Another app of the seller can have credited a transfer. And what waits in this one can still
     // become a credit, so until then a missing receipt says nothing.

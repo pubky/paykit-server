@@ -119,24 +119,57 @@ impl StoredProof {
         .map_err(|_| PersistenceError::Unavailable)
     }
 
-    /// Records that Paykit has credited this transfer, named by its hash, to a request that no order
-    /// here is paid with: that of a canceled `order`, or one without an order. No other order gets it
-    /// any more, also not one whose credit has just started: Paykit still asks the server whether the
-    /// transfer pays that one.
+    /// Whether the transfer that this order's proof names has paid another seller, so that it doesn't
+    /// belong to the order, although this seller's app has credited it too: it doesn't know the others.
+    /// The transfer is locked by [`Self::lock_transfer`].
+    pub(super) async fn paid_another_seller(
+        tx: &mut Transaction<'_, Postgres>,
+        outbox_id: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                 WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND theirs.creator_id <> outbox.creator_id
+                   AND (other.credited OR other.credited_elsewhere)
+             ) OR EXISTS (
+                 SELECT 1 FROM usdt_transfers_taken taken
+                 WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
+                   AND taken.creator_id <> outbox.creator_id
+             )
+             FROM usdt_proofs proof JOIN outbox ON outbox.id = proof.outbox_id
+             WHERE proof.outbox_id = $1",
+        )
+        .bind(outbox_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)
+    }
+
+    /// Records that Paykit has credited this transfer, named by its hash, to a request of the seller
+    /// `creator_id` that no order here is paid with: that of a canceled `order`, or one without an
+    /// order. No other order gets it any more, also not one whose credit has just started: Paykit still
+    /// asks the server whether the transfer pays that one.
+    ///
+    /// After a restore the seller's order may only not be linked to its request yet. It still gets its
+    /// credit then. A transfer that another seller has stays theirs.
     ///
     /// Outside of a transaction, or with the transfer locked by [`Self::lock_transfer`]. Otherwise an
     /// order that is looked at meanwhile misses this.
     pub(super) async fn take_transfer(
         database: &mut PgConnection,
         transfer: &[u8],
+        creator_id: Uuid,
         order: Option<Uuid>,
     ) -> Result<(), PersistenceError> {
         sqlx::query(
-            "INSERT INTO usdt_transfers_taken AS taken (transfer_lookup_hash, outbox_id)
-             VALUES ($1, $2) ON CONFLICT (transfer_lookup_hash)
-             DO UPDATE SET outbox_id = COALESCE(taken.outbox_id, EXCLUDED.outbox_id)",
+            "INSERT INTO usdt_transfers_taken AS taken (transfer_lookup_hash, creator_id, outbox_id)
+             VALUES ($1, $2, $3) ON CONFLICT (transfer_lookup_hash)
+             DO UPDATE SET outbox_id = COALESCE(taken.outbox_id, EXCLUDED.outbox_id)
+                 WHERE taken.creator_id = EXCLUDED.creator_id",
         )
         .bind(transfer)
+        .bind(creator_id)
         .bind(order)
         .execute(&mut *database)
         .await

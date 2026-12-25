@@ -206,6 +206,26 @@ async fn hold_back(world: &World, id: Uuid) {
     .unwrap();
 }
 
+/// The server can record nothing about an order until [`allow_changes_of_orders`].
+async fn refuse_changes_of_orders(world: &World) {
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+         BEGIN
+             RAISE EXCEPTION 'refused';
+         END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE ON outbox
+             FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .execute(world.database.pool())
+    .await
+    .unwrap();
+}
+
+async fn allow_changes_of_orders(world: &World) {
+    let allow = sqlx::query("DROP TRIGGER refuse ON outbox");
+    allow.execute(world.database.pool()).await.unwrap();
+}
+
 /// An order that no copy has: its request names this address.
 async fn lost_order(orders: &Orders, creator: &CreatorPubky, buyer: &Buyer, address: &str) {
     let amount = PaymentAmount {
@@ -842,24 +862,13 @@ fn an_app_is_restored_only_once_all_it_tells_is_recorded() {
         orders.send(creator).await.unwrap();
 
         let (orders, _) = start_restored(&mut world).await;
-        sqlx::raw_sql(
-            "CREATE FUNCTION refuse() RETURNS TRIGGER LANGUAGE plpgsql AS $$
-             BEGIN
-                 RAISE EXCEPTION 'refused';
-             END $$;
-             CREATE TRIGGER refuse BEFORE UPDATE ON outbox
-                 FOR EACH ROW EXECUTE FUNCTION refuse()",
-        )
-        .execute(world.database.pool())
-        .await
-        .unwrap();
+        refuse_changes_of_orders(&world).await;
         for _ in 0..2 {
             assert!(!orders.feeds().read(creator).await.unwrap().0);
             assert_eq!(restores_due(&world).await, 1);
             assert_eq!(world.next_address().await, 1);
         }
-        let allow = sqlx::query("DROP TRIGGER refuse ON outbox");
-        allow.execute(world.database.pool()).await.unwrap();
+        allow_changes_of_orders(&world).await;
         assert!(orders.feeds().read(creator).await.unwrap().0);
         assert_eq!(restores_due(&world).await, 0);
         assert_eq!(world.next_address().await, 1 + 20);
@@ -1175,6 +1184,41 @@ fn a_transfer_that_was_credited_to_a_lost_order_pays_no_other_seller() {
         let mut receipts = receipted(&mut market.buyer).await;
         receipts.sort();
         assert_eq!(receipts, ["credited", "credited later"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The server hears that the transfer is taken before it can record for which order. The seller's own
+/// order still gets it.
+#[test]
+fn an_order_is_paid_once_its_restored_app_has_found_the_request() {
+    run(async |mut world| {
+        let (mut market, orders) = SharedAddress::new(&mut world).await;
+        let creator = market.first.creator.clone();
+        let id = usdt_order(&world, &creator, &market.buyer, "order").await;
+        world.back_up().await;
+        orders.send(&creator).await.unwrap();
+        let sent = market.pay("order").await;
+        market.report(&world, true, "order", sent).await;
+        market.settle(&world, &orders, true).await;
+        assert_eq!(receipted(&mut market.buyer).await, ["order"]);
+
+        let (orders, _) = start_restored(&mut world).await;
+        refuse_changes_of_orders(&world).await;
+        assert!(!orders.read(&creator).await);
+        assert_order(&world, id, "sending", None).await;
+        let taken = "SELECT outbox_id FROM usdt_transfers_taken";
+        let taken: Vec<Option<Uuid>> = sqlx::query_scalar(taken)
+            .fetch_all(world.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(taken, [None]);
+
+        allow_changes_of_orders(&world).await;
+        assert!(orders.read(&creator).await);
+        look(&world, &market.arbitrum).await;
+        assert!(seen(&world, &creator, id).await.paid);
+        assert_eq!(receipted(&mut market.buyer).await, ["order"]);
         world.database.cleanup().await;
     });
 }

@@ -859,10 +859,11 @@ impl SellerRequests {
         .map_err(unavailable)
     }
 
-    /// Records the transfers that Paykit has credited to these requests, if there is no order for them
-    /// here. They pay no other order then.
+    /// Records the transfers that Paykit has credited to these requests of the seller, if there is no
+    /// order for them here. They pay no other order then.
     pub async fn take_transfers(
         &self,
+        creator: &CreatorPubky,
         credited: &[([u8; 32], ProvenTransfer)],
     ) -> Result<(), PersistenceError> {
         if credited.is_empty() {
@@ -870,13 +871,22 @@ impl SellerRequests {
         }
         let requests: Vec<_> = credited.iter().map(|(request, _)| *request).collect();
         let without_order = self.without_order(&requests).await?;
+        if without_order.is_empty() {
+            return Ok(());
+        }
+        let creator_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM creators WHERE creator_lookup_hash = $1")
+                .bind(self.hash(creator).as_bytes().as_slice())
+                .fetch_one(&self.pool)
+                .await
+                .map_err(unavailable)?;
         for (request, transfer) in credited {
             if !without_order.contains(request) {
                 continue;
             }
             let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
             let mut database = self.pool.acquire().await.map_err(unavailable)?;
-            StoredProof::take_transfer(&mut database, named.as_bytes(), None).await?;
+            StoredProof::take_transfer(&mut database, named.as_bytes(), creator_id, None).await?;
         }
         Ok(())
     }
@@ -1249,6 +1259,10 @@ impl SellerRequests {
                 .map_err(unavailable)?;
         }
         StoredProof::lock_transfer(&mut tx, id).await?;
+        // Neither does the order count with that, nor does a canceled one show it.
+        if credited && StoredProof::paid_another_seller(&mut tx, id).await? {
+            return Ok(false);
+        }
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
@@ -1258,16 +1272,7 @@ impl SellerRequests {
                    WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                      AND (other.crediting OR theirs.creator_id <> outbox.creator_id
                           AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
-               )))
-               AND NOT ($2 AND EXISTS (
-                   SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
-                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
-                     AND theirs.creator_id <> outbox.creator_id
-                     AND (other.credited OR other.credited_elsewhere OR EXISTS (
-                         SELECT 1 FROM usdt_transfers_taken taken
-                         WHERE taken.outbox_id = other.outbox_id
-                     ))
-               ))",
+               )))",
         )
         .bind(id)
         .bind(credited)
@@ -1305,16 +1310,17 @@ impl SellerRequests {
             .await
             .map_err(unavailable)?;
         } else if credited {
-            let of_canceled: Option<Vec<u8>> = sqlx::query_scalar(
-                "SELECT transfer_lookup_hash FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+            let of_canceled: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
+                "SELECT transfer_lookup_hash, creator_id
+                 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
                  WHERE outbox_id = $1 AND canceled_at IS NOT NULL",
             )
             .bind(id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(unavailable)?;
-            if let Some(transfer) = of_canceled {
-                StoredProof::take_transfer(&mut tx, &transfer, Some(id)).await?;
+            if let Some((transfer, creator_id)) = of_canceled {
+                StoredProof::take_transfer(&mut tx, &transfer, creator_id, Some(id)).await?;
             }
         }
         tx.commit().await.map_err(unavailable)?;
