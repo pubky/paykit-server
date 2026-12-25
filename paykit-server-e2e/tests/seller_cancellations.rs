@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, HOUR, Payment, ask, assert_order, market, now, owed, pass_pause, pay, pay_with,
+    AMOUNT, HOUR, Orders, Payment, ask, assert_order, market, now, owed, pass_pause, pay, pay_with,
     prepared_order, proof, receipted, references, restarted, shop_order, shop_status, usdt_order,
 };
 use paykit_sdk_v02::{PaykitError, RequestStatus};
@@ -94,6 +94,18 @@ async fn owed_held_back(world: &World) {
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+/// The first message to the buyer about this order doesn't get through, and the second try does.
+async fn give_at_second_try(world: &World, orders: &Orders, creator: &CreatorPubky, id: Uuid) {
+    world.dispatch.unreachable("POST", "/inbox");
+    orders.give(creator).await.unwrap();
+    assert_eq!(world.dispatch.faults_left(), 0);
+    assert!(owed(world, id).await.is_some());
+
+    pass_pause(world).await;
+    orders.give(creator).await.unwrap();
+    assert_eq!(owed(world, id).await, None);
 }
 
 /// What the buyer's app shows of each request, by the references of their orders.
@@ -808,6 +820,38 @@ fn a_receipt_on_its_way_to_another_buyer_holds_up_no_cancellation() {
         orders.give(creator).await.unwrap();
         payment.seen(&world, None, now()).await;
         cancel(&world, creator, unfit).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Such a payment holds up all requests that wait in the seller's app.
+#[test]
+fn a_payment_in_no_block_holds_up_no_receipt_or_cancellation_of_another_buyer() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &buyer, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "paid").await;
+        world.setups.feeds.read(creator).await.unwrap();
+        let canceled = shop_order(&world, creator, &buyer, "canceled", HOUR).await;
+        let unconfirmed = shop_order(&world, creator, &stranger, "unconfirmed", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, unconfirmed, "waiting_for_buyer", Some("proposed")).await;
+        let payment = Payment(1, &[("unconfirmed", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        let refused = refusal(&world, creator, unconfirmed, "cancel").await;
+        assert_eq!(refused, "payment_detected");
+
+        cancel(&world, creator, canceled).await;
+        give_at_second_try(&world, &orders, creator, canceled).await;
+        let payment = Payment(2, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        give_at_second_try(&world, &orders, creator, paid).await;
+        let canceled = ("canceled".to_owned(), RequestStatus::Cancelled);
+        assert!(shown(&mut buyer).await.contains(&canceled));
+        assert_eq!(receipted(&mut buyer).await, ["paid"]);
         world.database.cleanup().await;
     });
 }
