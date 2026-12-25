@@ -816,7 +816,7 @@ fn an_order_with_a_proof_is_not_asked_for_again() {
             assert!(requests.undelivered(creator).await.unwrap().is_empty());
             assert!(
                 requests
-                    .ended_undelivered(creator, None)
+                    .ended_undelivered(world.apps().await[0].0, None)
                     .await
                     .unwrap()
                     .is_empty()

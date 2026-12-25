@@ -62,6 +62,11 @@ pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
     owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
     next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()";
 
+/// The app that the seller of a row of `outbox` has now. It is noted with a request that it sends, or
+/// may have sent.
+const PRESENT_APP: &str =
+    "(SELECT id FROM seller_apps WHERE seller_apps.creator_id = outbox.creator_id)";
+
 /// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the deadlines
 /// work.
 const OPEN_REQUESTS: &str = "open_orders AS (
@@ -102,13 +107,16 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
 /// The requests whose buyer is owed something, next to [`PAID_ORDERS`]. What a Bitcoin payment
 /// brings about is due only while that is in a block, but a receipt that was issued always is. For
 /// a USDT transfer the receipt comes first: it is Paykit's credit, which makes the order paid. Once
-/// Paykit has been asked for that, it is due, whatever becomes of the transfer. The `owed_requests`
-/// are those for which the server can send something now, because no earlier try failed a moment
-/// ago.
+/// Paykit has been asked for that, it is due, whatever becomes of the transfer. `app_removed`: the
+/// seller has removed the app that sent the request. The `owed_requests` are those for which the server
+/// can send something now, because no earlier try failed a moment ago.
 const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
            outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
-           outbox.owed = 'receipt' AND NOT proof.credited AS uncredited
+           outbox.owed = 'receipt' AND NOT proof.credited AS uncredited,
+           NOT EXISTS (
+               SELECT 1 FROM seller_apps WHERE id = outbox.seller_app_id
+           ) AS app_removed
     FROM outbox LEFT JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
     WHERE outbox.owed IS NOT NULL
       AND CASE
@@ -235,6 +243,8 @@ pub struct OwedRequest {
     pub canceled: bool,
     /// Whether Paykit still has to credit a USDT transfer to it.
     pub uncredited: bool,
+    /// Whether the seller has removed the app that sent it. The present one may not know it.
+    pub app_removed: bool,
 }
 
 /// How often Paykit can refuse to credit a USDT transfer, within about 45 minutes. After that the
@@ -244,14 +254,14 @@ pub(super) const CREDIT_REFUSALS: i32 = 9;
 
 /// The stored form of an [`OwedRequest`]. The hash is missing until it's known whether the request
 /// went out, and what is owed also until the order is canceled or paid.
-type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, bool);
+type OwedRow = (Uuid, Option<Vec<u8>>, Option<String>, bool, bool, bool);
 
 /// The stored form of a request that has ended, with the message that it went out with.
 type EndedRow = (Option<String>, Uuid, Option<Vec<u8>>, Option<String>, bool);
 
 impl OwedRequest {
     fn read(row: OwedRow) -> Result<Option<Self>, PersistenceError> {
-        let (id, Some(request_hash), Some(owed), canceled, uncredited) = row else {
+        let (id, Some(request_hash), Some(owed), canceled, uncredited, app_removed) = row else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -260,6 +270,7 @@ impl OwedRequest {
             owed: Owed::parse(&owed)?,
             canceled,
             uncredited,
+            app_removed,
         }))
     }
 }
@@ -301,7 +312,7 @@ impl SellerRequests {
         sqlx::query(&format!(
             "UPDATE outbox
              SET status = 'sending', next_attempt_at = '{WITHHELD}',
-                 claim_token = GEN_RANDOM_UUID(), updated_at = NOW()
+                 claim_token = GEN_RANDOM_UUID(), seller_app_id = {PRESENT_APP}, updated_at = NOW()
              WHERE (({UNSENT}) OR ({UNCLEAR})) AND creator_id IN ({READ_BEFORE})"
         ))
         .bind(at)
@@ -402,12 +413,12 @@ impl SellerRequests {
             ("permanently_failed", Some(EXPIRED))
         };
         let token = Uuid::new_v4();
-        sqlx::query(
+        sqlx::query(&format!(
             "UPDATE outbox
              SET status = $2, claim_token = $3, next_attempt_at = NOW(), error_class = $4,
-                 updated_at = NOW()
-             WHERE id = $1",
-        )
+                 seller_app_id = {PRESENT_APP}, updated_at = NOW()
+             WHERE id = $1"
+        ))
         .bind(id)
         .bind(status)
         .bind(token)
@@ -989,7 +1000,8 @@ impl SellerRequests {
     pub async fn owed(&self, creator: &CreatorPubky) -> Result<Vec<OwedRequest>, PersistenceError> {
         let rows = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
-             SELECT owed_requests.id, request_hash, owed, canceled, COALESCE(uncredited, FALSE)
+             SELECT owed_requests.id, request_hash, owed, canceled, COALESCE(uncredited, FALSE),
+                    app_removed
              FROM owed_requests JOIN creators ON creators.id = creator_id
              WHERE creators.creator_lookup_hash = $1
              ORDER BY owed_requests.next_attempt_at, owed_requests.id"
@@ -1011,7 +1023,7 @@ impl SellerRequests {
         let rows = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
              SELECT due_requests.id, due_requests.request_hash, due_requests.owed, canceled,
-                    COALESCE(uncredited, FALSE)
+                    COALESCE(uncredited, FALSE), app_removed
              FROM due_requests
              JOIN outbox ON outbox.id = due_requests.id
              JOIN creators ON creators.id = outbox.creator_id
@@ -1029,7 +1041,7 @@ impl SellerRequests {
         read_owed(rows)
     }
 
-    /// The requests of the seller's canceled and paid orders that may still wait in the app, each with
+    /// The requests of canceled and paid orders that may still wait in this `app` of a seller, each with
     /// its message once that is known. With a `buyer`, only theirs. `None` instead of a request stands
     /// for one that can't be canceled yet: it may have gone out, which has to be found out
     /// first, or its payment has been seen but is in no block, and may still be undone, or that was
@@ -1039,7 +1051,7 @@ impl SellerRequests {
     /// buyer to pay again.
     pub async fn ended_undelivered(
         &self,
-        creator: &CreatorPubky,
+        app: Uuid,
         buyer: Option<&[u8; 32]>,
     ) -> Result<Vec<(Option<String>, Option<OwedRequest>)>, PersistenceError> {
         let buyer = buyer.map(|buyer| identity_lookup_hash(&self.crypto, buyer));
@@ -1049,8 +1061,7 @@ impl SellerRequests {
                     outbox.canceled_at IS NOT NULL
              FROM open_orders
              JOIN outbox ON outbox.id = open_orders.id
-             JOIN creators ON creators.id = outbox.creator_id
-             WHERE creators.creator_lookup_hash = $1 AND ($2::BYTEA IS NULL OR buyer = $2)
+             WHERE outbox.seller_app_id = $1 AND ($2::BYTEA IS NULL OR buyer = $2)
                AND (outbox.status IN ('sent', 'waiting_for_buyer')
                         AND (outbox.owed IN ('cancellation', 'closing')
                              OR outbox.id IN (SELECT id FROM open_requests)
@@ -1059,7 +1070,7 @@ impl SellerRequests {
                     OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN})
                     OR {UNDECIDED} AND outbox.outdated)"
         ))
-        .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(app)
         .bind(buyer.as_ref().map(|buyer| buyer.as_bytes().as_slice()))
         .fetch_all(&self.pool)
         .await
@@ -1068,7 +1079,7 @@ impl SellerRequests {
             .map(|(message, id, hash, owed, canceled)| {
                 Ok((
                     message,
-                    OwedRequest::read((id, hash, owed, canceled, false))?,
+                    OwedRequest::read((id, hash, owed, canceled, false, false))?,
                 ))
             })
             .collect()
@@ -1355,16 +1366,17 @@ impl SellerRequests {
     }
 
     /// Records that Paykit doesn't credit the payment of a request, although it could ask the
-    /// seller's Dispatch. That can pass, so it is asked again, for a USDT transfer until it has
-    /// refused nine times. `false`, and nothing recorded, if a later opening than `store` has taken
-    /// over the seller's app: this one may not know the request.
+    /// seller's Dispatch, or doesn't know the request. That can pass, so it is asked again, unless it
+    /// is `over`, and for a USDT transfer until it has refused nine times. `false`, and nothing
+    /// recorded, if a later opening than `store` has taken over the seller's app: this one may not
+    /// know the request.
     pub async fn refused(
         &self,
         store: &SellerAppStore,
         request: &OwedRequest,
+        mut over: bool,
     ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let mut over = false;
         if request.uncredited {
             // Before the proof, as a cancellation does.
             sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")

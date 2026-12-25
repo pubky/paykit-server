@@ -571,7 +571,9 @@ fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
         // It holds up no other order, and a payment at its address counts.
         offer(&world, &orders, &creator, &buyer, ["new"]).await;
         let requests = world.setups.feeds.host().requests();
-        let ended = requests.ended_undelivered(&creator, None).await;
+        let ended = requests
+            .ended_undelivered(world.apps().await[0].0, None)
+            .await;
         assert!(ended.unwrap().is_empty());
         let payment = Payment(1, &[("order", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;

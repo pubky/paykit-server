@@ -215,10 +215,10 @@ impl SellerOrders {
         if waiting.is_empty() {
             return Ok(());
         }
-        let (requests, seller) = (self.requests.clone(), creator.clone());
+        let requests = self.requests.clone();
         let sent = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
-                send_waiting(paykit, store, &requests, &seller).await?;
+                send_waiting(paykit, store, &requests).await?;
                 let next = paykit.messages_to_send();
                 for request in waiting {
                     let message = &request.message_id;
@@ -253,12 +253,13 @@ impl SellerOrders {
         if owed.is_empty() {
             return Ok(());
         }
-        let read_first =
-            |request: &OwedRequest| request.owed == Owed::Closing || request.uncredited;
+        let read_first = |request: &OwedRequest| {
+            request.owed == Owed::Closing || request.uncredited || request.app_removed
+        };
         let read = if owed.iter().any(read_first) {
             // The proof may have come in the meantime. For a USDT transfer this shows how an earlier
             // try ended, and without its Dispatch, Paykit can't tell whether the transfer has paid for
-            // something else.
+            // something else. And what a removed app sent may still come up in the present one's records.
             let (finished, _) = self.feeds.read(creator).await?;
             Some(finished)
         } else {
@@ -295,7 +296,9 @@ impl SellerOrders {
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
-                        in_time(requests.refused(store, &request).await?)?;
+                        // Nobody can tell the buyer any more if the app that sent it is gone.
+                        let over = request.app_removed && read == Some(true);
+                        in_time(requests.refused(store, &request, over).await?)?;
                         continue;
                     };
                     if request.owed == Owed::Closing {
@@ -310,7 +313,7 @@ impl SellerOrders {
                             in_time(requests.being_given(store, &request).await?)?;
                         }
                         Ok(Given::Refused) => {
-                            in_time(requests.refused(store, &request).await?)?;
+                            in_time(requests.refused(store, &request, false).await?)?;
                         }
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
@@ -653,9 +656,8 @@ async fn send_waiting(
     paykit: &mut Paykit,
     store: &SellerAppStore,
     requests: &SellerRequests,
-    creator: &CreatorPubky,
 ) -> Result<(), SellerAppError> {
-    cancel_ended(paykit, store, requests, creator, None).await?;
+    cancel_ended(paykit, store, requests, None).await?;
     Ok(Box::pin(paykit.flush()).await?)
 }
 
@@ -666,10 +668,9 @@ pub(crate) async fn cancel_ended(
     paykit: &mut Paykit,
     store: &SellerAppStore,
     requests: &SellerRequests,
-    creator: &CreatorPubky,
     buyer: Option<&[u8; 32]>,
 ) -> Result<bool, SellerAppError> {
-    let mut ended = requests.ended_undelivered(creator, buyer).await?;
+    let mut ended = requests.ended_undelivered(store.app(), buyer).await?;
     if buyer.is_some() {
         // Without a message, it isn't known yet whether the request is among what is sent next.
         let is_next = |message: &String| is_next(paykit, message);
