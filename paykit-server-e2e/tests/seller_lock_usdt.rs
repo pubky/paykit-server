@@ -8,6 +8,7 @@ use orders::{
     AMOUNT, HOUR, Orders, Payment, ask, invoices, lock, locks_usdt_order, locks_usdt_order_v2,
     market, now, pass_pause, pay_with, receipted, usdt_order,
 };
+use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::payment_request_status::{PaymentRequestStatusOperations, UsdtPaymentStatus},
     domain::{
@@ -105,6 +106,20 @@ impl Shop {
     async fn pay(&mut self, world: &World, reference: &str) {
         let transfer = self.transfer(reference, PRICE, now()).await;
         self.report(world, reference, transfer).await;
+    }
+
+    /// The reader pays now, and their app reports it only once it is online again. The creator's app
+    /// hasn't read yet that they accepted.
+    async fn pay_offline(&mut self, world: &World, reference: &str) {
+        let request = request_of(&mut self.reader, reference).await;
+        let (payer, address) = (Account::new(1), account_of(&request));
+        let transfer = self.arbitrum.transfer(&payer, address, PRICE, now());
+        let creator = self.creator.identity.public();
+        let proof = payer.proof(&self.reader.app.identity(), &creator, transfer);
+        world.rail.set_next_proof(proof);
+        world.dispatch.unreachable_after("POST", "/inbox", 1);
+        self.reader.try_pay_converted(&request).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
     }
 
     async fn look(&self, world: &World) {
@@ -480,25 +495,65 @@ fn a_transfer_that_nobody_can_credit_any_more_opens_no_lock() {
 }
 
 /// The reader's app can have been offline. Locks has ended the purchase by then, and the creator
-/// has the money, so the reader gets their receipt.
+/// has the money, so the reader gets their receipt. A drain has ended with the deadline.
 #[test]
 fn a_proof_that_comes_after_the_deadline_still_counts() {
+    for drained in [false, true] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            let creator = shop.creator.creator.clone();
+            shop.ask(&world, FIRST).await;
+            let transfer = shop.transfer(FIRST, PRICE, now()).await;
+            if drained {
+                assert_eq!(shop.drain(&world).await, (1, 0));
+            }
+            end_payment(&world).await;
+            let ended = ("proposal_expired", "expired", None);
+            assert_eq!(shop.told(&world, FIRST).await, ended);
+            assert!(!drained || shop.drain(&world).await == (0, 1));
+            let requests = world.setups.feeds.host().requests();
+            assert!(requests.has_work(&creator).await.unwrap());
+            shop.report(&world, FIRST, transfer).await;
+            shop.look(&world).await;
+            shop.credit().await;
+            assert_eq!(shop.told(&world, FIRST).await, PAID);
+            assert_eq!(receipted(&mut shop.reader).await, [FIRST]);
+            assert!(!drained || shop.drain(&world).await == (0, 1));
+            assert!(!requests.has_work(&creator).await.unwrap());
+            world.database.cleanup().await;
+        });
+    }
+}
+
+/// From a day after the deadline on, the server follows the creator's feed only if something else is
+/// open. It still reads every feed once a day.
+#[test]
+fn a_proof_that_comes_days_after_the_deadline_counts_with_the_next_daily_read() {
     run(async |world| {
         let mut shop = Shop::open(&world).await;
         let creator = shop.creator.creator.clone();
         shop.ask(&world, FIRST).await;
-        let transfer = shop.transfer(FIRST, PRICE, now()).await;
+        shop.pay_offline(&world, FIRST).await;
+        assert_eq!(shop.drain(&world).await, (1, 0));
+        // The reader hears that the request is withdrawn.
+        shop.credit().await;
         end_payment(&world).await;
-        let ended = ("proposal_expired", "expired", None);
-        assert_eq!(shop.told(&world, FIRST).await, ended);
+        end_waiting(&world).await;
+        assert_eq!(shop.drain(&world).await, (0, 1));
         let requests = world.setups.feeds.host().requests();
-        assert!(requests.has_work(&creator).await.unwrap());
-        shop.report(&world, FIRST, transfer).await;
+        assert!(!requests.has_work(&creator).await.unwrap());
+
+        shop.reader.requests().await;
+        sqlx::query("UPDATE seller_apps SET read_at = read_at - INTERVAL '2 days'")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        world.setups.feeds.read_quiet_sellers().await.unwrap();
         shop.look(&world).await;
         shop.credit().await;
         assert_eq!(shop.told(&world, FIRST).await, PAID);
         assert_eq!(receipted(&mut shop.reader).await, [FIRST]);
-        assert!(!requests.has_work(&creator).await.unwrap());
+        assert_eq!(shop.drain(&world).await, (0, 1));
         world.database.cleanup().await;
     });
 }
@@ -569,20 +624,73 @@ fn an_invoice_waits_until_an_unclear_credit_is_known() {
     }
 }
 
-/// A drain and the check of a transfer that ran at the same time.
+/// The reader paid before the creator gave up the lock, and their app reports it after it has heard
+/// of that.
 #[test]
-fn a_transfer_for_a_withdrawn_request_opens_no_lock() {
+fn a_reader_who_paid_before_the_drain_gets_access_once_their_app_reports_it() {
+    for locks_sets_the_deadline in [false, true] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            if locks_sets_the_deadline {
+                shop.ask_v2(&world, FIRST).await;
+            } else {
+                shop.ask(&world, FIRST).await;
+            }
+            shop.pay_offline(&world, FIRST).await;
+            assert_eq!(shop.drain(&world).await, (1, 0));
+            assert_eq!(shop.told(&world, FIRST).await, ASKED);
+            // The reader hears that the request is withdrawn.
+            shop.credit().await;
+            assert_eq!(shop.drain(&world).await, (1, 0));
+
+            let request = request_of(&mut shop.reader, FIRST).await;
+            assert_eq!(request.status, RequestStatus::Paid);
+            let feeds = &world.setups.feeds;
+            feeds.read(&shop.creator.creator).await.unwrap();
+            assert_eq!(shop.told(&world, FIRST).await, ANSWERED);
+            shop.look(&world).await;
+            assert_eq!(shop.told(&world, FIRST).await, DETECTED);
+            assert_eq!(shop.drain(&world).await, (1, 0));
+            for _ in 0..2 {
+                shop.credit().await;
+                assert_eq!(shop.told(&world, FIRST).await, PAID);
+                assert_eq!(shop.drain(&world).await, (0, 1));
+                assert_eq!(receipted(&mut shop.reader).await, [FIRST]);
+            }
+            end_payment(&world).await;
+            assert_eq!(shop.told(&world, FIRST).await, PAID);
+            assert_eq!(shop.drain(&world).await, (0, 1));
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn a_drain_waits_for_each_reader_until_they_have_paid_or_the_deadline() {
     run(async |world| {
         let mut shop = Shop::open(&world).await;
+        let mut other = world.buyer("other").await;
+        other.allow(&shop.creator).await;
+        let creator = shop.creator.creator.clone();
         shop.ask(&world, FIRST).await;
+        locks_usdt_order(&world, &creator, &other, &shop.lock, SECOND).await;
+        shop.orders.send(&creator).await.unwrap();
         let transfer = shop.transfer(FIRST, PRICE, now()).await;
-        assert_eq!(shop.drain(&world).await, (0, 1));
+        assert_eq!(shop.drain(&world).await, (2, 0));
         shop.report(&world, FIRST, transfer).await;
         shop.look(&world).await;
         shop.credit().await;
-        let told = ("canceled", "confirmed", Some((true, true, false)));
-        assert_eq!(shop.told(&world, FIRST).await, told);
-        assert!(receipted(&mut shop.reader).await.is_empty());
+        let request = request_of(&mut other, SECOND).await;
+        assert_eq!(request.status, RequestStatus::Cancelled);
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        assert_eq!(shop.told(&world, SECOND).await, ASKED);
+        assert_eq!(shop.drain(&world).await, (1, 1));
+
+        end_payment(&world).await;
+        assert_eq!(shop.told(&world, FIRST).await, PAID);
+        let ended = ("proposal_expired", "expired", None);
+        assert_eq!(shop.told(&world, SECOND).await, ended);
+        assert_eq!(shop.drain(&world).await, (0, 2));
         world.database.cleanup().await;
     });
 }

@@ -2552,10 +2552,10 @@ fn an_order_that_has_lost_its_transfer_is_left_alone() {
     });
 }
 
-/// The seller's Bitkit credited it, the order ended, and only then did the server hear of the credit.
-/// The order doesn't become paid by it.
+/// The seller's Bitkit credited it, the order was withdrawn, and only then did the server hear of the
+/// credit. A canceled order doesn't become paid by it, but the invoice of a drained lock does.
 #[test]
-fn a_transfer_that_an_ended_order_has_pays_no_other_seller() {
+fn a_transfer_that_a_withdrawn_order_has_pays_no_other_seller() {
     run(async |world| {
         let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let rail = BitkitRail::new(&world, &arbitrum);
@@ -2594,7 +2594,7 @@ fn a_transfer_that_an_ended_order_has_pays_no_other_seller() {
             report_transfer(&world, &mut buyer, &first, &order, &account, sent).await;
             credit_in(&mut bitkit, &order).await;
             if ended == "drained" {
-                assert!(drains.create(&lock, true).await.unwrap().completed());
+                assert!(!drains.create(&lock, true).await.unwrap().completed());
             } else {
                 let canceled = cancel(&world, &first.creator, order_id).await;
                 assert_eq!(canceled, StatusCode::OK);
@@ -2602,6 +2602,9 @@ fn a_transfer_that_an_ended_order_has_pays_no_other_seller() {
             // Each read tells of the credit again.
             for _ in 0..2 {
                 settle(&world, &orders, &arbitrum, &first.creator).await;
+            }
+            if ended == "drained" {
+                assert!(drains.create(&lock, true).await.unwrap().completed());
             }
             if reported == "after it" {
                 report_transfer(&world, &mut buyer, &second, &other, &account, sent).await;

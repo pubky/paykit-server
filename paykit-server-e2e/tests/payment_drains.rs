@@ -137,19 +137,6 @@ async fn wait_for_lock_wait(database: &TestDatabase, query_fragment: &str) {
     .unwrap_or_else(|_| panic!("expected query containing {query_fragment:?} to wait on a lock"));
 }
 
-/// Without an app a drain waits for every request that has gone out.
-async fn insert_app(database: &TestDatabase, creator_id: Uuid) {
-    sqlx::query(
-        "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
-         VALUES ($1, $2, 'ready', 'encrypted-app')",
-    )
-    .bind(Uuid::new_v4())
-    .bind(creator_id)
-    .execute(database.pool())
-    .await
-    .unwrap();
-}
-
 async fn insert_invoice(
     database: &TestDatabase,
     crypto: &Crypto,
@@ -445,7 +432,6 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     .execute(database.pool())
     .await
     .unwrap();
-    insert_app(&database, creator_id).await;
 
     let lock = lock_resource();
     let (left, right) = tokio::join!(store.create(&lock, true), store.create(&lock, true));
@@ -455,8 +441,8 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     assert_ne!(left.replayed(), right.replayed());
     let first = if left.replayed() { right } else { left };
     assert!(!first.replayed());
-    assert_eq!(first.accepted_count(), 1);
-    assert_eq!(first.terminal_count(), 4);
+    assert_eq!(first.accepted_count(), 2);
+    assert_eq!(first.terminal_count(), 3);
     assert_eq!(first.cancellation_enqueued_count(), 0);
     assert!(!first.completed());
     let first_token = crypto.payment_drain_cleanup_token(first.drain_id());
@@ -487,7 +473,7 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     assert!(items.contains(&(rejected_invoice, "rejected".into())));
     assert!(items.contains(&(canceled_invoice, "canceled".into())));
     assert!(items.contains(&(expired_invoice, "proposal_expired".into())));
-    assert!(items.contains(&(proposed_invoice, "canceled".into())));
+    assert!(items.contains(&(proposed_invoice, "accepted".into())));
     sqlx::query(
         "UPDATE payment_drain_items SET classification = 'canceled'
          WHERE drain_id = $1 AND invoice_id = $2",
@@ -550,8 +536,8 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     assert!(replay.replayed());
     assert_eq!(replay.drain_id(), first.drain_id());
     assert_eq!(replay.created_at(), first.created_at());
-    assert_eq!(replay.accepted_count(), 1);
-    assert_eq!(replay.terminal_count(), 4);
+    assert_eq!(replay.accepted_count(), 2);
+    assert_eq!(replay.terminal_count(), 3);
     assert_eq!(replay.cancellation_enqueued_count(), 0);
     let replayed_classifications: Vec<String> = sqlx::query_scalar(
         "SELECT classification FROM payment_drain_items
@@ -565,7 +551,7 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
         replayed_classifications,
         vec![
             "accepted",
-            "canceled",
+            "accepted",
             "canceled",
             "proposal_expired",
             "rejected",
@@ -781,7 +767,7 @@ async fn paid_provider_v2_invoice_completes_cleanup_and_allows_next_invoice() {
 }
 
 #[tokio::test]
-async fn a_drain_of_open_requests_completes_at_once_and_is_removed() {
+async fn a_drain_of_ended_requests_completes_at_once_and_is_removed() {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
     let crypto = Arc::new(Crypto::from_master_key(&[52; 32]).unwrap());
@@ -794,14 +780,13 @@ async fn a_drain_of_open_requests_completes_at_once_and_is_removed() {
     .fetch_one(database.pool())
     .await
     .unwrap();
-    insert_app(&database, creator_id).await;
-    let (historical_proposed, _) = insert_invoice(
+    let (historical_canceled, _) = insert_invoice(
         &database,
         &crypto,
         creator_id,
         0,
         0,
-        PaymentRequestLifecycleState::Proposed,
+        PaymentRequestLifecycleState::Canceled,
     )
     .await;
     let (historical_rejected, _) = insert_invoice(
@@ -902,7 +887,7 @@ async fn a_drain_of_open_requests_completes_at_once_and_is_removed() {
         creator_id,
         2,
         1,
-        PaymentRequestLifecycleState::Proposed,
+        PaymentRequestLifecycleState::Rejected,
     )
     .await;
     let fresh_drain = store.create(&lock_resource(), true).await.unwrap();
@@ -917,7 +902,7 @@ async fn a_drain_of_open_requests_completes_at_once_and_is_removed() {
             .await
             .unwrap();
     assert_eq!(fresh_items, vec![fresh_invoice]);
-    assert!(!fresh_items.contains(&historical_proposed));
+    assert!(!fresh_items.contains(&historical_canceled));
     assert!(!fresh_items.contains(&historical_rejected));
     let fresh_token = crypto.payment_drain_cleanup_token(fresh_drain.drain_id());
 

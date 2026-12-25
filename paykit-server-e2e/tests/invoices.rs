@@ -1574,18 +1574,8 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
         "INSERT INTO payment_request_lifecycles (
              invoice_id, sdk_payment_request_id, request_state, state_event_id,
              last_stream_item_id, last_outbound_message_id, last_event_at
-         ) VALUES ($1, repeat('49', 32), 'proposed',
-                   'provider-v2-cleanup-proposed', 1, 1, clock_timestamp())",
-    )
-    .bind(created.invoice_id())
-    .execute(database.pool())
-    .await
-    .unwrap();
-    // Without an app a drain waits for every request that has gone out.
-    sqlx::query(
-        "INSERT INTO seller_apps (id, creator_id, stage, app_envelope)
-         SELECT GEN_RANDOM_UUID(), creator_id, 'ready', 'encrypted-app'
-         FROM invoices WHERE id = $1",
+         ) VALUES ($1, repeat('49', 32), 'rejected',
+                   'provider-v2-cleanup-rejected', 1, 1, clock_timestamp())",
     )
     .bind(created.invoice_id())
     .execute(database.pool())

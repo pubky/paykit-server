@@ -1460,8 +1460,6 @@ enum Change {
     UsdtAddress,
     BitcoinAccount,
     NewApp,
-    /// Of the lock alone.
-    Drain,
 }
 
 /// The app can't take in a proof while the Homeserver of the buyer is away. They paid before the
@@ -1509,7 +1507,7 @@ fn a_usdt_proof_waits_during(change: Change) {
         for ((payer, reference), transfer) in payers.iter().zip(["order", PROPOSED]).zip(sent) {
             report_transfer(&world, &mut buyer, &seller, reference, payer, transfer).await;
         }
-        let (finished, _) = world.setups.feeds.read(&creator).await.unwrap();
+        world.setups.feeds.read(&creator).await.unwrap();
         assert_states(&world, &creator, &[(order, "proposed")]).await;
         assert_eq!(told().await, ("proposed", "undetected", None));
 
@@ -1524,12 +1522,6 @@ fn a_usdt_proof_waits_during(change: Change) {
             Change::NewApp => {
                 seller.remove(app).await;
                 connect_in(&world, &bitkit, &mut seller, None).await;
-            }
-            Change::Drain => {
-                let pool = world.database.pool();
-                let drains = PaymentDrainStore::new(pool, Arc::clone(&world.crypto));
-                let drain = drains.create(&lock, finished).await.unwrap();
-                assert!(drain.completed());
             }
         }
         assert_eq!(told().await, ("canceled", "undetected", None));
@@ -1549,28 +1541,23 @@ fn a_usdt_proof_waits_during(change: Change) {
             settle().await;
         }
         assert_eq!(told().await, ("canceled", "confirmed", Some(false)));
-        let receipts = receipted(&mut buyer).await;
-        if let Change::Drain = change {
-            assert_eq!(receipts, ["order"]);
-        } else {
-            assert!(receipts.is_empty());
-            let for_the_seller = Seen {
-                payment_state: "confirmed".into(),
-                paid: false,
-                usdt: Some(SeenTransfer {
-                    units: PRICE.to_string(),
-                    confirmed: true,
-                    amount_matched: false,
-                    paid_on_time: false,
-                    finalized: false,
-                    not_credited: Some("request_ended".into()),
-                }),
-            };
-            assert_eq!(seen(&world, &creator, order).await, for_the_seller);
-            let (_, status) = ask(&world, &creator, order, "status").await;
-            let sender = format!("{:#x}", payers[0].address());
-            assert_eq!(status["usdt_arbitrum"]["payment_address"], sender);
-        }
+        assert!(receipted(&mut buyer).await.is_empty());
+        let for_the_seller = Seen {
+            payment_state: "confirmed".into(),
+            paid: false,
+            usdt: Some(SeenTransfer {
+                units: PRICE.to_string(),
+                confirmed: true,
+                amount_matched: false,
+                paid_on_time: false,
+                finalized: false,
+                not_credited: Some("request_ended".into()),
+            }),
+        };
+        assert_eq!(seen(&world, &creator, order).await, for_the_seller);
+        let (_, status) = ask(&world, &creator, order, "status").await;
+        let sender = format!("{:#x}", payers[0].address());
+        assert_eq!(status["usdt_arbitrum"]["payment_address"], sender);
         world.database.cleanup().await;
     });
 }
@@ -1588,11 +1575,6 @@ fn a_usdt_proof_that_waits_during_a_change_of_the_account_is_for_the_seller_to_d
 #[test]
 fn a_usdt_proof_that_waits_during_a_change_of_the_app_is_for_the_seller_to_decide() {
     a_usdt_proof_waits_during(Change::NewApp);
-}
-
-#[test]
-fn a_usdt_proof_that_waits_during_a_drain_opens_no_lock() {
-    a_usdt_proof_waits_during(Change::Drain);
 }
 
 /// It sells for the seller under its own label, and holds no right to say where money goes.
