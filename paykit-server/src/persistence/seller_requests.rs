@@ -549,14 +549,15 @@ impl SellerRequests {
     }
 
     /// Records that nothing went out for an order. It is tried `again`, or never, as when it
-    /// has been canceled. The first new try can follow at once, and later ones wait ten seconds,
+    /// has been withdrawn. The first new try can follow at once, and later ones wait ten seconds,
     /// thirty, and then a minute each. One that names an account or address that the seller has
     /// left waits for [`Self::end_outdated`]. One that was [`WITHHELD`] never goes out.
     pub async fn not_sent(&self, attempt: Attempt, again: bool) -> Result<(), PersistenceError> {
         sqlx::query(&format!(
             "UPDATE outbox
              SET status = CASE WHEN ($2 AND next_attempt_at < '{WITHHELD}' OR outdated)
-                                    AND canceled_at IS NULL THEN 'queued'
+                                    AND canceled_at IS NULL AND withdrawn_at IS NULL
+                               THEN 'queued'
                                ELSE 'permanently_failed' END,
                  error_class = NULL,
                  next_attempt_at = NOW() + LEAST(
