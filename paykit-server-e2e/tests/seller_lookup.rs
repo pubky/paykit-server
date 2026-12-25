@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, address, ask, assert_order, damage_record, invoices,
-    lock, locks_order, market, now, owed, pass_payment_deadlines, pay, receipted, references,
-    repeated_order, restarted, shop, shop_order, shop_status,
+    is_let_in, lock, locks_order, market, now, owed, pass_payment_deadlines, pay, receipted,
+    references, repeated_order, restarted, shop, shop_order, shop_status,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -261,6 +261,29 @@ fn a_request_that_a_crash_left_waiting_goes_out_once() {
         orders.send(creator).await.unwrap();
         assert_order(&world, id, "sending", None).await;
         assert_arrives_once(&world, creator, &mut buyer, id, &["order"]).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// It is the first message about the order.
+#[test]
+fn a_buyer_whom_a_crash_kept_out_is_let_in_after_it() {
+    run(async |world| {
+        let (seller, _, _) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
+        crash_while_sending(&world, creator, id).await;
+        let orders = restarted(&world);
+        orders.feeds().read(creator).await.unwrap();
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        world.setups.feeds.close_idle(Duration::ZERO);
+        assert!(is_let_in(&world, creator, &stranger).await);
+
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        assert_arrives_once(&world, creator, &mut stranger, id, &["order"]).await;
         world.database.cleanup().await;
     });
 }

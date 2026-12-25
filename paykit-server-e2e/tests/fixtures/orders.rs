@@ -8,7 +8,9 @@ use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, WPubkeyHash, hashes::
 use ed25519_dalek::SigningKey;
 use paykit_lib::{ConversionRate, PaymentConversion, PaymentRequestTerms};
 use paykit_lib_v02::{Label, bodies::PaymentProof};
-use paykit_sdk_v02::{AttemptId, PaymentEndpointIdentifier, RequestDestination, RequestView};
+use paykit_sdk_v02::{
+    AttemptId, PaykitError, PaymentEndpointIdentifier, RequestDestination, RequestView,
+};
 use paykit_server::{
     application::{
         marketplace_lifecycle::MarketplaceLifecycleService,
@@ -30,7 +32,7 @@ use paykit_server::{
         MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
         MarketplacePreparationStore, PersistenceError, ProviderV2AtomicInvoiceInput,
-        UndeliveredRequest,
+        UndeliveredRequest, identity_key,
     },
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
@@ -573,14 +575,34 @@ impl Deref for Orders {
     }
 }
 
-/// A connected seller, a buyer who has allowed them, and the server's sender.
+/// A connected seller, a buyer who has allowed them, and the server's sender. The seller has let the
+/// buyer in too, so an order's first message is its request.
 pub async fn market(world: &World) -> (SellerWallet, Buyer, Orders) {
     pay_with(world, BITCOIN);
     let mut seller = world.seller("seller", 0).await;
     world.connect(&mut seller).await;
     let mut buyer = world.buyer("buyer").await;
     buyer.allow(&seller).await;
+    let key = identity_key(&buyer.reader).unwrap();
+    let let_in = world.setups.feeds.with(&seller.creator, move |paykit| {
+        let let_in = async move { paykit.app_mut().invite(&key).await };
+        Box::pin(async move { Ok(let_in.await.map_err(PaykitError::from)?) })
+    });
+    let_in.await.unwrap();
     (seller, buyer, orders(world))
+}
+
+/// Whether the seller's Dispatch lets a buyer write to them.
+pub async fn is_let_in(world: &World, creator: &CreatorPubky, buyer: &Buyer) -> bool {
+    let list = world.setups.feeds.with(creator, |paykit| {
+        let list = async move { paykit.app_mut().allow_list().await };
+        Box::pin(async move { Ok(list.await.map_err(PaykitError::from)?) })
+    });
+    let key = identity_key(&buyer.reader).unwrap();
+    let peers = list.await.unwrap().peers;
+    peers
+        .iter()
+        .any(|peer| peer.pubky == key && peer.reply.is_some())
 }
 
 pub fn orders(world: &World) -> Orders {

@@ -227,7 +227,8 @@ signed_burst = 5000
         seller: &mut SellerWallet,
         rail: impl Rail + 'static,
     ) -> Paykit {
-        let rights = AppScopes::new().pay().request().build().unwrap();
+        let rights = AppScopes::new().pay().request().manage_contacts();
+        let rights = rights.build().unwrap();
         let (identity, signer) = (&seller.identity, &mut seller.signer);
         self.wallet_app(identity, signer, rights, Arc::new(rail))
             .await
