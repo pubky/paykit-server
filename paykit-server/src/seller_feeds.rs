@@ -704,7 +704,8 @@ impl SellerFeeds {
             self.read_in_turn(creator).await;
         }
         for id in self.host.apps().unread_for_a_day().await? {
-            if let Ok(app) = self.host.apps().load(id).await
+            if !self.was_unreadable(id)
+                && let Ok(app) = self.host.apps().load(id).await
                 && !refused.contains(&app.creator)
             {
                 self.read_in_turn(&app.creator).await;
