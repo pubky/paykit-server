@@ -9,7 +9,7 @@ use std::{
 
 use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
-    Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
+    Asset, Decimal, MessageDelivery, NoticeKind, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
     RequestDestination, RequestDraft, SettlementSubject,
 };
@@ -769,6 +769,21 @@ async fn credited_elsewhere(paykit: &Paykit, record: &[u8; 32]) -> Result<bool, 
             Some(SettlementSubject::CreditedElsewhere { record: of, .. }) if of == *record
         )
     }))
+}
+
+/// Notes in the log that a buyer has reported another payment of an order, once for each order. It
+/// counts for nothing: a request takes one proof, and Paykit doesn't check the other.
+pub(crate) async fn note_second_payments(paykit: &mut Paykit) -> Result<(), PaykitError> {
+    for notice in paykit.notices().await? {
+        if notice.kind == NoticeKind::DuplicatePaymentProof {
+            paykit.acknowledge_notice(&notice.id).await?;
+            tracing::warn!(
+                event = "paykit_order_paid_twice",
+                "A buyer reports a second payment of an order. Only the first one counts for it"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The buyer and the request of an order.

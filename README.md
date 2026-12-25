@@ -351,7 +351,9 @@ time, so they order two qualifying payments only approximately: a close race can
 either rail, and Bitcoin wins an exact tie. Consumers that must not depend on the order
 should read both rail objects, which stay populated. A second payment on the other rail
 leaves both rail objects populated for the consumer to flag; partial payments across rails
-are never combined. `payment_state` is `confirmed` when either rail has an included
+are never combined. A request takes one proof of payment. If the buyer reports another payment of
+the same order, it isn't credited, and the log says so once (`paykit_order_paid_twice`) without
+naming the order. `payment_state` is `confirmed` when either rail has an included
 payment, `detected` when a receipt is present with no confirmations, and `expired` once the
 deadline has passed with no qualifying payment on either rail. Fixtures captured from the
 real services are under `docs/fixtures/marketplace-payment-request-status/`.

@@ -31,7 +31,7 @@ use crate::{
     seller_addresses::{MARGIN, NextAddress},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
     seller_lookup::{Outcome, answer, look_up},
-    seller_orders::{cancel_ended, note_sent, owed_next},
+    seller_orders::{cancel_ended, note_second_payments, note_sent, owed_next},
     seller_payments::usdt_transfer,
     seller_sendings::Sendings,
     usdt::ProvenTransfer,
@@ -1042,6 +1042,10 @@ fn read_news(
         };
         // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, complete).await;
+        if !heard.is_empty() {
+            // What fails here stays for the next message.
+            let _ = note_second_payments(&mut app.paykit).await;
+        }
         for buyer in &heard {
             // What fails here is tried again with everything else.
             for (_, message) in (requests.undelivered_to(&creator, buyer).await).unwrap_or_default()
