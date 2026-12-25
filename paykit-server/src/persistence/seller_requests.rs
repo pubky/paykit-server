@@ -1065,19 +1065,26 @@ impl SellerRequests {
 
     /// Records that a request that was paid without a proof is being closed. From here on its
     /// buyer can no longer pay it, whatever becomes of the payment. `false`: the payment is in no
-    /// block any more, or there is a proof.
-    pub async fn close(&self, request: &mut OwedRequest) -> Result<bool, PersistenceError> {
+    /// block any more, or there is a proof. `None`, and nothing recorded, if a later opening than
+    /// `store` has taken over the seller's app.
+    pub async fn close(
+        &self,
+        store: &SellerAppStore,
+        request: &mut OwedRequest,
+    ) -> Result<Option<bool>, PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let closing = sqlx::query(&format!(
             "WITH {PAID_ORDERS}, {OWED_REQUESTS}
              UPDATE outbox SET owed = 'cancellation', updated_at = NOW()
              WHERE id = $1 AND owed = 'closing' AND id IN (SELECT id FROM due_requests)"
         ))
         .bind(request.id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(unavailable)?;
         request.owed = Owed::Cancellation;
-        Ok(closing.rows_affected() == 1)
+        let closing = closing.rows_affected() == 1;
+        Ok(store.commit_changes(tx).await?.then_some(closing))
     }
 
     /// Records that the receipt for an order is being made. From here on its buyer may have it,

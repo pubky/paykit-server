@@ -791,7 +791,7 @@ async fn send_to_buyer(
     sending: Sending,
 ) -> Result<SendStep, SellerAppError> {
     let (paykit, buyer) = (&mut app.paykit, sending.to());
-    match cancel_ended(paykit, requests, seller, Some(&buyer)).await {
+    match cancel_ended(paykit, &app.store, requests, seller, Some(&buyer)).await {
         Ok(true) => {}
         Err(error) if error.ends_use() => return Err(error),
         Ok(false) | Err(_) => return Ok(SendStep::Done),
