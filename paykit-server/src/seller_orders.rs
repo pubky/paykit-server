@@ -258,20 +258,27 @@ impl SellerOrders {
         creator: &CreatorPubky,
         waiting: &[UndeliveredRequest],
     ) -> Result<(), SellerFeedError> {
-        let messages: Vec<_> = waiting
+        let mut messages: Vec<_> = waiting
             .iter()
             .filter(|request| request.delivery == RequestDelivery::WaitingForBuyer)
             .map(|request| request.message_id.clone())
             .collect();
-        for messages in messages.chunks(MESSAGES_PER_FLUSH) {
+        if messages.is_empty() {
+            return Ok(());
+        }
+        // Before the first try: once a buyer takes a message, Paykit leaves out none of theirs.
+        let left_out = self.feeds.with(creator, move |paykit| {
+            Box::pin(async move {
+                let tried = paykit.app().queued_for_flush(PAYKIT).await?;
+                messages.retain(|message| tried.iter().all(|queued| queued.msg_id != *message));
+                Ok(messages)
+            })
+        });
+        for messages in left_out.await?.chunks(MESSAGES_PER_FLUSH) {
             let messages = messages.to_vec();
             let sent = self.feeds.with(creator, move |paykit| {
                 Box::pin(async move {
-                    let tried = paykit.app().queued_for_flush(PAYKIT).await?;
-                    let left_out = messages
-                        .iter()
-                        .filter(|message| tried.iter().all(|queued| queued.msg_id != **message));
-                    for message in left_out {
+                    for message in &messages {
                         Box::pin(paykit.retry_delivery(message)).await?;
                     }
                     Ok(())
@@ -337,7 +344,7 @@ impl SellerOrders {
                     if request.owed == Owed::Closing && !requests.close(&mut request).await? {
                         continue;
                     }
-                    match give(paykit, store, &requests, &seller, sale, &request).await {
+                    match give(paykit, store, &requests, sale, &request).await {
                         Ok(Given::Done) => {}
                         Ok(Given::Queued) => {
                             in_time(requests.being_given(store, &request).await?)?;
@@ -452,7 +459,6 @@ async fn give(
     paykit: &mut Paykit,
     store: &SellerAppStore,
     requests: &SellerRequests,
-    creator: &CreatorPubky,
     sale: &PayeeActivity,
     request: &OwedRequest,
 ) -> Result<Given, SellerAppError> {
@@ -499,9 +505,9 @@ async fn give(
         }
         Owed::Cancellation | Owed::Closing => cancel(paykit, sale, request.canceled).await?,
     };
-    // The earlier try has failed or was cut off. The app leaves alone what is still on its way.
+    // The earlier try has failed or was cut off. What waits for others has nothing to do with it.
     if known && waits(paykit, &message).await? {
-        send_waiting(paykit, requests, creator).await?;
+        Box::pin(paykit.retry_delivery(&message)).await?;
     }
     note_given(paykit, requests, request, &message).await
 }
@@ -655,8 +661,9 @@ async fn cancel(
 ///
 /// That includes an order whose payment is in no block yet: its buyer would pay twice, but the
 /// payment can still be replaced, and a cancellation is final. So a payment with a very low fee
-/// holds up everything else that waits in this seller's app, until it is in a block, is gone, or
-/// its order's payment deadline has passed. What is new still goes out, each message on its own.
+/// holds up all requests that wait in this seller's app, until it is in a block, is gone, or its
+/// order's payment deadline has passed. What is new still goes out, each message on its own, and so
+/// does what a buyer is owed.
 async fn send_waiting(
     paykit: &mut Paykit,
     requests: &SellerRequests,

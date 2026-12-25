@@ -714,12 +714,16 @@ fn a_buyer_who_can_be_reached_again_gets_the_request_at_the_next_try() {
 
 /// A buyer has half an hour to pay, and can take some of it to allow the seller.
 #[test]
-fn a_buyer_who_allows_the_seller_late_gets_the_request_at_the_next_try() {
+fn a_buyer_who_allows_the_seller_late_gets_their_requests_at_the_next_try() {
     run(async |world| {
         let (seller, _, orders) = market(&world).await;
         let creator = &seller.creator;
         let mut stranger = world.buyer("stranger").await;
-        let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
+        let names = ["one", "two", "three", "four", "five", "six"];
+        let mut ids = Vec::new();
+        for name in names {
+            ids.push(shop_order(&world, creator, &stranger, name, HOUR).await);
+        }
         orders.send(creator).await.unwrap();
         let requests = world.setups.feeds.host().requests();
         let after_a_minute = async || {
@@ -730,11 +734,18 @@ fn a_buyer_who_allows_the_seller_late_gets_the_request_at_the_next_try() {
         for _ in 0..10 {
             after_a_minute().await;
         }
-        assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        for id in &ids {
+            assert_order(&world, *id, "waiting_for_buyer", Some("proposed")).await;
+        }
         stranger.allow(&seller).await;
         after_a_minute().await;
-        assert_order(&world, id, "delivered", Some("proposed")).await;
-        assert_eq!(references(&stranger.requests().await), ["order"]);
+        for id in ids {
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+        }
+        let requests = stranger.requests().await;
+        let mut requests = references(&requests);
+        requests.sort_by_key(|name| names.iter().position(|it| it == name));
+        assert_eq!(requests, names);
         world.database.cleanup().await;
     });
 }

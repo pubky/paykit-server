@@ -92,6 +92,8 @@ struct OpenApp {
     proven: HashMap<[u8; 32], bool>,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
+    /// What the app queues is sent after its use, and can still be on its way then.
+    apart: bool,
 }
 
 impl OpenApp {
@@ -105,7 +107,13 @@ impl OpenApp {
             recorded: Vec::new(),
             proven: HashMap::new(),
             restoring: false,
+            apart: false,
         }
+    }
+
+    fn send_apart(&mut self) {
+        self.apart = true;
+        self.paykit.send_apart();
     }
 
     /// Records that its feed was read to the end.
@@ -227,7 +235,7 @@ impl SellerFeeds {
                     if app.restoring {
                         return Box::pin(async { Err(SellerAppError::Unfinished) });
                     }
-                    app.paykit.send_apart();
+                    app.send_apart();
                     work(&mut app.paykit, &app.store)
                 });
                 work.await
@@ -460,7 +468,7 @@ impl SellerFeeds {
     }
 
     /// `apart`: what the read queues is sent after it. Otherwise the read sends it, so the app can be
-    /// closed right away.
+    /// closed right away. But an app that is being restored has caught up only after the read.
     async fn read_app(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -469,10 +477,10 @@ impl SellerFeeds {
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
         let read = self.use_app(creator, seat, |app| {
-            if apart {
-                app.paykit.send_apart();
+            if apart || app.restoring {
+                app.send_apart();
             }
-            read_news(app, requests, seller, apart)
+            read_news(app, requests, seller)
         });
         let (finished, complete, wait) = read.await?;
         let finished = match seat {
@@ -494,16 +502,14 @@ impl SellerFeeds {
         Ok((finished, wait))
     }
 
-    /// Like [`Self::read`], but leaves the app open only if it was so before, or still has to be
-    /// restored.
+    /// Like [`Self::read`], but closes an app that it has opened itself. One that was being restored
+    /// stays open: it would begin again, or has just begun to send.
     async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let was_open = seat.is_some();
                 let read = feeds.read_app(creator, seat, false).await;
-                // An app that is still being restored would begin again.
-                let restoring = seat.as_ref().is_some_and(|app| app.restoring);
-                if !(was_open || restoring) {
+                // Only one that was opened for this read alone doesn't send apart.
+                if seat.as_ref().is_some_and(|app| !app.apart) {
                     *seat = None;
                 }
                 read.map(|_| ())
@@ -805,13 +811,12 @@ async fn send_to_buyer(
 /// Reads an app's feed, and records what is in it. Returns whether that was all of it, whether
 /// also nothing waits in the app and everything is recorded, and a wait for more.
 ///
-/// If `apart`, what waits for a buyer who has written is sent after this. A buyer can allow the seller
-/// long after their order, and their app then writes to the seller's.
+/// If the app sends apart, what waits for a buyer who has written is sent after this. A buyer can allow
+/// the seller long after their order, and their app then writes to the seller's.
 fn read_news(
     app: &mut OpenApp,
     requests: SellerRequests,
     creator: CreatorPubky,
-    apart: bool,
 ) -> BoxFuture<'_, Result<(bool, bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let mut heard = HashSet::new();
@@ -825,6 +830,7 @@ fn read_news(
         };
         // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, complete).await;
+        let apart = app.apart;
         for buyer in heard.iter().filter(|_| apart) {
             // What fails here is tried again with everything else.
             for (_, message) in (requests.undelivered_to(&creator, buyer).await).unwrap_or_default()
