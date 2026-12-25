@@ -218,9 +218,9 @@ impl SellerOrders {
             let (requests, seller) = (self.requests.clone(), creator.clone());
             // Each call is a use of its own, so that the seller's feed and new orders come in
             // between. The next one goes on after the last message that this one tried.
-            let sent = self.feeds.with(creator, move |paykit| {
+            let sent = self.feeds.with_store(creator, move |paykit, store| {
                 Box::pin(async move {
-                    let more = send_waiting(paykit, &requests, &seller).await?;
+                    let more = send_waiting(paykit, store, &requests, &seller).await?;
                     let mut left = Vec::new();
                     for mut request in waiting {
                         // The app forgets a message after 30 days, and a canceled request that
@@ -349,8 +349,11 @@ impl SellerOrders {
                         in_time(requests.refused(store, &request).await?)?;
                         continue;
                     };
-                    if request.owed == Owed::Closing && !requests.close(&mut request).await? {
-                        continue;
+                    if request.owed == Owed::Closing {
+                        let closing = requests.close(store, &mut request).await?;
+                        if !closing.ok_or_else(seller_app::in_use)? {
+                            continue;
+                        }
                     }
                     match give(paykit, store, &requests, sale, &request).await {
                         Ok(Given::Done) => {}
@@ -674,10 +677,11 @@ async fn cancel(
 /// does what a buyer is owed.
 async fn send_waiting(
     paykit: &mut Paykit,
+    store: &SellerAppStore,
     requests: &SellerRequests,
     creator: &CreatorPubky,
 ) -> Result<bool, SellerAppError> {
-    if !cancel_ended(paykit, requests, creator, None).await? {
+    if !cancel_ended(paykit, store, requests, creator, None).await? {
         return Err(SellerAppError::Unfinished);
     }
     Ok(Box::pin(paykit.flush()).await?)
@@ -688,6 +692,7 @@ async fn send_waiting(
 /// canceled yet.
 pub(crate) async fn cancel_ended(
     paykit: &mut Paykit,
+    store: &SellerAppStore,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     buyer: Option<&[u8; 32]>,
@@ -710,8 +715,11 @@ pub(crate) async fn cancel_ended(
             return Ok(false);
         };
         // Its payment may have left its block, or a proof has come.
-        if request.owed == Owed::Closing && !requests.close(&mut request).await? {
-            return Ok(false);
+        if request.owed == Owed::Closing {
+            let closing = requests.close(store, &mut request).await?;
+            if !closing.ok_or_else(seller_app::in_use)? {
+                return Ok(false);
+            }
         }
         cancel(paykit, sale, request.canceled).await?;
     }

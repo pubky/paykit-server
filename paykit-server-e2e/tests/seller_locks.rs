@@ -6,6 +6,7 @@ use std::{sync::Arc, time::Duration};
 
 use alloy_primitives::Address;
 use axum::http::StatusCode;
+use bitcoin::{Txid, hashes::Hash};
 use locks::{BUNDLE, PRICE, invoice, publish_lock, publish_lock_for, requested};
 use orders::{market, now, pay_request, pay_with, prove_payment_of, references, waiting};
 use paykit_sdk_v02::RequestStatus;
@@ -24,7 +25,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::records::IDENTITY_PATH;
-use running::Running as Locks;
+use running::{Chain, Running as Locks};
 use sellers::{SellerWallet, WAIT, World, run};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -457,6 +458,39 @@ fn a_lock_is_drained_once_its_payments_have_ended() {
         let cleanup = json!({"lock_resource": lock, "cleanup_token": drain["cleanup_token"]});
         let removed = (StatusCode::OK, json!({"status": "removed"}));
         assert_eq!(locks.ask(CLEANUP, cleanup).await, removed);
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The reader has paid from another wallet, so nothing in the creator's feed tells of it.
+#[test]
+fn a_lock_waits_for_a_payment_that_the_server_has_not_seen_yet() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let mut config = world.config();
+        config.electrum.poll_interval = Duration::from_secs(60 * 60);
+        let locks = Locks::start_with(&world, Arc::<Chain>::default(), config).await;
+        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        requested(&mut reader).await;
+        let address = prove_payment_of(&world, &reader.open_request().await);
+        let transaction = Txid::from_byte_array([1; 32]);
+        locks.chain.show(&address, transaction, PRICE);
+
+        let asked = json!({"lock_resource": lock});
+        let (status, drain) = locks.ask(DRAIN, asked.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["status"], "active");
+        assert_eq!(drain["accepted_count"], 1);
+        let chain = locks.stop().await;
+        chain.mine(&address);
+        let locks = Locks::start_on(&world, chain).await;
+        let completed = json!({"status": "completed"});
+        locks.wait_for_answer(DRAINED, asked, completed).await;
+        let accepted = json!({"request_state": "accepted"});
+        locks.wait_for(REQUEST, &creator, accepted).await;
         locks.stop().await;
         world.database.cleanup().await;
     });

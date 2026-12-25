@@ -2034,6 +2034,69 @@ fn a_transfer_that_the_bitkit_of_one_seller_has_credited_pays_no_other_seller() 
     });
 }
 
+/// The buyer signed the transfer for both. The Bitkit of the second seller doesn't know what it has
+/// paid already, and credits it too.
+#[test]
+fn a_transfer_of_one_seller_pays_no_order_that_the_bitkit_of_another_credits() {
+    run(async |world| {
+        let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let [mut theirs, mut bitkit] = {
+            let first = world.sellers_bitkit_on(&mut first, BitkitRail::new(&world, &arbitrum));
+            let first = first.await;
+            let second = world.sellers_bitkit_on(&mut second, BitkitRail::new(&world, &arbitrum));
+            [first, second.await]
+        };
+        let account = Account::new(1);
+        let mut states = Vec::new();
+        const CASES: [&str; 3] = ["paid", "canceled", "sold elsewhere"];
+        for case in CASES {
+            let references = ["order", "sale", "other"].map(|name| format!("{name}, {case}"));
+            let [order, sale, other] = &references;
+            let order_id = offer(&world, &orders, &first, &buyer, order).await;
+            let sale_id = offer(&world, &orders, &first, &buyer, sale).await;
+            let other_id = offer(&world, &orders, &second, &buyer, other).await;
+            let sent = transfer(&arbitrum, &mut buyer, order, &account, PRICE, now()).await;
+            report_transfer(&world, &mut buyer, &first, order, &account, sent).await;
+            if case == "canceled" {
+                credit_in(&mut theirs, order).await;
+                let canceled = cancel(&world, &first.creator, order_id).await;
+                assert_eq!(canceled, StatusCode::OK);
+            }
+            if case == "sold elsewhere" {
+                report_transfer(&world, &mut buyer, &first, sale, &account, sent).await;
+                credit_in(&mut theirs, sale).await;
+            }
+            settle(&world, &orders, &arbitrum, &first.creator).await;
+            if case == "sold elsewhere" {
+                forget_payment(&world, sale_id).await;
+            }
+            let before = seen(&world, &first.creator, order_id).await;
+            assert_eq!(before.paid, case == "paid");
+
+            report_transfer(&world, &mut buyer, &second, other, &account, sent).await;
+            credit_in(&mut bitkit, other).await;
+            // Each read tells of the credit again, also after the order has ended.
+            for ends in [false, true] {
+                if ends {
+                    let canceled = cancel(&world, &second.creator, other_id).await;
+                    assert_eq!(canceled, StatusCode::OK);
+                }
+                settle(&world, &orders, &arbitrum, &second.creator).await;
+                states.push((case, seen(&world, &second.creator, other_id).await));
+                assert_eq!(seen(&world, &first.creator, order_id).await, before);
+            }
+            assert_eq!(owed(&world, other_id).await, None);
+        }
+        for (case, state) in states {
+            assert_eq!(state, nothing(), "{case}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller's Bitkit credited it, the order ended, and only then did the server hear of the credit.
 /// The order doesn't become paid by it.
 #[test]

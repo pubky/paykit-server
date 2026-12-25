@@ -137,6 +137,8 @@ won the database order are included; later new creates return `409`. The drain w
 the requests that are still open, and ends once those that the Reader has accepted or begun
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
+Then it looks on the chain for payments of the lock's invoices that it still watches, and returns
+`503` if it can't.
 A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
 its certificate, can drain a lock without that, but it waits for every request that has gone out,
 because nobody can tell its Reader. A
@@ -347,7 +349,8 @@ Marketplace lifecycle conflicts use recovery-specific `409` codes. `prepare_expi
 requires a new preparation attempt; `lifecycle_terminal` means activation lost to
 void or prepared-state resolution and must stop; `invoice_active` means void lost to
 activation, so the caller must keep observing the live invoice, or that the request to
-cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
+cancel can't be withdrawn: it may have gone out through Paykit v0.1, or the Creator's app can't
+find it in its records although it may have gone out; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg once the
 buyer's Receipt was issued, or as long as they may have one for a USDT transfer; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
@@ -641,9 +644,9 @@ So let the USDT orders end first, and do the rest in this order:
    no effect any more.
 8. **Have every Creator connect again**, with a Bitkit version that has Paykit v0.2. Until then their
    new orders are refused.
-9. **Allow USDT again** by removing `new_invoices = false` and restarting. If you let open orders go,
-   wait until two hours after the last of them could be paid. Until then a buyer could name a
-   transfer for one of them in the proof for a new order.
+9. **Allow USDT again** by removing `new_invoices = false` and restarting. If you didn't wait as long
+   as step 2 says, wait until two hours after the last USDT order, paid or not, could be paid. Until
+   then a buyer could name a transfer for it in the proof for a new order.
 
 Once the new version has started, the old one refuses the database with `postgres migration failed`.
 Don't go back by restoring the backup: it knows nothing of the addresses given out and the payments
@@ -680,7 +683,7 @@ What becomes of the orders:
 | A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
 | A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
 | A prepared order | Is voided. |
-| A USDT payment that isn't credited yet | Waits for every other Creator with the same USDT address to be restored: only their app knows whether the transfer has paid them since the copy. Until then the order stays `detected`, and can't expire or be canceled. If one of them still isn't restored one day after its payment deadline, the order stays unpaid and shows the transfer with `seller_disconnected`, so the seller decides. |
+| A USDT payment that isn't credited yet | Waits for every other Creator with the same USDT address to be restored: only their app knows whether the transfer has paid them since the copy. Until then the order stays `detected`, and can't expire or be canceled. If one of them still isn't restored one day after its payment deadline, the order stays unpaid and shows the transfer with `seller_disconnected`, so the seller decides. A Creator who has removed the shop's app, or took this address only after the copy, isn't waited for. |
 | The next address of a Creator | Is 20 after the last one that the copy, a request in the Creator's app or a payment on the chain knows, so no two orders share one. |
 
 What the copy doesn't have stays lost:

@@ -679,6 +679,45 @@ fn a_request_whose_record_the_app_cannot_open_is_not_sent_again() {
     });
 }
 
+/// Its buyer may have it and can't be told that the order has ended, so they can still pay it.
+#[test]
+fn an_order_whose_request_nobody_can_find_is_not_canceled() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_before_saving(&world, creator, id).await;
+        damage_record(&world, creator).await;
+        let orders = restarted(&world);
+        orders.feeds().read(creator).await.unwrap();
+        let refused = async || {
+            let (status, answer) = ask(&world, creator, id, "cancel").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            answer["error"]["code"].clone()
+        };
+        assert_eq!(refused().await, "invoice_active");
+
+        // It holds up no other order.
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let requests = orders.feeds().host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert_eq!(references(&buyer.requests().await), ["next", "order"]);
+
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        assert_eq!(refused().await, "payment_detected");
+        payment.seen(&world, Some(1), now()).await;
+        let paid = ["accepted", "confirmed"].map(Value::from);
+        assert_eq!(shop_status(&world, creator, id).await, paid);
+        world.database.cleanup().await;
+    });
+}
+
 /// The app can't tell any more whether the request went out, so nothing else will.
 #[test]
 fn a_payment_counts_although_the_app_cannot_open_the_record_of_its_request() {
