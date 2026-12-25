@@ -21,7 +21,7 @@ use crate::{
     },
     config::{Config, OutboxConfig, PaykitNetwork},
     crypto::Crypto,
-    domain::locks::{CreatorPubky, PubkyLockResource},
+    domain::locks::PubkyLockResource,
     http::{self, auth::SignedServiceAuth},
     persistence::{
         InvoiceStore, MarketplacePreparationStore, PaymentDrainStore, PersistenceError,
