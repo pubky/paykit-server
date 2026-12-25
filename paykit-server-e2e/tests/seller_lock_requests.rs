@@ -326,6 +326,29 @@ fn a_drain_ends_once_every_reader_has_declined() {
     });
 }
 
+/// The app shows their request only as canceled then.
+#[test]
+fn a_drain_lasts_until_the_deadline_when_a_reader_declines_as_their_request_is_withdrawn() {
+    run(async |world| {
+        let (seller, mut reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        locks_order(&world, creator, &reader, &lock, FIRST).await;
+        orders.send(creator).await.unwrap();
+        reject(&mut reader, FIRST).await;
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+        orders.give(creator).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_eq!(told(&world, creator, FIRST).await, "proposed");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(told(&world, creator, FIRST).await, "proposal_expired");
+        assert_eq!(progress(&drain(&world, &lock).await), (0, 1, true));
+        world.database.cleanup().await;
+    });
+}
+
 /// The first reader paid in Bitkit, which reports it later, the second one from another wallet, and
 /// the third one too late.
 #[test]
