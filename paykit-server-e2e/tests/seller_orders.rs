@@ -776,6 +776,33 @@ async fn refused_for_long(
     id
 }
 
+/// Once they take the newer one, the older one doesn't look refused any more.
+#[test]
+fn a_buyer_who_allows_the_seller_gets_an_older_and_a_newer_request_at_the_next_try() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let old = refused_for_long(&world, &orders, creator, &stranger).await;
+        let new = shop_order(&world, creator, &stranger, "new", HOUR).await;
+        orders.send(creator).await.unwrap();
+        for id in [old, new] {
+            assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        }
+
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let requests = world.setups.feeds.host().requests();
+        let waiting = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, waiting).await.unwrap();
+        for id in [old, new] {
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+        }
+        assert_eq!(stranger.requests().await.len(), 2);
+        world.database.cleanup().await;
+    });
+}
+
 /// Asks the seller's app for what it has sent the buyer in this very moment, which is nothing. That
 /// only tells it that the buyer is there.
 async fn write_to(world: &World, buyer: &mut Buyer, seller: &SellerWallet) {
