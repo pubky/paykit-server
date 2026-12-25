@@ -366,8 +366,6 @@ async fn send_order(
     else {
         return Ok(requests.not_sent(attempt, false).await?);
     };
-    // Whatever keeps the buyer out here meets the request too, or it goes out without this.
-    let _ = let_in(paykit, &buyer).await;
     match Box::pin(paykit.send_request(buyer, draft)).await {
         // The app tries that again, and can still have to drop it.
         Ok(sent) if matches!(sent.delivery, MessageDelivery::Kept { .. }) => Ok(()),
@@ -398,22 +396,6 @@ async fn send_order(
             if error.ends_use() { Err(error) } else { Ok(()) }
         }
     }
-}
-
-/// Lets a new buyer write to the seller. Paykit does that itself, but only once the buyer's Dispatch
-/// has taken something, and the server hears that they have allowed the seller when they write.
-///
-/// Only a new order does it. A buyer whom the seller has removed since isn't let in again by the
-/// request that still waits for them.
-async fn let_in(paykit: &mut Paykit, buyer: &[u8; 32]) -> Result<(), PaykitError> {
-    if paykit.app().admits(buyer).await? {
-        return Ok(());
-    }
-    Box::pin(paykit.read_first_after_restore()).await?;
-    if Box::pin(paykit.counterparty_blocked_now(buyer)).await? == Some(false) {
-        paykit.app_mut().invite(buyer).await?;
-    }
-    Ok(())
 }
 
 /// Whether a request that didn't go out can go another time. Paykit always refuses one that breaks
