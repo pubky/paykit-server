@@ -271,9 +271,12 @@ impl SessionValidator for KnownSellers {
             return Err(SessionValidationError::Invalid);
         }
         match apps.app_of(creator).await.map_err(unavailable)? {
+            Some(_) if self.0.is_unusable(creator) => {
+                Err(SessionValidationError::ReconnectRequired)
+            }
             // An approved app joins without the seller, so they have nothing to do.
             Some((_, SellerAppStage::Approved)) => Err(SessionValidationError::Unavailable),
-            Some((_, SellerAppStage::Ready)) if !self.0.is_unusable(creator) => Ok(()),
+            Some((_, SellerAppStage::Ready)) => Ok(()),
             _ => Err(SessionValidationError::ReconnectRequired),
         }
     }

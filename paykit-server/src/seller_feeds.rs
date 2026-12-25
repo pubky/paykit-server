@@ -449,7 +449,8 @@ impl SellerFeeds {
         }
         Ok(Some(EarlierApp {
             id,
-            renewable: self.host.is_listed(&app).await?,
+            // A renewal doesn't help an app whose state this version can't read.
+            renewable: !self.is_unreadable(creator) && self.host.is_listed(&app).await?,
             keys: app.keys,
         }))
     }
@@ -567,6 +568,33 @@ impl SellerFeeds {
 
     /// Joins, reads and closes the sellers' apps when it's time, until this is dropped.
     pub async fn keep_up(self: &Arc<Self>) {
+        tokio::join!(self.try_apps(), self.look_after_apps());
+    }
+
+    /// Opens every app that isn't read soon anyway. A seller whose app this version can't read has to
+    /// connect again, and this shows it from the start on. Nothing goes over the network.
+    async fn try_apps(self: &Arc<Self>) {
+        let Ok(apps) = self.host.apps().read_within_a_day().await else {
+            return;
+        };
+        for id in apps {
+            let Ok(app) = self.host.apps().load(id).await else {
+                continue;
+            };
+            let opened = self.on_seat(&app.creator, |feeds, creator, seat| {
+                Box::pin(async move {
+                    if seat.is_none() {
+                        feeds.open(creator, seat).await?;
+                    }
+                    Ok(())
+                })
+            });
+            // Whether it can be used is noted. The next one doesn't wait for an app that hangs.
+            let _ = tokio::time::timeout(TURN, opened).await;
+        }
+    }
+
+    async fn look_after_apps(self: &Arc<Self>) {
         let mut times = tokio::time::interval(UPKEEP);
         times.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -656,7 +684,7 @@ impl SellerFeeds {
     }
 
     /// How many sellers have to connect again because this version can't use the state or the
-    /// certificate of their app. The daily read finds them all.
+    /// certificate of their app. The start and the daily read find them all.
     pub fn unusable(&self) -> usize {
         lock(&self.unusable).len()
     }
@@ -664,6 +692,11 @@ impl SellerFeeds {
     /// Whether the seller's app couldn't sell with its certificate the last time.
     pub(crate) fn is_refused(&self, creator: &CreatorPubky) -> bool {
         lock(&self.unusable).get(creator) == Some(&Unusable::Certificate)
+    }
+
+    /// Whether this version couldn't read the state of the seller's app the last time.
+    fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
+        lock(&self.unusable).get(creator) == Some(&Unusable::State)
     }
 
     /// Whether the seller is one of [`Self::unusable`].

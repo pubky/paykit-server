@@ -799,14 +799,12 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
         // Not recorded, so that the version before this one still finds a working app.
         assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
 
-        // A renewal doesn't help this app: the seller has to remove it first.
+        // A renewal doesn't help this app, so the link asks for a new one. It has the same label, so
+        // the seller removes the old one before they approve it.
         let mut setup = world.begin(Some(&seller.creator)).await;
-        assert_eq!(
-            world.approve(&mut seller, &mut setup).await,
-            Err(SellerSetupError::StillConnected)
-        );
         seller.remove(world.app_id(id).await).await;
-        world.connect_again(&mut seller).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
         feeds.read(&seller.creator).await.unwrap();
         assert_eq!(feeds.unusable(), 0);
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);

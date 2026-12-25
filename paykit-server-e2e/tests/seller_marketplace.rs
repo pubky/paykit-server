@@ -642,8 +642,16 @@ fn a_seller_who_gives_the_app_its_rights_back_is_ready_again() {
 fn a_new_order_does_not_load_an_unreadable_state_again() {
     run(async |world| {
         let (seller, buyer, _) = market(&world).await;
-        let shop = Shop::start(&world).await;
         world.write_other_version(world.apps().await[0].0).await;
+        let shop = Shop::start(&world).await;
+        let found = async {
+            let gone = json!(["reconnect_required", "setup_required"]);
+            while shop.setup_status(&seller.creator).await != gone {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let found = tokio::time::timeout(SOON, found).await;
+        found.expect("the server hasn't tried the app");
         let mut openings = Vec::new();
         for _ in 0..2 {
             let reader = buyer.reader.to_string();
