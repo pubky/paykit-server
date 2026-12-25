@@ -1118,13 +1118,22 @@ impl SellerRequests {
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;
-        requests
-            .into_iter()
-            .map(|(id, envelope)| {
-                let intent = self.open_intent(creator, id, envelope)?;
-                identity_key(&parse_reader(intent.reader_pubky()).map_err(corrupt)?)
-            })
-            .collect()
+        let mut readers = Vec::new();
+        for (id, envelope) in requests {
+            let reader = self
+                .open_intent(creator, id, envelope)
+                .and_then(|intent| parse_reader(intent.reader_pubky()).map_err(corrupt))
+                .and_then(|reader| identity_key(&reader));
+            match reader {
+                Ok(reader) => readers.push(reader),
+                // One that can't be read doesn't hold up the lock for good.
+                Err(_) => tracing::warn!(
+                    event = "paykit_unanswered_request_unreadable",
+                    "A request whose answer isn't known can't be read"
+                ),
+            }
+        }
+        Ok(readers)
     }
 
     /// Records that a request that was paid without a proof is being closed. From here on its
