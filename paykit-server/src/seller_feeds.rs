@@ -142,9 +142,9 @@ pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
     sendings: Sendings,
-    /// The sellers whose app could do nothing the last time. It isn't stored, so another version
-    /// still serves them.
-    unusable: StdMutex<HashMap<CreatorPubky, Unusable>>,
+    /// The sellers whose app could do nothing the last time, with the ID of that app. It isn't stored, so
+    /// another version still serves them.
+    unusable: StdMutex<HashMap<CreatorPubky, (Uuid, Unusable)>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -258,7 +258,7 @@ impl SellerFeeds {
             result => self.begin_to_ask(creator, &mut app).await.and(result),
         };
         let can_sell = seller_app::can_sell(&app.paykit, &app.label);
-        self.note_usable(creator, &result, can_sell);
+        self.note_usable(creator, app.id, &result, can_sell);
         match &result {
             Err(error) if error.closes_store() => {}
             // To an app that is out of date, what a later opening did can look like trouble that
@@ -348,8 +348,9 @@ impl SellerFeeds {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
+                feeds.forget_earlier(creator, id);
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
-                feeds.note_usable(creator, &connected, true);
+                feeds.note_usable(creator, id, &connected, true);
                 if let Err(error) = &connected
                     && error.needs_reconnect()
                     && !error.is_unreadable()
@@ -689,7 +690,7 @@ impl SellerFeeds {
         let unusable = lock(&self.unusable);
         let refused = unusable
             .iter()
-            .filter(|(_, why)| **why == Unusable::Certificate);
+            .filter(|(_, (_, why))| *why == Unusable::Certificate);
         refused.map(|(creator, _)| creator.clone()).collect()
     }
 
@@ -701,17 +702,33 @@ impl SellerFeeds {
 
     /// Whether the seller's app couldn't sell with its certificate the last time.
     pub(crate) fn is_refused(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unusable).get(creator) == Some(&Unusable::Certificate)
+        self.why_unusable(creator) == Some(Unusable::Certificate)
     }
 
     /// Whether this version couldn't read the state of the seller's app the last time.
     fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unusable).get(creator) == Some(&Unusable::State)
+        self.why_unusable(creator) == Some(Unusable::State)
     }
 
     /// Whether the seller is one of [`Self::unusable`].
     pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unusable).contains_key(creator)
+        self.why_unusable(creator).is_some()
+    }
+
+    fn why_unusable(&self, creator: &CreatorPubky) -> Option<Unusable> {
+        lock(&self.unusable).get(creator).map(|(_, why)| *why)
+    }
+
+    /// Drops what is noted about the app whose place this one has taken. It says nothing about this one,
+    /// which may have to wait before it can be used.
+    fn forget_earlier(&self, creator: &CreatorPubky, app: Uuid) {
+        let mut unusable = lock(&self.unusable);
+        if unusable
+            .get(creator)
+            .is_some_and(|(noted, _)| *noted != app)
+        {
+            unusable.remove(creator);
+        }
     }
 
     /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. An app that
@@ -719,6 +736,7 @@ impl SellerFeeds {
     fn note_usable<T>(
         &self,
         creator: &CreatorPubky,
+        app: Uuid,
         result: &Result<T, SellerAppError>,
         can_sell: bool,
     ) {
@@ -732,7 +750,7 @@ impl SellerFeeds {
             }
             return;
         };
-        lock(&self.unusable).insert(creator.clone(), why);
+        lock(&self.unusable).insert(creator.clone(), (app, why));
     }
 
     /// Closes every app that nobody has used for `idle`, unless it is still being restored, and
@@ -811,7 +829,7 @@ impl SellerFeeds {
         let app = self.host.apps().load(id).await?;
         let opened = Box::pin(self.host.open(&app)).await;
         let can_sell = |(paykit, _): &(Paykit, _)| seller_app::can_sell(paykit, &app.label);
-        self.note_usable(creator, &opened, opened.as_ref().map_or(true, can_sell));
+        self.note_usable(creator, id, &opened, opened.as_ref().map_or(true, can_sell));
         let (paykit, store) = opened?;
         let mut open = OpenApp::new(&app, paykit, store);
         open.restoring = app.restore_due;

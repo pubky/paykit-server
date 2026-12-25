@@ -9,14 +9,18 @@ use std::{
     time::Duration,
 };
 
+use async_trait::async_trait;
 use paykit_sdk_v02::PaykitError;
 use paykit_server::{
     application::setup_status::SetupStatus,
+    bitcoin::{ObservationTarget, ObservedOutput},
+    config::BitcoinNetwork,
     runtime::{PostgresDependency, Runtime},
     seller_app::SellerAppError,
     seller_connections::seller_status,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
+    workers::observer::{ElectrumPort, ObserverError},
 };
 use pubky_dispatch_client::{
     app::{Alarm, AppError},
@@ -43,6 +47,25 @@ async fn opening(world: &World) -> Uuid {
 async fn status(world: &World, seller: &SellerWallet) -> SetupStatus {
     let status = seller_status(Arc::clone(&world.setups.feeds), false);
     status.status(&seller.creator).await
+}
+
+/// An Electrum server that knows of no payment. It can be away.
+#[derive(Default)]
+struct Electrum {
+    away: AtomicBool,
+}
+
+#[async_trait]
+impl ElectrumPort for Electrum {
+    async fn observations(
+        &self,
+        _: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        if self.away.load(Ordering::SeqCst) {
+            return Err(ObserverError::Unavailable);
+        }
+        Ok(Vec::new())
+    }
 }
 
 /// Makes the last read of every feed a day old.
@@ -808,6 +831,41 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
         feeds.read(&seller.creator).await.unwrap();
         assert_eq!(feeds.unusable(), 0);
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        world.database.cleanup().await;
+    });
+}
+
+/// That the app before it can't be read says nothing about the one that takes its place.
+#[test]
+fn a_new_app_that_cannot_join_yet_is_not_taken_for_the_one_before() {
+    run(async |mut world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        world.write_other_version(id).await;
+        let electrum = Arc::<Electrum>::default();
+        let feeds = SellerFeeds::new(world.host());
+        let feeds = feeds.with_chain(Arc::clone(&electrum) as _, BitcoinNetwork::Regtest);
+        world.setups.feeds = Arc::new(feeds);
+        let refused = world.setups.feeds.read(&seller.creator).await;
+        assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));
+
+        electrum.away.store(true, Ordering::SeqCst);
+        let mut first = world.begin(Some(&seller.creator)).await;
+        seller.remove(world.app_id(id).await).await;
+        let approved = world.approve(&mut seller, &mut first).await;
+        assert_eq!(approved, Err(SellerSetupError::Unavailable));
+        let told = status(&world, &seller).await;
+        let mut second = world.begin(Some(&seller.creator)).await;
+        electrum.away.store(false, Ordering::SeqCst);
+        let connected = world.approve(&mut seller, &mut second).await;
+        // The new app joins without the seller, and the second link renews it.
+        assert_eq!(
+            (told, connected),
+            (SetupStatus::Unavailable, Ok(Some(seller.creator.clone())))
+        );
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
 }
