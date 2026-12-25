@@ -10,7 +10,7 @@ use super::{
     PersistenceError,
     bitcoin_orders::PAID_ORDERS,
     identity_key, identity_lookup_hash,
-    invoices::InvoicePaymentRecordV1,
+    invoices::{InvoicePaymentRecordV1, REQUEST_STATE},
     seller_app_state::SellerAppStore,
     seller_apps::{READ_BEFORE, SellerApps},
     usdt_orders::StoredProof,
@@ -18,7 +18,10 @@ use super::{
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
-    domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
+    domain::{
+        locks::{CreatorPubky, PubkyLockResource, parse_reader},
+        payment_request_lifecycle::PaymentRequestLifecycleState,
+    },
     usdt::ProvenTransfer,
 };
 
@@ -1092,6 +1095,41 @@ impl SellerRequests {
                     message,
                     OwedRequest::read((id, hash, owed, canceled, false, false))?,
                 ))
+            })
+            .collect()
+    }
+
+    /// The readers of this lock whose answer to their request isn't known, as long as one can still
+    /// come. A drain would withdraw these requests.
+    pub async fn unanswered_by(
+        &self,
+        lock_resource: &PubkyLockResource,
+    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
+        let creator = lock_resource.creator();
+        let lock_hash = lock_resource.to_string();
+        let lock_hash = self.crypto.lookup_hash(lock_hash.as_bytes());
+        let requests: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT outbox.id, outbox.intent_envelope
+             FROM invoices
+             JOIN creators ON creators.id = invoices.creator_id
+             JOIN outbox ON outbox.invoice_id = invoices.id
+             WHERE creators.creator_lookup_hash = $1 AND lock_resource_lookup_hash = $2
+               AND outbox.intent_kind = 'payment_request_proposal'
+               AND outbox.status <> 'permanently_failed'
+               AND (invoices.payment_deadline > NOW() OR outbox.usdt_proof_until > NOW())
+               AND {REQUEST_STATE} IN ('proposed', 'proposal_expired')"
+        ))
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(lock_hash.as_bytes().as_slice())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        requests
+            .into_iter()
+            .map(|(id, envelope)| {
+                let intent = self.open_intent(creator, id, envelope)?;
+                identity_key(&parse_reader(intent.reader_pubky()).map_err(corrupt)?)
             })
             .collect()
     }

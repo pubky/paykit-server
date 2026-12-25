@@ -1,8 +1,9 @@
 //! Explicit production composition root for one multi-Creator Paykit Server process.
 
 use std::{
+    collections::HashMap,
     future::Future,
-    sync::Arc,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -352,6 +353,7 @@ impl Server {
                 invoices: invoices.clone(),
                 electrum: electrum.clone(),
                 bitcoin_network: config.deployment_invariants().bitcoin_network.clone(),
+                awaited: Arc::default(),
             });
         let payment_request_status_operations: Arc<dyn PaymentRequestStatusOperations> =
             Arc::new(invoices.clone());
@@ -1277,6 +1279,14 @@ fn outbox_batch_size(config: &OutboxConfig) -> i64 {
     i64::from(config.batch_size)
 }
 
+/// How long the drain of a lock waits for a reader who has written something that the creator's app
+/// can't take in before it has looked them up. After an answer that didn't help, the app asks again
+/// only a minute later.
+const READER_LOOKED_UP_WITHIN_MS: u64 = 90_000;
+
+/// The readers for whom the drain of a lock waits, and since when, by the clock of the sellers' apps.
+type Awaited = HashMap<PubkyLockResource, HashMap<[u8; 32], u64>>;
+
 #[derive(Clone)]
 struct ProductionPaymentDrainOperations {
     crypto: Arc<Crypto>,
@@ -1285,6 +1295,7 @@ struct ProductionPaymentDrainOperations {
     invoices: InvoiceStore,
     electrum: Arc<dyn ElectrumPort>,
     bitcoin_network: crate::config::BitcoinNetwork,
+    awaited: Arc<Mutex<Awaited>>,
 }
 
 #[async_trait]
@@ -1297,13 +1308,14 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
         if let Some(replay) = self.lookup(lock_resource).await? {
             return Ok(replay);
         }
-        let feed_read = self.read_answers(creator).await?;
+        let feed_read = self.read_answers(lock_resource).await?;
         self.look_for_payments(lock_resource).await?;
         let drain = self.drains.create(lock_resource, feed_read).await;
         let drain = drain.map_err(|error| match error {
             PersistenceError::Conflict => PaymentDrainError::Conflict,
             _ => PaymentDrainError::Unavailable,
         })?;
+        self.awaited().remove(lock_resource);
         // The readers hear of the withdrawn requests now.
         self.orders.new_order(creator);
         Ok(self.summary(drain))
@@ -1336,11 +1348,15 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
 }
 
 impl ProductionPaymentDrainOperations {
-    /// Reads the creator's feed to its end, because a reader's answer can still be waiting there.
-    /// An approved app joins first. Returns `false` without a working app, or with one that can't sell
-    /// with its certificate: nobody can read the feed to its end, and the lock goes all the same.
-    async fn read_answers(&self, creator: &CreatorPubky) -> Result<bool, PaymentDrainError> {
-        let feeds = self.orders.feeds();
+    /// Reads the creator's feed to its end, because an answer of a reader of this lock can still be
+    /// waiting there. An approved app joins first. Returns `false` without a working app, or with one
+    /// that can't sell with its certificate: nobody can read the feed to its end, and the lock goes
+    /// all the same.
+    async fn read_answers(
+        &self,
+        lock_resource: &PubkyLockResource,
+    ) -> Result<bool, PaymentDrainError> {
+        let (feeds, creator) = (self.orders.feeds(), lock_resource.creator());
         let app = feeds.host().apps().app_of(creator).await;
         let app = app.map_err(|_| PaymentDrainError::Unavailable)?;
         if let Some((id, SellerAppStage::Approved)) = app {
@@ -1352,12 +1368,32 @@ impl ProductionPaymentDrainOperations {
                 Err(_) => return Err(PaymentDrainError::Unavailable),
             }
         }
-        match feeds.read_answers(creator).await {
-            Ok(true) => Ok(true),
-            Ok(false) if feeds.is_refused(creator) => Ok(false),
+        let readers = feeds.host().requests().unanswered_by(lock_resource).await;
+        let readers = readers.map_err(|_| PaymentDrainError::Unavailable)?;
+        match feeds.read_answers(creator, readers).await {
+            Ok((true, waiting)) if self.waited_for(lock_resource, &waiting) => Ok(true),
+            Ok((false, _)) if feeds.is_refused(creator) => Ok(false),
             Err(SellerFeedError::ReconnectRequired) => Ok(false),
-            Ok(false) | Err(_) => Err(PaymentDrainError::Unavailable),
+            Ok(_) | Err(_) => Err(PaymentDrainError::Unavailable),
         }
+    }
+
+    /// Whether the drain of this lock has waited long enough for each of these `readers`, so that
+    /// nobody whose Homeserver can't be reached holds it up for good.
+    fn waited_for(&self, lock_resource: &PubkyLockResource, readers: &[[u8; 32]]) -> bool {
+        let now = self.orders.feeds().host().now_ms();
+        let mut awaited = self.awaited();
+        let since = awaited.entry(lock_resource.clone()).or_default();
+        since.retain(|reader, _| readers.contains(reader));
+        for reader in readers {
+            since.entry(*reader).or_insert(now);
+        }
+        let long_enough = |since: &u64| now.saturating_sub(*since) >= READER_LOOKED_UP_WITHIN_MS;
+        since.values().all(long_enough)
+    }
+
+    fn awaited(&self) -> MutexGuard<'_, Awaited> {
+        self.awaited.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Looks for the payments of the lock's invoices. One that a reader has just made can be on the
@@ -1749,7 +1785,6 @@ impl LockFetcher for PublicLocks {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use tracing::{Event, Level, Subscriber};
     use tracing_subscriber::{EnvFilter, Layer, layer::Context, prelude::*};
 
