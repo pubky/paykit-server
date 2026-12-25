@@ -1284,8 +1284,20 @@ fn outbox_batch_size(config: &OutboxConfig) -> i64 {
 /// only a minute later.
 const READER_LOOKED_UP_WITHIN_MS: u64 = 90_000;
 
-/// The readers for whom the drain of a lock waits, and since when, by the clock of the sellers' apps.
-type Awaited = HashMap<PubkyLockResource, HashMap<[u8; 32], u64>>;
+/// How soon after the last try a drain has to be tried again to go on with its wait. Later than that, a
+/// reader can have written something new, so it begins again. Locks tries again after five minutes at most.
+const DRAIN_TRIED_WITHIN_MS: u64 = 10 * 60 * 1_000;
+
+/// The drains that wait for readers.
+type Awaited = HashMap<PubkyLockResource, DrainWait>;
+
+/// When a drain was tried last, and since when it waits for each reader, by the clock of the sellers'
+/// apps.
+#[derive(Default)]
+struct DrainWait {
+    tried_at: u64,
+    since: HashMap<[u8; 32], u64>,
+}
 
 #[derive(Clone)]
 struct ProductionPaymentDrainOperations {
@@ -1385,7 +1397,9 @@ impl ProductionPaymentDrainOperations {
     fn waited_for(&self, lock_resource: &PubkyLockResource, readers: &[[u8; 32]]) -> bool {
         let now = self.orders.feeds().host().now_ms();
         let mut awaited = self.awaited();
-        let since = awaited.entry(lock_resource.clone()).or_default();
+        awaited.retain(|_, wait| now.saturating_sub(wait.tried_at) <= DRAIN_TRIED_WITHIN_MS);
+        let DrainWait { tried_at, since } = awaited.entry(lock_resource.clone()).or_default();
+        *tried_at = now;
         since.retain(|reader, _| readers.contains(reader));
         for reader in readers {
             since.entry(*reader).or_insert(now);
