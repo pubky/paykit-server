@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 use alloy_primitives::Address;
 use axum::http::StatusCode;
 use bitcoin::{Txid, hashes::Hash};
+use homeservers::Homeservers;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, publish_lock_for, requested};
 use orders::{market, now, pay_request, pay_with, prove_payment_of, references, waiting};
 use paykit_sdk_v02::RequestStatus;
@@ -32,6 +33,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use usdt::{Account, Arbitrum, account_of, report_transfer, request_of};
 
 mod common;
+#[path = "fixtures/homeservers.rs"]
+mod homeservers;
 #[path = "fixtures/locks.rs"]
 mod locks;
 #[path = "fixtures/orders.rs"]
@@ -608,6 +611,46 @@ fn a_lock_is_given_up_once_the_creators_feed_is_read_to_its_end() {
         locks.stop().await;
         world.database.cleanup().await;
     });
+}
+
+/// The app has read what the reader wrote, and takes it in once it has looked them up. A Homeserver that
+/// can't be reached doesn't hold up the lock for good.
+#[test]
+fn a_lock_is_given_up_once_the_readers_who_wrote_are_looked_up() {
+    for reached in [true, false] {
+        run(async move |world| {
+            let (creator, mut reader, _) = market(&world).await;
+            let lock = publish_lock(&world, &creator);
+            let homeservers = Homeservers::new(&world);
+            let sellers = world.host_reading(Arc::clone(&homeservers) as _);
+            let locks: Locks =
+                Locks::start_for(&world, Arc::default(), world.config(), sellers).await;
+            let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+            assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+            requested(&mut reader).await;
+            // The app knows them for ten minutes without another look-up.
+            world.dispatch.advance_ms(11 * 60 * 1_000);
+            homeservers.silence(&reader);
+            pay_request(&world, &mut reader).await;
+            homeservers.until(true).await;
+
+            let asked = json!({"lock_resource": lock});
+            let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            if reached {
+                homeservers.restore(&reader);
+            }
+            homeservers.give_up();
+            let expected = if reached {
+                json!({"status": "active", "accepted_count": 1})
+            } else {
+                json!({"status": "completed", "terminal_count": 1})
+            };
+            locks.wait_for_answer(DRAIN, asked, expected).await;
+            locks.stop().await;
+            world.database.cleanup().await;
+        });
+    }
 }
 
 /// The creator removes the app and approves another one, which can't reach the Dispatch to join, or

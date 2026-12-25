@@ -1352,11 +1352,11 @@ impl ProductionPaymentDrainOperations {
                 Err(_) => return Err(PaymentDrainError::Unavailable),
             }
         }
-        match feeds.read(creator).await {
-            Ok((true, _)) => Ok(true),
-            Ok((false, _)) if feeds.is_refused(creator) => Ok(false),
+        match feeds.read_answers(creator).await {
+            Ok(true) => Ok(true),
+            Ok(false) if feeds.is_refused(creator) => Ok(false),
             Err(SellerFeedError::ReconnectRequired) => Ok(false),
-            Ok((false, _)) | Err(_) => Err(PaymentDrainError::Unavailable),
+            Ok(false) | Err(_) => Err(PaymentDrainError::Unavailable),
         }
     }
 

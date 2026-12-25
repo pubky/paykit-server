@@ -466,6 +466,23 @@ impl SellerFeeds {
         .await
     }
 
+    /// Like [`Self::read`], for a caller who has to know every answer. Returns `false` also while the app
+    /// still has to take in what somebody wrote, because it looks them up first. Each of them holds this
+    /// up for one try only, so that nobody whose Homeserver can't be reached does it for good.
+    pub(crate) async fn read_answers(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+    ) -> Result<bool, SellerFeedError> {
+        self.on_seat(creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                let (finished, _) = feeds.read_app(creator, seat).await?;
+                let app = seat.as_ref().map(|app| app.paykit.app());
+                Ok(finished && app.is_some_and(|app| !app.awaits_first_answers()))
+            })
+        })
+        .await
+    }
+
     async fn read_app(
         self: &Arc<Self>,
         creator: &CreatorPubky,
