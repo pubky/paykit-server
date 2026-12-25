@@ -776,7 +776,8 @@ impl SellerFeeds {
     }
 
     /// Takes the seller's app out of its seat, or loads it. It goes back once its use has
-    /// ended well, so nobody goes on with an app whose use panicked.
+    /// ended well, so nobody goes on with an app whose use panicked. An app whose read was cut short
+    /// can believe that it has stored what it read, and would lose it for good.
     async fn open(
         &self,
         creator: &CreatorPubky,
