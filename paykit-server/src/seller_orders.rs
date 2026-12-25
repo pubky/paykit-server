@@ -297,8 +297,10 @@ impl SellerOrders {
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
-                        // Nobody can tell the buyer any more if the app that sent it is gone.
-                        let over = request.app_removed && read == Some(true);
+                        // Nobody can tell the buyer any more if the app that sent it is gone, unless
+                        // it is in a record that the present one can't open yet.
+                        let lists_all = read == Some(true) && sales.left_out == 0;
+                        let over = request.app_removed && lists_all;
                         in_time(requests.refused(store, &request, over).await?)?;
                         continue;
                     };
