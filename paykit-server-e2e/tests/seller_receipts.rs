@@ -438,23 +438,21 @@ fn others_use_the_app_while_many_receipts_go_out() {
         Payment(1, &outputs).seen(&world, Some(1), now()).await;
 
         world.dispatch.hold_back_next("POST", "/inbox");
-        let requests = world.setups.feeds.host().requests();
         let feeds = &world.setups.feeds;
-        let (given, left) = tokio::join!(orders.give(creator), async {
+        let (given, early) = tokio::join!(orders.give(creator), async {
             while world.dispatch.held_back_now() == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            // Somebody else waits for the app before the first receipt is out.
+            // The first receipt isn't out yet.
             let other = feeds.with(creator, |_| Box::pin(async { Ok(()) }));
-            let (other, ()) = tokio::join!(other, async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                world.dispatch.let_go();
-            });
-            other.unwrap();
-            requests.owed(creator).await.unwrap().len()
+            let other = tokio::time::timeout(Duration::from_secs(30), other).await;
+            let early = receipted(&mut buyer).await;
+            world.dispatch.let_go();
+            other.expect("the receipt holds the app").unwrap();
+            early
         });
         given.unwrap();
-        assert_ne!(left, 0, "they went out in one go");
+        assert!(early.is_empty());
         assert_eq!(receipted(&mut buyer).await, references);
         world.database.cleanup().await;
     });
