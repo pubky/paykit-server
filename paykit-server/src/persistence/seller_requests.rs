@@ -1290,8 +1290,8 @@ impl SellerRequests {
         Ok(())
     }
 
-    /// `false` if nothing has changed: the order is canceled or has its credit, the credit can't
-    /// start now, or the transfer has already paid another seller.
+    /// `false` if that isn't recorded: the order is canceled or has its credit, the credit can't start
+    /// now, or the transfer has already paid another seller.
     async fn set_credit(
         &self,
         id: Uuid,
@@ -1302,8 +1302,17 @@ impl SellerRequests {
         // A cancellation or a drain holds this lock too, so one of the two sees the other.
         lock_order_of(&mut tx, id).await?;
         let (transfer, creator_id) = lock_transfer_of(&mut tx, id).await?;
-        // Neither does the order count with that, nor does a canceled one show it.
+        // Neither does the order count with that, nor does a canceled one show it. Its own credit no
+        // longer matters, so nothing waits for that.
         if credited && StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await? {
+            sqlx::query(
+                "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE WHERE outbox_id = $1",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(unavailable)?;
+            tx.commit().await.map_err(unavailable)?;
             return Ok(false);
         }
         let changed = sqlx::query(
