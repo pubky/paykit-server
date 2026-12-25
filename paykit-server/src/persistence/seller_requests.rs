@@ -1232,7 +1232,8 @@ impl SellerRequests {
                         ELSE settled.credited AND NOT EXISTS (
                             SELECT 1 FROM usdt_transfers_taken taken
                             WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
-                              AND taken.outbox_id IS NOT NULL
+                              AND (taken.outbox_id IS NOT NULL
+                                   OR taken.creator_id <> outbox.creator_id)
                         )
                    END",
         )
