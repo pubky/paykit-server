@@ -172,7 +172,7 @@ impl MarketplacePreparationStore {
         }
         // Two sellers can have the same address, and a buyer can sign one transfer for both. It pays
         // only one of them, also when both are checked at the same time.
-        StoredProof::lock_transfer(&mut tx, due.outbox_id).await?;
+        StoredProof::lock_transfer(&mut tx, &due.transfer_lookup_hash).await?;
         // The order keeps this while a reorg has removed the transfer, as long as it can come back.
         // An invoice of Locks names no account, so an order can still do it.
         proof.found_first = match proof.transfer {

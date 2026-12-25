@@ -737,6 +737,38 @@ fn an_order_whose_request_nobody_can_find_is_not_canceled() {
     });
 }
 
+/// Its request can still wait in the app, which would send it together with the others.
+#[test]
+fn a_paid_order_whose_request_nobody_can_find_holds_up_the_others() {
+    run(async |world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        crash_before_sending(&world, creator, id).await;
+        damage_record(&world, creator).await;
+        let orders = restarted(&world);
+        orders.feeds().read(creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        let requests = orders.feeds().host().requests();
+        for (gone, expected) in [(false, vec![]), (true, vec!["next", "order"])] {
+            if gone {
+                payment.seen(&world, None, now()).await;
+            }
+            orders.send(creator).await.unwrap();
+            let undelivered = requests.undelivered(creator).await.unwrap();
+            // It says that it has to wait.
+            let _ = orders.send_again(creator, undelivered).await;
+            assert_eq!(references(&buyer.requests().await), expected);
+        }
+        assert_order(&world, next, "delivered", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
 /// The app can't tell any more whether the request went out, so nothing else will.
 #[test]
 fn a_payment_counts_although_the_app_cannot_open_the_record_of_its_request() {

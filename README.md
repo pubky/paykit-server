@@ -138,11 +138,10 @@ the requests that are still open, and ends once those that the Reader has accept
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it and
 looked up those who wrote it. A Homeserver that can't be reached holds it up for one try only.
-Then it looks on the chain for payments of the lock's invoices that it still watches, and returns
-`503` if it can't.
 A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
 its certificate, can drain a lock without that, but it waits for every request that has gone out,
-because nobody can tell its Reader. A
+because nobody can tell its Reader. Then the drain looks on the chain for payments of the lock's
+invoices that it still watches, and returns `503` if it can't. A
 provider-v2 invoice is paid once a full payment that came in time has its `minimum_confirmations`,
 also if it gets them after the deadline. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps
@@ -549,6 +548,13 @@ before stopping the old one cannot complete that deployment, because the new
 process never binds its listener while the old one holds the lock: it waits 60
 seconds, then exits.
 
+The server can need 4,096 open files, because each buyer whom it has asked in the last three minutes
+can keep a connection open. At its start it raises its own limit that far, so only the hard limit of
+the container has to be 4,096 or more. The defaults of Docker and systemd are high enough. Otherwise
+set `ulimits.nofile` in the Compose file or `LimitNOFILE` in the systemd unit. The event
+`paykit_server_open_files` in the log says which limit holds. If that is too low, it is a warning, and
+the server starts all the same.
+
 One process may own multiple Creator accounts. Each Creator has independent:
 
 - Paykit app on their Dispatch, with its keys and its state;
@@ -859,7 +865,7 @@ a project still passes some.
 - `GET /health/live` returns `200` with `{ "status": "live" }` while the process serves; it performs no dependency check.
 - `GET /health/ready` reports `postgres`, `electrum`, `paykit_delivery`, and `outbox` states. Overall `ready` and `degraded` return `200`; `not_ready` returns `503`.
 - PostgreSQL loss is `not_ready`. Electrum trouble is `degraded`, and so is it if the orders that wait to go out can't be looked up, which both `paykit_delivery` and `outbox` show.
-- Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders.
+- Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders. The log says once when the feed of a Creator with open orders can't be read for some time (`paykit_seller_feed_unreadable`), and when it can again (`paykit_seller_feed_readable`), without naming them.
 - `GET /metrics` exports identifier-free Prometheus/OpenMetrics data.
 
 Health and metrics do not expose Creator/reader identities, addresses, URLs,
