@@ -491,15 +491,8 @@ impl SellerRequests {
         request: &SentRequest,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
-        let order: Uuid = sqlx::query_scalar(
-            "SELECT COALESCE(marketplace_preparation_id, invoice_id) FROM outbox WHERE id = $1",
-        )
-        .bind(attempt.order)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(unavailable)?;
         // One of this and the observer notes a payment.
-        lock_orders(&mut tx, &[order]).await?;
+        let order = lock_order_of(&mut tx, attempt.order).await?;
         let sent = sqlx::query(
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4, error_class = NULL,
@@ -1307,28 +1300,8 @@ impl SellerRequests {
     ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         // A cancellation or a drain holds this lock too, so one of the two sees the other.
-        for order in [
-            "SELECT 1 FROM marketplace_settlements WHERE preparation_id = (
-                 SELECT marketplace_preparation_id FROM outbox WHERE id = $1
-             ) FOR UPDATE",
-            "SELECT 1 FROM invoices WHERE id = (SELECT invoice_id FROM outbox WHERE id = $1)
-             FOR UPDATE",
-        ] {
-            sqlx::query(order)
-                .bind(id)
-                .execute(&mut *tx)
-                .await
-                .map_err(unavailable)?;
-        }
-        let (transfer, creator_id): (Vec<u8>, Uuid) = sqlx::query_as(
-            "SELECT transfer_lookup_hash, creator_id
-             FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id WHERE outbox_id = $1",
-        )
-        .bind(id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(unavailable)?;
-        StoredProof::lock_transfer(&mut tx, &transfer).await?;
+        lock_order_of(&mut tx, id).await?;
+        let (transfer, creator_id) = lock_transfer_of(&mut tx, id).await?;
         // Neither does the order count with that, nor does a canceled one show it.
         if credited && StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await? {
             return Ok(false);
@@ -1395,15 +1368,23 @@ impl SellerRequests {
     }
 
     /// Records that a buyer has got what they were owed, or never gets it. `elsewhere`: Paykit has
-    /// credited their USDT transfer to something else.
+    /// credited their USDT transfer to something else, which counts unless it has already paid another
+    /// seller with the same address.
     pub async fn given(
         &self,
         request: &OwedRequest,
-        elsewhere: bool,
+        mut elsewhere: bool,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        if elsewhere {
+            lock_order_of(&mut tx, request.id).await?;
+        }
         // Before the proof, as a cancellation does.
         give_no_more(&mut *tx, request).await?;
+        if elsewhere {
+            let (transfer, creator_id) = lock_transfer_of(&mut tx, request.id).await?;
+            elsewhere = !StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await?;
+        }
         // A credit would have ended `crediting`.
         sqlx::query(
             "UPDATE usdt_proofs
@@ -1569,6 +1550,40 @@ async fn lock_orders(
             .map_err(unavailable)?;
     }
     Ok(())
+}
+
+/// Locks the order of this request, which comes before the request itself.
+async fn lock_order_of(
+    tx: &mut Transaction<'_, Postgres>,
+    request: Uuid,
+) -> Result<Uuid, PersistenceError> {
+    let order = sqlx::query_scalar(
+        "SELECT COALESCE(marketplace_preparation_id, invoice_id) FROM outbox WHERE id = $1",
+    )
+    .bind(request)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    lock_orders(tx, &[order]).await?;
+    Ok(order)
+}
+
+/// Locks the transfer that the buyer's proof for this request names, after its order. Returns the
+/// transfer, and the seller of the request.
+async fn lock_transfer_of(
+    tx: &mut Transaction<'_, Postgres>,
+    request: Uuid,
+) -> Result<(Vec<u8>, Uuid), PersistenceError> {
+    let named: (Vec<u8>, Uuid) = sqlx::query_as(
+        "SELECT transfer_lookup_hash, creator_id
+         FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id WHERE outbox_id = $1",
+    )
+    .bind(request)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    StoredProof::lock_transfer(tx, &named.0).await?;
+    Ok(named)
 }
 
 /// Locks the requests of orders whose payments are recorded together, in the order in which the
