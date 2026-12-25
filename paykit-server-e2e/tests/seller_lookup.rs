@@ -6,8 +6,8 @@ use std::{sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, address, ask, assert_order, damage_record, invoices,
-    is_let_in, lock, locks_order, market, now, owed, pass_payment_deadlines, pay, receipted,
-    references, repeated_order, restarted, shop, shop_order, shop_status,
+    is_let_in, lock, locks_order, market, now, owed, pass_pause, pass_payment_deadlines, pay,
+    receipted, references, repeated_order, restarted, shop, shop_order, shop_status,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -29,7 +29,7 @@ use paykit_server::{
     seller_setup::SellerSetupError,
 };
 use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
-use sellers::{Buyer, WAIT, World, account, run};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, run};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{runtime::Runtime, task::JoinSet};
@@ -674,6 +674,106 @@ fn a_new_app_finds_out_what_the_removed_one_sent() {
         assert_arrives_once(&world, &creator, &mut buyer, unsent, &expected).await;
         // The new app can't tell whether that one has arrived.
         assert_order(&world, sent, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A stranger's orders that end after the seller has removed the app and connected another one, which
+/// can't open the records of their requests: one is paid, one is canceled, and of a paid one nobody
+/// knows whether its request went out. The stranger hasn't allowed the seller.
+async fn ended_with_removed_app(
+    world: &World,
+    seller: &mut SellerWallet,
+    stranger: &Buyer,
+    orders: &Orders,
+) -> [Uuid; 2] {
+    let creator = seller.creator.clone();
+    let mut ids = Vec::new();
+    for name in ["paid", "canceled"] {
+        let id = shop_order(world, &creator, stranger, name, HOUR).await;
+        orders.send(&creator).await.unwrap();
+        assert_order(world, id, "waiting_for_buyer", Some("proposed")).await;
+        damage_record(world, &creator).await;
+        ids.push(id);
+    }
+    let unclear = shop_order(world, &creator, stranger, "unclear", HOUR).await;
+    start_only(world, &creator).await;
+
+    seller.remove(seller.app()).await;
+    world.connect_again(seller).await;
+    let [paid, canceled] = ids[..] else {
+        panic!("two orders");
+    };
+    let payment = Payment(1, &[("paid", AMOUNT), ("unclear", AMOUNT)]);
+    payment.seen(world, Some(1), now()).await;
+    cancel(world, &creator, canceled).await;
+    assert_eq!(owed(world, paid).await.as_deref(), Some("closing"));
+    assert_eq!(owed(world, canceled).await.as_deref(), Some("cancellation"));
+    assert_order(world, unclear, "sending", None).await;
+    [paid, canceled]
+}
+
+/// What the removed app couldn't send is gone with it, so it can't arrive with something else.
+#[test]
+fn a_removed_app_holds_up_no_request_of_the_new_one() {
+    run(async |world| {
+        let (mut seller, _, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let mut stranger = world.buyer("stranger").await;
+        let mut late = world.buyer("late").await;
+        ended_with_removed_app(&world, &mut seller, &stranger, &orders).await;
+
+        let ids = [
+            shop_order(&world, &creator, &stranger, "again", HOUR).await,
+            shop_order(&world, &creator, &late, "late", HOUR).await,
+        ];
+        orders.send(&creator).await.unwrap();
+        for id in ids {
+            assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        }
+        stranger.allow(&seller).await;
+        late.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let requests = orders.feeds().host().requests();
+        let undelivered = requests.undelivered(&creator).await.unwrap();
+        assert_eq!(undelivered.len(), 2);
+        orders.send_again(&creator, undelivered).await.unwrap();
+        for id in ids {
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+        }
+        assert_eq!(references(&stranger.requests().await), ["again"]);
+        assert_eq!(references(&late.requests().await), ["late"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Nobody can tell those buyers any more that their orders have ended. That is certain only once the
+/// new app has read everything.
+#[test]
+fn what_a_removed_app_owed_ends_once_the_new_one_has_read_everything() {
+    run(async |world| {
+        let (mut seller, _, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let stranger = world.buyer("stranger").await;
+        let ended = ended_with_removed_app(&world, &mut seller, &stranger, &orders).await;
+
+        for (day, path) in [(1, "/feed"), (2, "/records?collection")] {
+            // An app lists its records again under each new certificate.
+            let expires_at = world.dispatch.now_ms() + day * 24 * 60 * 60 * 1_000;
+            seller.set_expiry(seller.app(), expires_at).await;
+            world.dispatch.unreachable("GET", path);
+            // It says that it has to wait.
+            let _ = orders.give(&creator).await;
+            assert_eq!(world.dispatch.faults_left(), 0);
+            for id in ended {
+                assert!(owed(&world, id).await.is_some());
+            }
+            pass_pause(&world).await;
+        }
+        orders.give(&creator).await.unwrap();
+        for id in ended {
+            assert_eq!(owed(&world, id).await, None);
+        }
         world.database.cleanup().await;
     });
 }
