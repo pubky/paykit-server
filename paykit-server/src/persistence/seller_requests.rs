@@ -1414,8 +1414,9 @@ impl SellerRequests {
     ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         if request.uncredited {
-            // Before the proof, as a cancellation does.
-            sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
+            // Before the proof, as a cancellation does. The credit of a canceled order refers to its
+            // request only after the proof, and this lock doesn't hold that up.
+            sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR NO KEY UPDATE")
                 .bind(request.id)
                 .execute(&mut *tx)
                 .await
