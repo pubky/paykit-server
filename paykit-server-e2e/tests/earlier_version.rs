@@ -125,6 +125,14 @@ impl Running {
 fn a_server_goes_on_with_sellers_whose_apps_it_cannot_read() {
     run_in(left, async |(world, left)| {
         pay_with(&world, BITCOIN);
+        // Nobody has bought from `quiet` for some time.
+        sqlx::query(
+            "UPDATE seller_apps SET read_at = read_at - INTERVAL '2 days'
+             WHERE stage = 'ready' AND creator_id NOT IN (SELECT creator_id FROM outbox)",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
         let (server, _arbitrum) = start(&world, &left).await;
         let mut seller = world.seller("seller", 0).await;
         let quiet = world.seller("quiet", 2).await;
@@ -212,6 +220,11 @@ fn a_server_goes_on_with_sellers_whose_apps_it_cannot_read() {
         }
         let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
         server.order_is(&seller, left.orders["unsent"], sent).await;
+        // Its request was still in the app before.
+        let canceled = json!({"request_state": "canceled"});
+        server
+            .order_is(&seller, left.orders["waiting"], canceled)
+            .await;
         // Nobody is asked for the others again. Whether `unclear` went out, the new app would find in
         // the records at the old Dispatch, which is another one here.
         let mut requests = buyer.requests().await;

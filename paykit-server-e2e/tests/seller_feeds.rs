@@ -863,6 +863,37 @@ fn an_unreadable_app_is_forgotten_once_the_seller_has_approved_another_one() {
     });
 }
 
+#[test]
+fn an_unreadable_app_is_found_also_after_trouble_with_the_database_at_the_start() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        world.write_other_version(world.apps().await[0].0).await;
+        let feeds = Arc::new(SellerFeeds::new(world.host()));
+        let pool = world.database.pool();
+        pool.execute("ALTER TABLE seller_apps RENAME TO away")
+            .await
+            .unwrap();
+        let found = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            assert_eq!(feeds.unusable(), 0);
+            pool.execute("ALTER TABLE away RENAME TO seller_apps")
+                .await
+                .unwrap();
+            while feeds.unusable() == 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        // Before the apps that haven't been read for a day are looked for again.
+        let found = tokio::time::timeout(Duration::from_secs(40), found);
+        tokio::select! {
+            () = feeds.keep_up() => {}
+            found = found => found.expect("the app was tried again"),
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// The seller takes the right to sell from it before the server has gone on with it.
 #[test]
 fn a_new_app_that_cannot_sell_asks_the_seller_for_as_long_as_it_waits() {
