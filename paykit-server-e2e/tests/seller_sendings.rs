@@ -17,7 +17,10 @@ use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::marketplace_preparation::PrepareMarketplaceRequest,
     config::BitcoinNetwork,
-    domain::{invoice::CriterionAsset, locks::CreatorPubky},
+    domain::{
+        invoice::CriterionAsset,
+        locks::{CreatorPubky, parse_reader},
+    },
     seller_connections::seller_preparation,
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
@@ -298,6 +301,41 @@ fn a_paid_order_is_not_canceled_while_somebody_who_wrote_is_looked_up() {
         orders.give(creator).await.unwrap();
         assert_eq!(owed(&world, id).await, None);
         assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// However many buyers of one seller can't be looked up yet.
+#[test]
+fn an_order_does_not_wait_for_the_buyers_of_other_sellers() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders, homeservers) = silent_market(&mut world).await;
+        homeservers.restore(&buyer);
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        // Nobody gets further than their Homeservers, so they need no wallet each.
+        let mut silent = world.buyer("silent").await;
+        for number in 0..100 {
+            let identity = world.dispatch.identity(&format!("silent{number}"));
+            let key = identity.unwrap().key().id();
+            silent.reader = parse_reader(&format!("pubky{key}")).unwrap();
+            homeservers.silence(&silent);
+            shop_order(&world, &other.creator, &silent, &number.to_string(), HOUR).await;
+        }
+        send(&orders, &other.creator, &homeservers).await;
+
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        SellerOrders::send(&orders, creator).await.unwrap();
+        let delivered = async {
+            while orders::order(&world, id).await.0 != "delivered" {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let delivered = tokio::time::timeout(Duration::from_secs(10), delivered).await;
+        assert!(delivered.is_ok(), "the order waits for the others");
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        assert!(homeservers.keep_waiting());
         world.database.cleanup().await;
     });
 }

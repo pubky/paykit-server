@@ -3,33 +3,20 @@
 //!
 //! That takes up to half a minute if such a server can't be reached. So each of these people has a task
 //! of their own, which uses the app only between two requests. Everybody else can use it meanwhile.
+//! There is no limit to the tasks, or enough people who can't be reached would hold up all others.
 
 use std::sync::Arc;
 
 use paykit_sdk_v02::{PeerWork, StepAsk};
-use tokio::sync::Semaphore;
 
 use crate::{domain::locks::CreatorPubky, runtime::TaskRegistry, seller_feeds::SellerFeeds};
 
-/// How many people's servers are asked at the same time, and how many of those that couldn't be reached
-/// the last time. So nobody else waits for those.
-const AT_ONCE: usize = 64;
-
+#[derive(Default)]
 pub(crate) struct Sendings {
-    reached: Semaphore,
-    unreached: Semaphore,
     tasks: Arc<TaskRegistry>,
 }
 
 impl Sendings {
-    pub(crate) fn new() -> Self {
-        Self {
-            reached: Semaphore::new(AT_ONCE),
-            unreached: Semaphore::new(AT_ONCE),
-            tasks: Arc::default(),
-        }
-    }
-
     /// Goes on with `work` in a task of its own, from its first request on. If the task ends before it
     /// is done, the messages stay queued in the app and go out at a later try.
     pub(crate) fn go_on(
@@ -43,18 +30,9 @@ impl Sendings {
         let (id, under_way) = self.tasks.reserve();
         let task = tokio::spawn(async move {
             let _under_way = under_way;
-            let sendings = feeds.sendings();
-            let places = if work.unreached() {
-                &sendings.unreached
-            } else {
-                &sendings.reached
-            };
             let mut next = Some(ask);
             while let Some(ask) = next {
-                let answer = {
-                    let _place = places.acquire().await;
-                    ask.ask().await
-                };
+                let answer = ask.ask().await;
                 let step = feeds.peer_step(&creator, work.clone(), answer).await;
                 next = step.unwrap_or_default();
             }

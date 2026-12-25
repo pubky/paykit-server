@@ -158,7 +158,7 @@ impl SellerFeeds {
         Self {
             host,
             seats: StdMutex::default(),
-            sendings: Sendings::new(),
+            sendings: Sendings::default(),
             unusable: StdMutex::default(),
             work: Arc::default(),
             runtime: None,
@@ -329,10 +329,6 @@ impl SellerFeeds {
             })
         })
         .await
-    }
-
-    pub(crate) fn sendings(&self) -> &Sendings {
-        &self.sendings
     }
 
     /// Waits until everything that the uses so far have queued was tried, and everybody looked up who
