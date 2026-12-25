@@ -40,7 +40,9 @@ pub use process_lock::{
 };
 pub use seller_app_state::SellerAppStore;
 use seller_apps::identity_lookup_hash;
-pub use seller_apps::{ApprovedApp, Seller, SellerApp, SellerAppStage, SellerApps, identity_key};
+pub use seller_apps::{
+    ApprovedApp, HomeserverGrant, Seller, SellerApp, SellerAppStage, SellerApps, identity_key,
+};
 pub use seller_requests::{
     Attempt, Owed, OwedRequest, RequestDelivery, SellerRequests, SentRequest, UnclearRequest,
     UndeliveredRequest,

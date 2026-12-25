@@ -8,12 +8,14 @@ use paykit_server::{
     domain::receiving::UsdtAddress,
     persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
     runtime::{PostgresDependency, Runtime},
-    seller_feeds::SellerFeeds,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::{SellerSetup, SellerSetupError},
 };
 use paykit_server_e2e::bitkit::{
     approve_setup_link, post_account, post_approval, post_message, signed_account,
 };
+use pubky::{EncryptedHttpRelayInboxChannel, GrantClaims, Keypair, PubkyHttpClient, PubkySigner};
+use pubky_dispatch_client::approval::ApprovalLink;
 use pubky_dispatch_core::{
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, app_record_path},
@@ -288,6 +290,120 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
             Ok(Some(seller.creator.clone()))
         );
         assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller lets the server use their Homeserver, as Bitkit does once it has posted the approval.
+async fn grant(seller: &SellerWallet, link: &str) {
+    let key = Keypair::from_secret(&seller.identity.key().secret_bytes());
+    let bitkit = PubkySigner::new(key).unwrap();
+    bitkit.approve_auth(link).await.unwrap();
+}
+
+/// Waits until the server has dealt with the grant for this link.
+async fn wait_for_grant(world: &World, link: &str) {
+    let secret = ApprovalLink::parse(link).unwrap().auth().secret;
+    let relay = world.setups.relay.clone();
+    let relay = EncryptedHttpRelayInboxChannel::new(relay, secret).unwrap();
+    let http = PubkyHttpClient::new().unwrap();
+    let taken = async {
+        while relay.check_ack(&http).await.unwrap() != Some(true) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, taken).await.unwrap();
+}
+
+/// The grant that the server keeps with the seller's app.
+async fn kept_grant(world: &World, seller: &SellerWallet) -> Option<(String, [u8; 32])> {
+    let apps = world.setups.feeds.host().apps();
+    let (app, _) = apps.app_of(&seller.creator).await.unwrap().unwrap();
+    let kept = apps.homeserver_grant(app, &seller.creator).await.unwrap();
+    kept.map(|kept| (kept.grant.to_string(), *kept.client_key))
+}
+
+#[test]
+fn the_grant_for_a_sellers_homeserver_is_kept_until_they_remove_the_app() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        assert_eq!(kept_grant(&world, &seller).await, None);
+
+        let mut kept = None;
+        for _ in 0..2 {
+            world.dispatch.advance_ms(1_000);
+            let mut setup = world.begin(Some(&seller.creator)).await;
+            let connected = world.approve(&mut seller, &mut setup).await;
+            assert_eq!(connected, Ok(Some(seller.creator.clone())));
+            assert_eq!(kept_grant(&world, &seller).await, kept);
+            grant(&seller, setup.url()).await;
+            wait_for_grant(&world, setup.url()).await;
+            let (grant, key) = kept_grant(&world, &seller).await.unwrap();
+            let claims = GrantClaims::decode(&grant).unwrap();
+            assert_eq!(claims.iss.to_string(), seller.creator.to_string());
+            assert_eq!(claims.cnf, Keypair::from_secret(&key).public_key());
+            let asked = ApprovalLink::parse(setup.url())
+                .unwrap()
+                .auth()
+                .caps
+                .clone();
+            let granted: Vec<_> = claims.caps.iter().map(ToString::to_string).collect();
+            assert_eq!(granted.join(","), asked);
+            let stored: Vec<u8> =
+                sqlx::query_scalar("SELECT homeserver_grant_envelope FROM seller_apps")
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+            for secret in [grant.as_bytes(), &key] {
+                assert!(!stored.windows(secret.len()).any(|it| it == secret));
+            }
+            kept = Some((grant, key));
+        }
+
+        // Without a new one the server still has the last.
+        world.dispatch.advance_ms(1_000);
+        world.connect_again(&mut seller).await;
+        world.assert_one_working_app().await;
+        assert_eq!(kept_grant(&world, &seller).await, kept);
+
+        seller.remove(seller.app()).await;
+        let read = world.setups.feeds.read(&seller.creator).await;
+        assert!(
+            matches!(read, Err(SellerFeedError::ReconnectRequired)),
+            "{read:?}"
+        );
+        assert_eq!(kept_grant(&world, &seller).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn only_the_sellers_own_grant_for_their_last_approval_is_kept() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let other = world.seller("other", 1).await;
+        let mut first = world.begin(None).await;
+        let connected = world.approve(&mut seller, &mut first).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        world.dispatch.advance_ms(1_000);
+        let mut last = world.begin(Some(&seller.creator)).await;
+        let connected = world.approve(&mut seller, &mut last).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+
+        grant(&seller, first.url()).await;
+        wait_for_grant(&world, first.url()).await;
+        assert_eq!(kept_grant(&world, &seller).await, None);
+
+        // The seller's own can still follow one that somebody else made.
+        grant(&other, last.url()).await;
+        tokio::time::sleep(SHORT).await;
+        assert_eq!(kept_grant(&world, &seller).await, None);
+        grant(&seller, last.url()).await;
+        wait_for_grant(&world, last.url()).await;
+        let (grant, _) = kept_grant(&world, &seller).await.unwrap();
+        let claims = GrantClaims::decode(&grant).unwrap();
+        assert_eq!(claims.iss.to_string(), seller.creator.to_string());
         world.database.cleanup().await;
     });
 }

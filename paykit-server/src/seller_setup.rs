@@ -18,7 +18,7 @@ use ed25519_dalek::VerifyingKey;
 use paykit_lib_v02::{Label, scopes::check_own_certificate};
 use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
 use pubky::{
-    Capabilities, ClientId, Keypair,
+    Capabilities, ClientId, GrantClaims, Keypair,
     deep_links::{DeepLinkScheme, SigninGrantDeepLink, SigninGrantParams},
 };
 use pubky_dispatch_client::{
@@ -52,7 +52,7 @@ use crate::{
         locks::{CreatorPubky, parse_creator},
         receiving::{BitcoinAccount, UsdtAddress},
     },
-    persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
+    persistence::{ApprovedApp, HomeserverGrant, PersistenceError, Seller, identity_key},
     seller_app::{EarlierApp, rights, same_rights},
     seller_feeds::{SellerFeedError, SellerFeeds},
     setup_orchestration::CompanionRelay,
@@ -60,6 +60,9 @@ use crate::{
 
 /// How long a link can be approved.
 const LIFETIME: Duration = Duration::from_secs(5 * 60);
+/// The pause before the next look for a grant when the relay or the database failed, or the message
+/// there isn't the seller's grant.
+const GRANT_PAUSE: Duration = Duration::from_secs(2);
 
 /// Why a setup failed. The seller starts again with a new link, except after
 /// [`SellerSetupError::Unavailable`].
@@ -179,7 +182,38 @@ impl SellerSetups {
             _ => SellerSetupError::Unavailable,
         })?;
         setup.connected = true;
+        if let Some(creator) = &setup.approved_by {
+            self.keep_grant(setup, creator, newest.certified_at);
+        }
         Ok(setup.approved_by.clone())
+    }
+
+    /// Keeps the grant for the seller's Homeserver with the key that it names, so that the seller
+    /// needn't approve again once the server writes there. Nothing uses the two yet.
+    ///
+    /// Bitkit posts the grant last, and may fail to. So nobody waits for it, and the seller is
+    /// connected without it.
+    fn keep_grant(&self, setup: &SellerSetup, creator: &CreatorPubky, certified_at: u64) {
+        let (feeds, relay) = (Arc::clone(&self.feeds), Arc::clone(&self.companion));
+        let (app, link, client) = (setup.app, setup.account.clone(), setup.client.clone());
+        let creator = creator.clone();
+        let kept = async move {
+            loop {
+                if let Ok(message) = relay.receive_grant(&link).await
+                    && let Some(grant) = own_grant(message, &creator, &client)
+                    && feeds.owns_database()
+                {
+                    let apps = feeds.host().apps();
+                    let kept = apps.keep_grant(app, &creator, certified_at, &grant).await;
+                    if kept.is_ok() {
+                        let _ = relay.acknowledge_grant(&link).await;
+                        return;
+                    }
+                }
+                tokio::time::sleep(GRANT_PAUSE).await;
+            }
+        };
+        tokio::spawn(tokio::time::timeout(LIFETIME, kept));
     }
 
     /// Checks and records the seller's answers; `false` if one of them isn't there yet.
@@ -228,6 +262,8 @@ pub struct SellerSetup {
     connected: bool,
     url: Zeroizing<String>,
     link: ApprovalLink,
+    /// The key that the seller's grant names.
+    client: Keypair,
     keys: AppKeys,
     label: Label,
     /// The only seller who may approve; `None` if anyone may connect with this link.
@@ -272,11 +308,10 @@ impl SellerSetup {
         // folder. The server uses none of them, so it doesn't ask what was granted.
         let caps = rights.capabilities(&keys.app_id_bytes());
         let capabilities = Capabilities::try_from(caps.as_str()).map_err(unavailable)?;
+        let client = Keypair::random();
         let auth = AuthRequest {
             client_id: client_id.to_string(),
-            // The server never redeems the grant that Bitkit sends with the approval, so
-            // nobody keeps the secret of this key.
-            client_key: *Keypair::random().public_key().as_bytes(),
+            client_key: *client.public_key().as_bytes(),
             caps,
             secret: random_bytes().map_err(unavailable)?,
         };
@@ -312,6 +347,7 @@ impl SellerSetup {
             connected: false,
             link: ApprovalLink::parse(&url).map_err(unavailable)?,
             url,
+            client,
             keys,
             label,
             creator: creator.cloned(),
@@ -478,8 +514,8 @@ impl SellerSetup {
     }
 
     /// Who approved the link: the seller that the certificate names, whose signature covers
-    /// this link's secret. Nothing else says so. In particular the server doesn't look at the
-    /// Pubky grant, as it neither reads nor writes on the seller's Homeserver as the seller.
+    /// this link's secret. Nothing else says so. In particular the Pubky grant doesn't: it comes
+    /// later or not at all, and the server never uses it here.
     fn approver(&self, claim: &ApprovalClaim) -> Result<[u8; 32], SellerSetupError> {
         #[derive(Deserialize)]
         struct Approved {
@@ -492,6 +528,23 @@ impl SellerSetup {
             .map_err(invalid)?;
         Ok(certificate.identity)
     }
+}
+
+/// The grant in a relay message, if `creator` gave it to the key of this link. Whoever has seen the
+/// link can post there. The seller's Homeserver checks the signature.
+fn own_grant(
+    message: Vec<u8>,
+    creator: &CreatorPubky,
+    client: &Keypair,
+) -> Option<HomeserverGrant> {
+    let grant = Zeroizing::new(String::from_utf8(message).ok()?);
+    let claims = GrantClaims::decode(&grant).ok()?;
+    let own =
+        claims.iss.as_bytes() == &identity_key(creator).ok()? && claims.cnf == client.public_key();
+    own.then(|| HomeserverGrant {
+        grant,
+        client_key: Zeroizing::new(client.secret()),
+    })
 }
 
 /// Buyers see the label, so it says nothing. It is random because the seller's apps on two
@@ -537,6 +590,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer as _, SigningKey};
     use paykit_lib_v02::scopes::permissions_for;
+    use pubky::{GRANT_JWS_TYP, GrantId};
     use pubky_dispatch_client::{
         clock::TestClock,
         testing::{
@@ -816,6 +870,34 @@ mod tests {
             ("no key", malformed, 7, BitcoinNetwork::Mainnet),
         ] {
             assert!(validate_xpub(&key, index, &network).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn a_grant_counts_only_from_the_seller_and_for_the_key_of_the_link() {
+        let [seller, other, client] = [1, 2, 3].map(|key| Keypair::from_secret(&[key; 32]));
+        let creator = parse_creator(&seller.public_key().to_string()).unwrap();
+        let grant = |by: &Keypair, to: &Keypair| {
+            let claims = GrantClaims {
+                iss: by.public_key(),
+                client_id: ClientId::new("paykit.server").unwrap(),
+                caps: Vec::new(),
+                cnf: to.public_key(),
+                jti: GrantId::generate(),
+                iat: 1,
+                exp: 2,
+            };
+            claims.sign(by, GRANT_JWS_TYP)
+        };
+        let own = grant(&seller, &client);
+        let kept = own_grant(own.clone().into(), &creator, &client).unwrap();
+        assert_eq!((&*kept.grant, *kept.client_key), (&own, client.secret()));
+        for refused in [
+            grant(&other, &client),
+            grant(&seller, &other),
+            "grant".to_owned(),
+        ] {
+            assert!(own_grant(refused.into(), &creator, &client).is_none());
         }
     }
 

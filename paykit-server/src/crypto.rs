@@ -261,6 +261,8 @@ pub enum EnvelopeType {
     MarketplaceSettlementPaymentRecord,
     /// What opening a seller's app takes and, until it has joined, its approval.
     SellerApp,
+    /// The grant for a seller's Homeserver and the key that it names.
+    HomeserverGrant,
     /// A key of the state the Paykit SDK keeps for a seller's app.
     SellerAppStateKey,
     /// The value stored under a [`Self::SellerAppStateKey`].
@@ -285,6 +287,7 @@ impl EnvelopeType {
             Self::MarketplacePreparation => b"marketplace-preparation",
             Self::MarketplaceSettlementPaymentRecord => b"marketplace-settlement-payment-record",
             Self::SellerApp => b"seller-app",
+            Self::HomeserverGrant => b"homeserver-grant",
             Self::SellerAppStateKey => b"seller-app-state-key",
             Self::SellerAppStateValue => b"seller-app-state-value",
         }
@@ -448,6 +451,15 @@ impl EnvelopeContext {
     /// Binds a seller's app to its row and its seller.
     pub fn seller_app(creator_lookup_hash: LookupHash, seller_app_id: Uuid) -> Self {
         Self::new(EnvelopeType::SellerApp, creator_lookup_hash, seller_app_id)
+    }
+
+    /// Binds the grant that came with a seller's app to the row of that app and its seller.
+    pub fn homeserver_grant(creator_lookup_hash: LookupHash, seller_app_id: Uuid) -> Self {
+        Self::new(
+            EnvelopeType::HomeserverGrant,
+            creator_lookup_hash,
+            seller_app_id,
+        )
     }
 
     /// Binds a key of a seller app's state to its row and the app.
