@@ -2439,6 +2439,55 @@ fn a_transfer_with_an_unclear_refusal_pays_no_other_seller() {
     });
 }
 
+/// Paykit couldn't rule out that the first seller was paid for something else with the transfer, and
+/// then the Bitkit of the second one has credited it. Only that credit is known.
+#[test]
+fn a_credit_in_bitkit_counts_after_a_refused_one_of_another_seller() {
+    run(async |world| {
+        let (first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        offer(&world, &orders, &first, &buyer, "damaged").await;
+        damage(&world, &first.creator, "damaged").await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let rail = BitkitRail::new(&world, &arbitrum);
+        let mut bitkit = world.sellers_bitkit_on(&mut second, rail).await;
+        let account = Account::new(1);
+        let mut receipts = Vec::new();
+        for (case, before) in [("asked again", detected()), ("given up", unclear())] {
+            let [refused, credited] = ["refused", "credited"].map(|name| format!("{name}, {case}"));
+            let refused_id = offer(&world, &orders, &first, &buyer, &refused).await;
+            let credited_id = offer(&world, &orders, &second, &buyer, &credited).await;
+            let sent = transfer(&arbitrum, &mut buyer, &refused, &account, PRICE, now()).await;
+            report_transfer(&world, &mut buyer, &first, &refused, &account, sent).await;
+            settle(&world, &orders, &arbitrum, &first.creator).await;
+            if case == "given up" {
+                let tried = "UPDATE usdt_proofs SET refusals = 8 WHERE pays";
+                let tried = sqlx::query(tried).execute(world.database.pool()).await;
+                assert_eq!(tried.unwrap().rows_affected(), 1);
+                pass_pause(&world).await;
+                orders.give(&first.creator).await.unwrap();
+            }
+            let state = seen(&world, &first.creator, refused_id).await;
+            assert_eq!(state, before, "{case}");
+
+            report_transfer(&world, &mut buyer, &second, &credited, &account, sent).await;
+            credit_in(&mut bitkit, &credited).await;
+            settle(&world, &orders, &arbitrum, &second.creator).await;
+            let state = seen(&world, &second.creator, credited_id).await;
+            assert_eq!(state, paid(PRICE, false), "{case}");
+            // The first order doesn't get it as well.
+            pass_pause(&world).await;
+            settle(&world, &orders, &arbitrum, &first.creator).await;
+            let state = seen(&world, &first.creator, refused_id).await;
+            assert_eq!(state, nothing(), "{case}");
+            receipts.push(credited);
+        }
+        assert_eq!(receipted(&mut buyer).await, receipts);
+        world.database.cleanup().await;
+    });
+}
+
 /// Only the order shows the transfer to a seller: an invoice of Locks doesn't.
 #[test]
 fn a_transfer_that_an_invoice_of_another_seller_may_have_is_for_the_seller_to_decide() {

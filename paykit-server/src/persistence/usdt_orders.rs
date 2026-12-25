@@ -121,6 +121,7 @@ impl StoredProof {
 
     /// Whether the transfer that this order's proof names has paid another seller, so that it doesn't
     /// belong to the order, although this seller's app has credited it too: it doesn't know the others.
+    /// One whose credit Paykit has refused doesn't count, however unclear that is: this one is known.
     /// The transfer is locked by [`Self::lock_transfer`].
     pub(super) async fn paid_another_seller(
         tx: &mut Transaction<'_, Postgres>,
