@@ -198,9 +198,9 @@ impl SellerOrders {
     pub async fn send(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         self.requests.end_outdated(creator).await?;
         for id in self.requests.unsent(creator).await? {
-            let (requests, seller) = (self.requests.clone(), creator.clone());
+            let (feeds, seller) = (Arc::clone(&self.feeds), creator.clone());
             let sent = self.feeds.with(creator, move |paykit| {
-                Box::pin(async move { send_order(paykit, &requests, &seller, id).await })
+                Box::pin(async move { send_order(paykit, &feeds, &seller, id).await })
             });
             sent.await?;
         }
@@ -282,6 +282,7 @@ impl SellerOrders {
         read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
+        let feeds = Arc::clone(&self.feeds);
         let given = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
                 // A proof can be in what waits until its sender has been looked up.
@@ -320,7 +321,10 @@ impl SellerOrders {
                         }
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
-                        Ok(Given::Later) | Err(_) => {
+                        later @ (Ok(Given::Later) | Err(_)) => {
+                            if later.is_err_and(|error| error.is_full()) {
+                                feeds.note_full(&seller);
+                            }
                             in_time(requests.give_later(store, &request).await?)?;
                         }
                     }
@@ -350,10 +354,11 @@ impl Drop for Served {
 /// request went out.
 async fn send_order(
     paykit: &mut Paykit,
-    requests: &SellerRequests,
+    feeds: &SellerFeeds,
     creator: &CreatorPubky,
     id: Uuid,
 ) -> Result<(), SellerAppError> {
+    let requests = feeds.host().requests();
     let Some((attempt, intent)) = requests.start(creator, id).await? else {
         return Ok(());
     };
@@ -367,6 +372,7 @@ async fn send_order(
         // The app tries that again, and can still have to drop it.
         Ok(sent) if matches!(sent.delivery, MessageDelivery::Kept { .. }) => Ok(()),
         Ok(sent) => {
+            feeds.note_room(creator);
             let request = sent.request.ok_or(PersistenceError::CorruptOrMissing)?;
             let request = SentRequest {
                 message_id: sent.msg_id,
@@ -385,6 +391,9 @@ async fn send_order(
                 requests.not_sent(attempt, can_go_later(&error)).await?;
             }
             let error = SellerAppError::from(error);
+            if error.is_full() {
+                feeds.note_full(creator);
+            }
             // Trouble with one order doesn't hold up the others.
             if error.ends_use() { Err(error) } else { Ok(()) }
         }

@@ -20,6 +20,7 @@ use paykit_sdk_v02::{
     Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
+    ClientError,
     app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
     clock::Clock,
     store::{StoreError, StoreHandle, client_namespace},
@@ -60,6 +61,8 @@ const RIGHT_TO_PAY: &str = "paykit_pay";
 /// for an app that has joined. If the client words the reason differently one day, the app isn't
 /// loaded and goes on waiting.
 const NOT_REGISTERED: &str = "the app isn't registered";
+/// The limits of an account that each new record of a payment counts against.
+const RECORD_LIMITS: [&str; 2] = ["storage", "record_keys"];
 /// How long a read goes on while the Dispatch has more, before others can use the app.
 const LONGEST_READ: Duration = Duration::from_secs(60);
 
@@ -134,6 +137,18 @@ impl SellerAppError {
             Self::CannotSell => false,
             Self::Paykit(error) => error.is_wait(),
         }
+    }
+
+    /// Whether the seller's Dispatch has no room for a record that the app wanted to store there.
+    pub(crate) fn is_full(&self) -> bool {
+        let Some(AppError::Dispatch(ClientError::Dispatch { code, current, .. })) = self.in_app()
+        else {
+            return false;
+        };
+        // The same code also stands for limits that end by themselves.
+        let limit = current.get("limit").and_then(|limit| limit.as_str());
+        *code == ErrorCode::QuotaExceeded
+            && limit.is_some_and(|limit| RECORD_LIMITS.contains(&limit))
     }
 
     /// Whether this version can't read the state that another one stored.

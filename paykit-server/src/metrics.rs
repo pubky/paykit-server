@@ -28,6 +28,7 @@ pub struct Metrics {
     payment_states: Gauge,
     runtime_active: Gauge,
     session_validation_results: Counter,
+    sellers_without_room: Gauge,
 }
 
 impl Metrics {
@@ -44,6 +45,7 @@ impl Metrics {
         let payment_states = Gauge::default();
         let runtime_active = Gauge::default();
         let session_validation_results = Counter::default();
+        let sellers_without_room = Gauge::default();
         registry.register(
             "paykit_http_requests",
             "Completed HTTP requests.",
@@ -94,6 +96,11 @@ impl Metrics {
             "Session validation result count.",
             session_validation_results.clone(),
         );
+        registry.register(
+            "paykit_sellers_without_room",
+            "Sellers whose Dispatch has no room for the record of another payment.",
+            sellers_without_room.clone(),
+        );
         Self {
             registry: Mutex::new(registry),
             http_requests,
@@ -108,6 +115,7 @@ impl Metrics {
             payment_states,
             runtime_active,
             session_validation_results,
+            sellers_without_room,
         }
     }
 
@@ -157,6 +165,10 @@ impl Metrics {
     }
     pub fn session_validation_result(&self) {
         self.session_validation_results.inc();
+    }
+    pub fn set_sellers_without_room(&self, value: usize) {
+        self.sellers_without_room
+            .set(i64::try_from(value).unwrap_or(i64::MAX));
     }
     pub fn encode(&self) -> Result<String, std::fmt::Error> {
         self.encode_at(Instant::now())

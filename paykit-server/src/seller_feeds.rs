@@ -14,7 +14,7 @@ use paykit_sdk_v02::{
     StepAnswer, StepAsk,
 };
 use pubky_dispatch_client::{
-    app::{FeedWait, WaitPace},
+    app::{FeedWait, ParkReason, WaitPace},
     transport::BoxFuture,
 };
 use thiserror::Error;
@@ -51,6 +51,9 @@ const TURN: Duration = Duration::from_secs(15);
 const TRIED_AGAIN: Duration = Duration::from_secs(10);
 /// How long the server does nothing for the orders of an app whose state it couldn't read.
 const UNREADABLE_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long a seller gets no new orders once their Dispatch had no room for something. The next order
+/// after that tries again.
+const FULL_FOR: Duration = Duration::from_secs(10 * 60);
 /// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
 /// take 15 seconds.
 const FAILED_READS: u32 = 5;
@@ -98,6 +101,9 @@ struct OpenApp {
     recorded: Vec<Answer>,
     /// The requests with a proof in USDT that has been read, and whether they had a receipt then.
     proven: HashMap<[u8; 32], bool>,
+    /// What the app has read and couldn't put in its records for want of room. It tries that again at
+    /// every read.
+    without_room: HashSet<u64>,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
 }
@@ -112,6 +118,7 @@ impl OpenApp {
             used_at: Instant::now(),
             recorded: Vec::new(),
             proven: HashMap::new(),
+            without_room: HashSet::new(),
             restoring: false,
         }
     }
@@ -121,6 +128,24 @@ impl OpenApp {
         !self.restoring
             && self.paykit.messages_to_send().is_empty()
             && !self.paykit.app().awaits_first_answers()
+    }
+
+    /// Takes down what it couldn't put in its records for want of room. Returns whether there is
+    /// something new.
+    ///
+    /// Each of these counts only once, because one that is too large never gets there, however much
+    /// room there is.
+    async fn note_without_room(&mut self) -> bool {
+        // If the store has failed, the next use finds out.
+        let stored = self.paykit.app_mut().parked_entries().await;
+        let Ok(stored) = stored else {
+            return false;
+        };
+        let waiting = stored.iter().filter(|it| it.reason == ParkReason::Quota);
+        let waiting: HashSet<_> = waiting.map(|it| it.stored_id).collect();
+        let new = !waiting.is_subset(&self.without_room);
+        self.without_room = waiting;
+        new
     }
 
     /// Records that its feed was read to the end.
@@ -159,6 +184,9 @@ pub struct SellerFeeds {
     /// The apps that could do nothing the last time. It isn't stored, so another version still serves
     /// them.
     unusable: StdMutex<HashMap<Uuid, Noted>>,
+    /// The sellers whose Dispatch has no room for their payments, and when it last said so. It isn't
+    /// stored, because the next new order finds out again.
+    full: StdMutex<HashMap<CreatorPubky, Instant>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -174,6 +202,7 @@ impl SellerFeeds {
             seats: StdMutex::default(),
             sendings: Sendings::default(),
             unusable: StdMutex::default(),
+            full: StdMutex::default(),
             work: Arc::default(),
             runtime: None,
             chain: None,
@@ -488,6 +517,11 @@ impl SellerFeeds {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
         let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
         let (finished, complete, wait) = read.await?;
+        if let Some(app) = seat
+            && app.note_without_room().await
+        {
+            self.note_full(creator);
+        }
         let finished = match seat {
             // It can still tell that a request went out.
             Some(app) if app.restoring && !complete => false,
@@ -634,6 +668,7 @@ impl SellerFeeds {
         loop {
             times.tick().await;
             self.close_idle(IDLE);
+            self.end_full(|_, since| since.elapsed() >= FULL_FOR);
             if self.resume().await.is_err() || self.read_quiet_sellers().await.is_err() {
                 tracing::warn!(
                     event = "paykit_seller_upkeep_failed",
@@ -745,6 +780,54 @@ impl SellerFeeds {
         lock(&self.unusable).get(&app).is_some_and(|noted| {
             noted.why == Unusable::State && noted.at.elapsed() < UNREADABLE_FOR
         })
+    }
+
+    /// Notes that the seller's Dispatch has no room for the record of a payment. Until it has, they get
+    /// no new orders: the buyers wouldn't get their requests, and the seller couldn't take a payment.
+    pub(crate) fn note_full(&self, creator: &CreatorPubky) {
+        let mut full = lock(&self.full);
+        if full.insert(creator.clone(), Instant::now()).is_none() {
+            tracing::warn!(
+                event = "paykit_seller_dispatch_full",
+                "A seller gets no new orders until whoever runs their Dispatch gives their account more \
+                 room"
+            );
+            self.report_full(full.len());
+        }
+    }
+
+    /// Notes that the seller's Dispatch has taken the record of a new order.
+    pub(crate) fn note_room(&self, creator: &CreatorPubky) {
+        self.end_full(|full, _| full == creator);
+    }
+
+    /// Whether the seller's Dispatch had no room a moment ago.
+    pub(crate) fn is_full(&self, creator: &CreatorPubky) -> bool {
+        let full = lock(&self.full);
+        full.get(creator)
+            .is_some_and(|since| since.elapsed() < FULL_FOR)
+    }
+
+    /// Lets the sellers have new orders again of whom `is_over` says so.
+    fn end_full(&self, is_over: impl Fn(&CreatorPubky, &Instant) -> bool) {
+        let mut full = lock(&self.full);
+        let before = full.len();
+        full.retain(|creator, since| !is_over(creator, since));
+        for _ in full.len()..before {
+            tracing::info!(
+                event = "paykit_seller_dispatch_tried_again",
+                "A seller whose Dispatch had no room can get new orders again"
+            );
+        }
+        if full.len() < before {
+            self.report_full(full.len());
+        }
+    }
+
+    fn report_full(&self, sellers: usize) {
+        if let Some(runtime) = &self.runtime {
+            runtime.metrics().set_sellers_without_room(sellers);
+        }
     }
 
     /// Drops what is noted about apps that have ended, or whose place another one has taken.
@@ -865,6 +948,8 @@ impl SellerFeeds {
         let (paykit, store) = opened?;
         let mut open = OpenApp::new(&app, paykit, store);
         open.restoring = app.restore_due;
+        // What waited before says nothing about the room there is now.
+        open.note_without_room().await;
         Ok(open)
     }
 

@@ -220,8 +220,8 @@ Before anything is stored, prepare checks the two people:
 
 - **The seller.** It reads the seller's Dispatch feed first, which shows whether they have
   removed the server's app. A seller who isn't connected or has to reconnect is
-  `409 creator_session_invalid`; one whose Dispatch can't be read, or whose app can't send
-  for now, is `503 creator_session_unavailable`.
+  `409 creator_session_invalid`; one whose Dispatch can't be read or has no room, or whose app
+  can't send for now, is `503 creator_session_unavailable`.
 - **The buyer.** They need a wallet that takes Paykit requests, which their public Dispatch
   identity shows. Without one it is `409 buyer_wallet_required`; if the identity can't be
   read it is `503 dependency_unavailable`. The app with which the buyer sells on this
@@ -376,7 +376,7 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
 - `setup_required`: the seller is unknown, or has to connect again and the question named an asset, or hasn't shared what was asked for. A seller adds a USDT address by connecting again.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app or taking a right from it that it needs. Only a question without an asset gets this answer.
-- `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
+- `unavailable`: the app is approved but hasn't joined yet, the seller's Dispatch has no room for the record of another payment, or the database can't be read. Callers must not turn it into a new authorization flow.
 
 A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, or a week if it is for a lock, and otherwise once a day, so it can take a day until a removed app shows here. The seller can also give the app its rights back in their wallet: the server looks for that every minute, so the status is `ready` again soon after. `prepare` always reads the feed first.
 
@@ -877,6 +877,7 @@ a project still passes some.
 - `GET /health/ready` reports `postgres`, `electrum`, `paykit_delivery`, and `outbox` states. Overall `ready` and `degraded` return `200`; `not_ready` returns `503`.
 - PostgreSQL loss is `not_ready`. Electrum trouble is `degraded`, and so is it if the orders that wait to go out can't be looked up, which both `paykit_delivery` and `outbox` show.
 - Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders. The log says once when the feed of a Creator with open orders can't be read for some time (`paykit_seller_feed_unreadable`), and when it can again (`paykit_seller_feed_readable`), without naming them.
+- A Dispatch keeps a limited number of payments for each Creator. Once theirs has no room for another record, they get no new orders (`paykit_seller_dispatch_full`), and `paykit_sellers_without_room` in the metrics counts them. Whoever runs that Dispatch can give the account more room. New orders are taken again as soon as an open one gets through, and otherwise ten minutes after the last refusal (`paykit_seller_dispatch_tried_again`). What the open orders wait for is tried again by itself.
 - `GET /metrics` exports identifier-free Prometheus/OpenMetrics data.
 
 Health and metrics do not expose Creator/reader identities, addresses, URLs,
