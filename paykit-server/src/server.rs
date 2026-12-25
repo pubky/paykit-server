@@ -1384,8 +1384,11 @@ impl ProductionPaymentDrainOperations {
         }
         let readers = feeds.host().requests().unanswered_by(lock_resource).await;
         let readers = readers.map_err(|_| PaymentDrainError::Unavailable)?;
-        match feeds.read_answers(creator, readers).await {
-            Ok((true, waiting)) if self.waited_for(lock_resource, &waiting) => Ok(true),
+        let read = feeds.read_answers(creator, readers).await;
+        // The wait for a reader also begins while the feed isn't read to its end.
+        let waited = matches!(&read, Ok((_, waiting)) if self.waited_for(lock_resource, waiting));
+        match read {
+            Ok((true, _)) if waited => Ok(true),
             Ok((false, _)) if feeds.is_refused(id) => Ok(false),
             Err(SellerFeedError::ReconnectRequired) => Ok(false),
             Ok(_) | Err(_) => Err(PaymentDrainError::Unavailable),

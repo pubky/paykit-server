@@ -482,7 +482,8 @@ impl SellerFeeds {
 
     /// Like [`Self::read`], for a caller who has to know every answer of these `buyers`. Also returns
     /// those of them who have written something that the app hasn't taken in, mostly because it has to
-    /// look them up first.
+    /// look them up first. If there are any, the first value is `false` until the app has asked once for
+    /// everybody it has to look up.
     pub(crate) async fn read_answers(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -499,10 +500,12 @@ impl SellerFeeds {
                                 waiting.push(buyer);
                             }
                         }
-                        Ok(waiting)
+                        let asked = waiting.is_empty() || !app.paykit.app().awaits_first_answers();
+                        Ok((waiting, asked))
                     })
                 });
-                Ok((finished, waiting.await?))
+                let (waiting, asked) = waiting.await?;
+                Ok((finished && asked, waiting))
             })
         })
         .await

@@ -138,7 +138,8 @@ the requests that are still open, and ends once those that the Reader has accept
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it and
 looked up those Readers of the lock who wrote something. It waits for each of them for a minute and a
-half at most, so a Homeserver that can't be reached doesn't hold it up for good. A drain that is
+half at most, or until it has tried once to look up everybody who wrote something, if that takes
+longer. So a Homeserver that can't be reached doesn't hold it up for good. A drain that is
 asked for again only after more than ten minutes begins to wait anew.
 A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
 its certificate, can drain a lock without that, but it waits for every request that has gone out,
