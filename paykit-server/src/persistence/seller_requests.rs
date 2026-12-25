@@ -1177,7 +1177,8 @@ impl SellerRequests {
         Ok(waits)
     }
 
-    /// Records that Paykit has credited a USDT transfer to its order, which makes the order paid.
+    /// Records that Paykit has credited a USDT transfer to its order, which makes the order paid,
+    /// unless the transfer has already paid another seller with the same address.
     pub async fn credited(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
         self.set_credit(request.id, true, false).await.map(|_| ())
     }
@@ -1224,8 +1225,8 @@ impl SellerRequests {
         Ok(())
     }
 
-    /// `false` if nothing has changed: the order is canceled or has its credit, or the credit can't
-    /// start now.
+    /// `false` if nothing has changed: the order is canceled or has its credit, the credit can't
+    /// start now, or the transfer has already paid another seller.
     async fn set_credit(
         &self,
         id: Uuid,
@@ -1257,7 +1258,16 @@ impl SellerRequests {
                    WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
                      AND (other.crediting OR theirs.creator_id <> outbox.creator_id
                           AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
-               )))",
+               )))
+               AND NOT ($2 AND EXISTS (
+                   SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                     AND theirs.creator_id <> outbox.creator_id
+                     AND (other.credited OR other.credited_elsewhere OR EXISTS (
+                         SELECT 1 FROM usdt_transfers_taken taken
+                         WHERE taken.outbox_id = other.outbox_id
+                     ))
+               ))",
         )
         .bind(id)
         .bind(credited)
