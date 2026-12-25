@@ -20,6 +20,7 @@ use paykit_server::{
     persistence::identity_key,
     startup::initialize_database,
 };
+use pubky_dispatch::limits::Limits;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::{Running as Shop, SOON};
 use sellers::{Buyer, SellerWallet, WAIT, World, run, stored_account};
@@ -591,6 +592,62 @@ fn a_seller_whose_app_cannot_send_gets_no_new_orders_until_it_can() {
         let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         assert_eq!(world.next_address().await, 1);
+        shop.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A Dispatch keeps a limited number of payments for each account.
+#[test]
+fn a_seller_whose_dispatch_is_full_gets_no_new_orders() {
+    run(async |world| {
+        pay_with(&world, "btc-regtest-p2wpkh");
+        let limits = Limits {
+            max_record_keys: 1,
+            ..Limits::default()
+        };
+        let mut full = world.seller_on("full", 0, limits).await;
+        let mut other = world.seller("other", 1).await;
+        let mut buyer = world.buyer("buyer").await;
+        for seller in [&mut full, &mut other] {
+            world.connect(seller).await;
+            buyer.allow(seller).await;
+        }
+        let shop = Shop::start(&world).await;
+        let sent = json!({"proposal_delivery_state": "delivered", "request_state": "proposed"});
+        let first = shop.order(&full, &buyer, "order-1").await;
+        shop.wait_for(&full, &first, sent.clone(), SOON).await;
+        assert_eq!(
+            shop.setup_status(&full.creator).await,
+            json!(["ready", "ready"])
+        );
+
+        // The next order finds no room and waits for it.
+        let second = shop.order(&full, &buyer, "order-2").await;
+        let found = async {
+            let no_room = json!(["unavailable", "unavailable"]);
+            while shop.setup_status(&full.creator).await != no_room {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let found = tokio::time::timeout(SOON, found).await;
+        found.expect("the seller still gets new orders");
+        let status = shop.status(&full, &second).await;
+        assert_eq!(status["proposal_delivery_state"], "pending", "{status}");
+        assert_eq!(buyer.requests().await.len(), 1);
+        let reader = buyer.reader.to_string();
+        let (status, answer) = shop.prepare(&full, &reader, "order-3").await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(
+            answer["error"]["code"],
+            error("creator_session_unavailable")
+        );
+        let (_, metrics) = shop.get("/metrics").await;
+        assert!(metrics.contains("paykit_sellers_without_room 1"));
+
+        // The other sellers sell as before.
+        let order = shop.order(&other, &buyer, "order-4").await;
+        shop.wait_for(&other, &order, sent, SOON).await;
         shop.stop().await;
         world.database.cleanup().await;
     });
