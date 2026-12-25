@@ -828,7 +828,8 @@ async fn peer_step(
         next = send_step(app, requests, seller, work, answer).await?;
     }
     let buyer = work.contact();
-    let canceled = match cancel_ended(&mut app.paykit, requests, seller, Some(&buyer)).await {
+    let (paykit, store) = (&mut app.paykit, &app.store);
+    let canceled = match cancel_ended(paykit, store, requests, seller, Some(&buyer)).await {
         Ok(canceled) => canceled,
         Err(error) if error.ends_use() => return Err(error),
         Err(_) => {

@@ -216,9 +216,9 @@ impl SellerOrders {
             return Ok(());
         }
         let (requests, seller) = (self.requests.clone(), creator.clone());
-        let sent = self.feeds.with(creator, move |paykit| {
+        let sent = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
-                send_waiting(paykit, &requests, &seller).await?;
+                send_waiting(paykit, store, &requests, &seller).await?;
                 let next = paykit.messages_to_send();
                 for request in waiting {
                     let message = &request.message_id;
@@ -298,8 +298,11 @@ impl SellerOrders {
                         in_time(requests.refused(store, &request).await?)?;
                         continue;
                     };
-                    if request.owed == Owed::Closing && !requests.close(&mut request).await? {
-                        continue;
+                    if request.owed == Owed::Closing {
+                        let closing = requests.close(store, &mut request).await?;
+                        if !closing.ok_or_else(seller_app::in_use)? {
+                            continue;
+                        }
                     }
                     match give(paykit, store, &requests, sale, &request).await {
                         Ok(Given::Done) => {}
@@ -648,10 +651,11 @@ async fn cancel(
 /// does what a buyer is owed.
 async fn send_waiting(
     paykit: &mut Paykit,
+    store: &SellerAppStore,
     requests: &SellerRequests,
     creator: &CreatorPubky,
 ) -> Result<(), SellerAppError> {
-    cancel_ended(paykit, requests, creator, None).await?;
+    cancel_ended(paykit, store, requests, creator, None).await?;
     Ok(Box::pin(paykit.flush()).await?)
 }
 
@@ -660,6 +664,7 @@ async fn send_waiting(
 /// [`SellerAppError::Unfinished`] if one can't be canceled yet.
 pub(crate) async fn cancel_ended(
     paykit: &mut Paykit,
+    store: &SellerAppStore,
     requests: &SellerRequests,
     creator: &CreatorPubky,
     buyer: Option<&[u8; 32]>,
@@ -682,8 +687,11 @@ pub(crate) async fn cancel_ended(
             return Err(SellerAppError::Unfinished);
         };
         // Its payment may have left its block, or a proof has come.
-        if request.owed == Owed::Closing && !requests.close(&mut request).await? {
-            return Err(SellerAppError::Unfinished);
+        if request.owed == Owed::Closing {
+            let closing = requests.close(store, &mut request).await?;
+            if !closing.ok_or_else(seller_app::in_use)? {
+                return Err(SellerAppError::Unfinished);
+            }
         }
         cancel(paykit, sale, request.canceled).await?;
     }

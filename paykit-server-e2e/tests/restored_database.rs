@@ -1301,6 +1301,7 @@ fn a_seller_whose_app_cannot_finish_joining_after_the_copy_connects_again() {
             world.dispatch.advance_ms(days * DAY_MS);
             let (orders, _) = start_restored(&mut world).await;
             assert_eq!(orders.feeds().resume().await.unwrap(), 1);
+            assert_eq!(restores_due(&world).await, 1);
             let link = world.setups.begin(Some(&creator)).await;
             assert_eq!(link.err(), Some(SellerSetupError::Unavailable));
 

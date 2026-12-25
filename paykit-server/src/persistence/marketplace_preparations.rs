@@ -1521,7 +1521,7 @@ impl MarketplacePreparationStore {
         .await
         .map_err(|_| PersistenceError::Unavailable)?
         .ok_or(PersistenceError::CorruptOrMissing)?;
-        let (status, requested, older, canceled_at, detected, receipted): (
+        let (status, requested, untold, canceled_at, detected, receipted): (
             String,
             bool,
             bool,
@@ -1530,7 +1530,8 @@ impl MarketplacePreparationStore {
             bool,
         ) = sqlx::query_as(
             "SELECT outbox.status, outbox.request_hash IS NOT NULL,
-                    outbox.sdk_payment_request_id IS NOT NULL,
+                    outbox.sdk_payment_request_id IS NOT NULL
+                        OR outbox.status = 'sending' AND outbox.error_class IS NOT NULL,
                     outbox.canceled_at,
                     EXISTS (
                         SELECT 1 FROM bitcoin_observations observation
@@ -1579,8 +1580,9 @@ impl MarketplacePreparationStore {
             return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
-        if !requested && (older || !unsent) {
-            // A request that may have gone out through Paykit v0.1 can't be withdrawn.
+        if !requested && (untold || !unsent) {
+            // Its buyer may have it and can't be told: it may have gone out through Paykit v0.1, or
+            // the seller's app can't find it.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
         // From now on its transfer can pay an order of another seller with the same address, unless

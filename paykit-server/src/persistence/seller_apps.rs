@@ -235,8 +235,8 @@ impl SellerApps {
     }
 
     /// Records that the database was put back to an earlier copy shortly before `at`. Every app that
-    /// was last read before that has to be restored, and returns how many of them are in use. A
-    /// repeat finds none: they have been read since, or still wait for it.
+    /// was last read before that has to be restored, and returns how many of them are in use or about
+    /// to join. A repeat finds none: they have been read since, or still wait for it.
     ///
     /// The orders that were only prepared end, and no request goes out that hadn't by then. It may
     /// have gone out later, and the restored app tells.
@@ -254,7 +254,7 @@ impl SellerApps {
         .map_err(unavailable)?;
         let in_use: Vec<bool> = sqlx::query_scalar(&format!(
             "UPDATE seller_apps SET read_at = 'epoch'
-             WHERE creator_id IN ({READ_BEFORE}) RETURNING stage = 'ready'"
+             WHERE creator_id IN ({READ_BEFORE}) RETURNING stage <> 'ended'"
         ))
         .bind(at)
         .fetch_all(&mut *tx)
@@ -264,10 +264,10 @@ impl SellerApps {
         Ok(in_use.into_iter().filter(|in_use| *in_use).count())
     }
 
-    /// How many apps in use still have to be restored.
+    /// How many apps in use, or about to join, still have to be restored.
     pub async fn restores_due(&self) -> Result<i64, PersistenceError> {
         sqlx::query_scalar(&format!(
-            "SELECT COUNT(*) FROM seller_apps WHERE stage = 'ready' AND {RESTORE_DUE}"
+            "SELECT COUNT(*) FROM seller_apps WHERE stage <> 'ended' AND {RESTORE_DUE}"
         ))
         .fetch_one(&self.pool)
         .await

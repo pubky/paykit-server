@@ -786,6 +786,41 @@ fn a_request_taken_back_for_another_order_does_not_open_again() {
     });
 }
 
+/// Another server has taken over the app, and goes by its own view of the payment.
+#[test]
+fn a_server_that_is_out_of_date_closes_no_request() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
+        let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.send(creator).await.unwrap();
+        assert_order(&world, next, "sent", Some("proposed")).await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        let later = restarted(&world);
+        later.feeds().read(creator).await.unwrap();
+
+        let requests = world.setups.feeds.host().requests();
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        assert!(orders.send_again(creator, undelivered).await.is_err());
+        assert_owed(&world, paid, Some("closing")).await;
+        // Without the payment the buyer is asked again.
+        payment.seen(&world, None, now()).await;
+        assert_owed(&world, paid, None).await;
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+        let undelivered = requests.undelivered(creator).await.unwrap();
+        later.send_again(creator, undelivered).await.unwrap();
+        assert_eq!(shown(&mut stranger, "paid").await, RequestStatus::Open);
+        world.database.cleanup().await;
+    });
+}
+
 /// A block can be undone and the payment come into another one, or never.
 #[test]
 fn a_request_whose_payment_left_its_block_is_not_taken_back() {

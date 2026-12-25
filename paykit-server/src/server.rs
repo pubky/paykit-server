@@ -349,6 +349,9 @@ impl Server {
                 crypto: crypto.clone(),
                 drains: payment_drains,
                 orders: seller_orders.clone(),
+                invoices: invoices.clone(),
+                electrum: electrum.clone(),
+                bitcoin_network: config.deployment_invariants().bitcoin_network.clone(),
             });
         let payment_request_status_operations: Arc<dyn PaymentRequestStatusOperations> =
             Arc::new(invoices.clone());
@@ -1279,6 +1282,9 @@ struct ProductionPaymentDrainOperations {
     crypto: Arc<Crypto>,
     drains: PaymentDrainStore,
     orders: Arc<SellerOrders>,
+    invoices: InvoiceStore,
+    electrum: Arc<dyn ElectrumPort>,
+    bitcoin_network: crate::config::BitcoinNetwork,
 }
 
 #[async_trait]
@@ -1292,6 +1298,7 @@ impl PaymentDrainOperations for ProductionPaymentDrainOperations {
             return Ok(replay);
         }
         let feed_read = self.read_answers(creator).await?;
+        self.look_for_payments(lock_resource).await?;
         let drain = self.drains.create(lock_resource, feed_read).await;
         let drain = drain.map_err(|error| match error {
             PersistenceError::Conflict => PaymentDrainError::Conflict,
@@ -1351,6 +1358,24 @@ impl ProductionPaymentDrainOperations {
             Err(SellerFeedError::ReconnectRequired) => Ok(false),
             Ok((false, _)) | Err(_) => Err(PaymentDrainError::Unavailable),
         }
+    }
+
+    /// Looks for the payments of the lock's invoices. One that a reader has just made can be on the
+    /// chain and nowhere else, and their request would be withdrawn.
+    async fn look_for_payments(
+        &self,
+        lock_resource: &PubkyLockResource,
+    ) -> Result<(), PaymentDrainError> {
+        let targets = self.invoices.observation_targets_of(lock_resource).await;
+        let targets = targets.map_err(|_| PaymentDrainError::Unavailable)?;
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let (electrum, network) = (self.electrum.as_ref(), &self.bitcoin_network);
+        observe_once(electrum, &self.invoices, network, &targets)
+            .await
+            .map(|_| ())
+            .map_err(|_| PaymentDrainError::Unavailable)
     }
 
     fn summary(&self, snapshot: crate::persistence::PaymentDrainSnapshot) -> PaymentDrainSummary {
