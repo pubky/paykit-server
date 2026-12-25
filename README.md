@@ -138,11 +138,10 @@ the requests that are still open, and ends once those that the Reader has accept
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
 Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it and
 looked up those who wrote it. A Homeserver that can't be reached holds it up for one try only.
-Then it looks on the chain for payments of the lock's invoices that it still watches, and returns
-`503` if it can't.
 A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
 its certificate, can drain a lock without that, but it waits for every request that has gone out,
-because nobody can tell its Reader. A
+because nobody can tell its Reader. Then the drain looks on the chain for payments of the lock's
+invoices that it still watches, and returns `503` if it can't. A
 provider-v2 invoice is paid once a full payment that came in time has its `minimum_confirmations`,
 also if it gets them after the deadline. Exact replay
 of an included provider-v2 invoice remains valid. Operational drain cleanup keeps
