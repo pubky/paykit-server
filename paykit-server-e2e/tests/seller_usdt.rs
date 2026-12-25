@@ -2488,7 +2488,8 @@ fn an_order_that_has_lost_its_transfer_is_left_alone() {
             let order_id = offer(&world, &orders, &first, &buyer, &order).await;
             let other_id = offer(&world, &orders, &second, &buyer, &other).await;
             let sent = transfer(&arbitrum, &mut buyer, &order, &account, PRICE, now()).await;
-            for (seller, reference) in [(&first, &order), (&second, &other)] {
+            // The transfer pays the order that the server looks at first.
+            for (seller, reference) in [(&second, &other), (&first, &order)] {
                 report_transfer(&world, &mut buyer, seller, reference, &account, sent).await;
                 world.setups.feeds.read(&seller.creator).await.unwrap();
                 look(&world, &arbitrum).await;
