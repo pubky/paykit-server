@@ -18,7 +18,8 @@ use crate::{
 };
 
 /// Whether a drain has nothing more to wait for from an `invoice` that was still open at its start: it
-/// is paid in time, its Reader has declined it, or its deadline has passed.
+/// is paid in time, its Reader has declined it, or its deadline has passed. Paykit v0.1 could ask a Reader
+/// more than once, and they can pay as long as they haven't declined every request.
 const OVER: &str = "(
     invoice.payment_expired_at IS NOT NULL
     OR invoice.first_amount_matched_observed_at IS NOT NULL
@@ -28,10 +29,10 @@ const OVER: &str = "(
         SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence
         WHERE evidence.invoice_id = invoice.id
     )
-    OR EXISTS (
-        SELECT 1 FROM payment_request_lifecycles request
-        WHERE request.invoice_id = invoice.id AND request.request_state = 'rejected'
-    )
+    OR COALESCE((
+        SELECT BOOL_AND(request.request_state = 'rejected') FROM payment_request_lifecycles request
+        WHERE request.invoice_id = invoice.id
+    ), FALSE)
 )";
 
 #[derive(Clone, Debug)]
