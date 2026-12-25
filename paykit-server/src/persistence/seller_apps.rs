@@ -353,16 +353,12 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
-    /// The apps in use that aren't among [`Self::unread_for_a_day`].
-    pub async fn read_within_a_day(&self) -> Result<Vec<Uuid>, PersistenceError> {
-        sqlx::query_scalar(
-            "SELECT id FROM seller_apps
-             WHERE stage = 'ready' AND read_at > clock_timestamp() - INTERVAL '1 day'
-             ORDER BY read_at DESC",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(unavailable)
+    /// The apps in use, the one that was read last first.
+    pub async fn in_use(&self) -> Result<Vec<Uuid>, PersistenceError> {
+        sqlx::query_scalar("SELECT id FROM seller_apps WHERE stage = 'ready' ORDER BY read_at DESC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(unavailable)
     }
 
     /// The apps whose feed was last read a day ago or earlier, the longest first.
@@ -372,6 +368,18 @@ impl SellerApps {
              WHERE stage = 'ready' AND read_at <= clock_timestamp() - INTERVAL '1 day'
              ORDER BY read_at",
         )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
+    /// Those of these `apps` that have ended, or whose place another one has taken.
+    pub async fn ended_of(&self, apps: &[Uuid]) -> Result<Vec<Uuid>, PersistenceError> {
+        sqlx::query_scalar(
+            "SELECT app FROM UNNEST($1::uuid[]) AS app
+             WHERE NOT EXISTS (SELECT 1 FROM seller_apps WHERE id = app AND stage <> 'ended')",
+        )
+        .bind(apps)
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)

@@ -164,6 +164,11 @@ impl SellerAppStore {
         self.read(|_| ()).is_ok()
     }
 
+    /// Which of the sellers' apps this is.
+    pub(crate) const fn app(&self) -> Uuid {
+        self.seller_app_id
+    }
+
     /// The mark of this opening.
     pub(super) const fn writer(&self) -> Uuid {
         self.writer

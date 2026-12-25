@@ -47,6 +47,10 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const UPKEEP: Duration = Duration::from_secs(60);
 /// How long one app may take to join, or to be read once a day, before the next one's turn.
 const TURN: Duration = Duration::from_secs(15);
+/// After how long an app is tried again of which the server couldn't tell whether it can be used.
+const TRIED_AGAIN: Duration = Duration::from_secs(10);
+/// How long the server does nothing for the orders of an app whose state it couldn't read.
+const UNREADABLE_FOR: Duration = Duration::from_secs(10 * 60);
 /// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
 /// take 15 seconds.
 const FAILED_READS: u32 = 5;
@@ -141,13 +145,20 @@ enum Unusable {
     Certificate,
 }
 
+/// An app that could do nothing the last time.
+struct Noted {
+    seller: CreatorPubky,
+    why: Unusable,
+    at: Instant,
+}
+
 pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
     sendings: Sendings,
-    /// The sellers whose app could do nothing the last time, with the ID of that app. It isn't stored, so
-    /// another version still serves them.
-    unusable: StdMutex<HashMap<CreatorPubky, (Uuid, Unusable)>>,
+    /// The apps that could do nothing the last time. It isn't stored, so another version still serves
+    /// them.
+    unusable: StdMutex<HashMap<Uuid, Noted>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -273,7 +284,6 @@ impl SellerFeeds {
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
-                lock(&self.unusable).remove(creator);
             }
             _ if app.store.is_writer().await? => {
                 // A use can end well although the store has closed on the way.
@@ -351,7 +361,6 @@ impl SellerFeeds {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
-                feeds.forget_earlier(creator, id);
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_usable(creator, id, &connected, true);
                 if let Err(error) = &connected
@@ -452,7 +461,8 @@ impl SellerFeeds {
         Ok(Some(EarlierApp {
             id,
             // A renewal doesn't help an app whose state this version can't read.
-            renewable: !self.is_unreadable(creator) && self.host.is_listed(&app).await?,
+            renewable: self.why_unusable(id) != Some(Unusable::State)
+                && self.host.is_listed(&app).await?,
             keys: app.keys,
         }))
     }
@@ -470,18 +480,32 @@ impl SellerFeeds {
         .await
     }
 
-    /// Like [`Self::read`], for a caller who has to know every answer. Returns `false` also while the app
-    /// still has to take in what somebody wrote, because it looks them up first. Each of them holds this
-    /// up for one try only, so that nobody whose Homeserver can't be reached does it for good.
+    /// Like [`Self::read`], for a caller who has to know every answer of these `buyers`. Also returns
+    /// those of them who have written something that the app hasn't taken in, mostly because it has to
+    /// look them up first. If there are any, the first value is `false` until the app has asked once for
+    /// everybody it has to look up.
     pub(crate) async fn read_answers(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-    ) -> Result<bool, SellerFeedError> {
+        buyers: Vec<[u8; 32]>,
+    ) -> Result<(bool, Vec<[u8; 32]>), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let (finished, _) = feeds.read_app(creator, seat).await?;
-                let app = seat.as_ref().map(|app| app.paykit.app());
-                Ok(finished && app.is_some_and(|app| !app.awaits_first_answers()))
+                let waiting = feeds.use_app(creator, seat, |app| {
+                    Box::pin(async move {
+                        let mut waiting = Vec::new();
+                        for buyer in buyers {
+                            if app.paykit.app_mut().has_undecided_from(&buyer).await? {
+                                waiting.push(buyer);
+                            }
+                        }
+                        let asked = waiting.is_empty() || !app.paykit.app().awaits_first_answers();
+                        Ok((waiting, asked))
+                    })
+                });
+                let (waiting, asked) = waiting.await?;
+                Ok((finished && asked, waiting))
             })
         })
         .await
@@ -590,27 +614,49 @@ impl SellerFeeds {
         tokio::join!(self.try_apps(), self.look_after_apps());
     }
 
-    /// Opens every app that isn't read soon anyway. A seller whose app this version can't read has to
-    /// connect again, and this shows it from the start on. Nothing goes over the network.
+    /// Opens every app in use once. A seller whose app this version can't read has to connect again, and
+    /// this shows it from the start on. Nothing goes over the network.
     async fn try_apps(self: &Arc<Self>) {
-        let Ok(apps) = self.host.apps().read_within_a_day().await else {
-            return;
-        };
-        for id in apps {
-            let Ok(app) = self.host.apps().load(id).await else {
-                continue;
-            };
-            let opened = self.on_seat(&app.creator, |feeds, creator, seat| {
-                Box::pin(async move {
-                    if seat.is_none() {
-                        feeds.open(creator, seat).await?;
-                    }
-                    Ok(())
-                })
-            });
-            // Whether it can be used is noted. The next one doesn't wait for an app that hangs.
-            let _ = tokio::time::timeout(TURN, opened).await;
+        let mut tried = HashSet::new();
+        loop {
+            let apps = self.host.apps().in_use().await;
+            let mut all = apps.is_ok();
+            for id in apps.unwrap_or_default() {
+                if tried.contains(&id) {
+                    continue;
+                }
+                if self.try_app(id).await {
+                    tried.insert(id);
+                } else {
+                    all = false;
+                }
+            }
+            if all {
+                return;
+            }
+            tokio::time::sleep(TRIED_AGAIN).await;
         }
+    }
+
+    /// Notes whether this app can be used. Returns `false` if that isn't known yet.
+    async fn try_app(self: &Arc<Self>, id: Uuid) -> bool {
+        let app = match self.host.apps().load(id).await {
+            Ok(app) => app,
+            Err(error) => return !matches!(error, PersistenceError::Unavailable),
+        };
+        let opened = self.on_seat(&app.creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                if seat.is_none() {
+                    feeds.open(creator, seat).await?;
+                }
+                Ok(())
+            })
+        });
+        // The next one doesn't wait for an app that hangs.
+        matches!(
+            tokio::time::timeout(TURN, opened).await,
+            Ok(Ok(()) | Err(SellerFeedError::ReconnectRequired))
+        )
     }
 
     async fn look_after_apps(self: &Arc<Self>) {
@@ -661,7 +707,8 @@ impl SellerFeeds {
             self.read_in_turn(creator).await;
         }
         for id in self.host.apps().unread_for_a_day().await? {
-            if let Ok(app) = self.host.apps().load(id).await
+            if !self.was_unreadable(id)
+                && let Ok(app) = self.host.apps().load(id).await
                 && !refused.contains(&app.creator)
             {
                 self.read_in_turn(&app.creator).await;
@@ -675,6 +722,7 @@ impl SellerFeeds {
                 "These sellers get no orders until their app has caught up with the restored database"
             );
         }
+        self.forget_ended().await?;
         let sellers = self.unusable();
         if sellers > 0 {
             tracing::warn!(
@@ -697,9 +745,9 @@ impl SellerFeeds {
     fn refused(&self) -> HashSet<CreatorPubky> {
         let unusable = lock(&self.unusable);
         let refused = unusable
-            .iter()
-            .filter(|(_, (_, why))| *why == Unusable::Certificate);
-        refused.map(|(creator, _)| creator.clone()).collect()
+            .values()
+            .filter(|noted| noted.why == Unusable::Certificate);
+        refused.map(|noted| noted.seller.clone()).collect()
     }
 
     /// How many sellers have to connect again because this version can't use the state or the
@@ -708,35 +756,37 @@ impl SellerFeeds {
         lock(&self.unusable).len()
     }
 
-    /// Whether the seller's app couldn't sell with its certificate the last time.
-    pub(crate) fn is_refused(&self, creator: &CreatorPubky) -> bool {
-        self.why_unusable(creator) == Some(Unusable::Certificate)
+    /// Whether this app couldn't sell with its certificate the last time.
+    pub(crate) fn is_refused(&self, app: Uuid) -> bool {
+        self.why_unusable(app) == Some(Unusable::Certificate)
     }
 
-    /// Whether this version couldn't read the state of the seller's app the last time.
-    fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
-        self.why_unusable(creator) == Some(Unusable::State)
+    /// Whether the seller of this app is one of [`Self::unusable`].
+    pub fn is_unusable(&self, app: Uuid) -> bool {
+        self.why_unusable(app).is_some()
     }
 
-    /// Whether the seller is one of [`Self::unusable`].
-    pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
-        self.why_unusable(creator).is_some()
+    fn why_unusable(&self, app: Uuid) -> Option<Unusable> {
+        lock(&self.unusable).get(&app).map(|noted| noted.why)
     }
 
-    fn why_unusable(&self, creator: &CreatorPubky) -> Option<Unusable> {
-        lock(&self.unusable).get(creator).map(|(_, why)| *why)
+    /// Whether this version couldn't read the state of this app a moment ago, so that it's no use to try
+    /// again already.
+    pub(crate) fn was_unreadable(&self, app: Uuid) -> bool {
+        lock(&self.unusable).get(&app).is_some_and(|noted| {
+            noted.why == Unusable::State && noted.at.elapsed() < UNREADABLE_FOR
+        })
     }
 
-    /// Drops what is noted about the app whose place this one has taken. It says nothing about this one,
-    /// which may have to wait before it can be used.
-    fn forget_earlier(&self, creator: &CreatorPubky, app: Uuid) {
-        let mut unusable = lock(&self.unusable);
-        if unusable
-            .get(creator)
-            .is_some_and(|(noted, _)| *noted != app)
-        {
-            unusable.remove(creator);
+    /// Drops what is noted about apps that have ended, or whose place another one has taken.
+    async fn forget_ended(&self) -> Result<(), PersistenceError> {
+        let noted: Vec<_> = lock(&self.unusable).keys().copied().collect();
+        if noted.is_empty() {
+            return Ok(());
         }
+        let ended = self.host.apps().ended_of(&noted).await?;
+        lock(&self.unusable).retain(|app, _| !ended.contains(app));
+        Ok(())
     }
 
     /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. An app that
@@ -754,11 +804,17 @@ impl SellerFeeds {
             Unusable::State
         } else {
             if result.is_ok() {
-                lock(&self.unusable).remove(creator);
+                // Whatever app the seller had before, they have this one now.
+                lock(&self.unusable).retain(|_, noted| noted.seller != *creator);
             }
             return;
         };
-        lock(&self.unusable).insert(creator.clone(), (app, why));
+        let noted = Noted {
+            seller: creator.clone(),
+            why,
+            at: Instant::now(),
+        };
+        lock(&self.unusable).insert(app, noted);
     }
 
     /// Closes every app that nobody has used for `idle`, unless it is still being restored, and
@@ -827,7 +883,6 @@ impl SellerFeeds {
         seat: &mut Option<OpenApp>,
     ) -> Result<OpenApp, SellerFeedError> {
         let Some((id, SellerAppStage::Ready)) = self.host.apps().app_of(creator).await? else {
-            lock(&self.unusable).remove(creator);
             return Err(SellerFeedError::ReconnectRequired);
         };
         // The app that took the place of a removed one is another.
@@ -872,7 +927,7 @@ async fn peer_step(
     }
     let buyer = work.contact();
     let (paykit, store) = (&mut app.paykit, &app.store);
-    let canceled = match cancel_ended(paykit, store, requests, seller, Some(&buyer)).await {
+    let canceled = match cancel_ended(paykit, store, requests, &buyer).await {
         Ok(canceled) => canceled,
         Err(error) if error.ends_use() => return Err(error),
         Err(_) => {

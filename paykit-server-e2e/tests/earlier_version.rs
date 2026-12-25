@@ -125,6 +125,14 @@ impl Running {
 fn a_server_goes_on_with_sellers_whose_apps_it_cannot_read() {
     run_in(left, async |(world, left)| {
         pay_with(&world, BITCOIN);
+        // Nobody has bought from `quiet` for some time.
+        sqlx::query(
+            "UPDATE seller_apps SET read_at = read_at - INTERVAL '2 days'
+             WHERE stage = 'ready' AND creator_id NOT IN (SELECT creator_id FROM outbox)",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
         let (server, _arbitrum) = start(&world, &left).await;
         let mut seller = world.seller("seller", 0).await;
         let quiet = world.seller("quiet", 2).await;

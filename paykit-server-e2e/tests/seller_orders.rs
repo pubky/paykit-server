@@ -10,7 +10,8 @@ use common::marketplace_rig::Batch;
 use homeservers::Homeservers;
 use orders::{
     HOUR, Orders, address, assert_order, is_let_in, lock, locks_order, market, pass_pause,
-    pass_payment_deadlines, pass_proposal_expiry, payable_script, references, shop_order, wait_for,
+    pass_payment_deadlines, pass_proposal_expiry, payable_script, references, restarted,
+    shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_sdk_v02::{MessageDelivery, ResendSelection};
@@ -1170,6 +1171,42 @@ fn a_seller_with_a_new_app_is_not_served_twice() {
         }
         assert_eq!(served.len(), 1);
         world.dispatch.let_go();
+        world.database.cleanup().await;
+    });
+}
+
+/// That doesn't make it readable.
+#[test]
+fn an_unreadable_app_is_not_opened_again_and_again_for_its_orders() {
+    run(async |world| {
+        let (seller, buyer, _) = market(&world).await;
+        shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        world.write_other_version(world.apps().await[0].0).await;
+        let opening = async || -> Uuid {
+            sqlx::query_scalar("SELECT writer FROM seller_apps")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap()
+        };
+        let orders = restarted(&world);
+        let mut served = JoinSet::new();
+        let looked = async {
+            while orders.feeds().unusable() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            // The first look has ended.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let first = opening().await;
+            for _ in 0..3 {
+                orders.new_order(&seller.creator);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            assert_eq!(opening().await, first);
+        };
+        tokio::select! {
+            () = orders.serve(&mut served) => {}
+            () = looked => {}
+        }
         world.database.cleanup().await;
     });
 }

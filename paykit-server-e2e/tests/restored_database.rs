@@ -371,7 +371,7 @@ fn a_seller_who_cannot_be_restored_holds_up_nobody() {
         let (orders, _) = start_restored(&mut world).await;
         orders.feeds().read_quiet_sellers().await.unwrap();
         assert_eq!(restores_due(&world).await, 1);
-        assert!(orders.feeds().is_unusable(&other.creator));
+        assert!(orders.feeds().is_unusable(apps[1].0));
         let new = shop_order(&world, &seller.creator, &buyer, "new", HOUR).await;
         orders.send(&seller.creator).await.unwrap();
         assert_order(&world, new, "delivered", Some("proposed")).await;

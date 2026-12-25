@@ -247,12 +247,19 @@ struct SellingSellers(Arc<SellerFeeds>);
 #[async_trait]
 impl SessionValidator for SellingSellers {
     async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
+        // First, because another app can take the place of a refused one right after the check.
+        let app = self.0.host().apps().app_of(creator).await;
+        let app = app.map_err(|_| SessionValidationError::Unavailable)?;
+        let app = app.map(|(id, _)| id);
         match KnownSellers(Arc::clone(&self.0)).validate(creator).await {
-            Err(SessionValidationError::ReconnectRequired) if self.0.is_refused(creator) => {}
+            Err(SessionValidationError::ReconnectRequired)
+                if app.is_some_and(|app| self.0.is_refused(app)) => {}
             known => known?,
         }
         match self.0.read(creator).await {
-            _ if self.0.is_unusable(creator) => Err(SessionValidationError::ReconnectRequired),
+            _ if app.is_some_and(|app| self.0.is_unusable(app)) => {
+                Err(SessionValidationError::ReconnectRequired)
+            }
             Ok((true, _)) => Ok(()),
             Err(SellerFeedError::ReconnectRequired) => {
                 Err(SessionValidationError::ReconnectRequired)
@@ -271,7 +278,7 @@ impl SessionValidator for KnownSellers {
             return Err(SessionValidationError::Invalid);
         }
         match apps.app_of(creator).await.map_err(unavailable)? {
-            Some(_) if self.0.is_unusable(creator) => {
+            Some((app, _)) if self.0.is_unusable(app) => {
                 Err(SessionValidationError::ReconnectRequired)
             }
             // An approved app joins without the seller, so they have nothing to do.

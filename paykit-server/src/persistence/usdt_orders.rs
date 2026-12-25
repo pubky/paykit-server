@@ -131,21 +131,12 @@ impl StoredProof {
         transfer: &[u8],
         creator_id: Uuid,
     ) -> Result<bool, PersistenceError> {
-        sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
-                 WHERE transfer_lookup_hash = $1 AND creator_id <> $2
-                   AND (credited OR credited_elsewhere)
-             ) OR EXISTS (
-                 SELECT 1 FROM usdt_transfers_taken
-                 WHERE transfer_lookup_hash = $1 AND creator_id <> $2
-             )",
-        )
-        .bind(transfer)
-        .bind(creator_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)
+        sqlx::query_scalar(&format!("SELECT {}", paid_another("$1", "$2")))
+            .bind(transfer)
+            .bind(creator_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)
     }
 
     /// Records that Paykit has credited this transfer to a request of the seller `creator_id` that no
@@ -182,6 +173,20 @@ impl StoredProof {
             .map(|_| ())
             .map_err(|_| PersistenceError::Unavailable)
     }
+}
+
+/// The condition of [`StoredProof::paid_another_seller`] in a query, for this `transfer` and `creator`.
+pub(super) fn paid_another(transfer: &str, creator: &str) -> String {
+    format!(
+        "EXISTS (
+             SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+             WHERE other.transfer_lookup_hash = {transfer} AND theirs.creator_id <> {creator}
+               AND (other.credited OR other.credited_elsewhere)
+         ) OR EXISTS (
+             SELECT 1 FROM usdt_transfers_taken taken
+             WHERE taken.transfer_lookup_hash = {transfer} AND taken.creator_id <> {creator}
+         )"
+    )
 }
 
 /// Finds the orders by the transfers that their buyers' proofs name.

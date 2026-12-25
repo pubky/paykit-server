@@ -331,15 +331,13 @@ fn a_canceled_request_does_not_arrive_with_that_of_another_order() {
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_order(&world, next, "sent", Some("proposed")).await;
 
-        // While it can't be canceled, nothing goes out.
+        // While it can't be canceled, it doesn't go out.
         let requests = world.setups.feeds.host().requests();
         let undelivered = requests.undelivered(creator).await.unwrap();
         world.dispatch.unreachable("POST", "/ops");
-        let sent = orders.send_again(creator, undelivered).await;
+        orders.send_again(creator, undelivered).await.unwrap();
         assert!(shown(&mut stranger).await.is_empty());
-        assert!(sent.is_err());
         assert_eq!(world.dispatch.faults_left(), 0);
-        assert_order(&world, next, "sent", Some("proposed")).await;
 
         let undelivered = requests.undelivered(creator).await.unwrap();
         orders.send_again(creator, undelivered).await.unwrap();
