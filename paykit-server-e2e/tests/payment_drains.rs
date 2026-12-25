@@ -328,7 +328,7 @@ async fn a_drain_takes_in_an_invoice_that_is_admitted_before_it() {
     wait_for_lock_wait(&database, "lock_payment_generations").await;
 
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let competing_drain = tokio::spawn(async move { drains.create(&lock_resource(), true).await });
+    let competing_drain = tokio::spawn(async move { drains.create(&lock_resource()).await });
     wait_for_lock_wait(&database, "FROM creators").await;
 
     generation_blocker.commit().await.unwrap();
@@ -434,7 +434,7 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     .unwrap();
 
     let lock = lock_resource();
-    let (left, right) = tokio::join!(store.create(&lock, true), store.create(&lock, true));
+    let (left, right) = tokio::join!(store.create(&lock), store.create(&lock));
     let left = left.unwrap();
     let right = right.unwrap();
     assert_eq!(left.drain_id(), right.drain_id());
@@ -530,7 +530,7 @@ async fn drain_atomically_freezes_classification_for_exact_replay() {
     .unwrap();
 
     let replay = PaymentDrainStore::new(database.pool(), crypto.clone())
-        .create(&lock_resource(), true)
+        .create(&lock_resource())
         .await
         .unwrap();
     assert!(replay.replayed());
@@ -621,7 +621,7 @@ async fn replay_monotonically_completes_accepted_item_after_timely_amount_match(
     )
     .await;
     let store = PaymentDrainStore::new(database.pool(), crypto);
-    let active = store.create(&lock_resource(), true).await.unwrap();
+    let active = store.create(&lock_resource()).await.unwrap();
     assert!(!active.completed());
     assert_eq!(active.accepted_count(), 1);
     assert_eq!(active.terminal_count(), 0);
@@ -689,7 +689,7 @@ async fn paid_provider_v2_invoice_completes_cleanup_and_allows_next_invoice() {
     .unwrap();
 
     let store = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let active = store.create(&lock_resource(), true).await.unwrap();
+    let active = store.create(&lock_resource()).await.unwrap();
     assert!(!active.completed());
     assert_eq!(active.accepted_count(), 1);
     assert_eq!(active.terminal_count(), 0);
@@ -809,7 +809,7 @@ async fn a_drain_of_ended_requests_completes_at_once_and_is_removed() {
     .unwrap();
 
     let store = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let drain = store.create(&lock_resource(), true).await.unwrap();
+    let drain = store.create(&lock_resource()).await.unwrap();
     assert!(drain.completed());
     assert_eq!(drain.accepted_count(), 0);
     assert_eq!(drain.terminal_count(), 2);
@@ -822,7 +822,7 @@ async fn a_drain_of_ended_requests_completes_at_once_and_is_removed() {
             .unwrap();
     assert_eq!(durable, ("completed".into(), true));
 
-    let replay = store.create(&lock_resource(), true).await.unwrap();
+    let replay = store.create(&lock_resource()).await.unwrap();
     assert!(replay.replayed());
     assert!(replay.completed());
     assert_eq!(replay.drain_id(), drain.drain_id());
@@ -890,7 +890,7 @@ async fn a_drain_of_ended_requests_completes_at_once_and_is_removed() {
         PaymentRequestLifecycleState::Rejected,
     )
     .await;
-    let fresh_drain = store.create(&lock_resource(), true).await.unwrap();
+    let fresh_drain = store.create(&lock_resource()).await.unwrap();
     assert!(fresh_drain.completed());
     assert_eq!(fresh_drain.accepted_count(), 0);
     assert_eq!(fresh_drain.terminal_count(), 1);
@@ -1004,7 +1004,7 @@ async fn a_conflicting_request_blocks_the_drain() {
     insert_invoice(&database, &crypto, creator_id, 0, 0, conflict).await;
 
     let store = PaymentDrainStore::new(database.pool(), crypto);
-    let drain = store.create(&lock_resource(), true).await;
+    let drain = store.create(&lock_resource()).await;
     assert_eq!(drain, Err(PersistenceError::Conflict));
     let durable_rows: (i64, i64) = sqlx::query_as(
         "SELECT

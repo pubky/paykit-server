@@ -480,37 +480,6 @@ impl SellerFeeds {
         .await
     }
 
-    /// Like [`Self::read`], for a caller who has to know every answer of these `buyers`. Also returns
-    /// those of them who have written something that the app hasn't taken in, mostly because it has to
-    /// look them up first. If there are any, the first value is `false` until the app has asked once for
-    /// everybody it has to look up.
-    pub(crate) async fn read_answers(
-        self: &Arc<Self>,
-        creator: &CreatorPubky,
-        buyers: Vec<[u8; 32]>,
-    ) -> Result<(bool, Vec<[u8; 32]>), SellerFeedError> {
-        self.on_seat(creator, |feeds, creator, seat| {
-            Box::pin(async move {
-                let (finished, _) = feeds.read_app(creator, seat).await?;
-                let waiting = feeds.use_app(creator, seat, |app| {
-                    Box::pin(async move {
-                        let mut waiting = Vec::new();
-                        for buyer in buyers {
-                            if app.paykit.app_mut().has_undecided_from(&buyer).await? {
-                                waiting.push(buyer);
-                            }
-                        }
-                        let asked = waiting.is_empty() || !app.paykit.app().awaits_first_answers();
-                        Ok((waiting, asked))
-                    })
-                });
-                let (waiting, asked) = waiting.await?;
-                Ok((finished && asked, waiting))
-            })
-        })
-        .await
-    }
-
     async fn read_app(
         self: &Arc<Self>,
         creator: &CreatorPubky,

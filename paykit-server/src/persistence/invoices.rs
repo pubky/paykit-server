@@ -37,7 +37,7 @@ use crate::{
     bitcoin::{DirectBinding, ObservationAction, ObservationTarget, TrackedOutput},
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
-        locks::{BundleId, CreatorPubky, PubkyLockResource, ReaderPubky},
+        locks::{BundleId, CreatorPubky, ReaderPubky},
         payment::BitcoinOutpoint,
         payment_request_lifecycle::PaymentRequestLifecycleState,
     },
@@ -526,16 +526,7 @@ impl InvoiceStore {
 
     /// Loads every non-final invoice as an authenticated Electrum observation target.
     pub async fn observation_targets(&self) -> Result<Vec<ObservationTarget>, PersistenceError> {
-        self.observation_targets_with_time(None, None).await
-    }
-
-    /// Those of [`Self::observation_targets`] whose invoices are for this lock.
-    pub async fn observation_targets_of(
-        &self,
-        lock_resource: &PubkyLockResource,
-    ) -> Result<Vec<ObservationTarget>, PersistenceError> {
-        self.observation_targets_with_time(None, Some(lock_resource))
-            .await
+        self.observation_targets_with_time(None).await
     }
 
     /// Revalidates provider-v2 observation deadlines immediately before Electrum I/O. A payment
@@ -596,17 +587,13 @@ impl InvoiceStore {
         &self,
         observed_at: OffsetDateTime,
     ) -> Result<Vec<ObservationTarget>, PersistenceError> {
-        self.observation_targets_with_time(Some(observed_at), None)
-            .await
+        self.observation_targets_with_time(Some(observed_at)).await
     }
 
     async fn observation_targets_with_time(
         &self,
         observed_at: Option<OffsetDateTime>,
-        lock_resource: Option<&PubkyLockResource>,
     ) -> Result<Vec<ObservationTarget>, PersistenceError> {
-        let lock_hash =
-            lock_resource.map(|lock| self.crypto.lookup_hash(lock.to_string().as_bytes()));
         let mut tx = self
             .pool
             .begin()
@@ -673,11 +660,9 @@ impl InvoiceStore {
                AND NOT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints timely \
                    WHERE timely.invoice_id = invoices.id AND timely.outpoint_lookup_hash = observations.outpoint_lookup_hash \
                      AND observations.present AND observations.confirmations >= 6) \
-               AND ($2::BYTEA IS NULL OR invoices.lock_resource_lookup_hash = $2) \
              ORDER BY invoices.id"
         ))
         .bind(observed_at)
-        .bind(lock_hash.as_ref().map(|hash| hash.as_bytes().as_slice()))
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;

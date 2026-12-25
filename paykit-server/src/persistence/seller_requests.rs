@@ -10,7 +10,7 @@ use super::{
     PersistenceError,
     bitcoin_orders::PAID_ORDERS,
     identity_key, identity_lookup_hash,
-    invoices::{InvoicePaymentRecordV1, REQUEST_STATE},
+    invoices::InvoicePaymentRecordV1,
     seller_app_state::SellerAppStore,
     seller_apps::{READ_BEFORE, SellerApps},
     usdt_orders::{StoredProof, paid_another},
@@ -18,15 +18,13 @@ use super::{
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
-    domain::{
-        locks::{CreatorPubky, PubkyLockResource, parse_reader},
-        payment_request_lifecycle::PaymentRequestLifecycleState,
-    },
+    domain::{locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState},
     usdt::ProvenTransfer,
 };
 
 /// Which rows of `outbox` are requests that still have to go out.
-const UNSENT: &str = "outbox.intent_kind = 'payment_request_proposal' AND outbox.status = 'queued'";
+pub(super) const UNSENT: &str =
+    "outbox.intent_kind = 'payment_request_proposal' AND outbox.status = 'queued'";
 
 /// Which rows of `outbox` belong to an order whose payment has been seen, next to
 /// [`PAID_ORDERS`]. It needn't be in a block yet: a buyer who is asked now would pay twice.
@@ -65,12 +63,24 @@ pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
     owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
     next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()";
 
+/// How a row of `outbox` changes when its lock is drained and its request may have gone out. The buyer
+/// is told as after a [`WITHDRAWAL`]. They can have paid before they hear it, so a payment still counts
+/// as for an open request, and the order isn't canceled.
+pub(super) const DRAIN_WITHDRAWAL: &str = "withdrawn_at = CLOCK_TIMESTAMP(),
+    owed = CASE WHEN request_hash IS NOT NULL THEN 'cancellation' END,
+    next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()";
+
+/// Which rows of `outbox` have a request that the seller's side has withdrawn, and that isn't closed
+/// because it is paid.
+const WITHDRAWN: &str = "(outbox.canceled_at IS NOT NULL
+    OR outbox.withdrawn_at IS NOT NULL AND outbox.paid_unproven_at IS NULL)";
+
 /// The app that the seller of a row of `outbox` has now. It is noted with a request that it sends, or
 /// may have sent.
 const PRESENT_APP: &str =
     "(SELECT id FROM seller_apps WHERE seller_apps.creator_id = outbox.creator_id)";
 
-/// The requests that a buyer can still pay, sent or not. `NOW()` lets the indexes on the deadlines
+/// The requests whose payment can still come, sent or not. `NOW()` lets the indexes on the deadlines
 /// work.
 const OPEN_REQUESTS: &str = "open_orders AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.canceled_at,
@@ -115,7 +125,8 @@ const AWAITED_PROOFS: &str = "awaited_proofs AS (
 /// can send something now, because no earlier try failed a moment ago.
 const OWED_REQUESTS: &str = "due_requests AS (
     SELECT outbox.id, outbox.creator_id, outbox.request_hash, outbox.owed, outbox.failure_count,
-           outbox.next_attempt_at, outbox.canceled_at IS NOT NULL AS canceled,
+           outbox.next_attempt_at, outbox.canceled_at IS NOT NULL
+               OR outbox.withdrawn_at IS NOT NULL AND outbox.paid_unproven_at IS NULL AS canceled,
            outbox.owed = 'receipt' AND NOT proof.credited AS uncredited,
            NOT EXISTS (
                SELECT 1 FROM seller_apps WHERE id = outbox.seller_app_id
@@ -242,7 +253,7 @@ pub struct OwedRequest {
     pub id: Uuid,
     pub request_hash: [u8; 32],
     pub owed: Owed,
-    /// Whether the seller has canceled the order.
+    /// Whether the seller has canceled the order or given up its lock, so that isn't said to be paid.
     pub canceled: bool,
     /// Whether Paykit still has to credit a USDT transfer to it.
     pub uncredited: bool,
@@ -481,9 +492,9 @@ impl SellerRequests {
         Ok(unclear)
     }
 
-    /// Records the request that went out for an order. If the seller canceled the order in the
-    /// meantime, its buyer has to learn that. If it was paid in the meantime, that counts now,
-    /// after what the buyer has answered.
+    /// Records the request that went out for an order. If it has been withdrawn in the meantime, its
+    /// buyer has to learn that. If it was paid in the meantime, that counts now, after what the buyer
+    /// has answered.
     pub async fn sent(
         &self,
         creator: &CreatorPubky,
@@ -493,13 +504,13 @@ impl SellerRequests {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         // One of this and the observer notes a payment.
         let order = lock_order_of(&mut tx, attempt.order).await?;
-        let sent = sqlx::query(
+        let sent = sqlx::query(&format!(
             "UPDATE outbox
              SET status = $2, message_id = $3, request_hash = $4, error_class = NULL,
-                 owed = CASE WHEN canceled_at IS NOT NULL THEN 'cancellation' END,
+                 owed = CASE WHEN {WITHDRAWN} THEN 'cancellation' END,
                  next_attempt_at = NOW(), failure_count = 0, updated_at = NOW()
-             WHERE id = $1 AND status = 'sending' AND claim_token = $5",
-        )
+             WHERE id = $1 AND status = 'sending' AND claim_token = $5"
+        ))
         .bind(attempt.order)
         .bind(request.delivery.as_str())
         .bind(&request.message_id)
@@ -592,6 +603,8 @@ impl SellerRequests {
     /// Those that stay and that the seller has left are outdated from here on: if it turns out that
     /// the buyer doesn't have one, [`Self::end_outdated`] ends it.
     ///
+    /// Those that a drain has withdrawn stay as they are.
+    ///
     /// The caller has locked the seller, so no order is activated meanwhile.
     pub(super) async fn withdraw(
         &self,
@@ -639,6 +652,7 @@ impl SellerRequests {
                     ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
              WHERE outbox.creator_id = $1
                AND (outbox.request_hash = ANY($2) OR {UNSENT} OR {UNCLEAR})
+               AND outbox.withdrawn_at IS NULL
                AND COALESCE(lifecycle.request_state, 'proposed') IN ('proposed', 'accepted')
              ORDER BY outbox.id
              FOR UPDATE OF outbox"
@@ -718,8 +732,8 @@ impl SellerRequests {
         tx.commit().await.map_err(unavailable)
     }
 
-    /// The seller's requests that still have to arrive and be paid. One whose payment has been
-    /// seen waits, as in [`Self::unsent`].
+    /// The seller's requests that still have to arrive and be paid, without those that were withdrawn.
+    /// One whose payment has been seen waits, as in [`Self::unsent`].
     pub async fn undelivered(
         &self,
         creator: &CreatorPubky,
@@ -733,6 +747,7 @@ impl SellerRequests {
                  JOIN creators ON creators.id = outbox.creator_id
                  WHERE creators.creator_lookup_hash = $1
                    AND outbox.status IN ('sent', 'waiting_for_buyer')
+                   AND outbox.withdrawn_at IS NULL
                    AND outbox.paid_unproven_at IS NULL AND NOT {PAYMENT_SEEN}
                  ORDER BY sent_at"
             ))
@@ -801,8 +816,8 @@ impl SellerRequests {
 
     /// Records what the buyers have answered, by the hash of each request. A request with an
     /// answer has arrived, whatever is known of its message, but the seller's own cancellation
-    /// is none, nor is that of a request that couldn't arrive any more. From a proof on, its
-    /// buyer is owed a receipt, and nothing replaces the proof: a server that has lost the app to
+    /// is none, nor is that of a request that couldn't arrive any more. The order of one that a drain
+    /// has withdrawn isn't canceled by it either. From a proof on, its buyer is owed a receipt, and nothing replaces the proof: a server that has lost the app to
     /// another one can come with an older answer. An order that has been declined or canceled
     /// stays so, and a payment for it gets no receipt. One that was paid without a proof can't be
     /// declined or canceled any more, also not by the server's own [`Owed::Closing`]: an answer
@@ -932,6 +947,7 @@ impl SellerRequests {
                    ON lifecycle.sdk_payment_request_id = answer.request
                  WHERE creators.creator_lookup_hash = $1
                    AND lifecycle.request_state <> answer.state
+                   AND NOT (outbox.withdrawn_at IS NOT NULL AND answer.state = 'canceled')
                  ORDER BY outbox.id
                  FOR UPDATE OF outbox
              ), answered AS (
@@ -1049,12 +1065,12 @@ impl SellerRequests {
         read_owed(rows)
     }
 
-    /// The requests of canceled and paid orders that may still wait in this `app` of a seller for this
-    /// buyer, each with its message once that is known. `None` instead of a request stands for one
-    /// that can't be canceled yet: it may have gone out, which has to be found out first, or its
-    /// payment has been seen but is in no block, and may still be undone, or that was undone a moment
-    /// ago and [`Self::end_outdated`] comes first. One that nobody can pay any more doesn't count, nor
-    /// does an outdated one if the app can never tell what became of it: that one stays open. A paid
+    /// The requests of canceled and paid orders and of drained locks that may still wait in this `app`
+    /// of a seller for this buyer, each with its message once that is known. `None` instead of a request
+    /// stands for one that can't be canceled yet: it may have gone out, which has to be found out first,
+    /// or its payment has been seen but is in no block, and may still be undone, or that was undone a
+    /// moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more doesn't count,
+    /// nor does an outdated one if the app can never tell what became of it: that one stays open. A paid
     /// one does count then: its request can still wait in the app, and would ask its buyer to pay again.
     pub async fn ended_undelivered(
         &self,
@@ -1064,8 +1080,7 @@ impl SellerRequests {
         let buyer = identity_lookup_hash(&self.crypto, buyer);
         let rows: Vec<EndedRow> = sqlx::query_as(&format!(
             "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
-             SELECT outbox.message_id, outbox.id, outbox.request_hash, outbox.owed,
-                    outbox.canceled_at IS NOT NULL
+             SELECT outbox.message_id, outbox.id, outbox.request_hash, outbox.owed, {WITHDRAWN}
              FROM open_orders
              JOIN outbox ON outbox.id = open_orders.id
              WHERE outbox.seller_app_id = $1 AND buyer = $2
@@ -1074,7 +1089,7 @@ impl SellerRequests {
                              OR outbox.id IN (SELECT id FROM open_requests)
                                  AND outbox.paid_unproven_at IS NULL
                                  AND (outbox.outdated OR {PAYMENT_SEEN}))
-                    OR {UNCLEAR} AND (outbox.canceled_at IS NOT NULL OR {PAYMENT_SEEN})
+                    OR {UNCLEAR} AND ({WITHDRAWN} OR {PAYMENT_SEEN})
                     OR {UNDECIDED} AND outbox.outdated)"
         ))
         .bind(app)
@@ -1090,50 +1105,6 @@ impl SellerRequests {
                 ))
             })
             .collect()
-    }
-
-    /// The readers of this lock whose answer to their request isn't known, as long as one can still
-    /// come. A drain would withdraw these requests.
-    pub async fn unanswered_by(
-        &self,
-        lock_resource: &PubkyLockResource,
-    ) -> Result<Vec<[u8; 32]>, PersistenceError> {
-        let creator = lock_resource.creator();
-        let lock_hash = lock_resource.to_string();
-        let lock_hash = self.crypto.lookup_hash(lock_hash.as_bytes());
-        let requests: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(&format!(
-            "WITH {PAID_ORDERS}
-             SELECT outbox.id, outbox.intent_envelope
-             FROM invoices
-             JOIN creators ON creators.id = invoices.creator_id
-             JOIN outbox ON outbox.invoice_id = invoices.id
-             WHERE creators.creator_lookup_hash = $1 AND lock_resource_lookup_hash = $2
-               AND outbox.intent_kind = 'payment_request_proposal'
-               AND outbox.status <> 'permanently_failed'
-               AND (invoices.payment_deadline > NOW() OR outbox.usdt_proof_until > NOW())
-               AND {REQUEST_STATE} IN ('proposed', 'proposal_expired')"
-        ))
-        .bind(self.hash(creator).as_bytes().as_slice())
-        .bind(lock_hash.as_bytes().as_slice())
-        .fetch_all(&self.pool)
-        .await
-        .map_err(unavailable)?;
-        let mut readers = Vec::new();
-        for (id, envelope) in requests {
-            let reader = self
-                .open_intent(creator, id, envelope)
-                .and_then(|intent| parse_reader(intent.reader_pubky()).map_err(corrupt))
-                .and_then(|reader| identity_key(&reader));
-            match reader {
-                Ok(reader) => readers.push(reader),
-                // One that can't be read doesn't hold up the lock for good.
-                Err(_) => tracing::warn!(
-                    event = "paykit_unanswered_request_unreadable",
-                    "A request whose answer isn't known can't be read"
-                ),
-            }
-        }
-        Ok(readers)
     }
 
     /// Records that a request that was paid without a proof is being closed. From here on its
@@ -1630,7 +1601,7 @@ pub(super) async fn lock_requests(
 /// closed, so that nobody pays it again. If their app did pay, its proof still counts after that.
 ///
 /// If no payment is left that pays the order, and its request isn't closed yet, the buyer can pay
-/// or decline it again. It stays accepted.
+/// or decline it again, unless it has been withdrawn. It stays accepted.
 pub(super) async fn note_payment(
     tx: &mut Transaction<'_, Postgres>,
     order: Uuid,
@@ -1658,7 +1629,9 @@ pub(super) async fn note_payment(
     );
     let undo = format!(
         "WITH {PAID_ORDERS}
-         UPDATE outbox SET paid_unproven_at = NULL, owed = NULL, updated_at = NOW()
+         UPDATE outbox
+         SET paid_unproven_at = NULL, updated_at = NOW(),
+             owed = CASE WHEN withdrawn_at IS NOT NULL THEN 'cancellation' END
          WHERE (marketplace_preparation_id = $1 OR invoice_id = $1) AND owed = 'closing'
            AND NOT EXISTS (SELECT 1 FROM timely_payments WHERE order_id = $1)"
     );

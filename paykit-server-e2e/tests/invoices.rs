@@ -931,7 +931,7 @@ async fn provider_v2_usdt_create_replay_conflict_and_restart_status_use_canonica
     assert_eq!(observation_count, 1);
 
     let drains = PaymentDrainStore::new(database.pool(), crypto());
-    let drain = drains.create(&request.lock_resource, true).await.unwrap();
+    let drain = drains.create(&request.lock_resource).await.unwrap();
     assert!(drain.completed());
     assert_eq!(drain.accepted_count(), 0);
     let cleanup_token = crypto().payment_drain_cleanup_token(drain.drain_id());
@@ -1204,7 +1204,7 @@ async fn delayed_provider_v2_create_commits_before_drain_and_is_frozen_in_snapsh
         .unwrap();
     let drain_store = PaymentDrainStore::new(&second_pool, crypto.clone());
     let drain_lock = lock_resource.clone();
-    let drain = tokio::spawn(async move { drain_store.create(&drain_lock, true).await });
+    let drain = tokio::spawn(async move { drain_store.create(&drain_lock).await });
     wait_for_lock_wait(&database, "FROM creators").await;
 
     sqlx::query("SELECT pg_advisory_unlock($1)")
@@ -1242,7 +1242,7 @@ async fn delayed_provider_v2_create_commits_before_drain_and_is_frozen_in_snapsh
     assert_eq!(replayed_create.invoice_id(), created.invoice_id());
 
     let replayed_drain = PaymentDrainStore::new(database.pool(), crypto)
-        .create(&lock_resource, true)
+        .create(&lock_resource)
         .await
         .unwrap();
     assert!(replayed_drain.replayed());
@@ -1314,7 +1314,7 @@ async fn aborted_provider_v2_create_rolls_back_before_drain_snapshot_acknowledge
 
     let drain = tokio::time::timeout(
         Duration::from_secs(5),
-        PaymentDrainStore::new(database.pool(), crypto.clone()).create(&lock_resource, true),
+        PaymentDrainStore::new(database.pool(), crypto.clone()).create(&lock_resource),
     )
     .await
     .unwrap()
@@ -1396,7 +1396,7 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
 
     assert_eq!(
         PaymentDrainStore::new(database.pool(), crypto.clone())
-            .create(&lock_resource, true)
+            .create(&lock_resource)
             .await,
         Err(PersistenceError::Unavailable)
     );
@@ -1424,7 +1424,7 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
         .await
         .unwrap();
     let restarted_drains = PaymentDrainStore::new(&restarted_pool, crypto.clone());
-    let frozen = restarted_drains.create(&lock_resource, true).await.unwrap();
+    let frozen = restarted_drains.create(&lock_resource).await.unwrap();
     assert_eq!(frozen.accepted_count(), 1);
     let frozen_invoice: uuid::Uuid =
         sqlx::query_scalar("SELECT invoice_id FROM payment_drain_items WHERE drain_id = $1")
@@ -1433,7 +1433,7 @@ async fn aborted_drain_commit_rolls_back_fence_and_snapshot_before_restart_retry
             .await
             .unwrap();
     assert_eq!(frozen_invoice, created.invoice_id());
-    let replay = restarted_drains.create(&lock_resource, true).await.unwrap();
+    let replay = restarted_drains.create(&lock_resource).await.unwrap();
     assert!(replay.replayed());
     assert_eq!(replay.drain_id(), frozen.drain_id());
 
@@ -1465,7 +1465,7 @@ async fn drain_first_blocks_new_provider_v2_create_across_store_instances() {
         .await
         .unwrap();
     let drain = PaymentDrainStore::new(&second_pool, crypto.clone())
-        .create(&lock_resource, true)
+        .create(&lock_resource)
         .await
         .unwrap();
     assert!(drain.completed());
@@ -1507,7 +1507,7 @@ async fn completed_drain_cleanup_keeps_provider_v2_creation_fenced() {
     let lock_resource = parse_addressed_lock_resource(LOCK_RESOURCE).unwrap();
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
 
-    let drain = drains.create(&lock_resource, true).await.unwrap();
+    let drain = drains.create(&lock_resource).await.unwrap();
     assert!(drain.completed());
     let cleanup_token = crypto.payment_drain_cleanup_token(drain.drain_id());
     drains
@@ -1583,7 +1583,7 @@ async fn cleanup_preserves_included_provider_v2_replay_but_rejects_new_create() 
     .unwrap();
 
     let drains = PaymentDrainStore::new(database.pool(), crypto.clone());
-    let drain = drains.create(&lock_resource, true).await.unwrap();
+    let drain = drains.create(&lock_resource).await.unwrap();
     assert!(drain.completed());
     assert_eq!(drain.terminal_count(), 1);
     let cleanup_token = crypto.payment_drain_cleanup_token(drain.drain_id());

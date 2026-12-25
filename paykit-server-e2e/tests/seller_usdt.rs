@@ -2594,7 +2594,7 @@ fn a_transfer_that_a_withdrawn_order_has_pays_no_other_seller() {
             report_transfer(&world, &mut buyer, &first, &order, &account, sent).await;
             credit_in(&mut bitkit, &order).await;
             if ended == "drained" {
-                assert!(!drains.create(&lock, true).await.unwrap().completed());
+                assert!(!drains.create(&lock).await.unwrap().completed());
             } else {
                 let canceled = cancel(&world, &first.creator, order_id).await;
                 assert_eq!(canceled, StatusCode::OK);
@@ -2604,7 +2604,7 @@ fn a_transfer_that_a_withdrawn_order_has_pays_no_other_seller() {
                 settle(&world, &orders, &arbitrum, &first.creator).await;
             }
             if ended == "drained" {
-                assert!(drains.create(&lock, true).await.unwrap().completed());
+                assert!(drains.create(&lock).await.unwrap().completed());
             }
             if reported == "after it" {
                 report_transfer(&world, &mut buyer, &second, &other, &account, sent).await;
