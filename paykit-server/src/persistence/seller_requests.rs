@@ -13,7 +13,7 @@ use super::{
     invoices::{InvoicePaymentRecordV1, REQUEST_STATE},
     seller_app_state::SellerAppStore,
     seller_apps::{READ_BEFORE, SellerApps},
-    usdt_orders::StoredProof,
+    usdt_orders::{StoredProof, paid_another},
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -1249,7 +1249,8 @@ impl SellerRequests {
 
     /// Records for the requests with a USDT proof whether the seller's app has a receipt for them:
     /// from a try whose end wasn't clear, or from another app of the seller. An order that has none
-    /// stays unpaid, and so does a canceled one, but its transfer pays no other order then.
+    /// stays unpaid, and so does a canceled one, but its transfer pays no other order then. One whose
+    /// transfer has paid another seller is left alone.
     pub async fn settle_credits(
         &self,
         creator: &CreatorPubky,
@@ -1262,22 +1263,23 @@ impl SellerRequests {
             .iter()
             .map(|(request, credited)| (request.as_slice(), *credited))
             .unzip();
-        let settled: Vec<(Uuid, bool)> = sqlx::query_as(
+        let lost = paid_another("proof.transfer_lookup_hash", "outbox.creator_id");
+        let settled: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
             "SELECT outbox.id, settled.credited
              FROM UNNEST($2::BYTEA[], $3::BOOLEAN[]) AS settled(request, credited)
              JOIN outbox ON outbox.request_hash = settled.request
              JOIN creators ON creators.id = outbox.creator_id
              JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
              WHERE creators.creator_lookup_hash = $1 AND NOT proof.credited
-               AND CASE WHEN outbox.canceled_at IS NULL THEN settled.credited OR proof.crediting
-                        ELSE settled.credited AND NOT EXISTS (
+               AND CASE WHEN outbox.canceled_at IS NULL
+                        THEN proof.crediting OR settled.credited AND NOT ({lost})
+                        ELSE settled.credited AND NOT ({lost}) AND NOT EXISTS (
                             SELECT 1 FROM usdt_transfers_taken taken
                             WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
-                              AND (taken.outbox_id IS NOT NULL
-                                   OR taken.creator_id <> outbox.creator_id)
+                              AND taken.outbox_id IS NOT NULL
                         )
-                   END",
-        )
+                   END"
+        ))
         .bind(self.hash(creator).as_bytes().as_slice())
         .bind(requests)
         .bind(credited)
