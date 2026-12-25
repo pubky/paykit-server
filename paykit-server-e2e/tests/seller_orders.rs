@@ -9,7 +9,7 @@ use std::{
 use common::marketplace_rig::Batch;
 use homeservers::Homeservers;
 use orders::{
-    HOUR, Orders, address, assert_order, lock, locks_order, market, pass_pause,
+    HOUR, Orders, address, assert_order, is_let_in, lock, locks_order, market, pass_pause,
     pass_payment_deadlines, pass_proposal_expiry, payable_script, references, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
@@ -28,7 +28,10 @@ use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::UserConfirmed;
 use sellers::{Buyer, SellerWallet, World, run};
 use time::OffsetDateTime;
-use tokio::{sync::oneshot, task::JoinSet};
+use tokio::{
+    sync::{Notify, oneshot},
+    task::JoinSet,
+};
 use uuid::Uuid;
 
 mod common;
@@ -210,6 +213,78 @@ fn an_answer_read_before_a_crash_is_recorded_after_it() {
         assert_order(&world, id, "delivered", Some("rejected")).await;
         world.database.cleanup().await;
     });
+}
+
+/// The app then knows more than it has stored, such as how far it has read. If it went on like that, it
+/// could tell the Dispatch so, and the answers would be gone.
+#[test]
+fn a_read_that_is_cut_short_loses_no_answer() {
+    run(async |world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut second = world.buyer("second").await;
+        second.allow(&seller).await;
+        let mut sold = Vec::new();
+        for (mut buyer, reference) in [(buyer, "one"), (second, "two")] {
+            sold.push(shop_order(&world, creator, &buyer, reference, HOUR).await);
+            orders.send(creator).await.unwrap();
+            let request = buyer.requests().await[0].request;
+            buyer.app.reject_request(&request, None).await.unwrap();
+        }
+
+        // The first answers are in the app's memory, and wait to be stored.
+        let pool = world.database.pool();
+        let mut hold = pool.begin().await.unwrap();
+        let held = sqlx::query("SELECT 1 FROM seller_apps FOR UPDATE");
+        held.execute(&mut *hold).await.unwrap();
+        let cut = Arc::new(Notify::new());
+        let read = world.setups.feeds.with(creator, {
+            let cut = Arc::clone(&cut);
+            move |paykit| {
+                Box::pin(async move {
+                    tokio::select! {
+                        _ = Box::pin(paykit.receive(None)) => Ok(()),
+                        () = cut.notified() => panic!("the read is cut short"),
+                    }
+                })
+            }
+        });
+        let before = reads(&world);
+        let (read, ()) = tokio::join!(read, async {
+            while !waits_for_lock(&world).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(reads(&world) > before);
+            cut.notify_one();
+        });
+        assert!(matches!(read, Err(SellerFeedError::Stopped)));
+        hold.rollback().await.unwrap();
+
+        orders.send(creator).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        for id in sold {
+            assert_order(&world, id, "delivered", Some("rejected")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// How often the seller's app has asked for its feed.
+fn reads(world: &World) -> usize {
+    let lines = world.dispatch.trace().lines;
+    let labels = lines.iter().map(|line| &line.label);
+    let reads = labels.filter(|it| it.starts_with("{seller") && it.contains("/feed"));
+    reads.count()
+}
+
+async fn waits_for_lock(world: &World) -> bool {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+         WHERE datname = CURRENT_DATABASE() AND wait_event_type = 'Lock')",
+    )
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
 }
 
 /// Lets the seller's app take what is in its feed, without recording anything.
@@ -884,6 +959,130 @@ fn a_buyer_who_writes_and_still_refuses_the_seller_is_tried_once() {
         }
         assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
         assert!(stranger.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// How many changes the seller's apps have asked the seller's Dispatch for.
+fn writes(world: &World) -> usize {
+    let lines = world.dispatch.trace().lines;
+    let labels = lines.iter().map(|line| &line.label);
+    let writes = labels
+        .filter(|it| it.starts_with("{seller") && it.contains("POST") && it.ends_with("/ops"));
+    writes.count()
+}
+
+#[test]
+fn a_new_buyer_can_write_to_the_seller_before_they_have_allowed_them() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        assert!(!is_let_in(&world, creator, &stranger).await);
+        // Letting them in takes one change, once.
+        for (reference, changes) in [("one", 2), ("two", 1)] {
+            let id = shop_order(&world, creator, &stranger, reference, HOUR).await;
+            let before = writes(&world);
+            orders.send(creator).await.unwrap();
+            assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+            assert_eq!(writes(&world), before + changes, "{reference}");
+            assert!(is_let_in(&world, creator, &stranger).await);
+        }
+        write_to(&world, &mut stranger, &seller).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_blocked_buyer_is_let_in_only_once_the_seller_unblocks_them() {
+    run(async |world| {
+        let (mut seller, _, orders) = market(&world).await;
+        let mut stranger = world.buyer("stranger").await;
+        stranger.allow(&seller).await;
+        let key = identity_key(&stranger.reader).unwrap();
+        let mut bitkit = world.sellers_bitkit(&mut seller).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
+        bitkit.block(&key).await.unwrap();
+        orders.read(creator).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "queued", None).await;
+        assert!(!is_let_in(&world, creator, &stranger).await);
+
+        bitkit.unblock(&key).await.unwrap();
+        orders.read(creator).await;
+        pass_pause(&world).await;
+        orders.send(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert!(is_let_in(&world, creator, &stranger).await);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_waiting_request_lets_nobody_in_whom_the_seller_has_removed() {
+    run(async |world| {
+        let (mut seller, _, orders) = market(&world).await;
+        let stranger = world.buyer("stranger").await;
+        let key = identity_key(&stranger.reader).unwrap();
+        let mut bitkit = world.sellers_bitkit(&mut seller).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        assert!(is_let_in(&world, creator, &stranger).await);
+
+        bitkit.app_mut().remove_reply(&key).await.unwrap();
+        let requests = world.setups.feeds.host().requests();
+        for _ in 0..3 {
+            world.dispatch.advance_ms(60_000);
+            orders.read(creator).await;
+            let waiting = requests.undelivered(creator).await.unwrap();
+            assert_eq!(waiting.len(), 1);
+            orders.send_again(creator, waiting).await.unwrap();
+            orders.send(creator).await.unwrap();
+            assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+            assert!(!is_let_in(&world, creator, &stranger).await);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// Letting a buyer in can fail for the same reasons as the request itself, and never costs the
+/// buyer their request.
+#[test]
+fn a_request_goes_out_when_its_buyer_could_not_be_let_in_at_first() {
+    run(async |world| {
+        let (seller, _, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let dispatch = &world.dispatch;
+        let unreachable = || dispatch.unreachable("POST", "/ops");
+        let troubles: [(&str, &dyn Fn()); 5] = [
+            ("unreachable", &unreachable),
+            ("lost", &|| dispatch.lose_answer("POST", "/ops")),
+            ("refused", &|| {
+                dispatch.refuse("POST", "/ops", 403, "not_current")
+            }),
+            ("recovering", &|| {
+                dispatch.refuse("POST", "/ops", 503, "recovery_required")
+            }),
+            ("silent", &|| {
+                unreachable();
+                unreachable();
+            }),
+        ];
+        for (name, trouble) in troubles {
+            let mut buyer = world.buyer(name).await;
+            buyer.allow(&seller).await;
+            let id = shop_order(&world, creator, &buyer, name, HOUR).await;
+            trouble();
+            orders.send(creator).await.unwrap();
+            assert_eq!(dispatch.faults_left(), 0, "{name}");
+            pass_pause(&world).await;
+            orders.send(creator).await.unwrap();
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+            assert_eq!(references(&buyer.requests().await), [name]);
+            assert!(is_let_in(&world, creator, &buyer).await, "{name}");
+        }
         world.database.cleanup().await;
     });
 }

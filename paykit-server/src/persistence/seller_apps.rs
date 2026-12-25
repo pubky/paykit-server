@@ -353,6 +353,18 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
+    /// The apps in use that aren't among [`Self::unread_for_a_day`].
+    pub async fn read_within_a_day(&self) -> Result<Vec<Uuid>, PersistenceError> {
+        sqlx::query_scalar(
+            "SELECT id FROM seller_apps
+             WHERE stage = 'ready' AND read_at > clock_timestamp() - INTERVAL '1 day'
+             ORDER BY read_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
     /// The apps whose feed was last read a day ago or earlier, the longest first.
     pub async fn unread_for_a_day(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(

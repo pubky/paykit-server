@@ -30,7 +30,7 @@ use pubky_dispatch_core::{
     keys::AppKeys,
     records::{
         self, AppCertBody, AppRequest, AppRequestBody, Approval, ApprovalClaim, AuthRequest,
-        IdentityDoc, app_record_path,
+        IdentityDoc,
     },
     sig::SignedDoc,
 };
@@ -266,17 +266,18 @@ impl SellerSetup {
                 earlier.map(|app| app.keys.app_id_bytes()),
             ),
         };
-        // Every approval link has to name the app's own record (Dispatch wire 3.9).
-        let capabilities = Capabilities::builder()
-            .read_write(app_record_path(&keys.app_id_bytes()))
-            .map_err(unavailable)?
-            .finish();
+        let rights = rights(label.as_str()).map_err(unavailable)?;
+        // The link and the request in it have to name the same paths: the app's own record, and the
+        // folders for the history of the seller's payments (Paykit spec 3.4). The seller can decline a
+        // folder. The server uses none of them, so it doesn't ask what was granted.
+        let caps = rights.capabilities(&keys.app_id_bytes());
+        let capabilities = Capabilities::try_from(caps.as_str()).map_err(unavailable)?;
         let auth = AuthRequest {
             client_id: client_id.to_string(),
             // The server never redeems the grant that Bitkit sends with the approval, so
             // nobody keeps the secret of this key.
             client_key: *Keypair::random().public_key().as_bytes(),
-            caps: capabilities.to_string(),
+            caps,
             secret: random_bytes().map_err(unavailable)?,
         };
         let params = SigninGrantParams::new(
@@ -296,8 +297,7 @@ impl SellerSetup {
         url.query_pairs_mut().append_pair(QUERY_PARAMETER, claim);
         let account = bitkit_claim::AuthRequest::with_approval(relay.clone(), auth.secret, claim);
 
-        let request =
-            AppRequestBody::new(&keys, rights(label.as_str()).map_err(unavailable)?, &auth);
+        let request = AppRequestBody::new(&keys, rights.scopes, &auth);
         let request = AppRequest::sign(&keys, request).map_err(unavailable)?;
         let signed = serde_json::to_vec(request.signed()).map_err(unavailable)?;
         let url = ApprovalLink::attach(url.as_str(), &signed, None)
@@ -624,7 +624,7 @@ mod tests {
     }
 
     #[test]
-    fn the_link_names_no_path_but_the_app_s_own_record() {
+    fn the_link_names_the_app_s_record_and_the_folders_for_its_history() {
         let setup = setup(Some("one"));
         let url = Url::parse(setup.url()).unwrap();
         let paths: Vec<_> = url
@@ -634,7 +634,10 @@ mod tests {
         let app_id = zbase32_encode(&setup.keys.app_id_bytes());
         assert_eq!(
             paths,
-            [format!("/pub/pubky-dispatch/v1/apps/{app_id}.json:rw")]
+            [format!(
+                "/pub/pubky-dispatch/v1/apps/{app_id}.json:rw,\
+                 /priv/paykit/v1/payee/labels/one/:rw,/priv/paykit/v1/settlements/:rw"
+            )]
         );
     }
 

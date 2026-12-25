@@ -265,7 +265,7 @@ fn a_request_that_went_out_later_is_found_and_none_goes_out_twice() {
 
             let (orders, restored_at) = start_restored(&mut world).await;
             assert_eq!(restores_due(&world).await, 1);
-            assert!(orders.feeds().read(creator).await.unwrap().0);
+            assert!(orders.read(creator).await);
             assert_eq!(restores_due(&world).await, 0);
             assert_order(&world, open, "delivered", Some("proof_submitted")).await;
             // The restored app doesn't know whether they have arrived.
@@ -930,7 +930,7 @@ fn a_transfer_that_was_used_after_the_copy_pays_no_other_order() {
             used.push(transfer);
         }
         let settle = async |world: &World, orders: &Orders| {
-            orders.feeds().read(creator).await.unwrap();
+            orders.read(creator).await;
             look(world, &arbitrum).await;
             orders.give(creator).await.unwrap();
         };
@@ -1037,7 +1037,7 @@ impl SharedAddress {
     /// The server reads the seller's news, asks the chain, and gives the buyer what they are owed.
     async fn settle(&self, world: &World, orders: &Orders, first: bool) {
         let seller = if first { &self.first } else { &self.second };
-        orders.feeds().read(&seller.creator).await.unwrap();
+        orders.read(&seller.creator).await;
         look(world, &self.arbitrum).await;
         pass_pause(world).await;
         orders.give(&seller.creator).await.unwrap();

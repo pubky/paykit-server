@@ -20,9 +20,8 @@ use paykit_server::{
     persistence::identity_key,
     startup::initialize_database,
 };
-use paykit_server_e2e::bitkit::approve_setup_link;
 use pubky_dispatch_core::records::IDENTITY_PATH;
-use running::Running as Shop;
+use running::{Running as Shop, SOON};
 use sellers::{Buyer, SellerWallet, WAIT, World, run, stored_account};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -42,9 +41,6 @@ mod sellers;
 mod usdt;
 
 const SETUP_STATUS: &str = "/setup/status";
-const SHOP_QUERY: &str = "return_to=https%3A%2F%2Fshop.example%2Fmarketplace%2Fsettings&state=s";
-/// Long enough for a few rounds of the server's workers.
-const SOON: Duration = Duration::from_secs(45);
 const PRICE: u64 = 50_000;
 
 /// What an order costs, and for how many seconds it can be paid.
@@ -76,50 +72,6 @@ impl Shop {
             answers.push(answer["status"].take());
         }
         answers.into()
-    }
-
-    async fn get(&self, path: &str) -> (StatusCode, String) {
-        let response = self.http.get(format!("{}{path}", self.address));
-        let response = response.send().await.unwrap();
-        let status = StatusCode::from_u16(response.status().as_u16()).unwrap();
-        (status, response.text().await.unwrap())
-    }
-
-    /// The seller approves the link of the setup page in Bitkit, and the page asks for the
-    /// outcome.
-    async fn set_up(&self, world: &World, seller: &mut SellerWallet) {
-        let (link, flow) = self.open_setup(&seller.creator).await;
-        approve_setup_link(
-            &mut seller.signer,
-            seller.identity.key(),
-            &world.http,
-            &link,
-            &seller.account,
-        )
-        .await
-        .unwrap();
-        world.dispatch.advance_ms(1_000);
-        self.finish_setup(&flow).await;
-    }
-
-    /// Opens the setup page and returns its link and its flow.
-    async fn open_setup(&self, creator: &CreatorPubky) -> (String, String) {
-        let (status, page) = self
-            .get(&format!("/setup?creator={creator}&{SHOP_QUERY}"))
-            .await;
-        assert_eq!(status, StatusCode::OK, "{page}");
-        let between = |before: &str, after: &str| {
-            let (_, rest) = page.split_once(before).unwrap();
-            rest.split_once(after).unwrap().0.replace("&amp;", "&")
-        };
-        let flow = between("const flowId=\"", "\"");
-        (between("data-url=\"", "\""), flow)
-    }
-
-    async fn finish_setup(&self, flow: &str) {
-        let outcome = format!("{}/setup/{flow}/complete", self.address);
-        let outcome = self.http.post(outcome).send().await.unwrap();
-        assert_eq!(outcome.text().await.unwrap(), r#"{"status":"complete"}"#);
     }
 
     async fn prepare(
@@ -690,8 +642,16 @@ fn a_seller_who_gives_the_app_its_rights_back_is_ready_again() {
 fn a_new_order_does_not_load_an_unreadable_state_again() {
     run(async |world| {
         let (seller, buyer, _) = market(&world).await;
-        let shop = Shop::start(&world).await;
         world.write_other_version(world.apps().await[0].0).await;
+        let shop = Shop::start(&world).await;
+        let found = async {
+            let gone = json!(["reconnect_required", "setup_required"]);
+            while shop.setup_status(&seller.creator).await != gone {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        };
+        let found = tokio::time::timeout(SOON, found).await;
+        found.expect("the server hasn't tried the app");
         let mut openings = Vec::new();
         for _ in 0..2 {
             let reader = buyer.reader.to_string();

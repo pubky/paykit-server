@@ -9,15 +9,18 @@ use std::{
     time::Duration,
 };
 
-use paykit_sdk_v02::{PayeeActivity, PayeeStatus, PaykitError};
+use async_trait::async_trait;
+use paykit_sdk_v02::PaykitError;
 use paykit_server::{
     application::setup_status::SetupStatus,
-    domain::locks::parse_creator,
+    bitcoin::{ObservationTarget, ObservedOutput},
+    config::BitcoinNetwork,
     runtime::{PostgresDependency, Runtime},
     seller_app::SellerAppError,
     seller_connections::seller_status,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
+    workers::observer::{ElectrumPort, ObserverError},
 };
 use pubky_dispatch_client::{
     app::{Alarm, AppError},
@@ -44,6 +47,25 @@ async fn opening(world: &World) -> Uuid {
 async fn status(world: &World, seller: &SellerWallet) -> SetupStatus {
     let status = seller_status(Arc::clone(&world.setups.feeds), false);
     status.status(&seller.creator).await
+}
+
+/// An Electrum server that knows of no payment. It can be away.
+#[derive(Default)]
+struct Electrum {
+    away: AtomicBool,
+}
+
+#[async_trait]
+impl ElectrumPort for Electrum {
+    async fn observations(
+        &self,
+        _: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        if self.away.load(Ordering::SeqCst) {
+            return Err(ObserverError::Unavailable);
+        }
+        Ok(Vec::new())
+    }
 }
 
 /// Makes the last read of every feed a day old.
@@ -800,14 +822,12 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
         // Not recorded, so that the version before this one still finds a working app.
         assert_eq!(world.apps().await, [(id, "ready".to_owned())]);
 
-        // A renewal doesn't help this app: the seller has to remove it first.
+        // A renewal doesn't help this app, so the link asks for a new one. It has the same label, so
+        // the seller removes the old one before they approve it.
         let mut setup = world.begin(Some(&seller.creator)).await;
-        assert_eq!(
-            world.approve(&mut seller, &mut setup).await,
-            Err(SellerSetupError::StillConnected)
-        );
         seller.remove(world.app_id(id).await).await;
-        world.connect_again(&mut seller).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
         feeds.read(&seller.creator).await.unwrap();
         assert_eq!(feeds.unusable(), 0);
         assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
@@ -815,61 +835,37 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
     });
 }
 
+/// That the app before it can't be read says nothing about the one that takes its place.
 #[test]
-fn an_app_written_with_rc7_goes_on() {
-    run(async |world| {
-        let rows = include_str!("fixtures/seller-app-sdk-0.2.0-rc7.json");
-        let stored: serde_json::Value = serde_json::from_str(rows).unwrap();
-        for table in ["creators", "seller_apps", "seller_app_state"] {
-            // As after an upgrade: a column that came later has its default, and one that is gone
-            // is left out.
-            let columns: String = sqlx::query_scalar(
-                "SELECT STRING_AGG(column_name, ', ') FROM information_schema.columns
-                 WHERE table_schema = 'public' AND table_name = $1
-                   AND $2::JSONB -> $1 -> 0 ? column_name",
-            )
-            .bind(table)
-            .bind(rows)
-            .fetch_one(world.database.pool())
-            .await
-            .unwrap();
-            sqlx::query(&format!(
-                "INSERT INTO {table} ({columns}) SELECT {columns} FROM
-                 JSONB_POPULATE_RECORDSET(NULL::{table}, $1::JSONB -> '{table}')"
-            ))
-            .bind(rows)
-            .execute(world.database.pool())
-            .await
-            .unwrap();
-        }
-        let creator = parse_creator(stored["creator"].as_str().unwrap()).unwrap();
-        world.dispatch.advance_ms(60_000);
+fn a_new_app_that_cannot_join_yet_is_not_taken_for_the_one_before() {
+    run(async |mut world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (id, _) = world.apps().await[0].clone();
+        world.write_other_version(id).await;
+        let electrum = Arc::<Electrum>::default();
+        let feeds = SellerFeeds::new(world.host());
+        let feeds = feeds.with_chain(Arc::clone(&electrum) as _, BitcoinNetwork::Regtest);
+        world.setups.feeds = Arc::new(feeds);
+        let refused = world.setups.feeds.read(&seller.creator).await;
+        assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));
 
-        let feeds = &world.setups.feeds;
-        for _ in 0..2 {
-            let sales = feeds.with(&creator, |paykit| {
-                Box::pin(async move { Ok(paykit.payee_activity().await?) })
-            });
-            let sales = sales.await.unwrap();
-            assert_eq!(sales.left_out, 0);
-            let status = |reference| {
-                let mut sales = sales.iter();
-                let named = |sale: &&PayeeActivity| {
-                    sale.payment_reference.as_ref().unwrap().as_str() == reference
-                };
-                &sales.find(named).unwrap().status
-            };
-            assert_eq!(sales.len(), 2);
-            assert_eq!(status("open"), &PayeeStatus::Requested);
-            assert_eq!(status("paid"), &PayeeStatus::Receipted);
-            // The seller's Dispatch is away, and the app stays.
-            let read = feeds.read(&creator).await;
-            assert!(matches!(read, Err(SellerFeedError::App(_))));
-            assert_eq!(world.apps().await[0].1, "ready");
-            // The next opening reads what this one has written.
-            feeds.close_idle(Duration::ZERO);
-        }
-        assert_eq!(feeds.unusable(), 0);
+        electrum.away.store(true, Ordering::SeqCst);
+        let mut first = world.begin(Some(&seller.creator)).await;
+        seller.remove(world.app_id(id).await).await;
+        let approved = world.approve(&mut seller, &mut first).await;
+        assert_eq!(approved, Err(SellerSetupError::Unavailable));
+        let told = status(&world, &seller).await;
+        let mut second = world.begin(Some(&seller.creator)).await;
+        electrum.away.store(false, Ordering::SeqCst);
+        let connected = world.approve(&mut seller, &mut second).await;
+        // The new app joins without the seller, and the second link renews it.
+        assert_eq!(
+            (told, connected),
+            (SetupStatus::Unavailable, Ok(Some(seller.creator.clone())))
+        );
+        assert_eq!(status(&world, &seller).await, SetupStatus::Ready);
+        world.assert_one_working_app().await;
         world.database.cleanup().await;
     });
 }

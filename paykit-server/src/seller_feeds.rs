@@ -10,7 +10,8 @@ use std::{
 };
 
 use paykit_sdk_v02::{
-    PayeeActivity, PayeeStatus, Paykit, PaykitError, Refusal, RequestDestination, SendStep, Sending,
+    PayeeActivity, PayeeStatus, Paykit, PaykitError, PeerWork, Refusal, RequestDestination,
+    StepAnswer, StepAsk,
 };
 use pubky_dispatch_client::{
     app::{FeedWait, WaitPace},
@@ -92,8 +93,6 @@ struct OpenApp {
     proven: HashMap<[u8; 32], bool>,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
-    /// What the app queues is sent after its use, and can still be on its way then.
-    apart: bool,
 }
 
 impl OpenApp {
@@ -107,13 +106,14 @@ impl OpenApp {
             recorded: Vec::new(),
             proven: HashMap::new(),
             restoring: false,
-            apart: false,
         }
     }
 
-    fn send_apart(&mut self) {
-        self.apart = true;
-        self.paykit.send_apart();
+    /// Whether it has nothing left to ask anybody's server.
+    fn is_done(&self) -> bool {
+        !self.restoring
+            && self.paykit.messages_to_send().is_empty()
+            && !self.paykit.app().awaits_first_answers()
     }
 
     /// Records that its feed was read to the end.
@@ -142,9 +142,9 @@ pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
     sendings: Sendings,
-    /// The sellers whose app could do nothing the last time. It isn't stored, so another version
-    /// still serves them.
-    unusable: StdMutex<HashMap<CreatorPubky, Unusable>>,
+    /// The sellers whose app could do nothing the last time, with the ID of that app. It isn't stored, so
+    /// another version still serves them.
+    unusable: StdMutex<HashMap<CreatorPubky, (Uuid, Unusable)>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -158,7 +158,7 @@ impl SellerFeeds {
         Self {
             host,
             seats: StdMutex::default(),
-            sendings: Sendings::new(),
+            sendings: Sendings::default(),
             unusable: StdMutex::default(),
             work: Arc::default(),
             runtime: None,
@@ -235,7 +235,6 @@ impl SellerFeeds {
                     if app.restoring {
                         return Box::pin(async { Err(SellerAppError::Unfinished) });
                     }
-                    app.send_apart();
                     work(&mut app.paykit, &app.store)
                 });
                 work.await
@@ -256,10 +255,10 @@ impl SellerFeeds {
         let mut app = Box::pin(self.open(creator, seat)).await?;
         let result = match work(&mut app).await {
             Err(error) if error.ends_use() => Err(error),
-            result => self.begin_to_send(creator, &mut app).await.and(result),
+            result => self.begin_to_ask(creator, &mut app).await.and(result),
         };
         let can_sell = seller_app::can_sell(&app.paykit, &app.label);
-        self.note_usable(creator, &result, can_sell);
+        self.note_usable(creator, app.id, &result, can_sell);
         match &result {
             Err(error) if error.closes_store() => {}
             // To an app that is out of date, what a later opening did can look like trouble that
@@ -285,44 +284,46 @@ impl SellerFeeds {
         Ok(result?)
     }
 
-    /// Sends what a use has queued. A buyer who has to be looked up first gets it later, from a task
-    /// of their own.
-    async fn begin_to_send(
+    /// Begins to send what a use has queued, and to look up who has written to the app, each in a task
+    /// of its own.
+    async fn begin_to_ask(
         self: &Arc<Self>,
         creator: &CreatorPubky,
         app: &mut OpenApp,
     ) -> Result<(), SellerAppError> {
-        // Until it has caught up it could send something twice.
-        if app.restoring {
-            return Ok(());
-        }
-        for sending in app.paykit.take_sendings() {
-            let unreached = sending.unreached();
-            match send_to_buyer(app, self.host.requests(), creator, sending).await {
-                Ok(step) => self.sendings.go_on(self, creator, unreached, step),
+        for work in app.paykit.work_due() {
+            // Until it has caught up it could send something twice.
+            if app.restoring && !work.looks_up() {
+                continue;
+            }
+            match peer_step(app, self.host.requests(), creator, &work, None).await {
+                Ok(Some(ask)) => self.sendings.go_on(self, creator, work, ask),
                 Err(error) if error.ends_use() => return Err(error),
                 // Trouble with one buyer holds up nobody else. The next flush tries it again.
-                Err(_) => {}
+                Ok(None) | Err(_) => {}
             }
         }
         Ok(())
     }
 
-    /// Goes on with sending to a buyer who has been looked up.
-    pub(crate) async fn send_step(
+    /// Goes on with `work` after an `answer`. Returns what to ask next.
+    pub(crate) async fn peer_step(
         self: &Arc<Self>,
         creator: &CreatorPubky,
-        sending: Sending,
-    ) -> Result<SendStep, SellerFeedError> {
+        work: PeerWork,
+        answer: StepAnswer,
+    ) -> Result<Option<StepAsk>, SellerFeedError> {
         self.on_seat(creator, move |feeds, creator, seat| {
             Box::pin(async move {
                 // An app that has been opened again, or not yet, knows nothing of it.
-                if seat.as_ref().is_none_or(|app| app.restoring) {
-                    return Ok(SendStep::Done);
+                if seat.is_none() {
+                    return Ok(None);
                 }
                 let (requests, seller) = (feeds.host.requests().clone(), creator.clone());
                 let step = feeds.use_app(creator, seat, move |app| {
-                    Box::pin(async move { send_to_buyer(app, &requests, &seller, sending).await })
+                    Box::pin(async move {
+                        peer_step(app, &requests, &seller, &work, Some(answer)).await
+                    })
                 });
                 step.await
             })
@@ -330,11 +331,8 @@ impl SellerFeeds {
         .await
     }
 
-    pub(crate) fn sendings(&self) -> &Sendings {
-        &self.sendings
-    }
-
-    /// Waits until everything that the uses so far have queued was tried.
+    /// Waits until everything that the uses so far have queued was tried, and everybody looked up who
+    /// has written.
     #[cfg(feature = "test-utils")]
     #[doc(hidden)]
     pub async fn wait_until_sent(&self) {
@@ -350,8 +348,9 @@ impl SellerFeeds {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
+                feeds.forget_earlier(creator, id);
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
-                feeds.note_usable(creator, &connected, true);
+                feeds.note_usable(creator, id, &connected, true);
                 if let Err(error) = &connected
                     && error.needs_reconnect()
                     && !error.is_unreadable()
@@ -360,7 +359,7 @@ impl SellerFeeds {
                     // An app that has joined ends with a use, which first records what the buyers have
                     // answered. The next one could be the daily read, so a failure of this one counts:
                     // the caller tries again.
-                    let read = Box::pin(feeds.read_app(creator, seat, true)).await;
+                    let read = Box::pin(feeds.read_app(creator, seat)).await;
                     if let Err(error @ SellerFeedError::App(_)) = read {
                         return Err(error);
                     }
@@ -449,7 +448,8 @@ impl SellerFeeds {
         }
         Ok(Some(EarlierApp {
             id,
-            renewable: self.host.is_listed(&app).await?,
+            // A renewal doesn't help an app whose state this version can't read.
+            renewable: !self.is_unreadable(creator) && self.host.is_listed(&app).await?,
             keys: app.keys,
         }))
     }
@@ -462,26 +462,35 @@ impl SellerFeeds {
         creator: &CreatorPubky,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
-            Box::pin(feeds.read_app(creator, seat, true))
+            Box::pin(feeds.read_app(creator, seat))
         })
         .await
     }
 
-    /// `apart`: what the read queues is sent after it. Otherwise the read sends it, so the app can be
-    /// closed right away. But an app that is being restored has caught up only after the read.
+    /// Like [`Self::read`], for a caller who has to know every answer. Returns `false` also while the app
+    /// still has to take in what somebody wrote, because it looks them up first. Each of them holds this
+    /// up for one try only, so that nobody whose Homeserver can't be reached does it for good.
+    pub(crate) async fn read_answers(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+    ) -> Result<bool, SellerFeedError> {
+        self.on_seat(creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                let (finished, _) = feeds.read_app(creator, seat).await?;
+                let app = seat.as_ref().map(|app| app.paykit.app());
+                Ok(finished && app.is_some_and(|app| !app.awaits_first_answers()))
+            })
+        })
+        .await
+    }
+
     async fn read_app(
         self: &Arc<Self>,
         creator: &CreatorPubky,
         seat: &mut Option<OpenApp>,
-        apart: bool,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
-        let read = self.use_app(creator, seat, |app| {
-            if apart || app.restoring {
-                app.send_apart();
-            }
-            read_news(app, requests, seller)
-        });
+        let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
         let (finished, complete, wait) = read.await?;
         let finished = match seat {
             // It can still tell that a request went out.
@@ -494,7 +503,10 @@ impl SellerFeeds {
                 true
             }
             Some(app) if finished => {
-                app.mark_read().await?;
+                // Otherwise the daily read comes again soon, and takes in what waits.
+                if !app.paykit.app().awaits_first_answers() {
+                    app.mark_read().await?;
+                }
                 true
             }
             _ => false,
@@ -502,14 +514,14 @@ impl SellerFeeds {
         Ok((finished, wait))
     }
 
-    /// Like [`Self::read`], but closes an app that it has opened itself. One that was being restored
-    /// stays open: it would begin again, or has just begun to send.
+    /// Like [`Self::read`], but leaves the app open only if it was so before, or isn't done yet. It is
+    /// closed then once nobody has used it for a while.
     async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
-                let read = feeds.read_app(creator, seat, false).await;
-                // Only one that was opened for this read alone doesn't send apart.
-                if seat.as_ref().is_some_and(|app| !app.apart) {
+                let was_open = seat.is_some();
+                let read = feeds.read_app(creator, seat).await;
+                if !was_open && seat.as_ref().is_some_and(OpenApp::is_done) {
                     *seat = None;
                 }
                 read.map(|_| ())
@@ -567,6 +579,33 @@ impl SellerFeeds {
 
     /// Joins, reads and closes the sellers' apps when it's time, until this is dropped.
     pub async fn keep_up(self: &Arc<Self>) {
+        tokio::join!(self.try_apps(), self.look_after_apps());
+    }
+
+    /// Opens every app that isn't read soon anyway. A seller whose app this version can't read has to
+    /// connect again, and this shows it from the start on. Nothing goes over the network.
+    async fn try_apps(self: &Arc<Self>) {
+        let Ok(apps) = self.host.apps().read_within_a_day().await else {
+            return;
+        };
+        for id in apps {
+            let Ok(app) = self.host.apps().load(id).await else {
+                continue;
+            };
+            let opened = self.on_seat(&app.creator, |feeds, creator, seat| {
+                Box::pin(async move {
+                    if seat.is_none() {
+                        feeds.open(creator, seat).await?;
+                    }
+                    Ok(())
+                })
+            });
+            // Whether it can be used is noted. The next one doesn't wait for an app that hangs.
+            let _ = tokio::time::timeout(TURN, opened).await;
+        }
+    }
+
+    async fn look_after_apps(self: &Arc<Self>) {
         let mut times = tokio::time::interval(UPKEEP);
         times.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
@@ -651,24 +690,45 @@ impl SellerFeeds {
         let unusable = lock(&self.unusable);
         let refused = unusable
             .iter()
-            .filter(|(_, why)| **why == Unusable::Certificate);
+            .filter(|(_, (_, why))| *why == Unusable::Certificate);
         refused.map(|(creator, _)| creator.clone()).collect()
     }
 
     /// How many sellers have to connect again because this version can't use the state or the
-    /// certificate of their app. The daily read finds them all.
+    /// certificate of their app. The start and the daily read find them all.
     pub fn unusable(&self) -> usize {
         lock(&self.unusable).len()
     }
 
     /// Whether the seller's app couldn't sell with its certificate the last time.
     pub(crate) fn is_refused(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unusable).get(creator) == Some(&Unusable::Certificate)
+        self.why_unusable(creator) == Some(Unusable::Certificate)
+    }
+
+    /// Whether this version couldn't read the state of the seller's app the last time.
+    fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
+        self.why_unusable(creator) == Some(Unusable::State)
     }
 
     /// Whether the seller is one of [`Self::unusable`].
     pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
-        lock(&self.unusable).contains_key(creator)
+        self.why_unusable(creator).is_some()
+    }
+
+    fn why_unusable(&self, creator: &CreatorPubky) -> Option<Unusable> {
+        lock(&self.unusable).get(creator).map(|(_, why)| *why)
+    }
+
+    /// Drops what is noted about the app whose place this one has taken. It says nothing about this one,
+    /// which may have to wait before it can be used.
+    fn forget_earlier(&self, creator: &CreatorPubky, app: Uuid) {
+        let mut unusable = lock(&self.unusable);
+        if unusable
+            .get(creator)
+            .is_some_and(|(noted, _)| *noted != app)
+        {
+            unusable.remove(creator);
+        }
     }
 
     /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. An app that
@@ -676,6 +736,7 @@ impl SellerFeeds {
     fn note_usable<T>(
         &self,
         creator: &CreatorPubky,
+        app: Uuid,
         result: &Result<T, SellerAppError>,
         can_sell: bool,
     ) {
@@ -689,7 +750,7 @@ impl SellerFeeds {
             }
             return;
         };
-        lock(&self.unusable).insert(creator.clone(), why);
+        lock(&self.unusable).insert(creator.clone(), (app, why));
     }
 
     /// Closes every app that nobody has used for `idle`, unless it is still being restored, and
@@ -750,7 +811,8 @@ impl SellerFeeds {
     }
 
     /// Takes the seller's app out of its seat, or loads it. It goes back once its use has
-    /// ended well, so nobody goes on with an app whose use panicked.
+    /// ended well, so nobody goes on with an app whose use panicked. An app whose read was cut short
+    /// can believe that it has stored what it read, and would lose it for good.
     async fn open(
         &self,
         creator: &CreatorPubky,
@@ -767,7 +829,7 @@ impl SellerFeeds {
         let app = self.host.apps().load(id).await?;
         let opened = Box::pin(self.host.open(&app)).await;
         let can_sell = |(paykit, _): &(Paykit, _)| seller_app::can_sell(paykit, &app.label);
-        self.note_usable(creator, &opened, opened.as_ref().map_or(true, can_sell));
+        self.note_usable(creator, id, &opened, opened.as_ref().map_or(true, can_sell));
         let (paykit, store) = opened?;
         let mut open = OpenApp::new(&app, paykit, store);
         open.restoring = app.restore_due;
@@ -779,40 +841,73 @@ impl SellerFeeds {
     }
 }
 
-/// Makes the next step of a [`Sending`], and records what has arrived.
+/// Makes the next step of `work`, from the `answer` to the one before, and records what has arrived.
 ///
-/// An order can have been canceled or paid while the buyer was looked up. Its request must not arrive
-/// any more, so it is canceled first. If it can't be yet, nothing goes to the buyer now, and the next
-/// flush tries again.
-async fn send_to_buyer(
+/// An order can have been canceled or paid while the buyer's server was asked. Its request must not
+/// arrive any more, so it is canceled first. If it can't be yet, nothing more goes to the buyer now, and
+/// the next flush tries again.
+async fn peer_step(
     app: &mut OpenApp,
     requests: &SellerRequests,
     seller: &CreatorPubky,
-    sending: Sending,
-) -> Result<SendStep, SellerAppError> {
-    let (paykit, buyer) = (&mut app.paykit, sending.to());
-    match cancel_ended(paykit, &app.store, requests, seller, Some(&buyer)).await {
-        Ok(true) => {}
-        Err(error) if error.ends_use() => return Err(error),
-        Ok(false) | Err(_) => return Ok(SendStep::Done),
+    work: &PeerWork,
+    answer: Option<StepAnswer>,
+) -> Result<Option<StepAsk>, SellerAppError> {
+    if work.looks_up() {
+        return Ok(Box::pin(app.paykit.peer_step(work, answer)).await?);
     }
-    let owed = owed_next(paykit, requests, seller, &buyer).await?;
-    let step = Box::pin(paykit.send_step(sending)).await?;
-    if !matches!(step, SendStep::Ask(_)) {
-        // What can't be recorded now is found out at the next try.
+    let answered = answer.is_some();
+    let mut next = None;
+    if answered {
+        // It comes before that, because it can say that the request has arrived.
+        next = send_step(app, requests, seller, work, answer).await?;
+    }
+    let buyer = work.contact();
+    let (paykit, store) = (&mut app.paykit, &app.store);
+    let canceled = match cancel_ended(paykit, store, requests, seller, Some(&buyer)).await {
+        Ok(canceled) => canceled,
+        Err(error) if error.ends_use() => return Err(error),
+        Err(_) => {
+            app.paykit.app_mut().put_off(work);
+            return Ok(None);
+        }
+    };
+    if answered && !canceled {
+        return Ok(next);
+    }
+    // What was to go next can be the request that is canceled now.
+    drop(next);
+    send_step(app, requests, seller, work, None).await
+}
+
+/// Makes a step of sending to a buyer, and records what has become of the messages it was about.
+async fn send_step(
+    app: &mut OpenApp,
+    requests: &SellerRequests,
+    seller: &CreatorPubky,
+    work: &PeerWork,
+    answer: Option<StepAnswer>,
+) -> Result<Option<StepAsk>, SellerAppError> {
+    let (paykit, buyer) = (&mut app.paykit, work.contact());
+    // What can't be looked up or recorded now is found out at the next try.
+    let owed = owed_next(paykit, requests, seller, &buyer).await;
+    let owed = owed.unwrap_or_default();
+    let answered = answer.is_some();
+    let next = Box::pin(paykit.peer_step(work, answer)).await?;
+    if answered || next.is_none() {
         match note_sent(paykit, &app.store, requests, seller, &buyer, owed).await {
             Err(error) if error.ends_use() => return Err(error),
             _ => {}
         }
     }
-    Ok(step)
+    Ok(next)
 }
 
 /// Reads an app's feed, and records what is in it. Returns whether that was all of it, whether
 /// also nothing waits in the app and everything is recorded, and a wait for more.
 ///
-/// If the app sends apart, what waits for a buyer who has written is sent after this. A buyer can allow
-/// the seller long after their order, and their app then writes to the seller's.
+/// What waits for a buyer who has written is sent after this. A buyer can allow the seller long after
+/// their order, and their app then writes to the seller's.
 fn read_news(
     app: &mut OpenApp,
     requests: SellerRequests,
@@ -820,7 +915,7 @@ fn read_news(
 ) -> BoxFuture<'_, Result<(bool, bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let mut heard = HashSet::new();
-        let read = seller_app::read(&mut app.paykit, &app.label, &mut heard).await;
+        let read = seller_app::read(&mut app.paykit, &app.label, &mut heard, false).await;
         let (unclear, complete) = match &read {
             // Nothing is being sent now, because that takes the app as well.
             Ok(complete) => (requests.unclear(&creator).await?, *complete),
@@ -830,8 +925,7 @@ fn read_news(
         };
         // Also after a failed read, which can have taken some answers before it failed.
         let recorded = record_news(app, &requests, &creator, unclear, complete).await;
-        let apart = app.apart;
-        for buyer in heard.iter().filter(|_| apart) {
+        for buyer in &heard {
             // What fails here is tried again with everything else.
             for (_, message) in (requests.undelivered_to(&creator, buyer).await).unwrap_or_default()
             {

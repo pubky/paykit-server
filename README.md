@@ -46,10 +46,10 @@ Before submitting changes, read [`CONTRIBUTING.md`](CONTRIBUTING.md). Report sec
 
 The [architecture contract](docs/architecture.md) describes who owns which state and how payments
 find their order. Rust dependencies pin
-`paykit-sdk` and `paykit-lib` to a commit of paykit-rs in `Cargo.toml`, as `paykit-sdk-v02` and
-`paykit-lib-v02`. It is a few changes after the `v0.2.0-rc8` release tag. `paykit-lib` `v0.1.1-rc9`
-is there for the types in which orders are stored. Paykit release candidates are published as Git
-tags, not on crates.io. Direct `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
+`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc9` release tag in `Cargo.toml`, as
+`paykit-sdk-v02` and `paykit-lib-v02`. `paykit-lib` `v0.1.1-rc9` is there for the types in which
+orders are stored. Paykit release candidates are published as Git tags, not on crates.io. Direct
+`pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
 
 A deployment that still runs a server on Paykit v0.1 moves to this version
 [in these steps](#from-paykit-v01-to-v02).
@@ -136,7 +136,8 @@ resource before acknowledging its immutable snapshot. Provider-v2 creates that
 won the database order are included; later new creates return `409`. The drain withdraws
 the requests that are still open, and ends once those that the Reader has accepted or begun
 to pay, or that are just going out, are paid or past their deadline. The drain first reads the
-Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it.
+Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it and
+looked up those who wrote it. A Homeserver that can't be reached holds it up for one try only.
 Then it looks on the chain for payments of the lock's invoices that it still watches, and returns
 `503` if it can't.
 A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
@@ -448,13 +449,14 @@ answer, the setup page goes on waiting and the server tries again.
 
 `GET /setup/reconnect?creator=pubky...&return_to=...&state=...` asks a known Creator for all of
 it again. The approval renews the same app, so open requests stay payable. A Creator who removed
-the app gets a new one, and the server can still answer for the requests of the old one. It
-cancels those that nobody has paid. If a Creator approves the new app and shares no account, they
-stay disconnected, and the next link is for that same app. A Creator from Paykit v0.1 connects the
-same way and keeps their Bitcoin account and address counter. A Creator can add a USDT address at
-a reconnect; if they leave out one that they shared before, it stays. `asset=USDT` is refused,
-because Bitkit shares no USDT address without an account. A rejected or abandoned approval changes
-neither the account nor the address.
+the app gets a new one, and so does one whose app this version
+[can't read](#persistence-startup-and-upgrades). The server can still answer for the requests of the
+old app. It cancels those that nobody has paid. If a Creator approves the new app and shares no
+account, they stay disconnected, and the next link is for that same app. A Creator from Paykit v0.1
+connects the same way and keeps their Bitcoin account and address counter. A Creator can add a USDT
+address at a reconnect; if they leave out one that they shared before, it stays. `asset=USDT` is
+refused, because Bitkit shares no USDT address without an account. A rejected or abandoned approval
+changes neither the account nor the address.
 
 A Creator who shares another Bitcoin account or USDT address at a reconnect switches to it. Once
 the app has the renewed approval and has read its feed to the end, all of this happens at once:
@@ -577,6 +579,14 @@ so restart the server after each rotation step: add the new key, switch the sign
 then remove the old key.
 
 A new version takes over the database of the version before it: its first start applies the migrations that are missing. Back up the database before every upgrade. An older version refuses a database that a newer one has migrated.
+
+A new version of Paykit can store the state of the Creators' apps in another form, and then the server
+can't go on with the apps that it finds. It starts all the same. Soon after the start the Creators of
+these apps show as `reconnect_required`, and once a minute the log says how many there are
+(`paykit_seller_apps_unusable`). Until they connect again they get no new orders. A payment in Bitcoin
+still counts for the open ones, but no request, Receipt or cancellation goes out and no USDT payment is
+credited. To connect again, a Creator first removes the shop's app in Bitkit and then approves a new
+one, which goes on with the orders like [any new app](#setup-iframe).
 
 The cryptographic envelope version, domain-separated KDF/AAD labels, and private payload format discriminators remain enforced. They detect unsupported or corrupt bytes; they are not compatibility readers.
 

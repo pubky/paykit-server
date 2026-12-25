@@ -20,7 +20,7 @@ use paykit_server::{
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
     persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore},
-    seller_feeds::SellerFeeds,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
 };
 use paykit_server_e2e::bitkit::{post_message, signed_account};
@@ -1048,6 +1048,45 @@ fn a_new_app_cancels_the_requests_of_the_removed_one_that_nobody_paid() {
     });
 }
 
+/// The new version can't read the state of the app before, but the seller's Dispatch still has that
+/// app's records.
+#[test]
+fn a_new_app_goes_on_with_the_orders_of_an_app_that_cannot_be_read() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let feeds = &world.setups.feeds;
+        let [paid] = offer(&world, &orders, &creator, &buyer, ["paid"]).await;
+        pay(&world, &mut buyer, "paid").await;
+        feeds.read(&creator).await.unwrap();
+        let [late] = offer(&world, &orders, &creator, &buyer, ["late"]).await;
+        let app = world.apps().await[0].0;
+        feeds.close_idle(Duration::ZERO);
+        world.write_other_version(app).await;
+
+        let refused = feeds.read(&creator).await;
+        assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));
+        // This one is paid and proven while no app of the seller reads it.
+        pay(&world, &mut buyer, "late").await;
+        let payments = Payment(1, &[("paid", AMOUNT), ("late", AMOUNT)]);
+        payments.seen(&world, Some(1), now()).await;
+        let states = [(paid, "proof_submitted"), (late, "accepted")];
+        assert_states(&world, &creator, &states).await;
+
+        let mut setup = world.begin(Some(&creator)).await;
+        seller.remove(world.app_id(app).await).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(creator.clone())));
+        assert_ne!(world.assert_one_working_app().await, app);
+        assert_states(&world, &creator, &states).await;
+        give(&world, &orders, &creator).await;
+        assert_eq!(receipted(&mut buyer).await, ["paid"]);
+        assert!(!is_canceled(&world, late).await);
+        assert_eq!(references(&buyer.requests().await), ["late", "paid"]);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_order_of_locks_follows_the_same_rule() {
     run(async |world| {
@@ -1493,7 +1532,7 @@ fn a_usdt_proof_waits_during(change: Change) {
 
         *away.lock().unwrap() = None;
         let settle = async || {
-            world.setups.feeds.read(&creator).await.unwrap();
+            orders.read(&creator).await;
             look(&world, &arbitrum).await;
             give(&world, &orders, &creator).await;
         };

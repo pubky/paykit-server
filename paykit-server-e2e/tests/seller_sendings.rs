@@ -11,11 +11,19 @@ use axum::http::StatusCode;
 use homeservers::Homeservers;
 use orders::{
     AMOUNT, HOUR, Orders, Payment, ask, assert_order, market, now, owed, pass_pause, pay,
-    receipted, references, shop_order, shop_status,
+    receipted, references, shop, shop_order, shop_status,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
-    domain::locks::CreatorPubky, seller_feeds::SellerFeeds, seller_orders::SellerOrders,
+    application::marketplace_preparation::PrepareMarketplaceRequest,
+    config::BitcoinNetwork,
+    domain::{
+        invoice::CriterionAsset,
+        locks::{CreatorPubky, parse_reader},
+    },
+    seller_connections::seller_preparation,
+    seller_feeds::SellerFeeds,
+    seller_orders::SellerOrders,
 };
 use sellers::{Buyer, SellerWallet, World, run};
 use uuid::Uuid;
@@ -217,6 +225,117 @@ fn a_server_that_was_replaced_while_a_buyer_is_looked_up_sends_nothing() {
         later.send_again(creator, waiting).await.unwrap();
         assert_order(&world, id, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer's Homeserver stops answering when the app needs their newest file again to read what
+/// they write.
+async fn fall_silent(world: &World, buyer: &Buyer, homeservers: &Homeservers) {
+    world.dispatch.advance_ms(11 * 60 * 1_000);
+    homeservers.silence(buyer);
+}
+
+/// Anyone can write to a seller.
+#[test]
+fn a_new_order_does_not_wait_until_somebody_who_wrote_is_looked_up() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders, homeservers) = silent_market(&mut world).await;
+        let creator = &seller.creator;
+        homeservers.restore(&buyer);
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        fall_silent(&world, &buyer, &homeservers).await;
+        let request = buyer.requests().await[0].request;
+        buyer.app.reject_request(&request, None).await.unwrap();
+
+        let other = world.buyer("other").await;
+        let preparation = seller_preparation(
+            Arc::clone(orders.feeds()),
+            Arc::new(shop(&world)),
+            &world.config().paykit,
+            BitcoinNetwork::Regtest,
+        )
+        .with_request_deadline(HOUR);
+        let new = PrepareMarketplaceRequest {
+            creator: creator.clone(),
+            reader: other.reader.clone(),
+            reference: Uuid::new_v4().to_string(),
+            amount: AMOUNT,
+            asset: CriterionAsset::Btc,
+            accepted_assets: None,
+            operation_id: "new".to_owned(),
+            payment_window_seconds: HOUR.as_secs(),
+            description: None,
+        };
+        preparation.prepare(new).await.unwrap();
+        homeservers.until(true).await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+
+        answer(&orders, &buyer, &homeservers).await;
+        orders.feeds().read(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("rejected")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// Without a proof, the request of an order that is paid gets canceled.
+#[test]
+fn a_paid_order_is_not_canceled_while_somebody_who_wrote_is_looked_up() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders, homeservers) = silent_market(&mut world).await;
+        let creator = &seller.creator;
+        homeservers.restore(&buyer);
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        fall_silent(&world, &buyer, &homeservers).await;
+        pay(&world, &mut buyer, "order").await;
+        let payment = [("order", AMOUNT)];
+        Payment(1, &payment).seen(&world, Some(1), now()).await;
+        SellerOrders::give(&orders, creator).await.unwrap();
+        homeservers.until(true).await;
+
+        answer(&orders, &buyer, &homeservers).await;
+        orders.feeds().read(creator).await.unwrap();
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// However many buyers of one seller can't be looked up yet.
+#[test]
+fn an_order_does_not_wait_for_the_buyers_of_other_sellers() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders, homeservers) = silent_market(&mut world).await;
+        homeservers.restore(&buyer);
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        // Nobody gets further than their Homeservers, so they need no wallet each.
+        let mut silent = world.buyer("silent").await;
+        for number in 0..100 {
+            let identity = world.dispatch.identity(&format!("silent{number}"));
+            let key = identity.unwrap().key().id();
+            silent.reader = parse_reader(&format!("pubky{key}")).unwrap();
+            homeservers.silence(&silent);
+            shop_order(&world, &other.creator, &silent, &number.to_string(), HOUR).await;
+        }
+        send(&orders, &other.creator, &homeservers).await;
+
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        SellerOrders::send(&orders, creator).await.unwrap();
+        let delivered = async {
+            while orders::order(&world, id).await.0 != "delivered" {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        };
+        let delivered = tokio::time::timeout(Duration::from_secs(10), delivered).await;
+        assert!(delivered.is_ok(), "the order waits for the others");
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        assert!(homeservers.keep_waiting());
         world.database.cleanup().await;
     });
 }

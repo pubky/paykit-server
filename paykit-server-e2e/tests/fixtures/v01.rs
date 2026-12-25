@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use alloy_primitives::keccak256;
-use paykit_server_e2e::postgres::TestDatabase;
+use paykit_server_e2e::postgres::{TestDatabase, migrations_until};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, migrate::Migrator};
@@ -103,11 +103,7 @@ pub async fn left() -> (World, Left) {
 
 /// The migrations as the old server has them.
 pub async fn old_migrator() -> Migrator {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../paykit-server/migrations");
-    let mut migrator = Migrator::new(std::path::Path::new(path)).await.unwrap();
-    let migrations = migrator.migrations.to_mut();
-    migrations.retain(|migration| migration.version <= LAST_MIGRATION);
-    migrator
+    migrations_until(LAST_MIGRATION).await
 }
 
 /// Everything in the database.
