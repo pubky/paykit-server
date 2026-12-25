@@ -1,6 +1,9 @@
 -- The seller whose request Paykit has credited the transfer to: another seller's order never gets it.
--- The sellers' apps tell of their credits again when the server opens them after this, so nothing is
--- kept that doesn't say whose it is.
-DELETE FROM usdt_transfers_taken;
 ALTER TABLE usdt_transfers_taken
-    ADD COLUMN creator_id UUID NOT NULL REFERENCES creators (id) ON DELETE RESTRICT;
+    ADD COLUMN creator_id UUID REFERENCES creators (id) ON DELETE RESTRICT;
+UPDATE usdt_transfers_taken SET creator_id = outbox.creator_id
+    FROM outbox WHERE outbox.id = outbox_id;
+-- The others don't say whose they are. The server records one again when it next reads the app of its
+-- seller, which it does at least once a day, but not after that app has ended.
+DELETE FROM usdt_transfers_taken WHERE creator_id IS NULL;
+ALTER TABLE usdt_transfers_taken ALTER COLUMN creator_id SET NOT NULL;
