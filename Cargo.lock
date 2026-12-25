@@ -4103,8 +4103,8 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc8"
-source = "git+https://github.com/pubky/paykit-rs.git?rev=0f893907177e009042310227cfa1eb6ffe42edf8#0f893907177e009042310227cfa1eb6ffe42edf8"
+version = "0.2.0-rc9"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc9#ba5b0e2c4bcc87e105317aa5c66ccb080f817b99"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
@@ -4115,10 +4115,11 @@ dependencies = [
 
 [[package]]
 name = "paykit-sdk"
-version = "0.2.0-rc8"
-source = "git+https://github.com/pubky/paykit-rs.git?rev=0f893907177e009042310227cfa1eb6ffe42edf8#0f893907177e009042310227cfa1eb6ffe42edf8"
+version = "0.2.0-rc9"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc9#ba5b0e2c4bcc87e105317aa5c66ccb080f817b99"
 dependencies = [
- "paykit-lib 0.2.0-rc8",
+ "futures-util",
+ "paykit-lib 0.2.0-rc9",
  "pubky-dispatch-client",
  "pubky-dispatch-core",
  "serde",
@@ -4149,7 +4150,7 @@ dependencies = [
  "humantime-serde",
  "locks-core",
  "paykit-lib 0.1.1-rc9",
- "paykit-lib 0.2.0-rc8",
+ "paykit-lib 0.2.0-rc9",
  "paykit-sdk",
  "postcard",
  "prometheus-client",
@@ -4195,7 +4196,7 @@ dependencies = [
  "http-relay",
  "locks-core",
  "paykit-lib 0.1.1-rc9",
- "paykit-lib 0.2.0-rc8",
+ "paykit-lib 0.2.0-rc9",
  "paykit-sdk",
  "paykit-server",
  "postcard",
@@ -4778,7 +4779,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0794d2ffdbec19827ee0f41831b3d4697c68b635#0794d2ffdbec19827ee0f41831b3d4697c68b635"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -4810,7 +4811,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0794d2ffdbec19827ee0f41831b3d4697c68b635#0794d2ffdbec19827ee0f41831b3d4697c68b635"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "blake3",
  "bytes",
@@ -4838,7 +4839,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-core"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0794d2ffdbec19827ee0f41831b3d4697c68b635#0794d2ffdbec19827ee0f41831b3d4697c68b635"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -4857,7 +4858,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-harness"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0794d2ffdbec19827ee0f41831b3d4697c68b635#0794d2ffdbec19827ee0f41831b3d4697c68b635"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "axum",
  "futures-util",
@@ -4876,7 +4877,7 @@ dependencies = [
 [[package]]
 name = "pubky-dispatch-signer"
 version = "0.1.0"
-source = "git+https://github.com/pubky/pubky-dispatch?rev=0794d2ffdbec19827ee0f41831b3d4697c68b635#0794d2ffdbec19827ee0f41831b3d4697c68b635"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=395f2cd9d9fa62addb8c56f6039c95c64e8bd009#395f2cd9d9fa62addb8c56f6039c95c64e8bd009"
 dependencies = [
  "pubky-dispatch-client",
  "pubky-dispatch-core",
