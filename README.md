@@ -548,6 +548,13 @@ before stopping the old one cannot complete that deployment, because the new
 process never binds its listener while the old one holds the lock: it waits 60
 seconds, then exits.
 
+The server can need 4,096 open files, because each buyer whom it has asked in the last three minutes
+can keep a connection open. At its start it raises its own limit that far, so only the hard limit of
+the container has to be 4,096 or more. The defaults of Docker and systemd are high enough. Otherwise
+set `ulimits.nofile` in the Compose file or `LimitNOFILE` in the systemd unit. The event
+`paykit_server_open_files` in the log says which limit holds. If that is too low, it is a warning, and
+the server starts all the same.
+
 One process may own multiple Creator accounts. Each Creator has independent:
 
 - Paykit app on their Dispatch, with its keys and its state;

@@ -1,10 +1,12 @@
 use std::{
     fs,
-    process::Command,
+    io::{BufRead as _, BufReader},
+    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use paykit_server::config::DATABASE_RESTORED_AT;
+use serde_json::Value;
 
 const KEY: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
 const MASTER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
@@ -255,4 +257,43 @@ fn malformed_toml_error_does_not_echo_endpoint_source() {
     );
     assert!(combined.contains("configuration TOML is invalid"));
     assert!(!combined.contains(sentinel));
+}
+
+/// Starts the server after these `ulimit` options, and returns the first line of its log. There is no
+/// database, so it comes no further.
+fn first_log_line(limits: &str) -> Value {
+    let path = std::env::temp_dir().join(format!("paykit-open-files-{}.toml", std::process::id()));
+    fs::write(&path, config(true)).unwrap();
+    let mut server = Command::new("sh")
+        .args(["-c", &format!("ulimit {limits} && exec \"$0\"")])
+        .arg(env!("CARGO_BIN_EXE_paykit-server"))
+        .env("PAYKIT_CONFIG", &path)
+        .env("PAYKIT_DATABASE_URL", DATABASE_URL)
+        .env("PAYKIT_MASTER_KEY", MASTER_KEY)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut log = BufReader::new(server.stdout.take().unwrap());
+    log.read_line(&mut line).unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    fs::remove_file(path).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn the_server_raises_its_limit_of_open_files() {
+    for (limits, level, expected) in [
+        ("-S -n 256", "INFO", 4_096),
+        ("-S -n 8192", "INFO", 8_192),
+        // The hard limit too. It starts all the same.
+        ("-n 1024", "WARN", 1_024),
+    ] {
+        let line = first_log_line(limits);
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "paykit_server_open_files", "{line}");
+        assert_eq!(line["level"], level, "{line}");
+        assert_eq!(fields["limit"], expected, "{line}");
+    }
 }

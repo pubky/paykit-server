@@ -4160,6 +4160,7 @@ dependencies = [
  "qrcode",
  "rand 0.10.2",
  "reqwest 0.13.4",
+ "rustix",
  "rustls-pki-types",
  "secp256k1 0.29.1",
  "serde",
