@@ -1035,7 +1035,8 @@ impl SellerRequests {
     /// first, or its payment has been seen but is in no block, and may still be undone, or that was
     /// undone a moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more
     /// doesn't count, nor does an outdated one if the app can never tell what became of it: that one
-    /// stays open.
+    /// stays open. A paid one does count then: its request can still wait in the app, and would ask its
+    /// buyer to pay again.
     pub async fn ended_undelivered(
         &self,
         creator: &CreatorPubky,
