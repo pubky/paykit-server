@@ -347,7 +347,8 @@ Marketplace lifecycle conflicts use recovery-specific `409` codes. `prepare_expi
 requires a new preparation attempt; `lifecycle_terminal` means activation lost to
 void or prepared-state resolution and must stop; `invoice_active` means void lost to
 activation, so the caller must keep observing the live invoice, or that the request to
-cancel may have gone out through Paykit v0.1, where it can't be withdrawn; `invoice_not_activated`
+cancel can't be withdrawn: it may have gone out through Paykit v0.1, or the Creator's app can't
+find it in its records although it may have gone out; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg once the
 buyer's Receipt was issued, or as long as they may have one for a USDT transfer; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
