@@ -377,6 +377,18 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
+    /// Those of these `apps` that have ended, or whose place another one has taken.
+    pub async fn ended_of(&self, apps: &[Uuid]) -> Result<Vec<Uuid>, PersistenceError> {
+        sqlx::query_scalar(
+            "SELECT app FROM UNNEST($1::uuid[]) AS app
+             WHERE NOT EXISTS (SELECT 1 FROM seller_apps WHERE id = app AND stage <> 'ended')",
+        )
+        .bind(apps)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)
+    }
+
     /// Records an approval. A renewal leaves the stored app as it is; a new one takes the place
     /// of an app that the seller has removed. If the seller's app is not the one the link was made
     /// for, or they have approved a later certificate for it, another link came first:

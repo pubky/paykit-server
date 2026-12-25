@@ -145,9 +145,9 @@ pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
     sendings: Sendings,
-    /// The sellers whose app could do nothing the last time, with the ID of that app. It isn't stored, so
-    /// another version still serves them.
-    unusable: StdMutex<HashMap<CreatorPubky, (Uuid, Unusable)>>,
+    /// The apps that could do nothing the last time, and their sellers. It isn't stored, so another
+    /// version still serves them.
+    unusable: StdMutex<HashMap<Uuid, (CreatorPubky, Unusable)>>,
     /// The work under way on the apps.
     work: Arc<TaskRegistry>,
     /// Says whether new work may begin. Without it, it always may.
@@ -273,7 +273,6 @@ impl SellerFeeds {
                 if !app.store.end().await? {
                     return Err(seller_app::in_use().into());
                 }
-                lock(&self.unusable).remove(creator);
             }
             _ if app.store.is_writer().await? => {
                 // A use can end well although the store has closed on the way.
@@ -351,7 +350,6 @@ impl SellerFeeds {
             Box::pin(async move {
                 // Two openings of one app would shut each other out.
                 *seat = None;
-                feeds.forget_earlier(creator, id);
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_usable(creator, id, &connected, true);
                 if let Err(error) = &connected
@@ -452,7 +450,8 @@ impl SellerFeeds {
         Ok(Some(EarlierApp {
             id,
             // A renewal doesn't help an app whose state this version can't read.
-            renewable: !self.is_unreadable(creator) && self.host.is_listed(&app).await?,
+            renewable: self.why_unusable(id) != Some(Unusable::State)
+                && self.host.is_listed(&app).await?,
             keys: app.keys,
         }))
     }
@@ -686,6 +685,7 @@ impl SellerFeeds {
                 "These sellers get no orders until their app has caught up with the restored database"
             );
         }
+        self.forget_ended().await?;
         let sellers = self.unusable();
         if sellers > 0 {
             tracing::warn!(
@@ -708,8 +708,8 @@ impl SellerFeeds {
     fn refused(&self) -> HashSet<CreatorPubky> {
         let unusable = lock(&self.unusable);
         let refused = unusable
-            .iter()
-            .filter(|(_, (_, why))| *why == Unusable::Certificate);
+            .values()
+            .filter(|(_, why)| *why == Unusable::Certificate);
         refused.map(|(creator, _)| creator.clone()).collect()
     }
 
@@ -719,35 +719,29 @@ impl SellerFeeds {
         lock(&self.unusable).len()
     }
 
-    /// Whether the seller's app couldn't sell with its certificate the last time.
-    pub(crate) fn is_refused(&self, creator: &CreatorPubky) -> bool {
-        self.why_unusable(creator) == Some(Unusable::Certificate)
+    /// Whether this app couldn't sell with its certificate the last time.
+    pub(crate) fn is_refused(&self, app: Uuid) -> bool {
+        self.why_unusable(app) == Some(Unusable::Certificate)
     }
 
-    /// Whether this version couldn't read the state of the seller's app the last time.
-    fn is_unreadable(&self, creator: &CreatorPubky) -> bool {
-        self.why_unusable(creator) == Some(Unusable::State)
+    /// Whether the seller of this app is one of [`Self::unusable`].
+    pub fn is_unusable(&self, app: Uuid) -> bool {
+        self.why_unusable(app).is_some()
     }
 
-    /// Whether the seller is one of [`Self::unusable`].
-    pub fn is_unusable(&self, creator: &CreatorPubky) -> bool {
-        self.why_unusable(creator).is_some()
+    fn why_unusable(&self, app: Uuid) -> Option<Unusable> {
+        lock(&self.unusable).get(&app).map(|(_, why)| *why)
     }
 
-    fn why_unusable(&self, creator: &CreatorPubky) -> Option<Unusable> {
-        lock(&self.unusable).get(creator).map(|(_, why)| *why)
-    }
-
-    /// Drops what is noted about the app whose place this one has taken. It says nothing about this one,
-    /// which may have to wait before it can be used.
-    fn forget_earlier(&self, creator: &CreatorPubky, app: Uuid) {
-        let mut unusable = lock(&self.unusable);
-        if unusable
-            .get(creator)
-            .is_some_and(|(noted, _)| *noted != app)
-        {
-            unusable.remove(creator);
+    /// Drops what is noted about apps that have ended, or whose place another one has taken.
+    async fn forget_ended(&self) -> Result<(), PersistenceError> {
+        let noted: Vec<_> = lock(&self.unusable).keys().copied().collect();
+        if noted.is_empty() {
+            return Ok(());
         }
+        let ended = self.host.apps().ended_of(&noted).await?;
+        lock(&self.unusable).retain(|app, _| !ended.contains(app));
+        Ok(())
     }
 
     /// Notes from the `result` of a use whether the seller is one of [`Self::unusable`]. An app that
@@ -765,11 +759,12 @@ impl SellerFeeds {
             Unusable::State
         } else {
             if result.is_ok() {
-                lock(&self.unusable).remove(creator);
+                // Whatever app the seller had before, they have this one now.
+                lock(&self.unusable).retain(|_, (seller, _)| seller != creator);
             }
             return;
         };
-        lock(&self.unusable).insert(creator.clone(), (app, why));
+        lock(&self.unusable).insert(app, (creator.clone(), why));
     }
 
     /// Closes every app that nobody has used for `idle`, unless it is still being restored, and
@@ -838,7 +833,6 @@ impl SellerFeeds {
         seat: &mut Option<OpenApp>,
     ) -> Result<OpenApp, SellerFeedError> {
         let Some((id, SellerAppStage::Ready)) = self.host.apps().app_of(creator).await? else {
-            lock(&self.unusable).remove(creator);
             return Err(SellerFeedError::ReconnectRequired);
         };
         // The app that took the place of a removed one is another.

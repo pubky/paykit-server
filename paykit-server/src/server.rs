@@ -1358,8 +1358,10 @@ impl ProductionPaymentDrainOperations {
     ) -> Result<bool, PaymentDrainError> {
         let (feeds, creator) = (self.orders.feeds(), lock_resource.creator());
         let app = feeds.host().apps().app_of(creator).await;
-        let app = app.map_err(|_| PaymentDrainError::Unavailable)?;
-        if let Some((id, SellerAppStage::Approved)) = app {
+        let Some((id, stage)) = app.map_err(|_| PaymentDrainError::Unavailable)? else {
+            return Ok(false);
+        };
+        if stage == SellerAppStage::Approved {
             match feeds.connect(id).await {
                 Ok(_) => {}
                 // It can't join any more.
@@ -1372,7 +1374,7 @@ impl ProductionPaymentDrainOperations {
         let readers = readers.map_err(|_| PaymentDrainError::Unavailable)?;
         match feeds.read_answers(creator, readers).await {
             Ok((true, waiting)) if self.waited_for(lock_resource, &waiting) => Ok(true),
-            Ok((false, _)) if feeds.is_refused(creator) => Ok(false),
+            Ok((false, _)) if feeds.is_refused(id) => Ok(false),
             Err(SellerFeedError::ReconnectRequired) => Ok(false),
             Ok(_) | Err(_) => Err(PaymentDrainError::Unavailable),
         }
