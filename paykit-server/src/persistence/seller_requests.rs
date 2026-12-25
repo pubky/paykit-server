@@ -1439,7 +1439,7 @@ impl SellerRequests {
             .fetch_one(&mut *tx)
             .await
             .map_err(unavailable)?;
-            over = refusals >= CREDIT_REFUSALS;
+            over |= refusals >= CREDIT_REFUSALS;
         }
         if over {
             give_no_more(&mut *tx, request).await?;
