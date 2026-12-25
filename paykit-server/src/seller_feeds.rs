@@ -47,6 +47,8 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const UPKEEP: Duration = Duration::from_secs(60);
 /// How long one app may take to join, or to be read once a day, before the next one's turn.
 const TURN: Duration = Duration::from_secs(15);
+/// After how long an app is tried again of which the server couldn't tell whether it can be used.
+const TRIED_AGAIN: Duration = Duration::from_secs(10);
 /// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
 /// take 15 seconds.
 const FAILED_READS: u32 = 5;
@@ -600,27 +602,49 @@ impl SellerFeeds {
         tokio::join!(self.try_apps(), self.look_after_apps());
     }
 
-    /// Opens every app that isn't read soon anyway. A seller whose app this version can't read has to
-    /// connect again, and this shows it from the start on. Nothing goes over the network.
+    /// Opens every app in use once. A seller whose app this version can't read has to connect again, and
+    /// this shows it from the start on. Nothing goes over the network.
     async fn try_apps(self: &Arc<Self>) {
-        let Ok(apps) = self.host.apps().read_within_a_day().await else {
-            return;
-        };
-        for id in apps {
-            let Ok(app) = self.host.apps().load(id).await else {
-                continue;
-            };
-            let opened = self.on_seat(&app.creator, |feeds, creator, seat| {
-                Box::pin(async move {
-                    if seat.is_none() {
-                        feeds.open(creator, seat).await?;
-                    }
-                    Ok(())
-                })
-            });
-            // Whether it can be used is noted. The next one doesn't wait for an app that hangs.
-            let _ = tokio::time::timeout(TURN, opened).await;
+        let mut tried = HashSet::new();
+        loop {
+            let apps = self.host.apps().in_use().await;
+            let mut all = apps.is_ok();
+            for id in apps.unwrap_or_default() {
+                if tried.contains(&id) {
+                    continue;
+                }
+                if self.try_app(id).await {
+                    tried.insert(id);
+                } else {
+                    all = false;
+                }
+            }
+            if all {
+                return;
+            }
+            tokio::time::sleep(TRIED_AGAIN).await;
         }
+    }
+
+    /// Notes whether this app can be used. Returns `false` if that isn't known yet.
+    async fn try_app(self: &Arc<Self>, id: Uuid) -> bool {
+        let app = match self.host.apps().load(id).await {
+            Ok(app) => app,
+            Err(error) => return !matches!(error, PersistenceError::Unavailable),
+        };
+        let opened = self.on_seat(&app.creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                if seat.is_none() {
+                    feeds.open(creator, seat).await?;
+                }
+                Ok(())
+            })
+        });
+        // The next one doesn't wait for an app that hangs.
+        matches!(
+            tokio::time::timeout(TURN, opened).await,
+            Ok(Ok(()) | Err(SellerFeedError::ReconnectRequired))
+        )
     }
 
     async fn look_after_apps(self: &Arc<Self>) {
