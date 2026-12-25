@@ -835,6 +835,62 @@ fn a_state_of_another_version_only_asks_the_seller_to_connect_again() {
     });
 }
 
+#[test]
+fn an_unreadable_app_is_forgotten_once_the_seller_has_approved_another_one() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let feeds = &world.setups.feeds;
+        let (id, _) = world.apps().await[0].clone();
+        world.write_other_version(id).await;
+        let refused = feeds.read(&seller.creator).await;
+        assert!(matches!(refused, Err(SellerFeedError::ReconnectRequired)));
+        assert_eq!(feeds.unusable(), 1);
+
+        // The seller never shares the account with the new app, so it doesn't join.
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        seller.remove(world.app_id(id).await).await;
+        world.approve_only(&mut seller, &setup).await;
+        world.dispatch.advance_ms(1_000);
+        let connected = world
+            .setups
+            .complete(&mut setup, Duration::from_millis(300));
+        assert_eq!(connected.await, Ok(None));
+        assert_ne!(world.apps().await[0].0, id);
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(feeds.unusable(), 0);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller takes the right to sell from it before the server has gone on with it.
+#[test]
+fn a_new_app_that_cannot_sell_asks_the_seller_for_as_long_as_it_waits() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        seller.remove(seller.app()).await;
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.lose_answer("POST", "/ops");
+        let approved = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(approved, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.dispatch.faults_left(), 0);
+        seller.take_right_to_sell().await;
+
+        let feeds = &world.setups.feeds;
+        assert_eq!(feeds.resume().await.unwrap(), 1);
+        for _ in 0..2 {
+            let told = status(&world, &seller).await;
+            assert_eq!(told, SetupStatus::ReconnectRequired);
+            feeds.read_quiet_sellers().await.unwrap();
+        }
+        assert_eq!(feeds.unusable(), 1);
+        assert_eq!(world.apps().await[0].1, "approved");
+        world.database.cleanup().await;
+    });
+}
+
 /// That the app before it can't be read says nothing about the one that takes its place.
 #[test]
 fn a_new_app_that_cannot_join_yet_is_not_taken_for_the_one_before() {

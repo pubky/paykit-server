@@ -27,7 +27,7 @@ use pubky_dispatch_client::{
 };
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use running::{Chain, Running as Locks};
-use sellers::{SellerWallet, WAIT, World, run};
+use sellers::{Buyer, SellerWallet, WAIT, World, run};
 use serde_json::{Value, json};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use usdt::{Account, Arbitrum, account_of, report_transfer, request_of};
@@ -135,20 +135,26 @@ fn a_reader_pays_an_invoice_whose_deadline_locks_sets() {
     });
 }
 
+/// A creator who sells for USDT, and a reader who has allowed them.
+async fn usdt_market(world: &mut World) -> (SellerWallet, Buyer) {
+    pay_with(world, USDT_ENDPOINT);
+    world.setups.usdt = true;
+    let mut creator = world.seller("creator", 0).await;
+    let bitkit = world.sellers_bitkit(&mut creator).await;
+    let mut setup = world.begin(None).await;
+    world
+        .answer_in(&bitkit, &mut creator, setup.url(), Some(&[0x22; 20]))
+        .await;
+    world.setups.complete(&mut setup, WAIT).await.unwrap();
+    let mut reader = world.buyer("reader").await;
+    reader.allow(&creator).await;
+    (creator, reader)
+}
+
 #[test]
 fn a_reader_pays_for_locks_in_usdt() {
     run(async |mut world| {
-        pay_with(&world, USDT_ENDPOINT);
-        world.setups.usdt = true;
-        let mut creator = world.seller("creator", 0).await;
-        let bitkit = world.sellers_bitkit(&mut creator).await;
-        let mut setup = world.begin(None).await;
-        world
-            .answer_in(&bitkit, &mut creator, setup.url(), Some(&[0x22; 20]))
-            .await;
-        world.setups.complete(&mut setup, WAIT).await.unwrap();
-        let mut reader = world.buyer("reader").await;
-        reader.allow(&creator).await;
+        let (creator, mut reader) = usdt_market(&mut world).await;
         let arbitrum = Arbitrum::start().await;
         let config = |new_invoices| {
             let mut config = world.config();
@@ -613,32 +619,57 @@ fn a_lock_is_given_up_once_the_creators_feed_is_read_to_its_end() {
     });
 }
 
-/// The app has read what the reader wrote, and takes it in once it has looked them up. A Homeserver that
-/// can't be reached doesn't hold up the lock for good.
+/// The app has read the reader's proof, and takes it in once it has looked them up. A try that failed
+/// is no answer yet, but a Homeserver that can't be reached doesn't hold up the lock for good.
 #[test]
 fn a_lock_is_given_up_once_the_readers_who_wrote_are_looked_up() {
     for reached in [true, false] {
-        run(async move |world| {
-            let (creator, mut reader, _) = market(&world).await;
-            let lock = publish_lock(&world, &creator);
+        run(async move |mut world| {
+            let (creator, mut reader) = usdt_market(&mut world).await;
+            let lock = publish_lock_for(&world, &creator, "USDT", 5_000_000);
             let homeservers = Homeservers::new(&world);
             let sellers = world.host_reading(Arc::clone(&homeservers) as _);
-            let locks: Locks =
-                Locks::start_for(&world, Arc::default(), world.config(), sellers).await;
+            let arbitrum = Arbitrum::start().await;
+            let mut config = world.config();
+            config.usdt = Some(UsdtConfig {
+                rpc_url: arbitrum.url.clone(),
+                new_invoices: true,
+            });
+            let locks: Locks = Locks::start_for(&world, Arc::default(), config, sellers).await;
             let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
             assert_eq!(created.0, StatusCode::OK, "{}", created.1);
             requested(&mut reader).await;
             // The app knows them for ten minutes without another look-up.
             world.dispatch.advance_ms(11 * 60 * 1_000);
             homeservers.silence(&reader);
-            pay_request(&world, &mut reader).await;
+            let reference = world
+                .crypto
+                .locks_payment_reference(&creator.creator, BUNDLE);
+            let address = account_of(&request_of(&mut reader, &reference).await);
+            let account = Account::new(1);
+            let transfer = arbitrum.transfer(&account, address, 5_000_000, now());
+            report_transfer(
+                &world,
+                &mut reader,
+                &creator,
+                &reference,
+                &account,
+                transfer,
+            )
+            .await;
             homeservers.until(true).await;
 
             let asked = json!({"lock_resource": lock});
-            let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+            for _ in 0..10 {
+                let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+                homeservers.give_up();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
             if reached {
                 homeservers.restore(&reader);
+            } else {
+                world.dispatch.advance_ms(90 * 1_000);
             }
             homeservers.give_up();
             let expected = if reached {
@@ -651,6 +682,42 @@ fn a_lock_is_given_up_once_the_readers_who_wrote_are_looked_up() {
             world.database.cleanup().await;
         });
     }
+}
+
+#[test]
+fn a_lock_does_not_wait_for_what_the_readers_of_another_one_wrote() {
+    run(async |world| {
+        let (creator, reader, _) = market(&world).await;
+        let mut other = world.buyer("other").await;
+        other.allow(&creator).await;
+        let lock = publish_lock(&world, &creator);
+        let other_lock = publish_lock_for(&world, &creator, "BTC", 2 * PRICE);
+        let homeservers = Homeservers::new(&world);
+        let sellers = world.host_reading(Arc::clone(&homeservers) as _);
+        let locks: Locks = Locks::start_for(&world, Arc::default(), world.config(), sellers).await;
+        for (lock, reader, bundle) in [
+            (&lock, &reader, BUNDLE),
+            (&other_lock, &other, OTHER_BUNDLE),
+        ] {
+            let mut asked = invoice(lock, &reader.reader);
+            asked["bundle_id"] = bundle.into();
+            let (status, answer) = locks.ask(INVOICES, asked).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        requested(&mut other).await;
+        // The app knows them for ten minutes without another look-up.
+        world.dispatch.advance_ms(11 * 60 * 1_000);
+        homeservers.silence(&other);
+        pay_request(&world, &mut other).await;
+        homeservers.until(true).await;
+
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["terminal_count"], 1);
+        homeservers.give_up();
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
 }
 
 /// The creator removes the app and approves another one, which can't reach the Dispatch to join, or
