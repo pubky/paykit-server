@@ -527,7 +527,8 @@ pub(crate) async fn read(
         }
         if look_up && paykit.app().awaits_first_answers() {
             if started.elapsed() < LONGEST_READ {
-                look_up_senders(paykit).await?;
+                let longest = LONGEST_READ.saturating_sub(started.elapsed());
+                look_up_senders(paykit, longest).await?;
                 continue;
             }
             return Err(SellerAppError::Unfinished);
@@ -557,8 +558,10 @@ pub(crate) async fn read(
     }
 }
 
-/// Looks up everybody whose message waits for that, all at the same time.
-async fn look_up_senders(paykit: &mut Paykit) -> Result<(), SellerAppError> {
+/// Looks up everybody whose message waits for that, many at the same time. Whoever hasn't answered
+/// after `longest` is asked again another time.
+async fn look_up_senders(paykit: &mut Paykit, longest: Duration) -> Result<(), SellerAppError> {
+    let started = Instant::now();
     let mut asked = JoinSet::new();
     loop {
         for work in paykit.work_due() {
@@ -568,7 +571,8 @@ async fn look_up_senders(paykit: &mut Paykit) -> Result<(), SellerAppError> {
                 asked.spawn(async move { (work, ask.ask().await) });
             }
         }
-        let Some(answered) = asked.join_next().await else {
+        let left = longest.saturating_sub(started.elapsed());
+        let Ok(Some(answered)) = tokio::time::timeout(left, asked.join_next()).await else {
             return Ok(());
         };
         if let Ok((work, answer)) = answered {

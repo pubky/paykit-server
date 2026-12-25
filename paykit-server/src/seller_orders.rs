@@ -39,8 +39,8 @@ const SOON: Duration = Duration::from_secs(10);
 /// How often it tries a request that is older than [`YOUNG`].
 const LATER: Duration = Duration::from_secs(30);
 const YOUNG: Duration = Duration::from_secs(120);
-/// A use of an app gives at most this many buyers what they are owed, so that others get to use it in
-/// between.
+/// A use of an app gives at most this many buyers what they are owed, or tries as many requests again,
+/// so that others get to use it in between.
 const BUYERS_PER_USE: usize = 4;
 /// How long after an order's deadline the block with its Bitcoin payment can come. An order is paid
 /// in time if the server first sees that payment before the deadline, but Paykit goes by the
@@ -218,22 +218,31 @@ impl SellerOrders {
         if waiting.is_empty() {
             return Ok(());
         }
-        let requests = self.requests.clone();
-        let sent = self.feeds.with(creator, move |paykit| {
+        let next = self.feeds.with(creator, |paykit| {
             Box::pin(async move {
                 Box::pin(paykit.flush()).await?;
-                let next = paykit.messages_to_send();
-                for request in waiting {
-                    match try_again(paykit, &requests, &request, &next).await {
-                        Err(error) if error.ends_use() => return Err(error),
-                        // Trouble with one request doesn't hold up the others.
-                        _ => {}
-                    }
-                }
-                Ok(())
+                Ok(paykit.messages_to_send())
             })
         });
-        sent.await
+        let next = Arc::new(next.await?);
+        for waiting in waiting.chunks(BUYERS_PER_USE) {
+            let (requests, next, waiting) =
+                (self.requests.clone(), Arc::clone(&next), waiting.to_vec());
+            let tried = self.feeds.with(creator, move |paykit| {
+                Box::pin(async move {
+                    for request in waiting {
+                        match try_again(paykit, &requests, &request, &next).await {
+                            Err(error) if error.ends_use() => return Err(error),
+                            // Trouble with one request doesn't hold up the others.
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                })
+            });
+            tried.await?;
+        }
+        Ok(())
     }
 
     /// Gives the seller's buyers what they are owed. What fails is tried again later.
