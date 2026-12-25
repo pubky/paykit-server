@@ -858,7 +858,7 @@ a project still passes some.
 - `GET /health/live` returns `200` with `{ "status": "live" }` while the process serves; it performs no dependency check.
 - `GET /health/ready` reports `postgres`, `electrum`, `paykit_delivery`, and `outbox` states. Overall `ready` and `degraded` return `200`; `not_ready` returns `503`.
 - PostgreSQL loss is `not_ready`. Electrum trouble is `degraded`, and so is it if the orders that wait to go out can't be looked up, which both `paykit_delivery` and `outbox` show.
-- Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders.
+- Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders. The log says once when the feed of a Creator with open orders can't be read for some time (`paykit_seller_feed_unreadable`), and when it can again (`paykit_seller_feed_readable`), without naming them.
 - `GET /metrics` exports identifier-free Prometheus/OpenMetrics data.
 
 Health and metrics do not expose Creator/reader identities, addresses, URLs,

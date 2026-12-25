@@ -47,6 +47,9 @@ const IDLE: Duration = Duration::from_secs(5 * 60);
 const UPKEEP: Duration = Duration::from_secs(60);
 /// How long one app may take to join, or to be read once a day, before the next one's turn.
 const TURN: Duration = Duration::from_secs(15);
+/// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
+/// take 15 seconds.
+const FAILED_READS: u32 = 5;
 
 #[derive(Debug, Error)]
 pub enum SellerFeedError {
@@ -561,8 +564,11 @@ impl SellerFeeds {
     /// Reads the seller's feed whenever there is news, until the seller has to connect again.
     pub async fn follow(self: &Arc<Self>, creator: &CreatorPubky) {
         let mut pace = WaitPace::new();
+        let mut trouble = Trouble::default();
         loop {
-            let pause = match self.read(creator).await {
+            let read = self.read(creator).await;
+            trouble.note(read.is_ok());
+            let pause = match read {
                 Ok((_, wait)) => {
                     let (asked, started) = (wait.seconds(), Instant::now());
                     let woken = wait.wait().await;
@@ -1068,7 +1074,75 @@ async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
     found
 }
 
+/// Tells the operators once that a seller's feed can't be read, and once that it can again.
+#[derive(Default)]
+struct Trouble {
+    failed_reads: u32,
+}
+
+impl Trouble {
+    fn note(&mut self, read: bool) {
+        if !read {
+            self.failed_reads = self.failed_reads.saturating_add(1);
+            if self.failed_reads == FAILED_READS {
+                tracing::warn!(
+                    event = "paykit_seller_feed_unreadable",
+                    "The feed of a seller with open orders can't be read. The server goes on trying"
+                );
+            }
+            return;
+        }
+        if self.failed_reads >= FAILED_READS {
+            tracing::info!(
+                event = "paykit_seller_feed_readable",
+                failed_reads = self.failed_reads,
+                "The feed of a seller with open orders can be read again"
+            );
+        }
+        self.failed_reads = 0;
+    }
+}
+
 /// Every change under these locks is a single one, so a panic leaves nothing half done.
 fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Levels(Arc<StdMutex<Vec<Level>>>);
+
+    impl<S: Subscriber> Layer<S> for Levels {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            lock(&self.0).push(*event.metadata().level());
+        }
+    }
+
+    #[test]
+    fn the_log_says_once_that_a_feed_cannot_be_read_and_once_that_it_can_again() {
+        let steps: [(&[bool], &[Level]); 7] = [
+            (&[false; 4], &[]),
+            (&[true], &[]),
+            (&[false; 5], &[Level::WARN]),
+            (&[false; 20], &[]),
+            (&[true], &[Level::INFO]),
+            (&[true; 3], &[]),
+            (&[false; 5], &[Level::WARN]),
+        ];
+        let levels = Levels::default();
+        let subscriber = tracing_subscriber::registry().with(levels.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let mut trouble = Trouble::default();
+            for (reads, logged) in steps {
+                reads.iter().for_each(|read| trouble.note(*read));
+                assert_eq!(std::mem::take(&mut *lock(&levels.0)), logged);
+            }
+        });
+    }
 }
