@@ -450,7 +450,7 @@ pub(crate) fn same_rights(approved: &[String], asked: &[String]) -> bool {
 pub fn can_sell(paykit: &Paykit, label: &str) -> bool {
     let held = paykit.app().cert().scopes();
     let sells = |label| holds(held, &PaykitScope::RequestLabel(label));
-    paykit.certificate_refused().is_none() && Label::parse(label).is_ok_and(sells)
+    !paykit.app().record_waits_for_renewal() && Label::parse(label).is_ok_and(sells)
 }
 
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {

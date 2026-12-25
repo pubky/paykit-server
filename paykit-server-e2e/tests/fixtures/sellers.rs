@@ -453,8 +453,7 @@ signed_burst = 5000
         let app = host.apps().load(*id).await.unwrap();
         assert!(app.join.is_none(), "a joined app's approval is forgotten");
         let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
-        let summary = Box::pin(paykit.receive(None)).await.unwrap();
-        assert!(summary.certificate_refused.is_none());
+        Box::pin(paykit.receive(None)).await.unwrap();
         assert!(can_sell(&paykit, &app.label));
         *id
     }
