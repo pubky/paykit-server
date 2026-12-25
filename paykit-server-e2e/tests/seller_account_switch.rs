@@ -19,7 +19,7 @@ use paykit_server::{
         locks::{CreatorPubky, parse_bundle_id},
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
-    persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore},
+    persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore, identity_key},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
 };
@@ -572,7 +572,10 @@ fn a_request_that_may_have_gone_out_stays_open_if_the_app_cannot_find_it() {
         offer(&world, &orders, &creator, &buyer, ["new"]).await;
         let requests = world.setups.feeds.host().requests();
         let ended = requests
-            .ended_undelivered(world.apps().await[0].0, None)
+            .ended_undelivered(
+                world.apps().await[0].0,
+                &identity_key(&buyer.reader).unwrap(),
+            )
             .await;
         assert!(ended.unwrap().is_empty());
         let payment = Payment(1, &[("order", AMOUNT)]);
@@ -663,7 +666,7 @@ fn an_order_that_did_not_go_out_ends_if_its_payment_is_undone_after_the_switch()
     });
 }
 
-/// What waits in the app goes out together, also with a request to the new account.
+/// Everything that waits in the app is tried again together, also with a request to the new account.
 #[test]
 fn a_request_that_still_waits_does_not_arrive_after_the_switch() {
     run(async |world| {
@@ -697,13 +700,13 @@ fn a_request_that_still_waits_does_not_arrive_after_the_switch() {
             let undelivered = requests.undelivered(&creator).await.unwrap();
             orders.send_again(&creator, undelivered).await
         };
-        assert!(send_again().await.is_err());
+        send_again().await.unwrap();
         assert!(references(&stranger.requests().await).is_empty());
+        assert_order(&world, next, "delivered", Some("proposed")).await;
 
         orders.send(&creator).await.unwrap();
         give(&world, &orders, &creator).await;
         send_again().await.unwrap();
-        assert_order(&world, next, "delivered", Some("proposed")).await;
         assert!(references(&stranger.requests().await).is_empty());
         assert_states(
             &world,
@@ -747,9 +750,8 @@ fn a_request_that_the_app_keeps_does_not_arrive_after_the_switch() {
             let undelivered = requests.undelivered(&creator).await.unwrap();
             orders.send_again(&creator, undelivered).await
         };
-        let sent = send_again().await;
+        send_again().await.unwrap();
         assert!(references(&buyer.requests().await).is_empty());
-        assert!(sent.is_err());
 
         // Once the server knows what became of it, it is withdrawn.
         world.setups.feeds.read(&creator).await.unwrap();

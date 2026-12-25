@@ -436,10 +436,10 @@ fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
             assert_order(&world, next, "sent", Some("proposed")).await;
             let requests = orders.feeds().host().requests();
             let undelivered = requests.undelivered(creator).await.unwrap();
-            let sent = orders.send_again(creator, undelivered).await;
+            orders.send_again(creator, undelivered).await.unwrap();
             let shown = buyer.requests().await;
             assert!(!references(&shown).contains(&ended));
-            assert!(sent.is_err());
+            assert_order(&world, next, "sent", Some("proposed")).await;
             assert_order(&world, id, "sending", None).await;
 
             orders.feeds().read(creator).await.unwrap();
@@ -837,11 +837,13 @@ fn an_order_whose_request_nobody_can_find_is_not_canceled() {
     });
 }
 
-/// Its request can still wait in the app, which would send it together with the others.
+/// Its request can still wait in the app, which would send it together with the others to this buyer.
 #[test]
-fn a_paid_order_whose_request_nobody_can_find_holds_up_the_others() {
+fn a_paid_order_whose_request_nobody_can_find_holds_up_its_buyers_others() {
     run(async |world| {
         let (seller, mut buyer, _) = market(&world).await;
+        let mut other = world.buyer("other").await;
+        other.allow(&seller).await;
         let creator = &seller.creator;
         let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
         crash_before_sending(&world, creator, id).await;
@@ -853,6 +855,7 @@ fn a_paid_order_whose_request_nobody_can_find_holds_up_the_others() {
         payment.seen(&world, Some(1), now()).await;
 
         let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
+        let another = shop_order(&world, creator, &other, "another", HOUR).await;
         let requests = orders.feeds().host().requests();
         for (gone, expected) in [(false, vec![]), (true, vec!["next", "order"])] {
             if gone {
@@ -860,9 +863,9 @@ fn a_paid_order_whose_request_nobody_can_find_holds_up_the_others() {
             }
             orders.send(creator).await.unwrap();
             let undelivered = requests.undelivered(creator).await.unwrap();
-            // It says that it has to wait.
-            let _ = orders.send_again(creator, undelivered).await;
+            orders.send_again(creator, undelivered).await.unwrap();
             assert_eq!(references(&buyer.requests().await), expected);
+            assert_order(&world, another, "delivered", Some("proposed")).await;
         }
         assert_order(&world, next, "delivered", Some("proposed")).await;
         world.database.cleanup().await;
@@ -963,7 +966,8 @@ fn a_paid_request_whose_record_the_app_cannot_open_is_not_closed() {
         assert_order(&world, next, "sent", Some("proposed")).await;
         let requests = world.setups.feeds.host().requests();
         let undelivered = requests.undelivered(creator).await.unwrap();
-        assert!(orders.send_again(creator, undelivered).await.is_err());
+        orders.send_again(creator, undelivered).await.unwrap();
+        assert_order(&world, next, "delivered", Some("proposed")).await;
         assert_eq!(owed(&world, paid).await.as_deref(), Some("closing"));
 
         payment.seen(&world, None, now()).await;

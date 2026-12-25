@@ -1041,27 +1041,26 @@ impl SellerRequests {
         read_owed(rows)
     }
 
-    /// The requests of canceled and paid orders that may still wait in this `app` of a seller, each with
-    /// its message once that is known. With a `buyer`, only theirs. `None` instead of a request stands
-    /// for one that can't be canceled yet: it may have gone out, which has to be found out
-    /// first, or its payment has been seen but is in no block, and may still be undone, or that was
-    /// undone a moment ago and [`Self::end_outdated`] comes first. One that nobody can pay any more
-    /// doesn't count, nor does an outdated one if the app can never tell what became of it: that one
-    /// stays open. A paid one does count then: its request can still wait in the app, and would ask its
-    /// buyer to pay again.
+    /// The requests of canceled and paid orders that may still wait in this `app` of a seller for this
+    /// buyer, each with its message once that is known. `None` instead of a request stands for one
+    /// that can't be canceled yet: it may have gone out, which has to be found out first, or its
+    /// payment has been seen but is in no block, and may still be undone, or that was undone a moment
+    /// ago and [`Self::end_outdated`] comes first. One that nobody can pay any more doesn't count, nor
+    /// does an outdated one if the app can never tell what became of it: that one stays open. A paid
+    /// one does count then: its request can still wait in the app, and would ask its buyer to pay again.
     pub async fn ended_undelivered(
         &self,
         app: Uuid,
-        buyer: Option<&[u8; 32]>,
+        buyer: &[u8; 32],
     ) -> Result<Vec<(Option<String>, Option<OwedRequest>)>, PersistenceError> {
-        let buyer = buyer.map(|buyer| identity_lookup_hash(&self.crypto, buyer));
+        let buyer = identity_lookup_hash(&self.crypto, buyer);
         let rows: Vec<EndedRow> = sqlx::query_as(&format!(
             "WITH {OPEN_REQUESTS}, {PAID_ORDERS}
              SELECT outbox.message_id, outbox.id, outbox.request_hash, outbox.owed,
                     outbox.canceled_at IS NOT NULL
              FROM open_orders
              JOIN outbox ON outbox.id = open_orders.id
-             WHERE outbox.seller_app_id = $1 AND ($2::BYTEA IS NULL OR buyer = $2)
+             WHERE outbox.seller_app_id = $1 AND buyer = $2
                AND (outbox.status IN ('sent', 'waiting_for_buyer')
                         AND (outbox.owed IN ('cancellation', 'closing')
                              OR outbox.id IN (SELECT id FROM open_requests)
@@ -1071,7 +1070,7 @@ impl SellerRequests {
                     OR {UNDECIDED} AND outbox.outdated)"
         ))
         .bind(app)
-        .bind(buyer.as_ref().map(|buyer| buyer.as_bytes().as_slice()))
+        .bind(buyer.as_bytes().as_slice())
         .fetch_all(&self.pool)
         .await
         .map_err(unavailable)?;

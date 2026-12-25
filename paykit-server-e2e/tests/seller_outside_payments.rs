@@ -696,8 +696,8 @@ fn a_closing_that_has_begun_ends_also_when_the_payment_was_undone() {
     });
 }
 
-/// What waits in the app goes out together. As long as the payment can still be replaced, its
-/// request can't be taken back, so nothing goes out.
+/// Everything that waits in the app is tried again together. As long as the payment can still be
+/// replaced, its request can't be taken back, so nothing goes out to its buyer. Others don't wait.
 #[test]
 fn a_request_whose_payment_has_been_seen_does_not_arrive_with_another() {
     run(async |world| {
@@ -724,16 +724,13 @@ fn a_request_whose_payment_has_been_seen_does_not_arrive_with_another() {
             let undelivered = requests.undelivered(creator).await.unwrap();
             orders.send_again(creator, undelivered).await
         };
-        let sent = send_again().await;
+        send_again().await.unwrap();
         assert!(stranger.requests().await.is_empty());
-        assert!(sent.is_err());
-        assert_order(&world, next, "sent", Some("proposed")).await;
+        assert_order(&world, next, "delivered", Some("proposed")).await;
         assert_owed(&world, paid, None).await;
 
         // A block ends that.
         payment.seen(&world, Some(1), now()).await;
-        send_again().await.unwrap();
-        assert_order(&world, next, "delivered", Some("proposed")).await;
         orders.give(creator).await.unwrap();
         assert_owed(&world, paid, None).await;
 
@@ -749,7 +746,8 @@ fn a_request_whose_payment_has_been_seen_does_not_arrive_with_another() {
     });
 }
 
-/// What waits in the app goes out together, so a paid request is taken back before that.
+/// Everything that waits in the app is tried again together, and a paid request is taken back before
+/// that.
 #[test]
 fn a_request_taken_back_for_another_order_does_not_open_again() {
     run(async |world| {
@@ -807,7 +805,8 @@ fn a_server_that_is_out_of_date_closes_no_request() {
 
         let requests = world.setups.feeds.host().requests();
         let undelivered = requests.undelivered(creator).await.unwrap();
-        assert!(orders.send_again(creator, undelivered).await.is_err());
+        // It may notice that before it gets to that request.
+        let _ = orders.send_again(creator, undelivered).await;
         assert_owed(&world, paid, Some("closing")).await;
         // Without the payment the buyer is asked again.
         payment.seen(&world, None, now()).await;
@@ -845,18 +844,17 @@ fn a_request_whose_payment_left_its_block_is_not_taken_back() {
         assert_order(&world, next, "sent", Some("proposed")).await;
         let requests = world.setups.feeds.host().requests();
         let undelivered = requests.undelivered(creator).await.unwrap();
-        let sent = orders.send_again(creator, undelivered).await;
+        orders.send_again(creator, undelivered).await.unwrap();
         assert_owed(&world, paid, Some("closing")).await;
         assert!(stranger.requests().await.is_empty());
-        assert!(sent.is_err());
+        assert_order(&world, next, "delivered", Some("proposed")).await;
 
-        // Without the payment the order has to be paid again, so both requests go out.
+        // Without the payment the order has to be paid again, so its request goes out.
         payment.seen(&world, None, now()).await;
         assert_owed(&world, paid, None).await;
         let undelivered = requests.undelivered(creator).await.unwrap();
-        assert_eq!(undelivered.len(), 2);
+        assert_eq!(undelivered.len(), 1);
         orders.send_again(creator, undelivered).await.unwrap();
-        assert_order(&world, next, "delivered", Some("proposed")).await;
         assert_eq!(shown(&mut stranger, "paid").await, RequestStatus::Open);
         world.database.cleanup().await;
     });
