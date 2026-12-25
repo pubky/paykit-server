@@ -247,11 +247,11 @@ struct SellingSellers(Arc<SellerFeeds>);
 #[async_trait]
 impl SessionValidator for SellingSellers {
     async fn validate(&self, creator: &CreatorPubky) -> Result<(), SessionValidationError> {
-        let known = KnownSellers(Arc::clone(&self.0)).validate(creator).await;
+        // First, because another app can take the place of a refused one right after the check.
         let app = self.0.host().apps().app_of(creator).await;
         let app = app.map_err(|_| SessionValidationError::Unavailable)?;
         let app = app.map(|(id, _)| id);
-        match known {
+        match KnownSellers(Arc::clone(&self.0)).validate(creator).await {
             Err(SessionValidationError::ReconnectRequired)
                 if app.is_some_and(|app| self.0.is_refused(app)) => {}
             known => known?,
