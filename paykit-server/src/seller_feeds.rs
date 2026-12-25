@@ -567,6 +567,9 @@ impl SellerFeeds {
         let mut trouble = Trouble::default();
         loop {
             let read = self.read(creator).await;
+            if let Err(SellerFeedError::ReconnectRequired) = read {
+                break;
+            }
             trouble.note(read.is_ok());
             let pause = match read {
                 Ok((_, wait)) => {
@@ -574,7 +577,6 @@ impl SellerFeeds {
                     let woken = wait.wait().await;
                     pace.after_wait(woken, asked, started.elapsed())
                 }
-                Err(SellerFeedError::ReconnectRequired) => break,
                 Err(_) => Some(pace.after_failed_read()),
             };
             if let Some(pause) = pause {

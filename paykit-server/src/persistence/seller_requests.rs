@@ -880,24 +880,36 @@ impl SellerRequests {
         if credited.is_empty() {
             return Ok(());
         }
-        let requests: Vec<_> = credited.iter().map(|(request, _)| *request).collect();
-        let without_order = self.without_order(&requests).await?;
-        if without_order.is_empty() {
-            return Ok(());
-        }
-        let creator_id: Uuid =
-            sqlx::query_scalar("SELECT id FROM creators WHERE creator_lookup_hash = $1")
-                .bind(self.hash(creator).as_bytes().as_slice())
-                .fetch_one(&self.pool)
-                .await
-                .map_err(unavailable)?;
-        for (request, transfer) in credited {
-            if !without_order.contains(request) {
-                continue;
+        let (requests, transfers): (Vec<_>, Vec<_>) = credited
+            .iter()
+            .map(|(request, transfer)| {
+                let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
+                (request.as_slice(), named.as_bytes().to_vec())
+            })
+            .unzip();
+        // The seller's app tells of all of them each time.
+        let new: Vec<(Vec<u8>, Uuid)> = sqlx::query_as(
+            "SELECT DISTINCT credit.transfer, creators.id
+             FROM UNNEST($2::BYTEA[], $3::BYTEA[]) AS credit(request, transfer), creators
+             WHERE creators.creator_lookup_hash = $1
+               AND NOT EXISTS (SELECT 1 FROM outbox WHERE request_hash = credit.request)
+               AND NOT EXISTS (
+                   SELECT 1 FROM usdt_transfers_taken WHERE transfer_lookup_hash = credit.transfer
+               )",
+        )
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(requests)
+        .bind(transfers)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        for (transfer, creator_id) in new {
+            let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            StoredProof::lock_transfer(&mut tx, &transfer).await?;
+            if !StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await? {
+                StoredProof::take_transfer(&mut tx, &transfer, creator_id, None).await?;
             }
-            let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
-            let mut database = self.pool.acquire().await.map_err(unavailable)?;
-            StoredProof::take_transfer(&mut database, named.as_bytes(), creator_id, None).await?;
+            tx.commit().await.map_err(unavailable)?;
         }
         Ok(())
     }
@@ -1230,7 +1242,8 @@ impl SellerRequests {
                         ELSE settled.credited AND NOT EXISTS (
                             SELECT 1 FROM usdt_transfers_taken taken
                             WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
-                              AND taken.outbox_id IS NOT NULL
+                              AND (taken.outbox_id IS NOT NULL
+                                   OR taken.creator_id <> outbox.creator_id)
                         )
                    END",
         )
@@ -1269,9 +1282,17 @@ impl SellerRequests {
                 .await
                 .map_err(unavailable)?;
         }
-        StoredProof::lock_transfer(&mut tx, id).await?;
+        let (transfer, creator_id): (Vec<u8>, Uuid) = sqlx::query_as(
+            "SELECT transfer_lookup_hash, creator_id
+             FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id WHERE outbox_id = $1",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        StoredProof::lock_transfer(&mut tx, &transfer).await?;
         // Neither does the order count with that, nor does a canceled one show it.
-        if credited && StoredProof::paid_another_seller(&mut tx, id).await? {
+        if credited && StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await? {
             return Ok(false);
         }
         let changed = sqlx::query(
@@ -1321,16 +1342,13 @@ impl SellerRequests {
             .await
             .map_err(unavailable)?;
         } else if credited {
-            let of_canceled: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
-                "SELECT transfer_lookup_hash, creator_id
-                 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
-                 WHERE outbox_id = $1 AND canceled_at IS NOT NULL",
-            )
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(unavailable)?;
-            if let Some((transfer, creator_id)) = of_canceled {
+            let canceled: bool =
+                sqlx::query_scalar("SELECT canceled_at IS NOT NULL FROM outbox WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(unavailable)?;
+            if canceled {
                 StoredProof::take_transfer(&mut tx, &transfer, creator_id, Some(id)).await?;
             }
         }

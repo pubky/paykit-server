@@ -23,6 +23,7 @@ pubky-dispatch-client.workspace = true
 pubky-dispatch-core.workspace = true
 pubky-dispatch-signer.workspace = true
 reqwest.workspace = true
+rustix.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
