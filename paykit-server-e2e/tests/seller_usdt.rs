@@ -2355,6 +2355,37 @@ fn a_canceled_order_takes_no_transfer_that_paid_an_order_of_another_seller() {
     });
 }
 
+/// The seller has removed the app that sent the request, and the new one can't find it, so it can never
+/// credit the transfer. The seller decides about it at once.
+#[test]
+fn a_transfer_whose_request_is_gone_with_a_removed_app_is_for_the_seller() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let creator = seller.creator.clone();
+        let id = offer(&world, &orders, &seller, &buyer, "order").await;
+        pay(&world, &arbitrum, &mut buyer, &seller, "order").await;
+        world.setups.feeds.read(&creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        assert_eq!(seen(&world, &creator, id).await, detected());
+
+        let record = world.setups.feeds.with(&creator, |paykit| {
+            Box::pin(async move { Ok(record_of(paykit, "order").await) })
+        });
+        let record = record.await.unwrap();
+        seller.remove(seller.app()).await;
+        let lost = world
+            .dispatch
+            .drop_record(&seller.origin, &seller.identity, &record);
+        lost.await.unwrap();
+        world.connect_again(&mut seller).await;
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        orders.give(&creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        assert_eq!(seen(&world, &creator, id).await, unclear());
+        world.database.cleanup().await;
+    });
+}
+
 /// Paykit says for an order of the first seller that it has credited the transfer to another one of
 /// theirs. At the same time the server reads that the Bitkit of the second seller has credited it to a
 /// canceled order.

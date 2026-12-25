@@ -669,6 +669,10 @@ fn a_lock_is_given_up_once_the_readers_who_wrote_are_looked_up() {
             if reached {
                 homeservers.restore(&reader);
             } else {
+                // Nobody has asked for an hour, so the reader can have written that just now.
+                world.dispatch.advance_ms(60 * 60 * 1_000);
+                let (status, answer) = locks.ask(DRAIN, asked.clone()).await;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
                 world.dispatch.advance_ms(90 * 1_000);
             }
             homeservers.give_up();
@@ -682,6 +686,31 @@ fn a_lock_is_given_up_once_the_readers_who_wrote_are_looked_up() {
             world.database.cleanup().await;
         });
     }
+}
+
+/// Nobody knows any more whose answer that would be.
+#[test]
+fn an_unreadable_request_does_not_hold_up_its_lock() {
+    run(async |world| {
+        let (creator, mut reader, _) = market(&world).await;
+        let lock = publish_lock(&world, &creator);
+        let locks = Locks::start(&world).await;
+        let created = locks.ask(INVOICES, invoice(&lock, &reader.reader)).await;
+        assert_eq!(created.0, StatusCode::OK, "{}", created.1);
+        requested(&mut reader).await;
+        sqlx::query(
+            "UPDATE outbox SET intent_envelope = OVERLAY(intent_envelope PLACING $1 FROM 40)",
+        )
+        .bind([0_u8; 8].as_slice())
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let (status, drain) = locks.ask(DRAIN, json!({"lock_resource": lock})).await;
+        assert_eq!(status, StatusCode::OK, "{drain}");
+        assert_eq!(drain["terminal_count"], 1);
+        locks.stop().await;
+        world.database.cleanup().await;
+    });
 }
 
 #[test]

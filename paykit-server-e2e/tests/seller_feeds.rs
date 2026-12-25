@@ -863,6 +863,24 @@ fn an_unreadable_app_is_forgotten_once_the_seller_has_approved_another_one() {
     });
 }
 
+/// That doesn't make it readable.
+#[test]
+fn an_unreadable_app_that_was_unread_for_a_day_is_not_opened_again_and_again() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        world.write_other_version(world.apps().await[0].0).await;
+        let_a_day_pass(&world).await;
+        let feeds = Arc::new(SellerFeeds::new(world.host()));
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(feeds.unusable(), 1);
+        let first = opening(&world).await;
+        feeds.read_quiet_sellers().await.unwrap();
+        assert_eq!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_unreadable_app_is_found_also_after_trouble_with_the_database_at_the_start() {
     run(async |world| {

@@ -7,7 +7,7 @@ use axum::http::StatusCode;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, address, ask, assert_order, damage_record, invoices,
     is_let_in, lock, locks_order, market, now, owed, pass_pause, pass_payment_deadlines, pay,
-    receipted, references, repeated_order, restarted, shop, shop_order, shop_status,
+    receipted, references, repair_record, repeated_order, restarted, shop, shop_order, shop_status,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -679,27 +679,35 @@ fn a_new_app_finds_out_what_the_removed_one_sent() {
 }
 
 /// A stranger's orders that end after the seller has removed the app and connected another one, which
-/// can't open the records of their requests: one is paid, one is canceled, and of a paid one nobody
-/// knows whether its request went out. The stranger hasn't allowed the seller.
+/// can't open the records of their requests, or doesn't find them if they are `lost`: one is paid, one
+/// is canceled, and of a paid one nobody knows whether its request went out. The stranger hasn't
+/// allowed the seller.
 async fn ended_with_removed_app(
     world: &World,
     seller: &mut SellerWallet,
     stranger: &Buyer,
     orders: &Orders,
+    lost: bool,
 ) -> [Uuid; 2] {
     let creator = seller.creator.clone();
-    let mut ids = Vec::new();
+    let (mut ids, mut records) = (Vec::new(), Vec::new());
     for name in ["paid", "canceled"] {
         let id = shop_order(world, &creator, stranger, name, HOUR).await;
         orders.send(&creator).await.unwrap();
         assert_order(world, id, "waiting_for_buyer", Some("proposed")).await;
-        damage_record(world, &creator).await;
+        records.push(damage_record(world, &creator).await.0);
         ids.push(id);
     }
     let unclear = shop_order(world, &creator, stranger, "unclear", HOUR).await;
     start_only(world, &creator).await;
 
     seller.remove(seller.app()).await;
+    for record in records.iter().filter(|_| lost) {
+        let dropped = world
+            .dispatch
+            .drop_record(&seller.origin, &seller.identity, record);
+        dropped.await.unwrap();
+    }
     world.connect_again(seller).await;
     let [paid, canceled] = ids[..] else {
         panic!("two orders");
@@ -709,7 +717,9 @@ async fn ended_with_removed_app(
     cancel(world, &creator, canceled).await;
     assert_eq!(owed(world, paid).await.as_deref(), Some("closing"));
     assert_eq!(owed(world, canceled).await.as_deref(), Some("cancellation"));
-    assert_order(world, unclear, "sending", None).await;
+    // An app that has read everything knows that this one never went out.
+    let expected = if lost { "queued" } else { "sending" };
+    assert_order(world, unclear, expected, None).await;
     [paid, canceled]
 }
 
@@ -721,7 +731,7 @@ fn a_removed_app_holds_up_no_request_of_the_new_one() {
         let creator = seller.creator.clone();
         let mut stranger = world.buyer("stranger").await;
         let mut late = world.buyer("late").await;
-        ended_with_removed_app(&world, &mut seller, &stranger, &orders).await;
+        ended_with_removed_app(&world, &mut seller, &stranger, &orders, false).await;
 
         let ids = [
             shop_order(&world, &creator, &stranger, "again", HOUR).await,
@@ -755,7 +765,7 @@ fn what_a_removed_app_owed_ends_once_the_new_one_has_read_everything() {
         let (mut seller, _, orders) = market(&world).await;
         let creator = seller.creator.clone();
         let stranger = world.buyer("stranger").await;
-        let ended = ended_with_removed_app(&world, &mut seller, &stranger, &orders).await;
+        let ended = ended_with_removed_app(&world, &mut seller, &stranger, &orders, true).await;
 
         for (day, path) in [(1, "/feed"), (2, "/records?collection")] {
             // An app lists its records again under each new certificate.
@@ -774,6 +784,40 @@ fn what_a_removed_app_owed_ends_once_the_new_one_has_read_everything() {
         for id in ended {
             assert_eq!(owed(&world, id).await, None);
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// The record that the new app can't open yet can be the one of that order. Until it can, this holds up
+/// nobody else.
+#[test]
+fn a_removed_app_owes_a_cancellation_until_the_new_one_can_open_the_record() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = shop_order(&world, &creator, &buyer, "order", HOUR).await;
+        orders.send(&creator).await.unwrap();
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        let damaged = damage_record(&world, &creator).await;
+        seller.remove(seller.app()).await;
+        world.connect_again(&mut seller).await;
+        cancel(&world, &creator, id).await;
+
+        for name in ["next", "last"] {
+            orders.give(&creator).await.unwrap();
+            assert_eq!(owed(&world, id).await.as_deref(), Some("cancellation"));
+            pass_pause(&world).await;
+            let next = shop_order(&world, &creator, &buyer, name, HOUR).await;
+            orders.send(&creator).await.unwrap();
+            assert_order(&world, next, "delivered", Some("proposed")).await;
+        }
+        repair_record(&world, &creator, damaged).await;
+        orders.give(&creator).await.unwrap();
+        assert_eq!(owed(&world, id).await, None);
+        let mut requests = buyer.requests().await;
+        requests.retain(|request| request.status == RequestStatus::Cancelled);
+        assert_eq!(references(&requests), ["order"]);
         world.database.cleanup().await;
     });
 }

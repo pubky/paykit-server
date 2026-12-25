@@ -9,7 +9,7 @@ use ed25519_dalek::SigningKey;
 use paykit_lib::{ConversionRate, PaymentConversion, PaymentRequestTerms};
 use paykit_lib_v02::{Label, bodies::PaymentProof};
 use paykit_sdk_v02::{
-    AttemptId, PaykitError, PaymentEndpointIdentifier, RequestDestination, RequestView,
+    AttemptId, Paykit, PaykitError, PaymentEndpointIdentifier, RequestDestination, RequestView,
 };
 use paykit_server::{
     application::{
@@ -34,6 +34,7 @@ use paykit_server::{
         MarketplacePreparationStore, PersistenceError, ProviderV2AtomicInvoiceInput,
         UndeliveredRequest, identity_key,
     },
+    seller_app::SellerAppError,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     workers::observer::{observe_marketplace_once_at, observe_once_at},
@@ -833,24 +834,41 @@ pub async fn pass_pause(world: &World) {
         .unwrap();
 }
 
-/// The app can't open its record of the seller's only request any more, and doesn't list it.
-pub async fn damage_record(world: &World, creator: &CreatorPubky) {
+/// The app can't open its record of the seller's only request any more, and doesn't list it. Returns
+/// the record's key and what it held.
+pub async fn damage_record(world: &World, creator: &CreatorPubky) -> ([u8; 32], Vec<u8>) {
     world.setups.feeds.close_idle(Duration::ZERO);
     let damaged = world.setups.feeds.with(creator, |paykit| {
         Box::pin(async move {
             Box::pin(paykit.receive(None)).await?;
-            let sale = paykit.payee_activity().await?.entries.remove(0);
-            let app = paykit.app_mut();
-            let unknown = Some(br#"{"v":99}"#.as_slice());
-            let write = app.held_record_op(&sale.record, unknown, Vec::new());
-            let write = write.await?;
-            app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
-                .await?;
+            let record = paykit.payee_activity().await?.entries.remove(0).record;
+            let held = paykit.app().shared_record(&record).await?.unwrap();
+            write_record(paykit, &record, br#"{"v":99}"#).await?;
             assert_eq!(paykit.payee_activity().await?.len(), 0);
-            Ok(())
+            Ok((record, held.content.value().unwrap().to_vec()))
         })
     });
-    damaged.await.unwrap();
+    damaged.await.unwrap()
+}
+
+/// The seller's app can open the `damaged` record again.
+pub async fn repair_record(world: &World, creator: &CreatorPubky, damaged: ([u8; 32], Vec<u8>)) {
+    let repaired = world.setups.feeds.with(creator, move |paykit| {
+        Box::pin(async move { write_record(paykit, &damaged.0, &damaged.1).await })
+    });
+    repaired.await.unwrap();
+}
+
+async fn write_record(
+    paykit: &mut Paykit,
+    record: &[u8; 32],
+    value: &[u8],
+) -> Result<(), SellerAppError> {
+    let app = paykit.app_mut();
+    let write = app.held_record_op(record, Some(value), Vec::new()).await?;
+    app.submit_batch(OpBatch::for_protocol("paykit").entry(write))
+        .await?;
+    Ok(())
 }
 
 /// Waits until this many of the server's statements wait for a lock.
