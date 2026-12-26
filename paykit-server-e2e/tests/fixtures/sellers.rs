@@ -788,6 +788,22 @@ pub fn stored_account(account: &Account) -> BitcoinAccount {
     }
 }
 
+/// Waits for something that nobody holds up.
+pub async fn soon<T>(what: &str, work: impl Future<Output = T>) -> T {
+    let work = tokio::time::timeout(Duration::from_secs(30), work).await;
+    work.unwrap_or_else(|_| panic!("{what} takes too long"))
+}
+
+/// Waits until so many requests were held back.
+pub async fn until_held_back(world: &World, requests: usize) {
+    let held_back = async {
+        while world.dispatch.held_back_now() < requests {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    soon("a request", held_back).await;
+}
+
 /// Runs `test` on a runtime with several threads, as the server's, whose stacks hold the SDK's
 /// futures in a debug build.
 pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'static) {

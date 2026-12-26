@@ -28,7 +28,7 @@ use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::UserConfirmed;
-use sellers::{Buyer, SellerWallet, World, run};
+use sellers::{Buyer, SellerWallet, World, run, soon, until_held_back};
 use time::OffsetDateTime;
 use tokio::{
     sync::{Notify, oneshot},
@@ -482,6 +482,53 @@ async fn send_unreachable(world: &World, orders: &Orders, creator: &CreatorPubky
     assert_eq!(world.dispatch.faults_left(), 0);
 }
 
+/// The app saves a request behind one that it has kept, without a try.
+#[test]
+fn a_request_behind_one_that_was_kept_goes_out_at_once() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let first = shop_order(&world, creator, &buyer, "first", HOUR).await;
+        send_unreachable(&world, &orders, creator).await;
+        assert_order(&world, first, "sending", None).await;
+        let second = shop_order(&world, creator, &buyer, "second", HOUR).await;
+        orders.send(creator).await.unwrap();
+        // The server hasn't read the feed since.
+        assert_eq!(references(&buyer.requests().await), ["first", "second"]);
+        orders.read(creator).await;
+        for id in [first, second] {
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller's Dispatch takes what the app has kept, but never answers.
+#[test]
+fn what_the_app_has_kept_goes_out_only_while_nobody_needs_the_app() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "first", HOUR).await;
+        send_unreachable(&world, &orders, creator).await;
+        world.dispatch.hold_back("POST", "/ops");
+        for (tried, name) in ["second", "third"].into_iter().enumerate() {
+            shop_order(&world, creator, &buyer, name, HOUR).await;
+            let sent = soon("an order", SellerOrders::send(&orders, creator)).await;
+            sent.unwrap();
+            until_held_back(&world, tried + 1).await;
+        }
+        world.dispatch.let_go();
+        let sent = orders.feeds().wait_until_sent();
+        soon("the end of sending", sent).await;
+        assert_eq!(
+            references(&buyer.requests().await),
+            ["first", "second", "third"]
+        );
+        world.database.cleanup().await;
+    });
+}
+
 /// Reads the seller's feed, which also sends what the app has kept, and tries what hasn't arrived.
 async fn next_round(orders: &Orders, creator: &CreatorPubky) {
     orders.read(creator).await;
@@ -492,7 +539,7 @@ async fn next_round(orders: &Orders, creator: &CreatorPubky) {
 
 /// The app keeps a request that its Dispatch doesn't take now, and saves the next one behind it.
 #[test]
-fn requests_that_the_app_has_kept_go_out_after_the_next_read() {
+fn requests_that_the_app_has_kept_count_as_delivered_after_the_next_read() {
     run(async |world| {
         let (seller, mut buyer, orders) = market(&world).await;
         let creator = &seller.creator;

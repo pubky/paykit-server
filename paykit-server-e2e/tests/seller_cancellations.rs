@@ -278,11 +278,14 @@ fn a_request_does_not_arrive_while_its_cancellation_is_tried_again() {
         assert_order(&world, delivered, "delivered", Some("proposed")).await;
         assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
 
-        // The app keeps the first cancellation, and saves the other one behind it.
+        // The app keeps the first cancellation, and saves the other one behind it. The next try
+        // comes at once, and fails as well.
         for id in [delivered, waiting] {
             cancel(&world, creator, id).await;
         }
-        world.dispatch.unreachable("POST", "/ops");
+        for _ in 0..2 {
+            world.dispatch.unreachable("POST", "/ops");
+        }
         orders.give(creator).await.unwrap();
         assert_eq!(world.dispatch.faults_left(), 0);
         for id in [delivered, waiting] {

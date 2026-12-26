@@ -18,7 +18,10 @@ use pubky_dispatch_client::{
     transport::BoxFuture,
 };
 use thiserror::Error;
-use tokio::{sync::Mutex, time::MissedTickBehavior};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard},
+    time::MissedTickBehavior,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -54,6 +57,8 @@ const UNREADABLE_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a seller gets no new orders once their Dispatch had no room for something. The next order
 /// after that tries again.
 const FULL_FOR: Duration = Duration::from_secs(10 * 60);
+/// How long work that has time waits before it looks again whether an app is free.
+const LET_OTHERS_GO: Duration = Duration::from_millis(100);
 /// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
 /// take 15 seconds.
 const FAILED_READS: u32 = 5;
@@ -104,6 +109,8 @@ struct OpenApp {
     /// What the app has read and couldn't put in its records for want of room. It tries that again at
     /// every read.
     without_room: HashSet<u64>,
+    /// A task waits for the app to be free, and then sends what it has kept.
+    sends_kept: bool,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
 }
@@ -119,6 +126,7 @@ impl OpenApp {
             recorded: Vec::new(),
             proven: HashMap::new(),
             without_room: HashSet::new(),
+            sends_kept: false,
             restoring: false,
         }
     }
@@ -127,6 +135,7 @@ impl OpenApp {
     fn is_done(&self) -> bool {
         !self.restoring
             && self.paykit.messages_to_send().is_empty()
+            && !self.paykit.kept_to_send()
             && !self.paykit.app().awaits_first_answers()
     }
 
@@ -326,13 +335,17 @@ impl SellerFeeds {
         Ok(result?)
     }
 
-    /// Begins to send what a use has queued, and to look up who has written to the app, each in a task
-    /// of its own.
+    /// Begins to send what a use has queued or kept, and to look up who has written to the app, each in
+    /// a task of its own.
     async fn begin_to_ask(
         self: &Arc<Self>,
         creator: &CreatorPubky,
         app: &mut OpenApp,
     ) -> Result<(), SellerAppError> {
+        if !app.restoring && !app.sends_kept && app.paykit.kept_to_send() {
+            app.sends_kept = true;
+            self.sendings.send_kept(self, creator);
+        }
         for work in app.paykit.work_due() {
             // Until it has caught up it could send something twice.
             if app.restoring && !work.looks_up() {
@@ -371,6 +384,40 @@ impl SellerFeeds {
             })
         })
         .await
+    }
+
+    /// Sends what the seller's app has kept behind something that their Dispatch hadn't answered, once
+    /// nobody needs the app.
+    ///
+    /// Whoever needs it meanwhile ends this, so nobody waits for a Dispatch that doesn't answer. It
+    /// begins again after them.
+    pub(crate) async fn send_kept(self: &Arc<Self>, creator: &CreatorPubky) {
+        let seat = self.free_seat(creator).await;
+        let sent = self.work_on(seat, creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                // An app that has been closed sends it with its next read.
+                let Some(app) = seat else {
+                    return Ok(());
+                };
+                app.sends_kept = false;
+                let (others, seller) = (Arc::clone(feeds), creator.clone());
+                let send = feeds.use_app(creator, seat, move |app| {
+                    Box::pin(async move {
+                        while app.paykit.kept_to_send() {
+                            tokio::select! {
+                                biased;
+                                () = others.until_needed(&seller) => break,
+                                sent = Box::pin(app.paykit.send_kept()) => sent?,
+                            }
+                        }
+                        Ok(())
+                    })
+                });
+                send.await
+            })
+        });
+        // What fails goes out with the next read.
+        let _ = sent.await;
     }
 
     /// Waits until everything that the uses so far have queued was tried, and everybody looked up who
@@ -909,9 +956,29 @@ impl SellerFeeds {
             + Send
             + 'static,
     {
+        let seat = self.seat(creator).lock_owned().await;
+        self.work_on(seat, creator, work).await
+    }
+
+    /// Like [`Self::on_seat`], with the app's `seat` taken already.
+    async fn work_on<T, W>(
+        self: &Arc<Self>,
+        mut seat: OwnedMutexGuard<Option<OpenApp>>,
+        creator: &CreatorPubky,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        T: Send + 'static,
+        W: for<'a> FnOnce(
+                &'a Arc<Self>,
+                &'a CreatorPubky,
+                &'a mut Option<OpenApp>,
+            ) -> BoxFuture<'a, Result<T, SellerFeedError>>
+            + Send
+            + 'static,
+    {
         let feeds = Arc::clone(self);
         let creator = creator.clone();
-        let mut seat = self.seat(&creator).lock_owned().await;
         // Reserved before the look, so that a server that stops now waits for this work.
         let (id, under_way) = self.work.reserve();
         let runtime = self.runtime.as_ref();
@@ -955,6 +1022,36 @@ impl SellerFeeds {
 
     fn seat(&self, creator: &CreatorPubky) -> Arc<Seat> {
         Arc::clone(lock(&self.seats).entry(creator.clone()).or_default())
+    }
+
+    /// Takes the seller's seat once nobody uses it or waits for it.
+    async fn free_seat(&self, creator: &CreatorPubky) -> OwnedMutexGuard<Option<OpenApp>> {
+        loop {
+            {
+                let mut seats = lock(&self.seats);
+                let seat = seats.entry(creator.clone()).or_default();
+                // Everybody takes a seat from this list, so nobody comes in between.
+                if Arc::strong_count(seat) == 1
+                    && let Ok(free) = Arc::clone(seat).try_lock_owned()
+                {
+                    return free;
+                }
+            }
+            tokio::time::sleep(LET_OTHERS_GO).await;
+        }
+    }
+
+    /// Ends once somebody else waits for the seller's app, which is in use, or once the server stops.
+    async fn until_needed(&self, creator: &CreatorPubky) {
+        loop {
+            let users = lock(&self.seats).get(creator).map_or(0, Arc::strong_count);
+            let runtime = self.runtime.as_ref();
+            // The list counts as well, and whoever uses the app now.
+            if users > 2 || runtime.is_some_and(|runtime| !runtime.admitting()) {
+                return;
+            }
+            tokio::time::sleep(LET_OTHERS_GO).await;
+        }
     }
 }
 
