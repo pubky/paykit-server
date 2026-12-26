@@ -13,7 +13,7 @@ use bdk_electrum::{
     bdk_core::{BlockId, CheckPoint, spk_client::SyncRequest},
     electrum_client::{Client, ConfigBuilder, ElectrumApi, Error as ElectrumError},
 };
-use bitcoin::{Address, Network, ScriptBuf, constants::genesis_block};
+use bitcoin::{Address, Network, OutPoint, ScriptBuf, Txid, constants::genesis_block};
 use time::OffsetDateTime;
 
 use crate::{
@@ -28,6 +28,9 @@ use crate::{
 /// How many addresses one request asks an Electrum server about.
 const HISTORY_BATCH: usize = 100;
 
+/// The coins that each transaction spends.
+pub type SpentCoins = HashMap<Txid, Vec<OutPoint>>;
+
 /// Production Electrum adapters are injected here. This boundary deliberately
 /// does not prescribe an Electrum wire protocol or invent payer messages.
 #[async_trait]
@@ -36,6 +39,15 @@ pub trait ElectrumPort: Send + Sync {
         &self,
         targets: &[ObservationTarget],
     ) -> Result<Vec<ObservedOutput>, ObserverError>;
+
+    /// The same with the coins that their transactions spend. One with a higher fee spends those of
+    /// the one that it replaces.
+    async fn payments(
+        &self,
+        targets: &[ObservationTarget],
+    ) -> Result<(Vec<ObservedOutput>, SpentCoins), ObserverError> {
+        Ok((self.observations(targets).await?, SpentCoins::new()))
+    }
 
     /// The addresses of these targets that somebody has paid to.
     async fn paid(&self, targets: &[ObservationTarget]) -> Result<HashSet<String>, ObserverError> {
@@ -120,6 +132,13 @@ impl ElectrumPort for ElectrumAdapter {
         &self,
         targets: &[ObservationTarget],
     ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        Ok(self.payments(targets).await?.0)
+    }
+
+    async fn payments(
+        &self,
+        targets: &[ObservationTarget],
+    ) -> Result<(Vec<ObservedOutput>, SpentCoins), ObserverError> {
         let client = self.client().await?;
         let network = self.network.clone();
         let targets = targets.to_vec();
@@ -168,7 +187,7 @@ fn observe_blocking(
     client: &BdkElectrumClient<Client>,
     network: &BitcoinNetwork,
     targets: &[ObservationTarget],
-) -> Result<Vec<ObservedOutput>, ObserverError> {
+) -> Result<(Vec<ObservedOutput>, SpentCoins), ObserverError> {
     let expected_network = network.as_bitcoin_network();
     let mut parsed_targets = Vec::with_capacity(targets.len());
     for target in targets {
@@ -229,11 +248,12 @@ fn observe_blocking(
         .map(|(address, script, _)| (script.clone(), address.as_str()))
         .collect::<HashMap<_, _>>();
     let mut seen_outpoints = HashSet::new();
-    let mut processed_txids = HashSet::new();
+    let mut spent = SpentCoins::new();
     let mut observations = Vec::new();
     for transaction in response.tx_update.txs {
         let txid = transaction.compute_txid();
-        if !processed_txids.insert(txid) {
+        let coins = transaction.input.iter().map(|input| input.previous_output);
+        if spent.insert(txid, coins.collect()).is_some() {
             continue;
         }
         let (confirmations, block_time) = confirmations_by_txid
@@ -274,7 +294,7 @@ fn observe_blocking(
             });
         }
     }
-    Ok(observations)
+    Ok((observations, spent))
 }
 
 fn map_electrum(error: ElectrumError) -> ObserverError {
@@ -304,8 +324,8 @@ pub async fn observe_once(
     targets: &[ObservationTarget],
 ) -> Result<usize, ObserverError> {
     let started_at = invoices.now().await.map_err(map_persistence)?;
-    let observations = port.observations(targets).await?;
-    let observations = validate_batch(observations, network, targets)?;
+    let (observations, spent) = port.payments(targets).await?;
+    let observations = validate_batch(observations, &spent, network, targets)?;
     invoices
         .apply_bitcoin_observation_batch(&observations, started_at)
         .await
@@ -320,7 +340,7 @@ pub async fn observe_marketplace_once(
     targets: &[ObservationTarget],
 ) -> Result<usize, ObserverError> {
     let observations = port.observations(targets).await?;
-    let observations = validate_batch(observations, network, targets)?;
+    let observations = validate_batch(observations, &SpentCoins::new(), network, targets)?;
     marketplace
         .apply_bitcoin_observation_batch(&observations)
         .await
@@ -336,7 +356,7 @@ pub async fn observe_marketplace_once_at(
     observed_at: OffsetDateTime,
 ) -> Result<usize, ObserverError> {
     let observations = port.observations(targets).await?;
-    let observations = validate_batch(observations, network, targets)?;
+    let observations = validate_batch(observations, &SpentCoins::new(), network, targets)?;
     marketplace
         .apply_bitcoin_observation_batch_at(&observations, observed_at)
         .await
@@ -362,8 +382,8 @@ async fn observe_once_with_clock(
     targets: &[ObservationTarget],
     clock: impl FnOnce() -> OffsetDateTime,
 ) -> Result<usize, ObserverError> {
-    let observations = port.observations(targets).await?;
-    let observations = validate_batch(observations, network, targets)?;
+    let (observations, spent) = port.payments(targets).await?;
+    let observations = validate_batch(observations, &spent, network, targets)?;
     invoices
         .apply_bitcoin_observation_batch_at(&observations, clock())
         .await
@@ -372,6 +392,7 @@ async fn observe_once_with_clock(
 
 fn validate_batch(
     observations: Vec<ObservedOutput>,
+    spent: &SpentCoins,
     network: &BitcoinNetwork,
     targets: &[ObservationTarget],
 ) -> Result<Vec<BitcoinObservationInput>, ObserverError> {
@@ -418,9 +439,11 @@ fn validate_batch(
                 return Err(ObserverError::InvalidObservation);
             }
             let outpoint = BitcoinOutpoint::from_bitcoin(output.outpoint);
+            let spent = spent.get(&output.outpoint.txid);
             Ok(BitcoinObservationInput {
                 address: output.address,
                 outpoint,
+                spent: spent.cloned().unwrap_or_default(),
                 observed_sats: output.sats,
                 confirmations: output.confirmations,
                 block_time: output.block_time,

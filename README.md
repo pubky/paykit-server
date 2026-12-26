@@ -158,6 +158,8 @@ that or until it has its confirmations:
   it. Besides its regular looks, the server looks once more right before each deadline.
 - Or it is in a block whose time isn't after the deadline. That covers a time in which the server or
   its Electrum server was down.
+- Or it has replaced such a payment. One whose fee was raised after the deadline counts like the one
+  it replaces, if it still pays the full amount.
 
 The `observed_at` of the evidence is the time at which the payment counted, never after the deadline.
 A payment in time that still waits for its `minimum_confirmations`, at least one, keeps the invoice

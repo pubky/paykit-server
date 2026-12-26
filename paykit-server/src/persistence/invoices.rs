@@ -339,6 +339,8 @@ struct BitcoinObservationV1 {
 pub(crate) struct BitcoinObservationInput {
     pub address: String,
     pub outpoint: BitcoinOutpoint,
+    /// The coins that its transaction spends, if the caller knows them.
+    pub spent: Vec<bitcoin::OutPoint>,
     pub observed_sats: u64,
     pub confirmations: u32,
     pub block_time: Option<OffsetDateTime>,
@@ -1111,6 +1113,7 @@ impl InvoiceStore {
                 &BitcoinObservationInput {
                     address: address.to_owned(),
                     outpoint: outpoint.clone(),
+                    spent: Vec::new(),
                     observed_sats,
                     confirmations,
                     block_time: None,
@@ -1211,6 +1214,7 @@ impl InvoiceStore {
         let BitcoinObservationInput {
             address,
             outpoint,
+            spent,
             observed_sats,
             confirmations,
             block_time,
@@ -1297,10 +1301,19 @@ impl InvoiceStore {
         } else {
             observed_at
         };
+        let coins: Vec<_> = spent
+            .iter()
+            .map(|coin| {
+                self.crypto
+                    .bitcoin_outpoint_lookup_hash(coin.to_string().as_bytes())
+            })
+            .map(|hash| hash.as_bytes().to_vec())
+            .collect();
         let in_time = amount_matched
             && (looked_in_time
                 || block_time.is_some_and(|mined_at| mined_at <= deadline)
-                || came_in_time(tx, invoice.id, outpoint_lookup_hash.as_bytes()).await?);
+                || came_in_time(tx, invoice.id, outpoint_lookup_hash.as_bytes()).await?
+                || replaces_one_in_time(tx, invoice.id, &coins).await?);
         let active = sqlx::query_as::<_, BitcoinObservationRow>(
             "SELECT id, invoice_id, marketplace_preparation_id,
                     observation_envelope, outpoint_lookup_hash,
@@ -1434,6 +1447,16 @@ impl InvoiceStore {
             )
             .bind(invoice.id)
             .bind(outpoint_lookup_hash.as_bytes().as_slice())
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+            sqlx::query(
+                "INSERT INTO invoice_timely_spent_coins (invoice_id, coin_lookup_hash)
+                 SELECT $1, UNNEST($2::bytea[])
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(invoice.id)
+            .bind(&coins)
             .execute(&mut **tx)
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
@@ -1984,6 +2007,24 @@ async fn came_in_time(
     )
     .bind(invoice)
     .bind(outpoint_lookup_hash)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| PersistenceError::Unavailable)
+}
+
+/// Whether a payment spends a coin that a full one in time has spent. Only one of the two can get into
+/// a block, so it takes the place of that one, with a higher fee.
+async fn replaces_one_in_time(
+    tx: &mut Transaction<'_, Postgres>,
+    invoice: Uuid,
+    coins: &[Vec<u8>],
+) -> Result<bool, PersistenceError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM invoice_timely_spent_coins
+         WHERE invoice_id = $1 AND coin_lookup_hash = ANY($2))",
+    )
+    .bind(invoice)
+    .bind(coins)
     .fetch_one(&mut **tx)
     .await
     .map_err(|_| PersistenceError::Unavailable)

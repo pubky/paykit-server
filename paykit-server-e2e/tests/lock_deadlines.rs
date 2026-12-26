@@ -27,7 +27,7 @@ use paykit_server::{
     config::BitcoinNetwork,
     domain::locks::{CreatorPubky, PubkyLockResource, parse_bundle_id},
     persistence::PaymentDrainStore,
-    workers::observer::{ElectrumPort, ObserverError, observe_once, observe_once_at},
+    workers::observer::{ElectrumPort, ObserverError, SpentCoins, observe_once, observe_once_at},
 };
 use running::Running;
 use sellers::{Buyer, SellerWallet, World, run};
@@ -70,6 +70,20 @@ impl Kind {
             Self::V2(minimum) => u32::from(minimum.max(1)),
             _ => 1,
         }
+    }
+
+    /// What the server tells of a payment in time that is in no block yet.
+    fn seen(self) -> Told {
+        match self {
+            Self::V1 | Self::V1Usdt => ("proposed", "detected", false),
+            // Without a proof, Locks sees the payment only once it is in a block.
+            Self::V2(_) | Self::V2Usdt => OPEN,
+        }
+    }
+
+    /// What it tells once that payment is gone. Without any confirmations it was enough.
+    fn gone(self) -> Told {
+        (OVER.0, OVER.1, matches!(self, Self::V2(0)))
     }
 }
 
@@ -247,12 +261,8 @@ fn a_payment_counts_if_the_server_saw_it_by_the_deadline() {
         look(&world, still + SECONDS, sent(&[&before, &at, &after])).await;
         assert_eq!(expired(&world).await, 6);
         for invoice in before.iter().chain(&at) {
-            let expected = match invoice.kind {
-                Kind::V1 | Kind::V1Usdt => ("proposed", "detected", false),
-                // Without a proof, Locks sees the payment only once it is in a block.
-                Kind::V2(_) | Kind::V2Usdt => OPEN,
-            };
-            assert_eq!(shop.told(&world, invoice).await, expected, "{invoice:?}");
+            let told = shop.told(&world, invoice).await;
+            assert_eq!(told, invoice.kind.seen(), "{invoice:?}");
         }
 
         for block in 1..=3 {
@@ -360,6 +370,180 @@ fn a_late_payment_never_takes_the_place_of_one_in_time() {
             late_confirmed_first,
         ];
         for invoice in asked.iter().flatten() {
+            assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// A payment, and the coins that it spends.
+type Payment = (ObservedOutput, Vec<OutPoint>);
+
+/// Shows these payments as Electrum does: also which ones are gone.
+struct Chain(Vec<Payment>);
+
+#[async_trait]
+impl ElectrumPort for Chain {
+    async fn observations(
+        &self,
+        targets: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        Ok(self.payments(targets).await?.0)
+    }
+
+    async fn payments(
+        &self,
+        targets: &[ObservationTarget],
+    ) -> Result<(Vec<ObservedOutput>, SpentCoins), ObserverError> {
+        let (mut shown, mut spent) = (Vec::new(), SpentCoins::new());
+        for target in targets {
+            let to_it = |(output, _): &&Payment| output.address == target.address();
+            let known = shown.len();
+            for (output, coins) in self.0.iter().filter(to_it) {
+                shown.push(output.clone());
+                spent.insert(output.outpoint.txid, coins.clone());
+            }
+            let Some(current) = target.current() else {
+                continue;
+            };
+            let mut found = shown[known..].iter();
+            if !found.any(|output| output.outpoint == current.outpoint()) {
+                shown.push(ObservedOutput {
+                    network: BitcoinNetwork::Regtest,
+                    address: target.address().to_owned(),
+                    outpoint: current.outpoint(),
+                    sats: current.sats(),
+                    confirmations: 0,
+                    block_time: None,
+                    present: false,
+                });
+            }
+        }
+        Ok((shown, spent))
+    }
+}
+
+/// Two servers look at the chain at this time.
+async fn look_twice(world: &World, at: OffsetDateTime, payments: &[&[Payment]]) {
+    let look = async || {
+        let (chain, network) = (Chain(payments.concat()), BitcoinNetwork::Regtest);
+        let invoices = invoices(world);
+        let targets = invoices.observation_targets_at(at).await.unwrap();
+        observe_once_at(&chain, &invoices, &network, &targets, at)
+            .await
+            .unwrap();
+    };
+    tokio::join!(look(), look());
+}
+
+/// Each of these payments spends these coins of its reader.
+fn spending(coins: &[u8], paid: Vec<ObservedOutput>) -> Vec<Payment> {
+    let coin = |&number: &u8| OutPoint::new(Txid::from_byte_array([number; 32]), 0);
+    let coins: Vec<_> = coins.iter().map(coin).collect();
+    let spends = |output| (output, coins.clone());
+    paid.into_iter().map(spends).collect()
+}
+
+/// The payment with the higher fee spends a coin of the one that it replaces. The server sees that
+/// one is gone and the other there in the same look, or in two.
+#[test]
+fn a_payment_whose_fee_was_raised_counts_like_the_one_it_replaces() {
+    for apart in [false, true] {
+        run(async move |world| {
+            let shop = Shop::open(&world).await;
+            let once = shop.ask(&world, &KINDS).await;
+            let twice = shop.ask(&world, &KINDS).await;
+            let another = shop.ask(&world, &KINDS).await;
+            let less = shop.ask(&world, &KINDS).await;
+            let deadline = an_hour_ago();
+            end_payment_at(&world, deadline).await;
+            let sent = |wallet, invoices: &[Invoice]| paid(wallet, invoices, 0, deadline);
+            let raise = [&once[..], &twice].concat();
+            let asked = [&raise[..], &another, &less].concat();
+            let first = spending(&[1], sent(1, &asked));
+            look_twice(&world, deadline - MINUTES, &[&first]).await;
+            look_twice(&world, deadline + 3 * MINUTES, &[&first]).await;
+            assert_eq!(expired(&world).await, 0);
+
+            let raised = spending(&[1, 2], sent(2, &raise));
+            let mut never = spending(&[3], sent(2, &another));
+            let mut too_little = sent(2, &less);
+            for output in &mut too_little {
+                output.sats -= 1;
+            }
+            never.extend(spending(&[1, 2], too_little));
+            let at = deadline + 10 * MINUTES;
+            if apart {
+                look_twice(&world, at, &[]).await;
+                assert_eq!(expired(&world).await, 24);
+            }
+            // What it has counted as ended stays so.
+            let ended = if apart { (0, 24) } else { (24, 0) };
+            assert_eq!(shop.drain(&world).await, ended);
+            look_twice(&world, at + SECONDS, &[&raised, &never]).await;
+            // The second time it spends only the coin that the first one added.
+            let raised_again = |confirmations, block_time| {
+                let once = paid(2, &once, confirmations, block_time);
+                let twice = paid(3, &twice, confirmations, block_time);
+                [spending(&[1, 2], once), spending(&[2, 4], twice)].concat()
+            };
+            let at = deadline + 20 * MINUTES;
+            look_twice(&world, at, &[&raised_again(0, at), &never]).await;
+            for invoice in &raise {
+                let expected = match invoice.kind {
+                    // What has expired needs its confirmations first.
+                    Kind::V2(1..) | Kind::V2Usdt if apart => ("proposed", "expired", false),
+                    kind => kind.seen(),
+                };
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, expected, "{invoice:?} {apart}");
+            }
+
+            for block in 1..=3 {
+                let time = at + 10 * MINUTES * block;
+                for (output, _) in &mut never {
+                    (output.confirmations, output.block_time) = (block, Some(time));
+                }
+                look_twice(&world, time, &[&raised_again(block, time), &never]).await;
+                for invoice in &raise {
+                    let expected = if block >= invoice.kind.blocks() {
+                        PAID
+                    } else if apart {
+                        ("accepted", "expired", false)
+                    } else {
+                        ("accepted", "confirmed", false)
+                    };
+                    let told = shop.told(&world, invoice).await;
+                    assert_eq!(told, expected, "{invoice:?} {apart} {block}");
+                }
+                for invoice in another.iter().chain(&less) {
+                    let told = shop.told(&world, invoice).await;
+                    assert_eq!(told, invoice.kind.gone(), "{invoice:?} {apart} {block}");
+                }
+            }
+            assert_eq!(shop.drain(&world).await, (0, 24));
+            world.database.cleanup().await;
+        });
+    }
+}
+
+/// The server has seen the first payment, and sees the other one only after the deadline.
+#[test]
+fn a_fee_raised_right_before_the_deadline_changes_nothing() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let asked = shop.ask(&world, &KINDS).await;
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        let first = spending(&[1], paid(1, &asked, 0, deadline));
+        look_twice(&world, deadline - 5 * SECONDS, &[&first]).await;
+        for (minutes, confirmations) in [(1, 0), (3, 0), (10, 1), (20, 2), (30, 3)] {
+            let at = deadline + minutes * MINUTES;
+            let raised = spending(&[1, 2], paid(2, &asked, confirmations, at));
+            look_twice(&world, at, &[&raised]).await;
+            assert_eq!(expired(&world).await, 0);
+        }
+        for invoice in &asked {
             assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
         }
         world.database.cleanup().await;
