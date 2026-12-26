@@ -165,8 +165,7 @@ fn targets_where(condition: &str) -> String {
          SELECT invoices.id AS invoice_id, creators.creator_lookup_hash,
                 invoices.payment_record_envelope, invoices.bitcoin_address_lookup_hash,
                 invoices.derivation_index_lookup_hash, observations.id AS observation_id,
-                observations.observation_envelope, observations.outpoint_lookup_hash,
-                observations.confirmations, observations.present
+                observations.observation_envelope, observations.outpoint_lookup_hash
          FROM invoices JOIN creators ON creators.id = invoices.creator_id
          LEFT JOIN bitcoin_observations AS observations
            ON observations.invoice_id = invoices.id AND observations.active
@@ -681,11 +680,10 @@ impl InvoiceStore {
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
         let rows = sqlx::query_as::<_, ObservationTargetRow>(&targets_where(&format!(
-            "(NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
-              OR {WATCHED_FOR_LOCKS})
-             AND NOT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints timely
-                 WHERE timely.invoice_id = invoices.id AND timely.outpoint_lookup_hash = observations.outpoint_lookup_hash
-                   AND observations.present AND observations.confirmations >= 6)"
+            "CASE WHEN EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
+             THEN {WATCHED_FOR_LOCKS}
+             ELSE NOT EXISTS (SELECT 1 FROM timely_payments
+                 WHERE order_id = invoices.id AND confirmations >= 6) END"
         )))
         .bind(observed_at)
         .fetch_all(&mut *tx)
@@ -775,21 +773,9 @@ impl InvoiceStore {
                     }
                     _ => return Err(PersistenceError::CorruptOrMissing),
                 };
-                if row.present == Some(true)
-                    && row.confirmations.is_some_and(|count| count >= 6)
-                    && current
-                        .as_ref()
-                        .is_some_and(|output| output.sats() >= destination.required_amount)
-                {
-                    return Ok(None);
-                }
-                Ok(Some(ObservationTarget::new(
-                    destination.address.clone(),
-                    current,
-                )))
+                Ok(ObservationTarget::new(destination.address.clone(), current))
             })
-            .collect::<Result<Vec<_>, _>>()
-            .map(|targets| targets.into_iter().flatten().collect())
+            .collect()
     }
 
     /// Checks durable invoice idempotency before mutable external validation.
@@ -2059,8 +2045,6 @@ struct ObservationTargetRow {
     payment_record_envelope: Vec<u8>,
     bitcoin_address_lookup_hash: Vec<u8>,
     derivation_index_lookup_hash: Vec<u8>,
-    confirmations: Option<i32>,
-    present: Option<bool>,
     observation_id: Option<Uuid>,
     observation_envelope: Option<Vec<u8>>,
     outpoint_lookup_hash: Option<Vec<u8>>,

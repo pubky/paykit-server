@@ -794,6 +794,42 @@ fn an_invoice_that_has_expired_can_turn_out_paid() {
     });
 }
 
+/// Its confirmations came after the deadline, and an earlier server had nothing to tell Locks then.
+#[test]
+fn an_invoice_that_an_earlier_server_has_settled_can_turn_out_paid() {
+    run(async |world| {
+        let (seller, reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        locks_order_v2(&world, creator, &reader, &lock, FIRST, 6).await;
+        orders.send(creator).await.unwrap();
+        let payment = Payment(1, &[(FIRST, AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        pass_deadlines(&world).await;
+        for statement in [
+            "UPDATE bitcoin_observations SET confirmations = 6, block_time = NOW()",
+            "UPDATE invoices
+             SET first_amount_matched_observed_at = NOW(),
+                 first_amount_matched_outpoint_lookup_hash = observation.outpoint_lookup_hash
+             FROM bitcoin_observations observation",
+        ] {
+            sqlx::query(statement)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+        }
+        for (watching, expected) in [
+            (1, ("accepted", "expired", false)),
+            (0, ("accepted", "confirmed", true)),
+        ] {
+            assert_eq!(told_v2(&world, creator, FIRST).await, expected);
+            assert_eq!(watched(&world).await, watching);
+            payment.seen(&world, Some(6), now()).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn a_drain_waits_for_the_payments_that_have_begun() {
     run(async |world| {

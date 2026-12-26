@@ -356,6 +356,10 @@ fn a_late_payment_never_takes_the_place_of_one_in_time() {
         ];
         let at = deadline + 10 * MINUTES;
         look(&world, at, shown.concat()).await;
+        for invoice in &late_confirmed_first {
+            let told = shop.told(&world, invoice).await;
+            assert_eq!(told, invoice.kind.seen(), "{invoice:?}");
+        }
         let shown = [
             paid(2, &late_known_first, 6, in_time),
             paid(1, &late_known_first, 1, late),
@@ -543,6 +547,31 @@ fn a_fee_raised_right_before_the_deadline_changes_nothing() {
             look_twice(&world, at, &[&raised]).await;
             assert_eq!(expired(&world).await, 0);
         }
+        for invoice in &asked {
+            assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The reader has paid twice, and the chain has lost the payment in time for a while.
+#[test]
+fn a_payment_in_time_that_comes_back_takes_the_place_of_a_late_one() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let asked = shop.ask(&world, &KINDS).await;
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        let at = deadline + 10 * MINUTES;
+        let in_time = |blocks| spending(&[1], paid(1, &asked, blocks, at + MINUTES));
+        let late = |blocks| spending(&[2], paid(2, &asked, blocks, at));
+        look_twice(&world, deadline - MINUTES, &[&in_time(0)]).await;
+        look_twice(&world, at, &[&late(6)]).await;
+        for invoice in &asked {
+            let told = shop.told(&world, invoice).await;
+            assert_eq!(told, invoice.kind.gone(), "{invoice:?}");
+        }
+        look_twice(&world, at + 10 * MINUTES, &[&in_time(3), &late(9)]).await;
         for invoice in &asked {
             assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
         }
