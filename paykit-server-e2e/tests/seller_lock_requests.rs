@@ -487,8 +487,10 @@ fn a_drain_waits_for_a_request_that_is_on_its_way() {
             assert_eq!(progress(&drain(&world, lock).await), (1, 0, false));
             assert_eq!(told(&world, &creator, bundle).await, "proposed");
             if bundle == FIRST {
-                // Nothing went out, and nothing does while the lock is drained.
+                // Nothing went out. The server finds that out with this read, and doesn't try it again.
                 world.setups.feeds.read(&creator).await.unwrap();
+                assert_order(&world, id, "permanently_failed", None).await;
+                assert!(requests.unsent(&creator).await.unwrap().is_empty());
                 orders.send(&creator).await.unwrap();
                 assert_order(&world, id, "permanently_failed", None).await;
             } else {
