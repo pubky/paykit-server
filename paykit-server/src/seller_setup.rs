@@ -13,12 +13,13 @@
 
 use std::{sync::Arc, time::Duration};
 
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::bip32::Xpub;
-use ed25519_dalek::VerifyingKey;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use paykit_lib_v02::{Label, scopes::check_own_certificate};
 use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
 use pubky::{
-    Capabilities, ClientId, GrantClaims, Keypair,
+    Capabilities, ClientId, GRANT_JWS_TYP, GrantClaims, Keypair,
     deep_links::{DeepLinkScheme, SigninGrantDeepLink, SigninGrantParams},
 };
 use pubky_dispatch_client::{
@@ -532,20 +533,39 @@ impl SellerSetup {
 }
 
 /// The grant in a relay message, if `creator` gave it to the key of this link. Whoever has seen the
-/// link can post there. The seller's Homeserver checks the signature.
+/// link can post there, so only the seller's signature shows whose it is.
 fn own_grant(
     message: Vec<u8>,
     creator: &CreatorPubky,
     client: &Keypair,
 ) -> Option<HomeserverGrant> {
     let grant = Zeroizing::new(String::from_utf8(message).ok()?);
+    let seller = identity_key(creator).ok()?;
+    check_signature(&grant, &VerifyingKey::from_bytes(&seller).ok()?)?;
     let claims = GrantClaims::decode(&grant).ok()?;
-    let own =
-        claims.iss.as_bytes() == &identity_key(creator).ok()? && claims.cnf == client.public_key();
+    let own = claims.iss.as_bytes() == &seller && claims.cnf == client.public_key();
     own.then(|| HomeserverGrant {
         grant,
         client_key: Zeroizing::new(client.secret()),
     })
+}
+
+/// `None` unless `grant` is a Pubky grant that `signer` has signed. [`GrantClaims::decode`] doesn't look
+/// at that.
+fn check_signature(grant: &str, signer: &VerifyingKey) -> Option<()> {
+    #[derive(Deserialize)]
+    struct Header {
+        alg: String,
+        typ: String,
+    }
+    let (signed, signature) = grant.rsplit_once('.')?;
+    let (header, _) = signed.split_once('.')?;
+    let header: Header = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(header).ok()?).ok()?;
+    if header.alg != "EdDSA" || header.typ != GRANT_JWS_TYP {
+        return None;
+    }
+    let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
+    signer.verify(signed.as_bytes(), &signature).ok()
 }
 
 /// Buyers see the label, so it says nothing. It is random because the seller's apps on two
@@ -591,7 +611,7 @@ mod tests {
     };
     use ed25519_dalek::{Signer as _, SigningKey};
     use paykit_lib_v02::scopes::permissions_for;
-    use pubky::{GRANT_JWS_TYP, GrantId};
+    use pubky::GrantId;
     use pubky_dispatch_client::{
         clock::TestClock,
         testing::{
@@ -878,27 +898,58 @@ mod tests {
     fn a_grant_counts_only_from_the_seller_and_for_the_key_of_the_link() {
         let [seller, other, client] = [1, 2, 3].map(|key| Keypair::from_secret(&[key; 32]));
         let creator = parse_creator(&seller.public_key().to_string()).unwrap();
-        let grant = |by: &Keypair, to: &Keypair| {
-            let claims = GrantClaims {
-                iss: by.public_key(),
-                client_id: ClientId::new("paykit.server").unwrap(),
-                caps: Vec::new(),
-                cnf: to.public_key(),
-                jti: GrantId::generate(),
-                iat: 1,
-                exp: 2,
-            };
-            claims.sign(by, GRANT_JWS_TYP)
+        let claims = |from: &Keypair, to: &Keypair| GrantClaims {
+            iss: from.public_key(),
+            client_id: ClientId::new("paykit.server").unwrap(),
+            caps: Vec::new(),
+            cnf: to.public_key(),
+            jti: GrantId::generate(),
+            iat: 1,
+            exp: 2,
         };
+        let grant = |by: &Keypair, to: &Keypair| claims(by, to).sign(by, GRANT_JWS_TYP);
         let own = grant(&seller, &client);
         let kept = own_grant(own.clone().into(), &creator, &client).unwrap();
         assert_eq!((&*kept.grant, *kept.client_key), (&own, client.secret()));
-        for refused in [
-            grant(&other, &client),
-            grant(&seller, &other),
-            "grant".to_owned(),
+
+        let with_header = |header: serde_json::Value| {
+            let header = URL_SAFE_NO_PAD.encode(header.to_string());
+            let payload = own.split('.').nth(1).unwrap();
+            let signed = format!("{header}.{payload}");
+            let signature = seller.sign(signed.as_bytes()).to_bytes();
+            format!("{signed}.{}", URL_SAFE_NO_PAD.encode(signature))
+        };
+        let right = with_header(serde_json::json!({ "alg": "EdDSA", "typ": "pubky-grant" }));
+        assert!(own_grant(right.into(), &creator, &client).is_some());
+        let (signed, signature) = own.rsplit_once('.').unwrap();
+        let mut changed = URL_SAFE_NO_PAD.decode(signature).unwrap();
+        changed[0] ^= 1;
+        for (refused, label) in [
+            (grant(&other, &client), "from somebody else"),
+            (grant(&seller, &other), "for another key"),
+            ("grant".to_owned(), "no grant"),
+            (
+                claims(&seller, &client).sign(&other, GRANT_JWS_TYP),
+                "signed by somebody else",
+            ),
+            (
+                format!("{signed}.{}", URL_SAFE_NO_PAD.encode(changed)),
+                "a changed signature",
+            ),
+            (format!("{signed}."), "no signature"),
+            (
+                claims(&seller, &client).sign(&seller, "pubky-pop"),
+                "signed as something else",
+            ),
+            (
+                with_header(serde_json::json!({ "alg": "none", "typ": "pubky-grant" })),
+                "another algorithm",
+            ),
         ] {
-            assert!(own_grant(refused.into(), &creator, &client).is_none());
+            assert!(
+                own_grant(refused.into(), &creator, &client).is_none(),
+                "{label}"
+            );
         }
     }
 

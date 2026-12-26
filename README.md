@@ -1007,10 +1007,11 @@ app. Every key and value is encrypted with the
 deployment master key and bound to its row, app and Creator.
 
 `seller_apps` also keeps, encrypted in the same way, the Pubky grant that Bitkit
-sends after an approval and the secret key that it names. With both, the server
-could read and write the folders that its setup link asks for on the seller's
-Homeserver. It doesn't use them yet. The grant of a later approval replaces them,
-and they are deleted when the seller removes the app.
+sends after an approval and the secret key that it names. It takes only a grant
+that the seller has signed. With both, the server could read and write the folders
+that its setup link asks for on the seller's Homeserver. It doesn't use them yet.
+The grant of a later approval replaces them, and they are deleted when the seller
+removes the app.
 
 This state contains private keys and messages, and Paykit deletes parts of it on
 purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum removes
