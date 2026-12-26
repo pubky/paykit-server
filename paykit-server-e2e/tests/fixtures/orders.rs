@@ -594,8 +594,8 @@ pub async fn market(world: &World) -> (SellerWallet, Buyer, Orders) {
 }
 
 /// Whether the seller's Dispatch lets a buyer write to them.
-pub async fn is_let_in(world: &World, creator: &CreatorPubky, buyer: &Buyer) -> bool {
-    let list = world.setups.feeds.with(creator, |paykit| {
+pub async fn is_let_in(feeds: &Arc<SellerFeeds>, creator: &CreatorPubky, buyer: &Buyer) -> bool {
+    let list = feeds.with(creator, |paykit| {
         let list = async move { paykit.app_mut().allow_list().await };
         Box::pin(async move { Ok(list.await.map_err(PaykitError::from)?) })
     });

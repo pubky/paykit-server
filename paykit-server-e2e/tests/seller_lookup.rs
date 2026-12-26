@@ -275,11 +275,14 @@ fn a_buyer_whom_a_crash_kept_out_is_let_in_after_it() {
         let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
         crash_while_sending(&world, creator, id).await;
         let orders = restarted(&world);
-        orders.feeds().read(creator).await.unwrap();
-        orders.send(creator).await.unwrap();
+        orders.read(creator).await;
+        let undelivered = orders.feeds().host().requests().undelivered(creator).await;
+        orders
+            .send_again(creator, undelivered.unwrap())
+            .await
+            .unwrap();
         assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
-        world.setups.feeds.close_idle(Duration::ZERO);
-        assert!(is_let_in(&world, creator, &stranger).await);
+        assert!(is_let_in(orders.feeds(), creator, &stranger).await);
 
         stranger.allow(&seller).await;
         world.dispatch.advance_ms(60_000);
