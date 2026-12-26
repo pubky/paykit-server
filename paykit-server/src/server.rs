@@ -1670,6 +1670,8 @@ async fn deadline_observer_loop(workers: Arc<WorkerComponents>, runtime: Arc<Run
             }
         });
     }
+    // The next server would begin too late.
+    while looks.join_next().await.is_some() {}
 }
 
 /// Longest any one Pubky HTTP request may take. An SDK call that writes

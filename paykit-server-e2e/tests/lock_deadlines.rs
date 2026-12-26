@@ -680,7 +680,8 @@ impl ElectrumPort for LastMoment {
 }
 
 /// The server's other looks can be too far apart for a payment in the last seconds. And the next
-/// deadline can come while Electrum still answers for this one.
+/// deadline can come while Electrum still answers for this one. Here the server stops before both
+/// answers are there.
 #[test]
 fn a_running_server_looks_once_more_right_before_each_deadline() {
     run(async |world| {
@@ -715,7 +716,7 @@ fn a_running_server_looks_once_more_right_before_each_deadline() {
         .execute(world.database.pool())
         .await
         .unwrap();
-        tokio::time::sleep(Duration::from_secs(15)).await;
+        tokio::time::sleep(Duration::from_millis(12_500)).await;
         server.stop().await;
         let in_time: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM invoice_timely_amount_matched_outpoints")
