@@ -375,7 +375,7 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app or taking a right from it that it needs. Only a question without an asset gets this answer.
 - `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
 
-A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, and otherwise once a day, so it can take a day until a removed app shows here. The seller can also give the app its rights back in their wallet: the server looks for that every minute, so the status is `ready` again soon after. `prepare` always reads the feed first.
+A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, or a week if it is for a lock, and otherwise once a day, so it can take a day until a removed app shows here. The seller can also give the app its rights back in their wallet: the server looks for that every minute, so the status is `ready` again soon after. `prepare` always reads the feed first.
 
 ### Setup iframe
 
@@ -1106,7 +1106,7 @@ deadline has passed. After the restart that date no longer changes:
 SELECT max(deadline) FROM invoice_provider_v2 WHERE asset = 'USDT';
 ```
 
-Leave some hours more for proofs that arrive late.
+Leave a week more for proofs that arrive late.
 
 With `[usdt]`, every setup link also asks for the seller's USDT address, see
 [Setup iframe](#setup-iframe).
@@ -1195,9 +1195,10 @@ a five-second snapshot across payments; receipts and their canonical blocks are 
 Confirmations are Arbitrum L2 block counts; Locks must choose an asset-appropriate acceptance
 policy, not assume Bitcoin timing.
 
-A proof can also arrive after the deadline, for example if the Reader's Bitkit was offline. The
-server waits for it for one more day, and the Reader gets their receipt. Locks has ended the
-purchase by then.
+A proof can also arrive after the deadline, for example if the Reader's Bitkit was offline. The time
+of the transfer's block decides whether it came in time. For a week after the deadline the server
+reads the Creator's feed often for that, for one day if the lock has been drained, and once a day
+after that. An invoice that has expired by then becomes paid.
 
 No public transaction-hash submission API is added. Proofs must arrive through
 Paykit's authenticated request flow. Address sharing is not proof of a purchase.

@@ -36,6 +36,8 @@ const FIRST: &str = "000G40R40M30E209185GR38E1W";
 const SECOND: &str = "000G40R40M30E209185GR38E20";
 const THIRD: &str = "000G40R40M30E209185GR38E24";
 const FOURTH: &str = "000G40R40M30E209185GR38E28";
+const FIFTH: &str = "000G40R40M30E209185GR38E2C";
+const SIXTH: &str = "000G40R40M30E209185GR38E2G";
 
 /// What Locks hears about an invoice: the states of its request and of its payment, and whether a
 /// transfer has a confirmation, is large enough, and came in time.
@@ -521,8 +523,68 @@ fn a_proof_that_comes_after_the_deadline_still_counts() {
     }
 }
 
-/// From a day after the deadline on, the server follows the creator's feed only if something else is
-/// open. It still reads every feed once a day.
+/// The time of the block decides, however long the reader's app was offline.
+#[test]
+fn a_transfer_counts_by_the_time_of_its_block() {
+    for later in [
+        time::Duration::minutes(3),
+        time::Duration::hours(1),
+        time::Duration::days(1),
+    ] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            let bundles = [[FIRST, SECOND, THIRD], [FOURTH, FIFTH, SIXTH]];
+            for bundle in bundles[0] {
+                shop.ask(&world, bundle).await;
+            }
+            for bundle in bundles[1] {
+                shop.ask_v2(&world, bundle).await;
+            }
+            let deadline = (now() - later).replace_nanosecond(0).unwrap();
+            end_payment_at(&world, deadline).await;
+            invoices(&world).observation_targets().await.unwrap();
+            let ended = ("proposal_expired", "expired", None);
+            let second = time::Duration::SECOND;
+            let times = [deadline - second, deadline, deadline + second];
+            let expected = [PAID, PAID, expired(Some((true, true, false)))];
+            for bundles in bundles {
+                for ((bundle, time), expected) in bundles.into_iter().zip(times).zip(expected) {
+                    assert_eq!(shop.told(&world, bundle).await, ended);
+                    let transfer = shop.transfer(bundle, PRICE, time).await;
+                    shop.report(&world, bundle, transfer).await;
+                    // Two servers can look during a restart, and one looks again.
+                    for _ in 0..2 {
+                        tokio::join!(shop.look(&world), shop.look(&world));
+                        shop.credit().await;
+                    }
+                    assert_eq!(shop.told(&world, bundle).await, expected, "{later} {time}");
+                }
+            }
+            world.database.cleanup().await;
+        });
+    }
+}
+
+/// The server reads the feed of a creator soon for that time, also if nothing else is open.
+#[test]
+fn the_server_waits_a_week_for_the_proof_of_a_payment_for_a_lock() {
+    run(async |world| {
+        let mut shop = Shop::open(&world).await;
+        let creator = shop.creator.creator.clone();
+        shop.ask(&world, FIRST).await;
+        shop.pay_offline(&world, FIRST).await;
+        let requests = world.setups.feeds.host().requests();
+        for (days, waits) in [(6, true), (8, false)] {
+            end_payment_at(&world, now() - time::Duration::days(days)).await;
+            invoices(&world).observation_targets().await.unwrap();
+            assert_eq!(requests.has_work(&creator).await.unwrap(), waits, "{days}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// From a day after the deadline on, the server follows the feed of a creator who has given up the
+/// lock only if something else is open. It still reads every feed once a day.
 #[test]
 fn a_proof_that_comes_days_after_the_deadline_counts_with_the_next_daily_read() {
     run(async |world| {
