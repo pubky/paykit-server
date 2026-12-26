@@ -569,6 +569,21 @@ impl SellerFeeds {
         .await
     }
 
+    /// Like [`Self::read`], but fails if the seller's Dispatch doesn't answer by the time the app is
+    /// free, see [`Self::check_answers`]. Returns whether that was all of the feed.
+    pub(crate) async fn read_if_answered(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+    ) -> Result<bool, SellerFeedError> {
+        self.on_seat(creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                feeds.check_answers(creator)?;
+                Ok(feeds.read_app(creator, seat).await?.0)
+            })
+        })
+        .await
+    }
+
     /// Fails as a request without an answer does if the seller's Dispatch gave their app none the last
     /// time.
     ///
@@ -576,9 +591,9 @@ impl SellerFeeds {
     /// the seller has let in. So until it answers, a new try would get nowhere, and only keep the app
     /// from the seller's orders until the request's time limit. [`Self::follow`] goes on asking, without
     /// the app.
-    pub(crate) fn check_answers(&self, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+    pub(crate) fn check_answers(&self, creator: &CreatorPubky) -> Result<(), SellerAppError> {
         match self.host.unanswered(creator) {
-            Some(error) => Err(SellerAppError::from(AppError::Transport(error)).into()),
+            Some(error) => Err(AppError::Transport(error).into()),
             None => Ok(()),
         }
     }
@@ -624,7 +639,7 @@ impl SellerFeeds {
         if newest.is_some_and(|newest| newest.generation() > generation) {
             return Ok(());
         }
-        self.check_answers(creator)
+        Ok(self.check_answers(creator)?)
     }
 
     async fn read_app(
