@@ -1993,6 +1993,10 @@ async fn direct_observation_persists_replacement_reorg_and_six_confirmation_fina
         .await
         .unwrap();
     store
+        .apply_bitcoin_observation(&address, &persisted_outpoint("rbf-old"), 100, 0, false)
+        .await
+        .unwrap();
+    store
         .apply_bitcoin_observation(&address, &persisted_outpoint("rbf-new"), 101, 0, true)
         .await
         .unwrap();
