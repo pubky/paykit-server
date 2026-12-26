@@ -1075,8 +1075,8 @@ async fn provider_v2_create_is_atomic_replayable_and_cross_version_closed() {
         .await
         .unwrap()
         .unwrap();
-    // The payment deadline has passed by now, and nobody has paid.
-    assert_eq!(status.request_state.as_str(), "proposal_expired");
+    // The payment deadline has passed by now, and the server can still learn of a payment in time.
+    assert_eq!(status.request_state.as_str(), "proposed");
     assert_eq!(status.payment_state, "undetected");
     assert_eq!(status.deadline, deadline);
     assert!(status.current_sample.is_none());

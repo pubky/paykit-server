@@ -139,7 +139,7 @@ It withdraws at once the requests that nobody has accepted or paid yet, and thei
 that as soon as the Creator's app can tell them. A payment that a Reader has already made still counts
 until the deadline, however the server learns of it. So a withdrawn request stays `proposed`, and the
 drain is `active` until each request that may have gone out is paid or declined, or its deadline has
-passed. One that hasn't gone out never does, and is `canceled`. A provider-v2 invoice is paid once a
+passed two minutes ago. One that hasn't gone out never does, and is `canceled`. A provider-v2 invoice is paid once a
 full payment that came in time has its `minimum_confirmations`, also if it gets them after the
 deadline. Exact replay of an included provider-v2 invoice remains valid. Operational drain cleanup
 keeps this provider-v2 tombstone while preserving the existing v1 generation boundary.
@@ -150,11 +150,22 @@ BTC keeps the bounded latest factual sample plus immutable first
 threshold-satisfying evidence. USDT adds independent `bitcoin` and
 `usdt_arbitrum` rail evidence from the canonical payment-status projection, both `null`
 while the request is `proposed`.
-Threshold zero still requires a detected amount-matched output. Evidence observed exactly at the
-deadline is timely; later replacement, disappearance, reorg, or confirmation
-decrease may change `current_sample` but never rewrites first evidence. A payment that came in
-time is watched after the deadline too, until it has its `minimum_confirmations`, at least one, or
-is gone. Only then is `payment_state` `expired`: confirmations after the deadline are no evidence.
+Threshold zero still requires a detected amount-matched output. Later replacement, disappearance,
+reorg, or confirmation decrease may change `current_sample` but never rewrites first evidence.
+A Bitcoin payment counts if it came by the deadline, however long it takes until the server knows
+that or until it has its confirmations:
+
+- A look at Electrum shows it that began by the deadline and was answered within two seconds after
+  it. Besides its regular looks, the server looks once more right before each deadline.
+- Or it is in a block whose time isn't after the deadline. That covers a time in which the server or
+  its Electrum server was down.
+
+The `observed_at` of the evidence is the time at which the payment counted, never after the deadline.
+A payment in time that still waits for its `minimum_confirmations`, at least one, shows in
+`current_sample` also after the deadline. Without one, `payment_state` is `expired` from two minutes
+after the deadline on. That can still change: the server watches the address for a week, and an
+expired invoice becomes paid once such a payment has its confirmations. A payment that came late
+stays late, however many it gets.
 The status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
 
 Marketplace prepare and activate carry one request for every asset the buyer may pay
@@ -693,7 +704,7 @@ What becomes of the orders:
 
 | In the copy | After |
 | --- | --- |
-| A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain, and that counts as in time only if the server first sees it before the deadline, as after any other downtime. |
+| A request that went out | Goes on. The server reads again what the buyer has answered since. It finds a payment on the chain. For the Shop that counts as in time only if the server first sees it before the deadline, and for Locks also if its block is from before the deadline, as after any other downtime. |
 | A request that hadn't gone out | Doesn't go out any more. If it did after the copy was made, the server finds it in the Creator's app and goes on with it, but its `proposal_delivery_state` stays `pending` until the buyer answers. Otherwise the order ends. |
 | A prepared order | Is voided. |
 | A USDT payment that isn't credited yet | Waits for every other Creator with the same USDT address to be restored: only their app knows whether the transfer has paid them since the copy. Until then the order stays `detected`, and can't expire or be canceled. If one of them still isn't restored one day after its payment deadline, the order stays unpaid and shows the transfer with `seller_disconnected`, so the seller decides. A Creator who has removed the shop's app, or took this address only after the copy, isn't waited for. |
@@ -941,9 +952,10 @@ canonical receipt and the RPC finalized block. Amounts and confirmation counts
 are never combined across rails.
 
 A request is `accepted` once the Reader's proof of payment has arrived, or once a full payment
-that came in time is in a block, with or without a proof. Until the payment deadline a request
-without either stays `proposed`, because a payment that began in time can still show up, also after a
-drain has withdrawn the request. What the Reader declined stays `rejected`. What the Creator's side
+that came in time is in a block, with or without a proof. Until two minutes after the payment
+deadline a request without either stays `proposed`, because a payment in time can still show up, also
+after a drain has withdrawn the request. If one shows up only later, `proposal_expired` and `expired`
+change to `accepted` and `confirmed`, so Locks can ask again. What the Reader declined stays `rejected`. What the Creator's side
 withdrew for another reason, or before it went out, stays `canceled`.
 
 In USDT, an invoice is paid once Paykit has credited the transfer to it. Until then

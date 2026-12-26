@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use orders::{
-    AMOUNT, HOUR, Orders, Payment, ask, invoices, lock, locks_usdt_order, locks_usdt_order_v2,
-    market, now, pass_pause, pay_with, receipted, usdt_order,
+    AMOUNT, HOUR, Orders, Payment, ask, end_payment_at, invoices, lock, locks_usdt_order,
+    locks_usdt_order_v2, market, now, pass_pause, pay_with, receipted, usdt_order,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
@@ -74,18 +74,24 @@ impl Shop {
         }
     }
 
-    /// Sends the reader the request of a new invoice.
+    /// Sends the reader the request of a new invoice. It is as if they had it for half an hour
+    /// already.
     async fn ask(&self, world: &World, bundle: &str) {
         let creator = &self.creator.creator;
         locks_usdt_order(world, creator, &self.reader, &self.lock, bundle).await;
-        self.orders.send(creator).await.unwrap();
+        self.send(world).await;
     }
 
     /// As [`Self::ask`], with a deadline that Locks sets.
     async fn ask_v2(&self, world: &World, bundle: &str) {
         let creator = &self.creator.creator;
         locks_usdt_order_v2(world, creator, &self.reader, &self.lock, bundle).await;
-        self.orders.send(creator).await.unwrap();
+        self.send(world).await;
+    }
+
+    async fn send(&self, world: &World) {
+        self.orders.send(&self.creator.creator).await.unwrap();
+        end_payment_at(world, now() + HOUR / 2).await;
     }
 
     async fn transfer(&mut self, reference: &str, units: u64, time: OffsetDateTime) -> Transfer {
@@ -102,18 +108,18 @@ impl Shop {
         feeds.read(&self.creator.creator).await.unwrap();
     }
 
-    /// The reader pays now.
+    /// The reader has paid.
     async fn pay(&mut self, world: &World, reference: &str) {
-        let transfer = self.transfer(reference, PRICE, now()).await;
+        let transfer = self.transfer(reference, PRICE, earlier()).await;
         self.report(world, reference, transfer).await;
     }
 
-    /// The reader pays now, and their app reports it only once it is online again. The creator's app
-    /// hasn't read yet that they accepted.
+    /// The reader has paid, and their app reports it only once it is online again. The creator's
+    /// app hasn't read yet that they accepted.
     async fn pay_offline(&mut self, world: &World, reference: &str) {
         let request = request_of(&mut self.reader, reference).await;
         let (payer, address) = (Account::new(1), account_of(&request));
-        let transfer = self.arbitrum.transfer(&payer, address, PRICE, now());
+        let transfer = self.arbitrum.transfer(&payer, address, PRICE, earlier());
         let creator = self.creator.identity.public();
         let proof = payer.proof(&self.reader.app.identity(), &creator, transfer);
         world.rail.set_next_proof(proof);
@@ -165,28 +171,19 @@ async fn told(world: &World, creator: &CreatorPubky, bundle: &str) -> Told {
     )
 }
 
-/// The payment window of every invoice so far ends now, and the server notices that.
+/// A time at which readers paid, before [`end_payment`] ends the payment window.
+fn earlier() -> OffsetDateTime {
+    now() - 10 * time::Duration::MINUTE
+}
+
+/// The payment window of every invoice so far ended three minutes ago, after which the server
+/// says that it is over.
 async fn end_payment(world: &World) {
-    let mut change = world.database.pool().begin().await.unwrap();
-    for statement in [
-        "CREATE TEMPORARY TABLE sooner ON COMMIT DROP AS
-         SELECT id, payment_deadline - clock_timestamp() AS time_left FROM invoices",
-        "UPDATE invoices
-         SET invoice_created_at = invoice_created_at - time_left,
-             proposal_expires_at = proposal_expires_at - time_left,
-             payment_deadline = payment_deadline - time_left
-         FROM sooner WHERE sooner.id = invoices.id",
-        "UPDATE invoice_provider_v2
-         SET proposal_expires_at = proposal_expires_at - time_left, deadline = deadline - time_left
-         FROM sooner WHERE sooner.id = invoice_id",
-    ] {
-        sqlx::query(statement).execute(&mut *change).await.unwrap();
-    }
-    change.commit().await.unwrap();
+    end_payment_at(world, now() - 3 * time::Duration::MINUTE).await;
     invoices(world).observation_targets().await.unwrap();
 }
 
-/// A day later the server waits for no proof any more.
+/// A day later no invoice waits for a transfer any more.
 async fn end_waiting(world: &World) {
     sqlx::query("UPDATE outbox SET usdt_proof_until = NOW()")
         .execute(world.database.pool())
@@ -328,7 +325,7 @@ fn an_invoice_expires_when_its_transfer_does_not_pay_it() {
         for bundle in [FIRST, SECOND] {
             shop.ask(&world, bundle).await;
         }
-        let too_small = shop.transfer(FIRST, PRICE - 1, now()).await;
+        let too_small = shop.transfer(FIRST, PRICE - 1, earlier()).await;
         shop.report(&world, FIRST, too_small).await;
         let too_late = now() + 2 * HOUR;
         let too_late = shop.transfer(SECOND, PRICE, too_late).await;
@@ -494,8 +491,7 @@ fn a_transfer_that_nobody_can_credit_any_more_opens_no_lock() {
     });
 }
 
-/// The reader's app can have been offline. Locks has ended the purchase by then, and the creator
-/// has the money, so the reader gets their receipt. A drain has ended with the deadline.
+/// The reader's app can have been offline. A drain has ended with the deadline.
 #[test]
 fn a_proof_that_comes_after_the_deadline_still_counts() {
     for drained in [false, true] {
@@ -503,7 +499,7 @@ fn a_proof_that_comes_after_the_deadline_still_counts() {
             let mut shop = Shop::open(&world).await;
             let creator = shop.creator.creator.clone();
             shop.ask(&world, FIRST).await;
-            let transfer = shop.transfer(FIRST, PRICE, now()).await;
+            let transfer = shop.transfer(FIRST, PRICE, earlier()).await;
             if drained {
                 assert_eq!(shop.drain(&world).await, (1, 0));
             }

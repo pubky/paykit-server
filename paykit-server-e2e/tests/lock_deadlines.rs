@@ -1,0 +1,508 @@
+//! Which Bitcoin payments for a lock count: those made by the deadline of their invoice, however
+//! long it takes until the server knows that, or until they have their confirmations.
+#![recursion_limit = "256"]
+
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use bitcoin::{
+    OutPoint, Txid,
+    hashes::{Hash, sha256},
+};
+use common::marketplace_rig::Batch;
+use orders::{
+    AMOUNT, HOUR, Orders, address, end_payment_at, invoices, lock, locks_order, locks_order_v2,
+    locks_usdt_order, locks_usdt_order_v2, market, now,
+};
+use paykit_server::{
+    application::payment_request_status::PaymentRequestStatusOperations,
+    bitcoin::{ObservationTarget, ObservedOutput},
+    config::BitcoinNetwork,
+    domain::locks::{CreatorPubky, PubkyLockResource, parse_bundle_id},
+    persistence::PaymentDrainStore,
+    workers::observer::{ElectrumPort, ObserverError, observe_once, observe_once_at},
+};
+use running::Running;
+use sellers::{Buyer, SellerWallet, World, run};
+use time::OffsetDateTime;
+
+mod common;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/running.rs"]
+mod running;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+const SECONDS: time::Duration = time::Duration::SECOND;
+const MINUTES: time::Duration = time::Duration::MINUTE;
+
+/// The invoices that can be paid in Bitcoin: of both kinds, and with and without USDT next to it.
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    V1,
+    V1Usdt,
+    /// With the confirmations that Locks asks for.
+    V2(u8),
+    V2Usdt,
+}
+
+const KINDS: [Kind; 6] = [
+    Kind::V1,
+    Kind::V1Usdt,
+    Kind::V2(0),
+    Kind::V2(1),
+    Kind::V2(3),
+    Kind::V2Usdt,
+];
+
+impl Kind {
+    /// The blocks after which a payment gives access.
+    fn blocks(self) -> u32 {
+        match self {
+            Self::V2(minimum) => u32::from(minimum.max(1)),
+            _ => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Invoice {
+    kind: Kind,
+    bundle: String,
+}
+
+/// A creator with a lock, and a reader who asks for it.
+struct Shop {
+    seller: SellerWallet,
+    reader: Buyer,
+    orders: Orders,
+    lock: PubkyLockResource,
+    asked: Cell<usize>,
+}
+
+impl Shop {
+    async fn open(world: &World) -> Self {
+        let (seller, reader, orders) = market(world).await;
+        Self {
+            lock: lock(&seller.creator, 'G'),
+            seller,
+            reader,
+            orders,
+            asked: Cell::new(0),
+        }
+    }
+
+    /// Sends the reader the request of a new invoice of each of these kinds.
+    async fn ask(&self, world: &World, kinds: &[Kind]) -> Vec<Invoice> {
+        let (creator, reader, lock) = (&self.seller.creator, &self.reader, &self.lock);
+        let mut invoices = Vec::new();
+        for &kind in kinds {
+            let number = self.asked.replace(self.asked.get() + 1);
+            let digit = |digits: &str, index| digits.chars().nth(index).unwrap();
+            let last = digit("048CGMRW", number % 8);
+            let bundle = format!(
+                "000G40R40M30E209185GR38E{}{last}",
+                digit("0123456789", number / 8)
+            );
+            match kind {
+                Kind::V1 => locks_order(world, creator, reader, lock, &bundle).await,
+                Kind::V1Usdt => locks_usdt_order(world, creator, reader, lock, &bundle).await,
+                Kind::V2(minimum) => {
+                    locks_order_v2(world, creator, reader, lock, &bundle, minimum).await
+                }
+                Kind::V2Usdt => locks_usdt_order_v2(world, creator, reader, lock, &bundle).await,
+            };
+            invoices.push(Invoice { kind, bundle });
+        }
+        self.orders.send(creator).await.unwrap();
+        invoices
+    }
+
+    async fn told(&self, world: &World, invoice: &Invoice) -> Told {
+        told(world, &self.seller.creator, &invoice.bundle).await
+    }
+
+    /// How many invoices a drain of the lock still waits for, and how many have ended.
+    async fn drain(&self, world: &World) -> (u64, u64) {
+        let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
+        let drain = drains.create(&self.lock).await.unwrap();
+        assert_eq!(drain.completed(), drain.accepted_count() == 0);
+        (drain.accepted_count(), drain.terminal_count())
+    }
+}
+
+/// What Locks hears about an invoice: the states of its request and of its payment, and whether the
+/// payment gives access.
+type Told = (&'static str, &'static str, bool);
+
+const OPEN: Told = ("proposed", "undetected", false);
+const PAID: Told = ("accepted", "confirmed", true);
+const OVER: Told = ("proposal_expired", "expired", false);
+
+async fn told(world: &World, creator: &CreatorPubky, bundle: &str) -> Told {
+    let bundle = parse_bundle_id(bundle).unwrap();
+    let invoices = invoices(world);
+    let Some(status) = invoices.provider_v2_status(creator, &bundle).await.unwrap() else {
+        let told = invoices.lookup(creator, &bundle).await.unwrap().unwrap();
+        let pays = told.bitcoin().is_some_and(|bitcoin| {
+            bitcoin.confirmations > 0 && bitcoin.amount_matched && bitcoin.paid_on_time
+        });
+        let states = (told.request_state().as_str(), told.payment_state().as_str());
+        return (states.0, states.1, pays);
+    };
+    let first = status.first_threshold_satisfied;
+    if let Some(first) = &first {
+        // Locks refuses any other answer.
+        assert!(status.invoice_created_at <= first.observed_at());
+        assert!(first.observed_at() <= status.deadline);
+        assert!(first.confirmations() >= status.minimum_confirmations);
+        assert!(first.amount_matched() && first.outpoint().is_some());
+    }
+    if let Some(bitcoin) = status.bitcoin.filter(|_| first.is_some()) {
+        assert!(bitcoin.confirmations > 0 && bitcoin.amount_matched && bitcoin.paid_on_time);
+    }
+    (
+        status.request_state.as_str(),
+        status.payment_state,
+        first.is_some(),
+    )
+}
+
+/// Transactions with these confirmations, the first one in a block of this time, that pay each of
+/// these invoices in full. `wallet` tells the payments of one invoice apart.
+fn paid(
+    wallet: u8,
+    invoices: &[Invoice],
+    confirmations: u32,
+    block_time: OffsetDateTime,
+) -> Vec<ObservedOutput> {
+    let output = |Invoice { bundle, .. }: &Invoice| {
+        let transaction = sha256::Hash::hash(format!("{wallet} {bundle}").as_bytes());
+        ObservedOutput {
+            network: BitcoinNetwork::Regtest,
+            address: address(bundle),
+            outpoint: OutPoint::new(Txid::from_byte_array(transaction.to_byte_array()), 0),
+            sats: AMOUNT,
+            confirmations,
+            block_time: (confirmations > 0).then_some(block_time),
+            present: true,
+        }
+    };
+    invoices.iter().map(output).collect()
+}
+
+/// The server looks at the chain at this time, and finds these payments.
+async fn look(world: &World, at: OffsetDateTime, mut paid: Vec<ObservedOutput>) {
+    let invoices = invoices(world);
+    let targets = invoices.observation_targets_at(at).await.unwrap();
+    paid.retain(|output| {
+        let mut targets = targets.iter();
+        targets.any(|target| target.address() == output.address)
+    });
+    let (port, network) = (Batch(paid), BitcoinNetwork::Regtest);
+    observe_once_at(&port, &invoices, &network, &targets, at)
+        .await
+        .unwrap();
+}
+
+/// A deadline in whole seconds, as the time of a block.
+fn an_hour_ago() -> OffsetDateTime {
+    (now() - HOUR).replace_nanosecond(0).unwrap()
+}
+
+/// How many invoices have expired.
+async fn expired(world: &World) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(payment_expired_at) FROM invoices")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
+/// The blocks come after the deadline, one every ten minutes.
+#[test]
+fn a_payment_counts_if_the_server_saw_it_by_the_deadline() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let before = shop.ask(&world, &KINDS).await;
+        let at = shop.ask(&world, &KINDS).await;
+        let after = shop.ask(&world, &KINDS).await;
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        let sent = |invoices: &[&[Invoice]]| paid(1, &invoices.concat(), 0, deadline);
+        look(&world, deadline - SECONDS, sent(&[&before])).await;
+        look(&world, deadline, sent(&[&before, &at])).await;
+        look(&world, deadline + SECONDS, sent(&[&before, &at, &after])).await;
+        // The server can still learn of a payment in time.
+        let still = deadline + 2 * MINUTES;
+        look(&world, still, sent(&[&before, &at, &after])).await;
+        assert_eq!(expired(&world).await, 0);
+        look(&world, still + SECONDS, sent(&[&before, &at, &after])).await;
+        assert_eq!(expired(&world).await, 6);
+
+        for block in 1..=3 {
+            let time = deadline + 10 * MINUTES * block;
+            let mined = || paid(1, &[&before[..], &at, &after].concat(), block, time);
+            // Two servers see the same during a restart, and one sees it again.
+            tokio::join!(look(&world, time, mined()), look(&world, time, mined()));
+            look(&world, time, mined()).await;
+            for invoice in before.iter().chain(&at) {
+                // Locks sees that the payment waits for its confirmations.
+                let expected = ("accepted", "confirmed", block >= invoice.kind.blocks());
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, expected, "{invoice:?} {block}");
+            }
+            for invoice in &after {
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, OVER, "{invoice:?} {block}");
+            }
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The server or its Electrum server was down, and sees the payments only in their blocks. A drain
+/// that has counted an invoice as ended doesn't take that back.
+#[test]
+fn a_payment_in_a_block_by_the_deadline_counts_after_an_outage() {
+    for drained in [false, true] {
+        run(async move |world| {
+            let shop = Shop::open(&world).await;
+            let before = shop.ask(&world, &KINDS).await;
+            let at = shop.ask(&world, &KINDS).await;
+            let after = shop.ask(&world, &KINDS).await;
+            let deadline = an_hour_ago();
+            end_payment_at(&world, deadline).await;
+            look(&world, deadline + 3 * MINUTES, Vec::new()).await;
+            assert!(!drained || shop.drain(&world).await == (0, 18));
+            for invoice in [&before, &at, &after].into_iter().flatten() {
+                assert_eq!(shop.told(&world, invoice).await, OVER, "{invoice:?}");
+            }
+
+            for block in 1..=3 {
+                let mined = [
+                    paid(1, &before, block, deadline - SECONDS),
+                    paid(1, &at, block, deadline),
+                    paid(1, &after, block, deadline + SECONDS),
+                ];
+                let time = deadline + 10 * MINUTES * (block + 1);
+                look(&world, time, mined.concat()).await;
+                for invoice in before.iter().chain(&at) {
+                    let expected = if block >= invoice.kind.blocks() {
+                        PAID
+                    } else {
+                        ("accepted", "expired", false)
+                    };
+                    let told = shop.told(&world, invoice).await;
+                    assert_eq!(told, expected, "{invoice:?} {block}");
+                }
+                for invoice in &after {
+                    let told = shop.told(&world, invoice).await;
+                    assert_eq!(told, OVER, "{invoice:?} {block}");
+                }
+                assert!(!drained || shop.drain(&world).await == (0, 18));
+            }
+            world.database.cleanup().await;
+        });
+    }
+}
+
+/// Of a reader who has paid twice.
+#[test]
+fn a_late_payment_never_takes_the_place_of_one_in_time() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let late_first = shop.ask(&world, &KINDS).await;
+        let late_last = shop.ask(&world, &KINDS).await;
+        let late_known_first = shop.ask(&world, &KINDS).await;
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        let [in_time, late] = [deadline - MINUTES, deadline + MINUTES];
+        let shown = [
+            paid(1, &late_first, 6, late),
+            paid(2, &late_first, 7, in_time),
+            paid(2, &late_last, 7, in_time),
+            paid(1, &late_last, 6, late),
+            paid(1, &late_known_first, 1, late),
+        ];
+        let at = deadline + 10 * MINUTES;
+        look(&world, at, shown.concat()).await;
+        let shown = [
+            paid(2, &late_known_first, 6, in_time),
+            paid(1, &late_known_first, 1, late),
+        ];
+        look(&world, at + MINUTES, shown.concat()).await;
+        for invoice in [&late_first, &late_last, &late_known_first]
+            .into_iter()
+            .flatten()
+        {
+            assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_old_purchase_that_turns_out_paid_leaves_the_new_one_alone() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let old = shop.ask(&world, &KINDS).await;
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        look(&world, deadline + 3 * MINUTES, Vec::new()).await;
+        for invoice in &old {
+            assert_eq!(shop.told(&world, invoice).await, OVER, "{invoice:?}");
+        }
+        let new = shop.ask(&world, &KINDS).await;
+        look(&world, now(), paid(1, &old, 3, deadline)).await;
+        for (invoices, expected) in [(&old, PAID), (&new, OPEN)] {
+            for invoice in invoices {
+                assert_eq!(shop.told(&world, invoice).await, expected, "{invoice:?}");
+            }
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// An Electrum server that takes this long to answer.
+struct Slow(Duration, Vec<ObservedOutput>);
+
+#[async_trait]
+impl ElectrumPort for Slow {
+    async fn observations(
+        &self,
+        _: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        tokio::time::sleep(self.0).await;
+        Ok(self.1.clone())
+    }
+}
+
+/// Electrum shows what was there when it answers, so an answer that takes long can show a payment
+/// that came after the deadline.
+#[test]
+fn a_look_that_began_by_the_deadline_counts_if_its_answer_comes_soon_after_it() {
+    // How long after its start the deadline comes, and the answer.
+    for (left, takes, counts) in [(1_000, 1_500, true), (1_000, 3_500, false), (0, 100, false)] {
+        run(async move |world| {
+            let shop = Shop::open(&world).await;
+            let asked = shop.ask(&world, &KINDS).await;
+            let invoices = invoices(&world);
+            let targets = invoices.observation_targets().await.unwrap();
+            let port = Slow(Duration::from_millis(takes), paid(1, &asked, 0, now()));
+            let mut deadline = now() + Duration::from_millis(left);
+            end_payment_at(&world, deadline).await;
+            observe_once(&port, &invoices, &BitcoinNetwork::Regtest, &targets)
+                .await
+                .unwrap();
+            if !counts {
+                // The server says only two minutes later that it is over.
+                deadline = an_hour_ago();
+                end_payment_at(&world, deadline).await;
+            }
+            // The blocks come only later.
+            let mined = deadline + 10 * MINUTES;
+            look(&world, mined, paid(1, &asked, 3, mined)).await;
+            let expected = if counts { PAID } else { OVER };
+            for invoice in &asked {
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, expected, "{invoice:?} {left} {takes}");
+            }
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn a_look_is_due_right_before_each_deadline() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let first = shop.ask(&world, &KINDS).await;
+        let before = now();
+        end_payment_at(&world, before + Duration::from_millis(300)).await;
+        shop.ask(&world, &[Kind::V1]).await;
+        let invoices = invoices(&world);
+        let look = invoices.look_at_deadlines(Some(before)).await.unwrap();
+        let mut addresses: Vec<_> = look
+            .targets
+            .iter()
+            .map(ObservationTarget::address)
+            .collect();
+        let mut expected: Vec<_> = first.iter().map(|first| address(&first.bundle)).collect();
+        addresses.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(addresses, expected);
+        // The last one has an hour.
+        let next = look.next.unwrap();
+        assert!(
+            next < HOUR && next > HOUR - Duration::from_secs(30),
+            "{next:?}"
+        );
+        let look = invoices.look_at_deadlines(Some(look.until)).await.unwrap();
+        assert!(look.targets.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// Shows these payments once they are there.
+struct LastMoment {
+    paid: Vec<ObservedOutput>,
+    /// Whether the server has looked.
+    asked: AtomicBool,
+    there: AtomicBool,
+}
+
+#[async_trait]
+impl ElectrumPort for LastMoment {
+    async fn observations(
+        &self,
+        _: &[ObservationTarget],
+    ) -> Result<Vec<ObservedOutput>, ObserverError> {
+        self.asked.store(true, Ordering::SeqCst);
+        let there = self.there.load(Ordering::SeqCst);
+        Ok(if there { self.paid.clone() } else { Vec::new() })
+    }
+}
+
+/// The server's other looks can be too far apart for a payment in the last seconds.
+#[test]
+fn a_running_server_looks_once_more_right_before_the_deadline() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let asked = shop.ask(&world, &KINDS).await;
+        let chain = Arc::new(LastMoment {
+            paid: paid(1, &asked, 0, now()),
+            asked: AtomicBool::new(false),
+            there: AtomicBool::new(false),
+        });
+        let mut config = world.config();
+        config.electrum.poll_interval = HOUR;
+        let server = Running::start_with(&world, Arc::clone(&chain), config).await;
+        let first_look = async {
+            while !chain.asked.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::time::timeout(running::SOON, first_look)
+            .await
+            .unwrap();
+        chain.there.store(true, Ordering::SeqCst);
+        end_payment_at(&world, now() + Duration::from_secs(12)).await;
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        server.stop().await;
+        let in_time: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM invoice_timely_amount_matched_outpoints")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+        assert_eq!(in_time, 6);
+        world.database.cleanup().await;
+    });
+}

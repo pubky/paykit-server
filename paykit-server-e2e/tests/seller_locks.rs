@@ -10,7 +10,8 @@ use axum::http::StatusCode;
 use homeservers::Homeservers;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, publish_lock_for, requested};
 use orders::{
-    invoices, market, now, pay_request, pay_with, prove_payment_of, receipted, references, waiting,
+    end_payment_at, invoices, market, now, pay_request, pay_with, prove_payment_of, receipted,
+    references, waiting,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
@@ -526,17 +527,10 @@ async fn withdrawn(reader: &mut Buyer) {
     withdrawn.expect("the reader still can't see it");
 }
 
-/// The payment window of every invoice so far ends now, and the server notices that.
+/// The payment window of every invoice so far ended three minutes ago, after which the server says
+/// that it is over.
 async fn end_payment(world: &World) {
-    sqlx::query(
-        "UPDATE invoices
-         SET invoice_created_at = invoice_created_at - INTERVAL '1 day',
-             proposal_expires_at = proposal_expires_at - INTERVAL '1 day',
-             payment_deadline = payment_deadline - INTERVAL '1 day'",
-    )
-    .execute(world.database.pool())
-    .await
-    .unwrap();
+    end_payment_at(world, now() - Duration::from_secs(3 * 60)).await;
     invoices(world).observation_targets().await.unwrap();
 }
 

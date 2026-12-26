@@ -295,26 +295,19 @@ fn parse_address(address: &str, network: Network) -> Result<Address, ObserverErr
         .map_err(|_| ObserverError::WrongNetwork)
 }
 
-/// Applies one fetched batch. Invalid networks or unrequested addresses fail
-/// before any database write.
+/// Applies one fetched batch, which counts for the invoices whose deadline is later than its start.
+/// Invalid networks or unrequested addresses fail before any database write.
 pub async fn observe_once(
     port: &dyn ElectrumPort,
     invoices: &InvoiceStore,
     network: &BitcoinNetwork,
     targets: &[ObservationTarget],
 ) -> Result<usize, ObserverError> {
-    let had_targets = !targets.is_empty();
-    let (_call_started_at, targets) = invoices
-        .fence_observation_targets(targets)
-        .await
-        .map_err(map_persistence)?;
-    if had_targets && targets.is_empty() {
-        return Ok(0);
-    }
-    let observations = port.observations(&targets).await?;
-    let observations = validate_batch(observations, network, &targets)?;
+    let started_at = invoices.now().await.map_err(map_persistence)?;
+    let observations = port.observations(targets).await?;
+    let observations = validate_batch(observations, network, targets)?;
     invoices
-        .apply_bitcoin_observation_batch(&observations)
+        .apply_bitcoin_observation_batch(&observations, started_at)
         .await
         .map_err(map_persistence)
 }

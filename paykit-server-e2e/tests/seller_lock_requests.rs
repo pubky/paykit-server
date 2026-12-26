@@ -53,10 +53,7 @@ async fn told_v2(
 
 /// How many invoices the server asks the chain about.
 async fn watched(world: &World) -> usize {
-    let invoices = invoices(world);
-    let targets = invoices.observation_targets().await.unwrap();
-    let fenced = invoices.fence_observation_targets(&targets).await.unwrap();
-    assert_eq!(fenced.1.len(), targets.len());
+    let targets = invoices(world).observation_targets().await.unwrap();
     targets.len()
 }
 
@@ -654,10 +651,10 @@ fn locks_hears_which_requests_end_when_a_creator_changes_the_account() {
     });
 }
 
-/// The deadline ends the watch only for those without a payment. Locks takes no confirmations after
-/// it, and has to hear that the purchase is over to delete the lock.
+/// The confirmations can come after the deadline, and a payment in time is told from its first look
+/// on.
 #[test]
-fn a_payment_that_came_in_time_is_watched_until_it_has_its_confirmations() {
+fn a_payment_that_came_in_time_opens_the_lock_once_it_has_its_confirmations() {
     for minimum in [0, 1, 2, 6] {
         run(async move |world| {
             let (seller, reader, orders) = market(&world).await;
@@ -677,9 +674,9 @@ fn a_payment_that_came_in_time_is_watched_until_it_has_its_confirmations() {
             assert_eq!(progress(&drain(&world, &lock).await), (4, 0, false));
             // A drain waits for no more confirmations than Locks.
             let (waiting, targets) = match minimum {
-                0 => ((0, 4, true), 2),
-                1 => ((2, 2, false), 2),
-                _ => ((3, 1, false), 3),
+                0 => ((0, 4, true), 3),
+                1 => ((2, 2, false), 3),
+                _ => ((3, 1, false), 4),
             };
             pass_deadlines(&world).await;
             assert_eq!(watched(&world).await, targets);
@@ -714,13 +711,12 @@ fn a_payment_that_came_in_time_is_watched_until_it_has_its_confirmations() {
                 payment.seen(&world, Some(confirmations), now()).await;
             }
             dropped.seen(&world, None, now()).await;
-            assert_eq!(watched(&world).await, 0);
-            let in_time = ("accepted", "confirmed", true);
-            let late = ("accepted", "expired", false);
+            // The server may still learn of a payment for the other two.
+            assert_eq!(watched(&world).await, 2);
             for (bundle, expected) in [
-                (FIRST, if minimum == 0 { in_time } else { late }),
+                (FIRST, ("accepted", "confirmed", true)),
                 (SECOND, ("proposal_expired", "expired", minimum == 0)),
-                (FOURTH, if minimum <= 1 { in_time } else { late }),
+                (FOURTH, ("accepted", "confirmed", true)),
             ] {
                 assert_eq!(told_v2(&world, creator, bundle).await, expected);
             }
@@ -730,6 +726,7 @@ fn a_payment_that_came_in_time_is_watched_until_it_has_its_confirmations() {
     }
 }
 
+/// A block can take the payment back, or show another one that came in time, for a week.
 #[test]
 fn a_payment_that_disappears_ends_the_purchase_at_the_deadline() {
     for minimum in [0, 1] {
@@ -750,39 +747,49 @@ fn a_payment_that_disappears_ends_the_purchase_at_the_deadline() {
             let open = ("proposed", "undetected", false);
             assert_eq!(told_v2(&world, creator, FIRST).await, open);
             pass_deadlines(&world).await;
-            assert_eq!(watched(&world).await, 1);
+            assert_eq!(watched(&world).await, 2);
             after.seen(&world, None, now()).await;
-            assert_eq!(watched(&world).await, 0);
+            assert_eq!(watched(&world).await, 2);
             for bundle in [FIRST, SECOND] {
                 let over = ("proposal_expired", "expired", minimum == 0);
                 assert_eq!(told_v2(&world, creator, bundle).await, over);
             }
+            for _ in 0..3 {
+                pass_deadlines(&world).await;
+            }
+            assert_eq!(watched(&world).await, 0);
             world.database.cleanup().await;
         });
     }
 }
 
-/// An earlier server let the deadline end these, and their drains have counted them.
+/// An earlier server let the deadline end this one, and its drain has counted it.
 #[test]
-fn an_invoice_that_has_expired_is_not_watched_again() {
+fn an_invoice_that_has_expired_can_turn_out_paid() {
     run(async |world| {
         let (seller, reader, orders) = market(&world).await;
         let creator = &seller.creator;
         let lock = lock(creator, 'G');
-        locks_order_v2(&world, creator, &reader, &lock, FIRST, 1).await;
+        locks_order_v2(&world, creator, &reader, &lock, FIRST, 2).await;
         orders.send(creator).await.unwrap();
         let payment = Payment(1, &[(FIRST, AMOUNT)]);
         payment.seen(&world, Some(0), now()).await;
         pass_deadlines(&world).await;
-        assert_eq!(watched(&world).await, 1);
         assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
         sqlx::query("UPDATE invoices SET payment_expired_at = NOW()")
             .execute(world.database.pool())
             .await
             .unwrap();
+        for (confirmations, expected) in [
+            (1, ("accepted", "expired", false)),
+            (2, ("accepted", "confirmed", true)),
+        ] {
+            assert_eq!(watched(&world).await, 1);
+            payment.seen(&world, Some(confirmations), now()).await;
+            assert_eq!(told_v2(&world, creator, FIRST).await, expected);
+            assert_eq!(progress(&drain(&world, &lock).await), (0, 1, true));
+        }
         assert_eq!(watched(&world).await, 0);
-        payment.seen(&world, Some(1), now()).await;
-        assert_eq!(progress(&drain(&world, &lock).await), (0, 1, true));
         world.database.cleanup().await;
     });
 }
@@ -899,7 +906,7 @@ fn a_drain_ends_if_payments_to_the_account_from_before_are_undone() {
         assert_eq!(reader.requests().await.len(), 1);
         assert_eq!(progress(&drain(&world, &lock).await), (2, 0, false));
         pass_deadlines(&world).await;
-        assert_eq!(watched(&world).await, 0);
+        assert_eq!(watched(&world).await, 2);
         for (bundle, state) in [(FIRST, "proposal_expired"), (SECOND, "canceled")] {
             let over = (state, "expired", false);
             assert_eq!(told_v2(&world, &creator, bundle).await, over);

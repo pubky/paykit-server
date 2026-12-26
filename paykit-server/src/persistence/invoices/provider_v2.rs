@@ -611,10 +611,10 @@ impl InvoiceStore {
         } else {
             None
         };
-        // Locks counts only the confirmations that a Bitcoin payment has by the deadline. One that
-        // settled the invoice later is expired for it, or else it would never delete a lock whose
-        // drain has waited for that payment. A USDT transfer pays the invoice all the same: Paykit
-        // has credited it, or it settled the invoice before, on Paykit v0.1.
+        // An earlier server could settle an invoice without evidence for Locks. That one is expired
+        // for it, or else it would never delete a lock whose drain has waited for that payment. A
+        // USDT transfer pays the invoice all the same: Paykit has credited it, or it settled the
+        // invoice before, on Paykit v0.1.
         let payment_state = if row.payment_expired {
             "expired"
         } else {
@@ -714,15 +714,16 @@ impl InvoiceStore {
         present: bool,
         confirmations: i32,
         amount_matched: bool,
+        in_time: bool,
     ) -> Result<(), PersistenceError> {
-        let binding: Option<(i16, OffsetDateTime)> = sqlx::query_as(
-            "SELECT minimum_confirmations, deadline FROM invoice_provider_v2 WHERE invoice_id = $1",
+        let binding: Option<i16> = sqlx::query_scalar(
+            "SELECT minimum_confirmations FROM invoice_provider_v2 WHERE invoice_id = $1",
         )
         .bind(invoice_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let Some((minimum, deadline)) = binding else {
+        let Some(minimum) = binding else {
             return Ok(());
         };
         let bounded = confirmations.clamp(0, 6) as i16;
@@ -751,11 +752,19 @@ impl InvoiceStore {
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        if present && amount_matched && bounded >= minimum && observed_at <= deadline {
+        if in_time && bounded >= minimum {
+            // The confirmations can come after the deadline. Locks wants the time at which the
+            // payment itself counted, which can't be after it.
             sqlx::query(
                 "INSERT INTO invoice_provider_v2_first_threshold_evidence
                  (invoice_id, observation_id, observed_at, status, confirmations, amount_matched)
-                 VALUES ($1,$2,$3,$4,$5,TRUE) ON CONFLICT (invoice_id) DO NOTHING",
+                 SELECT provider.invoice_id, observation.id,
+                        CASE WHEN $3 <= provider.deadline THEN $3
+                             ELSE LEAST(observation.first_observed_at, provider.deadline) END,
+                        $4, $5, TRUE
+                 FROM invoice_provider_v2 provider, bitcoin_observations observation
+                 WHERE provider.invoice_id = $1 AND observation.id = $2
+                 ON CONFLICT (invoice_id) DO NOTHING",
             )
             .bind(invoice_id)
             .bind(observation_id)

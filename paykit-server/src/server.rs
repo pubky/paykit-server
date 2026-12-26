@@ -1219,6 +1219,7 @@ fn spawn_owned_workers(
         ));
         tasks.spawn(usdt_proofs_loop(verifier, workers.clone(), runtime.clone()));
     }
+    tasks.spawn(deadline_observer_loop(workers.clone(), runtime.clone()));
     tasks.spawn(observer_loop(workers, runtime));
     (tasks, settling)
 }
@@ -1613,6 +1614,56 @@ async fn observer_loop(workers: Arc<WorkerComponents>, runtime: Arc<Runtime>) {
     }
 }
 
+/// Looks once more for the payment of each invoice right before its deadline, because the looks of
+/// [`observer_loop`] can be seconds apart. A look that fails isn't repeated: another one would
+/// begin too late.
+async fn deadline_observer_loop(workers: Arc<WorkerComponents>, runtime: Arc<Runtime>) {
+    /// A new invoice can have the next deadline.
+    const LOOKS_FOR_DEADLINES: Duration = Duration::from_secs(10);
+    /// An answer after that counts no more.
+    const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
+    let mut looked_until = None;
+    let mut next_look = tokio::time::Instant::now();
+    loop {
+        tokio::select! {
+            biased;
+            _ = runtime.cancelled() => break,
+            () = tokio::time::sleep_until(next_look) => {}
+        }
+        let now = tokio::time::Instant::now();
+        next_look = now + LOOKS_FOR_DEADLINES;
+        if !runtime.may_start_worker_claim() {
+            if runtime.stopping() {
+                break;
+            }
+            continue;
+        }
+        let Ok(look) = workers.invoices.look_at_deadlines(looked_until).await else {
+            continue;
+        };
+        looked_until = Some(look.until);
+        if let Some(next) = look.next {
+            next_look = next_look.min(now + next);
+        }
+        if look.targets.is_empty() {
+            continue;
+        }
+        let looked = observe_once(
+            workers.electrum.as_ref(),
+            &workers.invoices,
+            &workers.bitcoin_network,
+            &look.targets,
+        );
+        let looked = tokio::time::timeout(ANSWERS_WITHIN, looked).await;
+        if !matches!(looked, Ok(Ok(_))) {
+            tracing::warn!(
+                event = "deadline_observation_failed",
+                "The payments right before a deadline can't be looked up"
+            );
+        }
+    }
+}
+
 /// Longest any one Pubky HTTP request may take. An SDK call that writes
 /// shared state is never dropped mid-flight, so this is what bounds a call on
 /// a stalled homeserver: the request fails and the SDK settles its write
@@ -1837,8 +1888,8 @@ mod tests {
             #[cfg(feature = "test-utils")]
             Vec::new(),
         );
-        // The test server has no Arbitrum node.
-        assert_eq!(tasks.len(), 1);
+        // Both look for Bitcoin payments. The test server has no Arbitrum node.
+        assert_eq!(tasks.len(), 2);
         // The sellers' apps run outside the abortable set.
         assert_eq!(settling.len(), 1);
         runtime.begin_shutdown();

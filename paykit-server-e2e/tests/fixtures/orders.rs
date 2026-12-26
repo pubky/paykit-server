@@ -624,6 +624,37 @@ pub async fn pass_payment_deadlines(world: &World) {
     .unwrap();
 }
 
+/// The payment window of every invoice so far ends at this time, however long it was.
+pub async fn end_payment_at(world: &World, end: OffsetDateTime) {
+    let mut change = world.database.pool().begin().await.unwrap();
+    sqlx::query("CREATE TEMPORARY TABLE sooner (id UUID, time_left INTERVAL) ON COMMIT DROP")
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO sooner SELECT id, payment_deadline - $1 FROM invoices")
+        .bind(end)
+        .execute(&mut *change)
+        .await
+        .unwrap();
+    for statement in [
+        "UPDATE invoices
+         SET invoice_created_at = invoice_created_at - time_left,
+             proposal_expires_at = proposal_expires_at - time_left,
+             payment_deadline = payment_deadline - time_left,
+             first_amount_matched_observed_at = first_amount_matched_observed_at - time_left,
+             payment_expired_at = payment_expired_at - time_left
+         FROM sooner WHERE sooner.id = invoices.id",
+        "UPDATE invoice_provider_v2
+         SET proposal_expires_at = proposal_expires_at - time_left, deadline = deadline - time_left
+         FROM sooner WHERE sooner.id = invoice_id",
+        "UPDATE outbox SET usdt_proof_until = usdt_proof_until - time_left
+         FROM sooner WHERE sooner.id = invoice_id",
+    ] {
+        sqlx::query(statement).execute(&mut *change).await.unwrap();
+    }
+    change.commit().await.unwrap();
+}
+
 /// Makes it this time in the buyers' apps. For the server, whose clock can't be set, the deadline
 /// of every Shop order comes nearer instead.
 pub async fn make_it(world: &World, time: OffsetDateTime) {

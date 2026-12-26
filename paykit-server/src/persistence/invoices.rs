@@ -51,11 +51,12 @@ use crate::{
 ///
 /// Locks gives access only for an accepted request, and ends a purchase for good as soon as the
 /// request has expired. So a full payment that came in time accepts the request once it is in a
-/// block, with or without a proof, and until then keeps it open. Without one the request stays
-/// open until the payment deadline, because a payment that began in time may still show up. What
-/// the buyer declined, or what was canceled, stays so. They may have declined a request of which
-/// the server doesn't know yet whether it went out, so that is found out first, as long as the app
-/// that was sending it can tell. Once it can't, the payment counts.
+/// block, with or without a proof, and until then keeps it open. Without one the request stays open
+/// until two minutes after the payment deadline: by then the server has seen every payment in time,
+/// unless it, a chain or the buyer's app was offline. What the buyer declined, or what was
+/// canceled, stays so. They may have declined a request of which the server doesn't know yet
+/// whether it went out, so that is found out first, as long as the app that was sending it can
+/// tell. Once it can't, the payment counts.
 pub(super) const REQUEST_STATE: &str = "(
     SELECT CASE
         WHEN request.state = 'invalid_conflict' THEN 'invalid_conflict'
@@ -76,7 +77,7 @@ pub(super) const REQUEST_STATE: &str = "(
                 AND seller_apps.stage = 'ready' AND seller_apps.created_at <= outbox.updated_at
           ) THEN 'accepted'
         WHEN EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id) THEN 'proposed'
-        WHEN invoices.payment_deadline <= NOW() OR EXISTS (
+        WHEN invoices.payment_deadline <= NOW() - INTERVAL '2 minutes' OR EXISTS (
             SELECT 1 FROM outbox
             WHERE outbox.invoice_id = invoices.id AND outbox.status = 'permanently_failed'
               AND outbox.intent_kind = 'payment_request_proposal'
@@ -99,15 +100,30 @@ pub(super) const REQUEST_STATE: &str = "(
     ) AS state) AS request
 )";
 
-/// Whether the full payment of an invoice with a deadline from Locks, which is a row of `invoices`,
-/// came in time and waits for the confirmations that Locks asks for, or for its first block, next to
-/// [`PAID_ORDERS`]. An invoice that has expired waits for nothing.
-const PAYMENT_WAITS: &str = "(invoices.payment_expired_at IS NULL AND EXISTS (
-    SELECT 1 FROM timely_payments
-    JOIN invoice_provider_v2 provider ON provider.invoice_id = timely_payments.order_id
-    WHERE timely_payments.order_id = invoices.id
-      AND timely_payments.confirmations < GREATEST(provider.minimum_confirmations, 1)
-))";
+/// Which rows of `invoices` with a deadline from Locks the server watches at `$1`, next to
+/// [`PAID_ORDERS`]: until the deadline, while a full payment that came in time waits for the
+/// confirmations that Locks asks for, or for its first block, and for a week in case that a block
+/// shows a payment in time that the server has missed.
+const WATCHED_FOR_LOCKS: &str = "(invoices.payment_deadline > $1
+    OR EXISTS (
+        SELECT 1 FROM timely_payments
+        JOIN invoice_provider_v2 provider ON provider.invoice_id = timely_payments.order_id
+        WHERE timely_payments.order_id = invoices.id
+          AND timely_payments.confirmations < GREATEST(provider.minimum_confirmations, 1)
+    )
+    OR invoices.payment_deadline > $1 - INTERVAL '7 days' AND NOT EXISTS (
+        SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence
+        JOIN paid_orders ON paid_orders.order_id = evidence.invoice_id
+        WHERE evidence.invoice_id = invoices.id
+    )
+)";
+
+/// A Bitcoin payment came in time if a look that began by the deadline shows it. Electrum shows
+/// what is there when it answers, so the answer has to be there this soon after the deadline.
+const ANSWERED_WITHIN: Duration = Duration::seconds(2);
+
+/// How long before the deadline of an invoice the server looks once more for its payment.
+const LOOK_BEFORE: Duration = Duration::milliseconds(500);
 
 /// Opaque inputs for one transactional invoice-allocation operation.
 ///
@@ -130,6 +146,33 @@ pub struct AtomicInvoiceInput<'a> {
     pub proposal_acceptance_seconds: u64,
     /// Deployment-owned payment window sampled from validated config.
     pub payment_window_seconds: u64,
+}
+
+/// The addresses to look at right before the deadline of their invoices.
+#[derive(Debug)]
+pub struct DeadlineLook {
+    pub targets: Vec<ObservationTarget>,
+    /// The next look is about later deadlines than this.
+    pub until: OffsetDateTime,
+    /// How long until that look is due, or `None` while no invoice has a later deadline.
+    pub next: Option<std::time::Duration>,
+}
+
+/// Reads what [`ObservationTargetRow`] needs of the invoices with this condition.
+fn targets_where(condition: &str) -> String {
+    format!(
+        "WITH {PAID_ORDERS}
+         SELECT invoices.id AS invoice_id, creators.creator_lookup_hash,
+                invoices.payment_record_envelope, invoices.bitcoin_address_lookup_hash,
+                invoices.derivation_index_lookup_hash, observations.id AS observation_id,
+                observations.observation_envelope, observations.outpoint_lookup_hash,
+                observations.confirmations, observations.present
+         FROM invoices JOIN creators ON creators.id = invoices.creator_id
+         LEFT JOIN bitcoin_observations AS observations
+           ON observations.invoice_id = invoices.id AND observations.active
+         WHERE invoices.bitcoin_address_lookup_hash IS NOT NULL AND ({condition})
+         ORDER BY invoices.id"
+    )
 }
 
 /// Private payloads for a newly allocated invoice.
@@ -529,58 +572,48 @@ impl InvoiceStore {
         self.observation_targets_with_time(None).await
     }
 
-    /// Revalidates provider-v2 observation deadlines immediately before Electrum I/O. A payment
-    /// that came in time is watched until it has its confirmations or is gone.
-    /// The returned timestamp proves call-start eligibility only. Observation
-    /// samples use a fresh authoritative timestamp after response validation and
-    /// decisive invoice-row serialization.
-    pub async fn fence_observation_targets(
+    /// The unpaid invoices whose deadline is about to come. Each is part of one such look if
+    /// `after` is the end of the one before.
+    pub async fn look_at_deadlines(
         &self,
-        targets: &[ObservationTarget],
-    ) -> Result<(OffsetDateTime, Vec<ObservationTarget>), PersistenceError> {
-        let mut tx = self
-            .pool
-            .begin()
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        let mut deadlines = Vec::with_capacity(targets.len());
-        for target in targets {
-            let address_hash = self
-                .crypto
-                .bitcoin_address_lookup_hash(target.address().as_bytes());
-            let deadline = sqlx::query_scalar::<_, OffsetDateTime>(&format!(
-                "WITH {PAID_ORDERS}
-                 SELECT invoices.payment_deadline
-                 FROM invoices
-                 JOIN invoice_provider_v2 provider ON provider.invoice_id = invoices.id
-                 WHERE invoices.bitcoin_address_lookup_hash = $1 AND NOT {PAYMENT_WAITS}
-                 ORDER BY invoices.id
-                 FOR KEY SHARE OF invoices"
-            ))
-            .bind(address_hash.as_bytes())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-            deadlines.push(deadline);
-        }
-        let observed_at = sqlx::query_scalar("SELECT clock_timestamp()")
-            .fetch_one(&mut *tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        let eligible = targets
-            .iter()
-            .zip(deadlines)
-            .filter(|(_, deadline)| deadline.is_none_or(|deadline| observed_at < deadline))
-            .map(|(target, _)| target.clone())
-            .collect();
-        tx.commit()
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-        Ok((observed_at, eligible))
+        after: Option<OffsetDateTime>,
+    ) -> Result<DeadlineLook, PersistenceError> {
+        let now = self.now().await?;
+        let until = now + LOOK_BEFORE;
+        let rows = sqlx::query_as::<_, ObservationTargetRow>(&targets_where(
+            "invoices.payment_deadline > $1 AND invoices.payment_deadline <= $2
+             AND NOT EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id)",
+        ))
+        .bind(after.unwrap_or(now))
+        .bind(until)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        let next: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT MIN(payment_deadline) FROM invoices
+             WHERE payment_deadline > $1 AND bitcoin_address_lookup_hash IS NOT NULL",
+        )
+        .bind(until)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        Ok(DeadlineLook {
+            targets: self.observation_targets_of(rows)?,
+            until,
+            next: next.map(|deadline| (deadline - until).unsigned_abs()),
+        })
     }
 
-    /// Loads non-final observation targets after durably expiring invoices whose
-    /// inclusive payment deadline has passed without an amount-matched observation in time.
+    /// The time of the database, which decides about the deadlines.
+    pub(crate) async fn now(&self) -> Result<OffsetDateTime, PersistenceError> {
+        sqlx::query_scalar("SELECT clock_timestamp()")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)
+    }
+
+    /// Loads non-final observation targets after durably expiring invoices whose inclusive payment
+    /// deadline passed two minutes ago without an amount-matched observation in time.
     /// Expiry is a business decision and does not stop factual reconciliation.
     #[cfg(any(test, feature = "test-utils"))]
     pub async fn observation_targets_at(
@@ -622,7 +655,7 @@ impl InvoiceStore {
              WHERE payment_expired_at IS NULL
                AND (first_amount_matched_observed_at IS NULL
                     OR first_amount_matched_observed_at > payment_deadline)
-               AND payment_deadline < $1
+               AND payment_deadline < $1 - INTERVAL '2 minutes'
                AND NOT {TRANSFER_PENDING}
                AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",
         ))
@@ -634,7 +667,7 @@ impl InvoiceStore {
             "WITH {PAID_ORDERS}
              UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
              WHERE payment_expired_at IS NULL
-               AND payment_deadline < $1
+               AND payment_deadline < $1 - INTERVAL '2 minutes'
                AND NOT {TRANSFER_PENDING}
                AND EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
                AND first_amount_matched_observed_at IS NULL
@@ -645,23 +678,13 @@ impl InvoiceStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let rows = sqlx::query_as::<_, ObservationTargetRow>(&format!(
-            "WITH {PAID_ORDERS} \
-             SELECT invoices.id AS invoice_id, creators.creator_lookup_hash, \
-                    invoices.payment_record_envelope, invoices.bitcoin_address_lookup_hash, \
-                    invoices.derivation_index_lookup_hash, observations.id AS observation_id, \
-                    observations.observation_envelope, observations.outpoint_lookup_hash, observations.confirmations, observations.present \
-             FROM invoices JOIN creators ON creators.id = invoices.creator_id \
-             LEFT JOIN bitcoin_observations AS observations \
-               ON observations.invoice_id = invoices.id AND observations.active \
-             WHERE invoices.bitcoin_address_lookup_hash IS NOT NULL \
-               AND (NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
-                    OR invoices.payment_deadline > $1 OR {PAYMENT_WAITS}) \
-               AND NOT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints timely \
-                   WHERE timely.invoice_id = invoices.id AND timely.outpoint_lookup_hash = observations.outpoint_lookup_hash \
-                     AND observations.present AND observations.confirmations >= 6) \
-             ORDER BY invoices.id"
-        ))
+        let rows = sqlx::query_as::<_, ObservationTargetRow>(&targets_where(&format!(
+            "(NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
+              OR {WATCHED_FOR_LOCKS})
+             AND NOT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints timely
+                 WHERE timely.invoice_id = invoices.id AND timely.outpoint_lookup_hash = observations.outpoint_lookup_hash
+                   AND observations.present AND observations.confirmations >= 6)"
+        )))
         .bind(observed_at)
         .fetch_all(&mut *tx)
         .await
@@ -669,7 +692,13 @@ impl InvoiceStore {
         tx.commit()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
+        self.observation_targets_of(rows)
+    }
 
+    fn observation_targets_of(
+        &self,
+        rows: Vec<ObservationTargetRow>,
+    ) -> Result<Vec<ObservationTarget>, PersistenceError> {
         rows.into_iter()
             .map(|row| {
                 let creator_hash = lookup_hash_from_storage(&row.creator_lookup_hash)?;
@@ -1088,9 +1117,8 @@ impl InvoiceStore {
                     present,
                 },
                 observed_at,
+                observed_at,
             )
-            .await?;
-        self.expire_unmatched_at_deadline_in_tx(&mut tx, address, observed_at)
             .await?;
         tx.commit()
             .await
@@ -1104,21 +1132,24 @@ impl InvoiceStore {
         observations: &[BitcoinObservationInput],
         observed_at: OffsetDateTime,
     ) -> Result<usize, PersistenceError> {
-        self.apply_bitcoin_observation_batch_with_time(observations, Some(observed_at))
+        self.apply_bitcoin_observation_batch_with_time(observations, observed_at, Some(observed_at))
             .await
     }
 
+    /// Records what a look at the chain has shown that began at `started_at`.
     pub(crate) async fn apply_bitcoin_observation_batch(
         &self,
         observations: &[BitcoinObservationInput],
+        started_at: OffsetDateTime,
     ) -> Result<usize, PersistenceError> {
-        self.apply_bitcoin_observation_batch_with_time(observations, None)
+        self.apply_bitcoin_observation_batch_with_time(observations, started_at, None)
             .await
     }
 
     async fn apply_bitcoin_observation_batch_with_time(
         &self,
         observations: &[BitcoinObservationInput],
+        started_at: OffsetDateTime,
         observed_at: Option<OffsetDateTime>,
     ) -> Result<usize, PersistenceError> {
         if observations.is_empty() {
@@ -1158,15 +1189,11 @@ impl InvoiceStore {
         let mut applied = 0;
         for observation in observations {
             if self
-                .apply_bitcoin_observation_in_tx(&mut tx, observation, observed_at)
+                .apply_bitcoin_observation_in_tx(&mut tx, observation, started_at, observed_at)
                 .await?
             {
                 applied += 1;
             }
-        }
-        for observation in observations {
-            self.expire_unmatched_at_deadline_in_tx(&mut tx, &observation.address, observed_at)
-                .await?;
         }
         tx.commit()
             .await
@@ -1178,6 +1205,7 @@ impl InvoiceStore {
         &self,
         tx: &mut Transaction<'_, Postgres>,
         observation: &BitcoinObservationInput,
+        started_at: OffsetDateTime,
         observed_at: OffsetDateTime,
     ) -> Result<bool, PersistenceError> {
         let BitcoinObservationInput {
@@ -1262,17 +1290,17 @@ impl InvoiceStore {
                 return Err(PersistenceError::Conflict);
             }
         }
+        let deadline = invoice.payment_deadline;
+        let looked_in_time = started_at <= deadline && observed_at <= deadline + ANSWERED_WITHIN;
+        let observed_at = if looked_in_time {
+            observed_at.min(deadline)
+        } else {
+            observed_at
+        };
         let in_time = amount_matched
-            && (observed_at <= invoice.payment_deadline
-                || sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints
-                     WHERE invoice_id = $1 AND outpoint_lookup_hash = $2)",
-                )
-                .bind(invoice.id)
-                .bind(outpoint_lookup_hash.as_bytes().as_slice())
-                .fetch_one(&mut **tx)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?);
+            && (looked_in_time
+                || block_time.is_some_and(|mined_at| mined_at <= deadline)
+                || came_in_time(tx, invoice.id, outpoint_lookup_hash.as_bytes()).await?);
         let active = sqlx::query_as::<_, BitcoinObservationRow>(
             "SELECT id, invoice_id, marketplace_preparation_id,
                     observation_envelope, outpoint_lookup_hash,
@@ -1288,8 +1316,16 @@ impl InvoiceStore {
             .map(|row| self.decrypt_observation(creator_hash, row))
             .transpose()?;
 
+        // Only a payment in time takes the place of a full one that came too late.
+        let replaces_late_one = in_time
+            && match &active {
+                Some(active) => !came_in_time(tx, invoice.id, &active.outpoint_lookup_hash).await?,
+                None => false,
+            };
+
         // Final matching Bitcoin outputs stay immutable independently of the other payment option.
         if invoice.minimum_confirmations.is_none()
+            && !replaces_late_one
             && active
                 .as_ref()
                 .zip(active_record.as_ref())
@@ -1315,6 +1351,9 @@ impl InvoiceStore {
             .as_ref()
             .zip(active_record.as_ref())
             .map(|(row, record)| {
+                if replaces_late_one && record.outpoint != outpoint {
+                    return ObservationAction::Replace;
+                }
                 if invoice.minimum_confirmations.is_some() {
                     return if record.outpoint == outpoint || !present {
                         ObservationAction::Update
@@ -1415,24 +1454,30 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::Unavailable)?;
         }
         super::seller_requests::note_payment(tx, invoice.id).await?;
-        // With a deadline from Locks, a payment settles an invoice with the confirmations that Locks
-        // asks for. Those that it gets in time are the evidence for Locks. If it came in time and
-        // gets them later, it settles the invoice all the same.
-        let first_matched = match invoice.minimum_confirmations {
-            Some(minimum) => (in_time
-                && confirmations >= i32::from(minimum.max(1))
-                && observed_at > invoice.payment_deadline)
-                .then_some(invoice.payment_deadline),
-            None => amount_matched.then_some(observed_at),
-        };
-        if let Some(first_matched) = first_matched {
-            sqlx::query("UPDATE invoices SET first_amount_matched_observed_at = COALESCE(first_amount_matched_observed_at, $2),
-                first_amount_matched_outpoint_lookup_hash = COALESCE(first_amount_matched_outpoint_lookup_hash, $3) WHERE id = $1")
-                .bind(invoice.id).bind(first_matched).bind(outpoint_lookup_hash.as_bytes().as_slice())
-                .execute(&mut **tx).await.map_err(|_| PersistenceError::Unavailable)?;
+        // With a deadline from Locks, a payment settles an invoice with the confirmations that
+        // Locks asks for, and is the evidence for Locks from then on.
+        if invoice.minimum_confirmations.is_none() && amount_matched {
+            let counted_at = if in_time {
+                observed_at.min(deadline)
+            } else {
+                observed_at
+            };
+            sqlx::query(
+                "UPDATE invoices
+                 SET first_amount_matched_observed_at = LEAST(first_amount_matched_observed_at, $2),
+                     first_amount_matched_outpoint_lookup_hash = CASE
+                         WHEN first_amount_matched_observed_at > $2 THEN $3
+                         ELSE COALESCE(first_amount_matched_outpoint_lookup_hash, $3)
+                     END
+                 WHERE id = $1",
+            )
+            .bind(invoice.id)
+            .bind(counted_at)
+            .bind(outpoint_lookup_hash.as_bytes().as_slice())
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
         }
-        self.project_payments(tx, invoice.id, creator_hash, &payment_record, observed_at)
-            .await?;
         self.project_provider_v2_sample(
             tx,
             invoice.id,
@@ -1441,33 +1486,12 @@ impl InvoiceStore {
             present,
             confirmations,
             amount_matched,
+            in_time,
         )
         .await?;
+        self.project_payments(tx, invoice.id, creator_hash, &payment_record, observed_at)
+            .await?;
         Ok(true)
-    }
-
-    async fn expire_unmatched_at_deadline_in_tx(
-        &self,
-        tx: &mut Transaction<'_, Postgres>,
-        address: &str,
-        observed_at: OffsetDateTime,
-    ) -> Result<(), PersistenceError> {
-        let address_lookup_hash = self.crypto.bitcoin_address_lookup_hash(address.as_bytes());
-        sqlx::query(&format!(
-            "UPDATE invoices SET payment_expired_at = $1, updated_at = NOW()
-             WHERE bitcoin_address_lookup_hash = $2
-               AND payment_deadline = $1
-               AND first_amount_matched_observed_at IS NULL
-               AND payment_expired_at IS NULL
-               AND NOT {TRANSFER_PENDING}
-               AND NOT EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)",
-        ))
-        .bind(observed_at)
-        .bind(address_lookup_hash.as_bytes().as_slice())
-        .execute(&mut **tx)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
-        Ok(())
     }
 
     /// Atomically resolves the creator, checks replay, allocates/reuses a
@@ -1961,6 +1985,23 @@ fn parse_canonical_bitcoin_outpoint(value: &str) -> Result<BitcoinOutpoint, Pers
         return Err(PersistenceError::CorruptOrMissing);
     }
     Ok(outpoint)
+}
+
+/// Whether a payment of an invoice came by its deadline, as far as the server knows already.
+async fn came_in_time(
+    tx: &mut Transaction<'_, Postgres>,
+    invoice: Uuid,
+    outpoint_lookup_hash: &[u8],
+) -> Result<bool, PersistenceError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM invoice_timely_amount_matched_outpoints
+         WHERE invoice_id = $1 AND outpoint_lookup_hash = $2)",
+    )
+    .bind(invoice)
+    .bind(outpoint_lookup_hash)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| PersistenceError::Unavailable)
 }
 
 #[derive(sqlx::FromRow)]
