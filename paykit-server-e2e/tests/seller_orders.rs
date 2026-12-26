@@ -17,9 +17,11 @@ use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_sdk_v02::{MessageDelivery, ResendSelection};
 use paykit_server::{
     Server,
+    application::setup_status::SetupStatus,
     domain::locks::CreatorPubky,
     persistence::identity_key,
     seller_app::SellerAppError,
+    seller_connections::seller_status,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
     startup::{StartupError, initialize_database},
@@ -698,6 +700,33 @@ fn a_request_that_is_refused_again_and_again_is_tried_less_often_until_its_order
         pass_pause(&world).await;
         orders.send(creator).await.unwrap();
         assert_order(&world, id, "permanently_failed", None).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// They can have moved to a Dispatch that has more room. The next order finds out.
+#[test]
+fn a_seller_without_room_can_get_new_orders_once_they_connect_again() {
+    run(async |world| {
+        let limits = Limits {
+            max_record_keys: 1,
+            ..Limits::default()
+        };
+        let (mut seller, buyer, orders) = market_with(&world, limits).await;
+        let creator = seller.creator.clone();
+        let status = async || {
+            let status = seller_status(Arc::clone(orders.feeds()), false);
+            status.status(&creator).await
+        };
+        for reference in ["first", "second"] {
+            assert_eq!(status().await, SetupStatus::Ready);
+            shop_order(&world, &creator, &buyer, reference, HOUR).await;
+            orders.send(&creator).await.unwrap();
+        }
+        assert_eq!(status().await, SetupStatus::Unavailable);
+        world.dispatch.advance_ms(1_000);
+        world.connect_again(&mut seller).await;
+        assert_eq!(status().await, SetupStatus::Ready);
         world.database.cleanup().await;
     });
 }

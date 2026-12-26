@@ -447,6 +447,10 @@ impl SellerFeeds {
                 *seat = None;
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
                 feeds.note_usable(creator, id, &connected, true);
+                if connected.is_ok() {
+                    // They can have another Dispatch now. The next order finds out whether it has room.
+                    feeds.note_room(creator);
+                }
                 if let Err(error) = &connected
                     && error.needs_reconnect()
                     && !error.is_unreadable()
