@@ -271,7 +271,10 @@ impl InvoiceStore {
             Ok(None) => {}
             Err(_) => return Err(PersistenceError::Unavailable),
         }
-        if now >= input.deadline {
+        // The reader can start to pay until the deadline, but Locks refuses a request that doesn't
+        // expire before it. PostgreSQL stores microseconds.
+        let proposal_expires_at = input.deadline - Duration::microseconds(1);
+        if now >= proposal_expires_at {
             return Err(PersistenceError::DeadlineElapsed);
         }
         if let Some(maximum_payment_seconds) = input.invoice_payloads.maximum_payment_seconds() {
@@ -285,9 +288,6 @@ impl InvoiceStore {
                 return Err(PersistenceError::InvalidInput);
             }
         }
-        // The reader can start to pay until the deadline, but Locks refuses a request that doesn't
-        // expire before it. PostgreSQL stores microseconds.
-        let proposal_expires_at = input.deadline - Duration::microseconds(1);
         if input
             .invoice_payloads
             .expected_bitcoin_account_generation()

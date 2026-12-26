@@ -48,7 +48,7 @@ use paykit_server::{
     },
 };
 use paykit_server_e2e::postgres::TestDatabase;
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tower::ServiceExt;
 
@@ -1730,6 +1730,46 @@ async fn provider_v2_fresh_create_uses_database_deadline_fence() {
         .unwrap();
     assert_eq!(invoice_count, 0);
 
+    database.cleanup().await;
+}
+
+/// Locks refuses a request that ends when it begins, and it ends a microsecond before its deadline.
+#[tokio::test]
+async fn provider_v2_create_needs_time_to_accept_the_request() {
+    let database = TestDatabase::create().await;
+    invoice_store(&database).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION public.clock_timestamp() RETURNS TIMESTAMPTZ LANGUAGE sql
+         AS $$ SELECT CURRENT_SETTING('test.now')::TIMESTAMPTZ $$",
+    )
+    .execute(database.pool())
+    .await
+    .unwrap();
+    let (creator, reader) = (creator(), reader());
+    let deadline = OffsetDateTime::now_utc() + time::Duration::hours(1);
+    let deadline = deadline.replace_nanosecond(0).unwrap();
+    let mut created = Vec::new();
+    for left in [1, 2] {
+        let now = deadline - time::Duration::microseconds(left);
+        let now = now.format(&Rfc3339).unwrap();
+        let settings = [
+            ("search_path", "public,pg_catalog"),
+            ("test.now", now.as_str()),
+        ];
+        let options = database.pool().connect_options().as_ref().clone();
+        let pool = PgPool::connect_with(options.options(settings))
+            .await
+            .unwrap();
+        let store = InvoiceStore::new(&pool, crypto());
+        let input = provider_v2_input(&creator, &reader, b"last-moment", [45; 32], deadline);
+        created.push(store.create_provider_v2_atomic(input).await);
+        pool.close().await;
+    }
+    assert_eq!(created[0], Err(PersistenceError::DeadlineElapsed));
+    let created = created[1].as_ref().unwrap();
+    assert!(!created.replayed());
+    assert!(created.invoice_created_at() < created.proposal_expires_at());
+    assert!(created.proposal_expires_at() < created.deadline());
     database.cleanup().await;
 }
 
