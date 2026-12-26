@@ -574,7 +574,7 @@ impl InvoiceStore {
     }
 
     /// The unpaid invoices whose deadline is about to come. Each is part of one such look if
-    /// `after` is the end of the one before.
+    /// `after` is the end of the one before. A look comes too late for a deadline that has passed.
     pub async fn look_at_deadlines(
         &self,
         after: Option<OffsetDateTime>,
@@ -585,7 +585,7 @@ impl InvoiceStore {
             "invoices.payment_deadline > $1 AND invoices.payment_deadline <= $2
              AND NOT EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id)",
         ))
-        .bind(after.unwrap_or(now))
+        .bind(after.map_or(now, |after| after.max(now)))
         .bind(until)
         .fetch_all(&self.pool)
         .await

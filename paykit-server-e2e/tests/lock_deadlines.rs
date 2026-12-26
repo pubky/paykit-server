@@ -32,6 +32,7 @@ use paykit_server::{
 use running::Running;
 use sellers::{Buyer, SellerWallet, World, run};
 use time::OffsetDateTime;
+use uuid::Uuid;
 
 mod common;
 #[path = "fixtures/orders.rs"]
@@ -807,9 +808,25 @@ fn a_look_is_due_right_before_each_deadline() {
     run(async |world| {
         let shop = Shop::open(&world).await;
         let first = shop.ask(&world, &KINDS).await;
-        let before = now();
-        end_payment_at(&world, before + Duration::from_millis(300)).await;
         shop.ask(&world, &[Kind::V1]).await;
+        let last: Uuid =
+            sqlx::query_scalar("SELECT id FROM invoices ORDER BY invoice_created_at DESC LIMIT 1")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+        let before = now();
+        end_payment_at(&world, before + Duration::from_millis(400)).await;
+        sqlx::query(
+            "UPDATE invoices
+             SET invoice_created_at = invoice_created_at + INTERVAL '1 hour',
+                 proposal_expires_at = proposal_expires_at + INTERVAL '1 hour',
+                 payment_deadline = payment_deadline + INTERVAL '1 hour'
+             WHERE id = $1",
+        )
+        .bind(last)
+        .execute(world.database.pool())
+        .await
+        .unwrap();
         let invoices = invoices(&world);
         let look = invoices.look_at_deadlines(Some(before)).await.unwrap();
         let mut addresses: Vec<_> = look
@@ -828,6 +845,10 @@ fn a_look_is_due_right_before_each_deadline() {
             "{next:?}"
         );
         let look = invoices.look_at_deadlines(Some(look.until)).await.unwrap();
+        assert!(look.targets.is_empty());
+        // Such a look comes too late for a deadline that has passed since the one before.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let look = invoices.look_at_deadlines(Some(before)).await.unwrap();
         assert!(look.targets.is_empty());
         world.database.cleanup().await;
     });
