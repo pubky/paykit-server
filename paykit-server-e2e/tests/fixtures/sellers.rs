@@ -605,6 +605,11 @@ impl SellerWallet {
         Box::pin(self.signer.renew(app_id, change)).await.unwrap();
     }
 
+    /// Gives the apps the keys that they have asked for, as the seller's Bitkit does while it is open.
+    pub async fn answer_apps(&mut self) {
+        Box::pin(self.signer.serve_full_bundles()).await.unwrap();
+    }
+
     /// Takes the right to sell from the only app, and leaves it the others.
     pub async fn take_right_to_sell(&mut self) {
         let app = self.app();

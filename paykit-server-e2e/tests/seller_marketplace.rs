@@ -687,6 +687,8 @@ fn a_seller_who_gives_the_app_its_rights_back_is_ready_again() {
         };
         let ready = tokio::time::timeout(Duration::from_secs(90), ready).await;
         ready.expect("the seller has to connect again");
+        // The app has asked for its keys.
+        seller.answer_apps().await;
         let (status, answer) = shop.prepare(&seller, &reader, "order-1").await;
         assert_eq!(status, StatusCode::OK, "{answer}");
         shop.stop().await;
@@ -751,9 +753,10 @@ fn a_new_order_finds_out_that_the_app_has_its_rights_back() {
             }
 
             seller.set_rights(app, asked.clone()).await;
-            // The app takes its new certificate with this read, and has read to the end with the
-            // next.
+            // The app takes its new certificate with this read and asks for the keys, and has read to
+            // the end with the next.
             prepare(&seller, order).await;
+            seller.answer_apps().await;
             assert_eq!(prepare(&seller, order).await, (StatusCode::OK, Value::Null));
         }
         shop.stop().await;

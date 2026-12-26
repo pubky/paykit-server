@@ -1353,8 +1353,9 @@ fn an_unfinished_read_tells_nothing_of_an_unclear_request() {
 
         world.dispatch.advance_ms(1_000);
         seller.set_rights(app, rights.to_vec()).await;
-        // The first read with the new rights can fail.
+        // The app asks for its keys with the first read, which can fail.
         orders.feeds().read(&creator).await.ok();
+        seller.answer_apps().await;
         orders.feeds().read(&creator).await.unwrap();
         assert_order(&world, id, "delivered", Some("rejected")).await;
         assert_eq!(owed(&world, id).await, None);

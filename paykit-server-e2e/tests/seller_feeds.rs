@@ -433,9 +433,10 @@ fn a_seller_whose_app_has_no_right_to_sell_has_to_connect_again() {
         ] {
             let certified = rights.iter().map(ToString::to_string).collect();
             seller.set_rights(app, certified).await;
-            // The app takes its new certificate with this read, and has read to the end with the
-            // next.
+            // The app takes its new certificate with this read and asks for keys that it lacks, and has
+            // read to the end with the next.
             feeds.read(&seller.creator).await.unwrap();
+            seller.answer_apps().await;
             let (finished, _) = feeds.read(&seller.creator).await.unwrap();
             let told = status(&world, &seller).await;
             let sells = expected == SetupStatus::Ready;
