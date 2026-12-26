@@ -529,6 +529,52 @@ fn what_the_app_has_kept_goes_out_only_while_nobody_needs_the_app() {
     });
 }
 
+/// An app can be in the middle of saving when somebody else needs it. That goes on, and the next user
+/// starts from what it leaves.
+#[test]
+fn an_order_that_cuts_off_what_the_app_saves_goes_out_at_once() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let mut ids = vec![shop_order(&world, creator, &buyer, "first", HOUR).await];
+        send_unreachable(&world, &orders, creator).await;
+        world.dispatch.hold_back("POST", "/ops");
+        ids.push(shop_order(&world, creator, &buyer, "second", HOUR).await);
+        SellerOrders::send(&orders, creator).await.unwrap();
+        until_held_back(&world, 1).await;
+        ids.push(shop_order(&world, creator, &buyer, "third", HOUR).await);
+
+        // The Dispatch answers, and what it says waits to be stored.
+        let mut hold = world.database.pool().begin().await.unwrap();
+        let held = sqlx::query("SELECT 1 FROM seller_apps FOR UPDATE");
+        held.execute(&mut *hold).await.unwrap();
+        world.dispatch.let_go();
+        let saves = async {
+            while !waits_for_lock(&world).await {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        soon("saving", saves).await;
+        let (sent, ()) = tokio::join!(SellerOrders::send(&orders, creator), async {
+            // The app sees within a tenth of a second that somebody needs it.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            hold.rollback().await.unwrap();
+        });
+        sent.unwrap();
+        let sent = orders.feeds().wait_until_sent();
+        soon("the end of sending", sent).await;
+        assert_eq!(
+            references(&buyer.requests().await),
+            ["first", "second", "third"]
+        );
+        orders.read(creator).await;
+        for id in ids {
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
 /// Reads the seller's feed, which also sends what the app has kept, and tries what hasn't arrived.
 async fn next_round(orders: &Orders, creator: &CreatorPubky) {
     orders.read(creator).await;

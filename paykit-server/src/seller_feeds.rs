@@ -403,6 +403,7 @@ impl SellerFeeds {
                 let (others, seller) = (Arc::clone(feeds), creator.clone());
                 let send = feeds.use_app(creator, seat, move |app| {
                     Box::pin(async move {
+                        let holders = Arc::strong_count(&app.store);
                         while app.paykit.kept_to_send() {
                             tokio::select! {
                                 biased;
@@ -410,6 +411,13 @@ impl SellerFeeds {
                                 sent = Box::pin(app.paykit.send_kept()) => sent?,
                             }
                         }
+                        // A commit that this cut off goes on, and holds the store until its end. Only
+                        // then can the app load what it has saved. If this closed the app instead, its
+                        // next read would wait for the Dispatch, and everybody else for the app.
+                        while Arc::strong_count(&app.store) > holders {
+                            tokio::time::sleep(LET_OTHERS_GO).await;
+                        }
+                        app.paykit.app_mut().pending_duty_events().await?;
                         Ok(())
                     })
                 });
