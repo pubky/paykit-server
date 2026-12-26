@@ -570,6 +570,17 @@ impl SellerWallet {
         app.app_id
     }
 
+    /// The app that may send requests under this label only.
+    pub fn app_that_sells(&self, label: &str) -> [u8; 16] {
+        let right = format!("paykit_request:{label}");
+        let mut apps = self.signer.apps().unwrap().into_iter();
+        let app = apps.find(|app| {
+            let cert = app.cert.as_ref();
+            cert.is_some_and(|cert| cert.scopes().contains(&right))
+        });
+        app.unwrap().app_id
+    }
+
     /// The rights that this app has now.
     pub fn rights(&self, app_id: [u8; 16]) -> Vec<String> {
         let mut apps = self.signer.apps().unwrap().into_iter();

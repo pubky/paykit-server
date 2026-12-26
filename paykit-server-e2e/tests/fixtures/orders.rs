@@ -805,15 +805,16 @@ pub async fn report_changed(
     let mut requests = requests.into_iter();
     let request = requests.find(|request| request.payment_reference == reference);
     let request = request.expect("a request of this order");
+    let label = request.label.expect("a request of a shop");
     let mut proof = PaymentProof {
         attempt_id: AttemptId::from_bytes([1; 16]),
         billing_period: None,
         payment_endpoint_identifier: PaymentEndpointIdentifier::new(endpoint).unwrap(),
-        payment_app_id: seller.app(),
+        payment_app_id: seller.app_that_sells(&label),
         list_version: None,
         amount: None,
         allowance_id: None,
-        label: request.label.map(|label| Label::parse(&label).unwrap()),
+        label: Some(Label::parse(&label).unwrap()),
         payment_reference: None,
         proof,
     };
