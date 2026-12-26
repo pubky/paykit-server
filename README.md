@@ -126,8 +126,7 @@ credited the transfer that the Reader's signed proof names, see
 [Direct USDT0 invoices](#direct-usdt0-invoices); a transaction hash alone is not proof.
 Exact replay is local and returns the persisted `invoice_created_at`, separate
 `proposal_expires_at`, and exact accepted `deadline`. That expiry lies right before
-the deadline, because the proof of a payment that began in time can come until then; the
-request itself lets the reader start to pay until a minute before the deadline. A
+the deadline: the reader can start to pay until then. A
 changed binding, a v1/v2 handle collision, or a new request at or after its deadline returns `409`. If
 the Creator changes the account or USDT address while an invoice is created on either route, the
 answer is `503 dependency_unavailable`, and the next try names the new one. A
@@ -1167,9 +1166,9 @@ The server does not reprice a received payment at the current market rate.
 
 `paykit.conversion_payment_window` defaults to `"1h"` for invoices offering BTC
 conversion, capped by `paykit.payment_window`. Same-asset and USD/USDT-only
-invoices retain the ordinary configured window. A payment can be started until a
-minute before the deadline, at the published rates; a window below two minutes keeps
-half of it. `paykit.proposal_acceptance_window` has no effect any more, and a
+invoices retain the ordinary configured window. A payment for a lock can be started until the
+deadline, at the published rates. One for an order of the Shop has to start a minute before it; a
+window below two minutes keeps half of it. `paykit.proposal_acceptance_window` has no effect any more, and a
 configuration that still sets it starts the server. Unavailable or stale market
 rates prevent creation of a new BTC conversion quote, but do not block exact
 invoice replay, settlement, or payments that need no BTC rate.

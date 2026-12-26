@@ -2,7 +2,6 @@ use super::{usdt::TRANSFER_CREDITED, *};
 
 use crate::application::payment_request_status::{BitcoinPaymentStatus, UsdtPaymentStatus};
 use crate::domain::{
-    payment::time_to_start,
     payment_request_lifecycle::PaymentRequestLifecycleState,
     provider_v2::{ProviderV2Asset, ProviderV2Sample, ProviderV2SampleStatus},
 };
@@ -286,15 +285,9 @@ impl InvoiceStore {
                 return Err(PersistenceError::InvalidInput);
             }
         }
-        let proposal_expires_at = now + time_to_start((input.deadline - now).unsigned_abs());
-        // PostgreSQL stores microseconds, and the request must hold the same time.
-        let proposal_expires_at = proposal_expires_at
-            .replace_nanosecond(proposal_expires_at.nanosecond() / 1_000 * 1_000)
-            .map_err(|_| PersistenceError::InvalidInput)?;
-        // Locks ends a purchase for good if the request is still open by the time it is told, but the
-        // proof of a payment that began in time can come until the deadline. Only the request's terms
-        // hold the time by which the reader has to start.
-        let told_expiry = input.deadline - Duration::microseconds(1);
+        // The reader can start to pay until the deadline, but Locks refuses a request that doesn't
+        // expire before it. PostgreSQL stores microseconds.
+        let proposal_expires_at = input.deadline - Duration::microseconds(1);
         if input
             .invoice_payloads
             .expected_bitcoin_account_generation()
@@ -459,7 +452,7 @@ impl InvoiceStore {
         )
         .bind(derivation_hash.as_bytes().as_slice())
         .bind(now)
-        .bind(told_expiry)
+        .bind(proposal_expires_at)
         .bind(input.deadline)
         .bind(creator.bitcoin_account_generation)
         .execute(&mut *tx)
@@ -476,7 +469,7 @@ impl InvoiceStore {
         .bind(input.deadline)
         .bind(asset.as_str())
         .bind(i16::from(input.minimum_confirmations))
-        .bind(told_expiry)
+        .bind(proposal_expires_at)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;
@@ -508,7 +501,7 @@ impl InvoiceStore {
         Ok(ProviderV2CreateResult {
             invoice_id,
             invoice_created_at: now,
-            proposal_expires_at: told_expiry,
+            proposal_expires_at,
             deadline: input.deadline,
             replayed: false,
         })

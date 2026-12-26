@@ -156,7 +156,7 @@ impl DeliveryIntentV1 {
         }
         .at(None)
         .map_err(|_| DeliveryIntentError::Invalid)?;
-        if proposal >= payment {
+        if proposal > payment {
             return Err(DeliveryIntentError::Invalid);
         }
         match &mut self.operation {
@@ -267,7 +267,7 @@ fn validate_terms(terms: &PaymentTermsV1) -> Result<(), DeliveryIntentError> {
         (None, None) => Ok(()),
         (Some(proposal), Some(payment))
             if OffsetDateTime::parse(proposal, &Rfc3339).ok()
-                < OffsetDateTime::parse(payment, &Rfc3339).ok() =>
+                <= OffsetDateTime::parse(payment, &Rfc3339).ok() =>
         {
             Ok(())
         }

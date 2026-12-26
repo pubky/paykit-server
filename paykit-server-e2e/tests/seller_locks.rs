@@ -13,6 +13,7 @@ use orders::{
     end_payment_at, invoices, market, now, pay_request, pay_with, prove_payment_of, receipted,
     references, waiting,
 };
+use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
     application::create_invoice::{ReaderWalletError, ReaderWallets},
@@ -97,6 +98,10 @@ fn a_reader_pays_for_a_lock() {
             .crypto
             .locks_payment_reference(&creator.creator, BUNDLE);
         assert_eq!(references(&requests), [reference]);
+        // The reader can start to pay until the deadline, and a block can come a day later.
+        let start_by = requests[0].proposal_expires_at_ms.unwrap();
+        let mined_by = PaymentDeadline::At(start_by + 24 * 60 * 60 * 1_000);
+        assert_eq!(requests[0].payment_deadline, Some(mined_by));
 
         let address = pay_request(&world, &mut reader).await;
         locks.chain.pay(&address, PRICE);
@@ -120,17 +125,17 @@ fn a_reader_pays_an_invoice_whose_deadline_locks_sets() {
         let time =
             |of: &str| OffsetDateTime::parse(created[of].as_str().unwrap(), &Rfc3339).unwrap();
         let deadline = time("deadline");
-        // Locks waits until the deadline, and the reader has to start a minute before.
-        assert!(time("proposal_expires_at") > deadline - Duration::from_secs(1));
+        // The reader can start to pay until the deadline. Locks wants the time before it.
+        assert_eq!(
+            time("proposal_expires_at"),
+            deadline - Duration::from_micros(1)
+        );
         assert_eq!(locks.ask(INVOICES_V2, asked).await, (status, created));
 
         requested(&mut reader).await;
         let start_by = reader.open_request().await.proposal_expires_at_ms.unwrap();
-        let start_by = Duration::from_millis(start_by);
-        assert_eq!(
-            OffsetDateTime::UNIX_EPOCH + start_by,
-            deadline - Duration::from_secs(60)
-        );
+        let start_by = OffsetDateTime::UNIX_EPOCH + Duration::from_millis(start_by);
+        assert_eq!(start_by, deadline - Duration::from_millis(1));
         let address = pay_request(&world, &mut reader).await;
         locks.chain.pay(&address, PRICE);
         let paid = json!({"payment_state": "confirmed"});

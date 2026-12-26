@@ -1512,7 +1512,7 @@ impl InvoiceStore {
             .map_err(|_| PersistenceError::InvalidInput)?;
         let payment_window_seconds = i64::try_from(input.payment_window_seconds)
             .map_err(|_| PersistenceError::InvalidInput)?;
-        if proposal_acceptance_seconds == 0 || proposal_acceptance_seconds >= payment_window_seconds
+        if proposal_acceptance_seconds == 0 || proposal_acceptance_seconds > payment_window_seconds
         {
             return Err(PersistenceError::InvalidInput);
         }

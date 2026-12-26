@@ -786,7 +786,7 @@ async fn credited_elsewhere(paykit: &Paykit, record: &[u8; 32]) -> Result<bool, 
 /// in that currency. One that can be paid in several asks for its price, with a fixed rate for
 /// each other currency: a buyer's app offers no currency without one.
 ///
-/// A buyer can start to pay it until the proposal expires, which is always before the deadline of
+/// A buyer can start to pay it until the proposal expires, which is never after the deadline of
 /// its order. In Bitcoin its own payment deadline is later, see [`MINED_WITHIN`].
 fn request(intent: &DeliveryIntentV1) -> Result<([u8; 32], RequestDraft), PersistenceError> {
     let terms = intent.terms().map_err(corrupt)?;
