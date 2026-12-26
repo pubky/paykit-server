@@ -240,6 +240,11 @@ fn begin_outage(world: &World, outage: &str) {
     }
 }
 
+/// The seller's Dispatch answers again, which the server finds out as it reads the feed.
+async fn end_outage(world: &World, orders: &Orders, creator: &CreatorPubky) {
+    as_time_passes(world, orders.read(creator)).await;
+}
+
 /// The seller's app can no longer read its record of the order with this reference.
 async fn damage(world: &World, creator: &CreatorPubky, reference: &str) {
     let reference = reference.to_owned();
@@ -1304,6 +1309,7 @@ fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
             let _ = as_time_passes(&world, orders.give(creator)).await;
             assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
             assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+            end_outage(&world, &orders, creator).await;
         }
         pass_pause(&world).await;
         orders.give(creator).await.unwrap();
@@ -1341,6 +1347,7 @@ fn an_order_is_paid_however_long_the_dispatch_was_away() {
                 let _ = as_time_passes(&world, orders.give(creator)).await;
                 assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
                 assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+                end_outage(&world, &orders, creator).await;
                 pass_pause(&world).await;
             }
             assert_eq!(cancel(&world, creator, id).await, StatusCode::CONFLICT);

@@ -782,6 +782,8 @@ fn what_a_removed_app_owed_ends_once_the_new_one_has_read_everything() {
                 assert!(owed(&world, id).await.is_some());
             }
             pass_pause(&world).await;
+            // The Dispatch answers again.
+            world.setups.feeds.read(&creator).await.unwrap();
         }
         orders.give(&creator).await.unwrap();
         for id in ended {

@@ -1,5 +1,5 @@
 //! Sending to each buyer apart from the rest: what happens while a buyer is looked up on a
-//! Homeserver that doesn't answer yet.
+//! Homeserver that doesn't answer yet, or while the seller's own Dispatch doesn't answer.
 #![recursion_limit = "256"]
 
 use std::{
@@ -25,7 +25,8 @@ use paykit_server::{
     seller_feeds::SellerFeeds,
     seller_orders::SellerOrders,
 };
-use sellers::{Buyer, SellerWallet, World, run};
+use sellers::{Buyer, SellerWallet, World, run, soon};
+use silent_dispatch::SilentDispatch;
 use uuid::Uuid;
 
 mod common;
@@ -35,6 +36,11 @@ mod homeservers;
 mod orders;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+#[path = "fixtures/silent_dispatch.rs"]
+mod silent_dispatch;
+
+/// By then a feed that couldn't be read is read again.
+const READ_AGAIN: Duration = Duration::from_secs(3);
 
 /// A connected seller and a buyer who has allowed them, whose Homeserver doesn't answer from now on.
 async fn silent_market(world: &mut World) -> (SellerWallet, Buyer, Orders, Arc<Homeservers>) {
@@ -481,6 +487,145 @@ fn the_daily_read_leaves_what_waits_for_a_buyer_in_the_app() {
         orders.send_again(creator, waiting).await.unwrap();
         assert_order(&world, id, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Has the server ask every Dispatch on a way of its own.
+fn ask_on_own_way(world: &mut World) -> (Orders, Arc<SilentDispatch>) {
+    let way = SilentDispatch::new(world);
+    let host = world.host_asking(Arc::clone(&way) as _);
+    world.setups.feeds = Arc::new(SellerFeeds::new(host));
+    (Orders::new(Arc::clone(&world.setups.feeds)), way)
+}
+
+/// From now on, the seller's Dispatch doesn't answer. The app has found out with an order, whose request
+/// it keeps.
+async fn silence_dispatch(
+    world: &World,
+    way: &SilentDispatch,
+    seller: &SellerWallet,
+    buyer: &Buyer,
+    orders: &Orders,
+) {
+    shop_order(world, &seller.creator, buyer, "kept", HOUR).await;
+    way.silence(seller);
+    let gives_up = async {
+        loop {
+            way.until_waiting().await;
+            way.give_up();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        sent = SellerOrders::send(orders, &seller.creator) => sent.unwrap(),
+        () = gives_up => {}
+    }
+}
+
+/// What goes to a buyer needs the seller's Dispatch too. So until that answers, new tries would get
+/// nowhere, and each would keep the app from the seller's orders for a while.
+#[test]
+fn nothing_is_tried_again_while_the_sellers_dispatch_does_not_answer() {
+    run(async |mut world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let (orders, way) = ask_on_own_way(&mut world);
+        let creator = &seller.creator;
+        let mut stranger = world.buyer("stranger").await;
+        let request = shop_order(&world, creator, &stranger, "request", HOUR).await;
+        let mut owed_ids = Vec::new();
+        for reference in ["known", "new"] {
+            owed_ids.push(shop_order(&world, creator, &buyer, reference, HOUR).await);
+            orders.send(creator).await.unwrap();
+            pay(&world, &mut buyer, reference).await;
+        }
+        assert_order(&world, request, "waiting_for_buyer", Some("proposed")).await;
+        orders.read(creator).await;
+        // The app has made the receipt of the first one.
+        let known = Payment(1, &[("known", AMOUNT)]);
+        known.seen(&world, Some(1), now()).await;
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let new = Payment(2, &[("new", AMOUNT)]);
+        new.seen(&world, Some(1), now()).await;
+        pass_pause(&world).await;
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
+
+        silence_dispatch(&world, &way, &seller, &buyer, &orders).await;
+        let requests = orders.feeds().host().requests();
+        for reference in ["second", "third"] {
+            let waiting = requests.undelivered(creator).await.unwrap();
+            let sent = SellerOrders::send_again(&orders, creator, waiting);
+            assert!(soon("a request", sent).await.is_err());
+            let given = SellerOrders::give(&orders, creator);
+            assert!(soon("a receipt", given).await.is_err());
+            // The app saves a new order at once.
+            shop_order(&world, creator, &buyer, reference, HOUR).await;
+            let sent = SellerOrders::send(&orders, creator);
+            soon("an order", sent).await.unwrap();
+        }
+        for &id in &owed_ids {
+            assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        }
+        assert_eq!(failures(&world, owed_ids[1]).await, 0);
+
+        way.restore();
+        orders.read(creator).await;
+        let waiting = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, waiting).await.unwrap();
+        orders.give(creator).await.unwrap();
+        assert_eq!(references(&stranger.requests().await), ["request"]);
+        assert_eq!(receipted(&mut buyer).await, ["known", "new"]);
+        assert_eq!(
+            references(&buyer.requests().await),
+            ["kept", "known", "new", "second", "third"]
+        );
+        for id in owed_ids {
+            assert_eq!(owed(&world, id).await, None);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// While a server runs, somebody reads the feed as well. That goes on without an answer, also when it
+/// interrupts the app as it tries to send what it has kept.
+#[test]
+fn a_new_order_waits_for_nothing_while_the_sellers_dispatch_does_not_answer() {
+    run(async |mut world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let (orders, way) = ask_on_own_way(&mut world);
+        let creator = &seller.creator;
+        silence_dispatch(&world, &way, &seller, &buyer, &orders).await;
+        let order = async |reference| {
+            shop_order(&world, creator, &buyer, reference, HOUR).await;
+            let sent = SellerOrders::send(&orders, creator);
+            soon("an order", sent).await.unwrap();
+        };
+        let new_orders = async {
+            for (before, after) in [("second", "third"), ("fourth", "fifth")] {
+                way.until_waiting().await;
+                way.give_up();
+                order(before).await;
+                tokio::time::sleep(READ_AGAIN).await;
+                order(after).await;
+            }
+        };
+        tokio::select! {
+            () = orders.feeds().follow(creator) => panic!("the seller needn't connect again"),
+            () = new_orders => {}
+        }
+
+        way.restore();
+        orders.read(creator).await;
+        let requests = orders.feeds().host().requests();
+        let waiting = requests.undelivered(creator).await.unwrap();
+        orders.send_again(creator, waiting).await.unwrap();
+        assert_eq!(
+            references(&buyer.requests().await),
+            ["fifth", "fourth", "kept", "second", "third"]
+        );
         world.database.cleanup().await;
     });
 }

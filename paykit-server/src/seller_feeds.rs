@@ -565,6 +565,20 @@ impl SellerFeeds {
         .await
     }
 
+    /// Fails as a request without an answer does if the seller's Dispatch gave their app none the last
+    /// time.
+    ///
+    /// What goes to a buyer needs that Dispatch too: the app writes it there first, or asks there whom
+    /// the seller has let in. So until it answers, a new try would get nowhere, and only keep the app
+    /// from the seller's orders until the request's time limit. [`Self::follow`] goes on asking, without
+    /// the app.
+    pub(crate) fn check_answers(&self, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        match self.host.unanswered(creator) {
+            Some(error) => Err(SellerAppError::from(AppError::Transport(error)).into()),
+            None => Ok(()),
+        }
+    }
+
     /// Asks the seller's Dispatch for the feed if it gave their app no answer the last time, and fails
     /// as a read without an answer does while there is none. The read that follows would keep the app
     /// from everybody else until its request's time limit, and this doesn't. What the answer says isn't
@@ -576,7 +590,7 @@ impl SellerFeeds {
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<(), SellerFeedError> {
-        if self.host.unanswered(creator).is_none() {
+        if self.check_answers(creator).is_ok() {
             return Ok(());
         }
         let wait = self.on_seat(creator, |feeds, creator, seat| {
@@ -599,19 +613,14 @@ impl SellerFeeds {
         let Some((wait, generation)) = wait.await?.filter(|(wait, _)| wait.seconds() > 0) else {
             return Ok(());
         };
-        let woken = wait.wait().await;
-        let Some(error) = self
-            .host
-            .unanswered(creator)
-            .filter(|_| woken == Woken::ReadNow)
-        else {
+        if wait.wait().await != Woken::ReadNow || self.check_answers(creator).is_ok() {
             return Ok(());
-        };
+        }
         let newest = self.host.identity(creator).await.ok().flatten();
         if newest.is_some_and(|newest| newest.generation() > generation) {
             return Ok(());
         }
-        Err(SellerAppError::from(AppError::Transport(error)).into())
+        self.check_answers(creator)
     }
 
     async fn read_app(

@@ -210,6 +210,8 @@ impl SellerOrders {
     /// Tries the requests again that haven't arrived, each with its first and only message. What waits
     /// in the app is sent to each buyer in a task of their own, which first cancels the requests that
     /// must not arrive any more, see [`cancel_ended`].
+    ///
+    /// Fails at once while the seller's Dispatch doesn't answer, see [`SellerFeeds::check_answers`].
     pub async fn send_again(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -218,6 +220,7 @@ impl SellerOrders {
         if waiting.is_empty() {
             return Ok(());
         }
+        self.feeds.check_answers(creator)?;
         let next = self.feeds.with(creator, |paykit| {
             Box::pin(async move {
                 Box::pin(paykit.flush()).await?;
@@ -228,9 +231,14 @@ impl SellerOrders {
         for waiting in waiting.chunks(BUYERS_PER_USE) {
             let (requests, next, waiting) =
                 (self.requests.clone(), Arc::clone(&next), waiting.to_vec());
+            let (feeds, seller) = (Arc::clone(&self.feeds), creator.clone());
             let tried = self.feeds.with(creator, move |paykit| {
                 Box::pin(async move {
                     for request in waiting {
+                        // One try without an answer is enough.
+                        if feeds.check_answers(&seller).is_err() {
+                            break;
+                        }
                         match try_again(paykit, &requests, &request, &next).await {
                             Err(error) if error.ends_use() => return Err(error),
                             // Trouble with one request doesn't hold up the others.
@@ -249,11 +257,14 @@ impl SellerOrders {
     ///
     /// What that is counts only once the app is free: until then an order can be canceled, or its
     /// payment undone.
+    ///
+    /// Fails at once while the seller's Dispatch doesn't answer, see [`SellerFeeds::check_answers`].
     pub async fn give(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         let owed = self.requests.owed(creator).await?;
         if owed.is_empty() {
             return Ok(());
         }
+        self.feeds.check_answers(creator)?;
         let read_first = |request: &OwedRequest| {
             request.owed == Owed::Closing || request.uncredited || request.app_removed
         };
@@ -297,6 +308,10 @@ impl SellerOrders {
                 });
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
+                    // One try without an answer is enough. The other orders haven't failed.
+                    if feeds.check_answers(&seller).is_err() {
+                        break;
+                    }
                     let Some(sale) = sale(&sales, &request.request_hash) else {
                         // Nobody can tell the buyer any more if the app that sent it is gone, unless
                         // it is in a record that the present one can't open yet.
