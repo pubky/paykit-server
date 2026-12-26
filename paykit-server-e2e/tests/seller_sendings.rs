@@ -10,10 +10,10 @@ use std::{
 use axum::http::StatusCode;
 use homeservers::Homeservers;
 use orders::{
-    AMOUNT, HOUR, Orders, Payment, ask, assert_order, market, now, owed, pass_pause, pay,
-    receipted, references, shop, shop_order, shop_status,
+    AMOUNT, HOUR, Orders, Payment, ask, assert_order, market, now, order, owed, pass_pause, pay,
+    receipted, receipts, references, shop, shop_order, shop_status, wait_for,
 };
-use paykit_sdk_v02::RequestStatus;
+use paykit_sdk_v02::{RequestStatus, ResendSelection};
 use paykit_server::{
     application::marketplace_preparation::PrepareMarketplaceRequest,
     config::BitcoinNetwork,
@@ -64,6 +64,24 @@ async fn answer(orders: &Orders, buyer: &Buyer, homeservers: &Homeservers) {
     homeservers.restore(buyer);
     homeservers.give_up();
     orders.feeds().wait_until_sent().await;
+}
+
+/// Every look-up of a silent buyer takes too long, until the app has nothing left to send.
+async fn give_up_on_all(orders: &Orders, homeservers: &Homeservers) {
+    let sent = orders.feeds().wait_until_sent();
+    let give_up = async {
+        loop {
+            homeservers.give_up();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let done = async {
+        tokio::select! {
+            () = sent => {}
+            () = give_up => {}
+        }
+    };
+    soon("every buyer's turn", done).await;
 }
 
 async fn failures(world: &World, id: Uuid) -> i32 {
@@ -156,6 +174,142 @@ fn a_seller_who_connects_again_while_a_buyer_is_looked_up_sends_the_request_once
         orders.send_again(&creator, waiting).await.unwrap();
         assert_order(&world, id, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller may never get another order with which it would go out.
+#[test]
+fn what_stays_in_the_app_goes_out_with_a_later_read() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "order", 24 * HOUR).await;
+        orders.send(creator).await.unwrap();
+        let feeds = orders.feeds();
+        feeds.wait_until_sent().await;
+        let everything = ResendSelection::default().with_accepted_from_ms(0);
+        let asked = buyer
+            .app
+            .request_resend(seller.identity.public(), everything);
+        asked.await.unwrap();
+        world.dispatch.unreachable("POST", "/inbox");
+        feeds.read(creator).await.unwrap();
+        feeds.wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        // The app stays open.
+        world.dispatch.unreachable("POST", "/inbox");
+        feeds.read(creator).await.unwrap();
+        feeds.wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 1);
+        world.dispatch.advance_ms(60 * 60 * 1000);
+        feeds.read(creator).await.unwrap();
+        feeds.wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+
+        // The app is closed, and nobody uses it until the next day.
+        world.dispatch.unreachable("POST", "/inbox");
+        feeds.close_idle(Duration::ZERO);
+        let day = sqlx::query("UPDATE seller_apps SET read_at = read_at - INTERVAL '1 day'");
+        day.execute(world.database.pool()).await.unwrap();
+        feeds.read_quiet_sellers().await.unwrap();
+        feeds.wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn what_goes_out_again_changes_no_order() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let paid = shop_order(&world, creator, &buyer, "paid", 24 * HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "paid").await;
+        let payment = Payment(1, &[("paid", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        let canceled = shop_order(&world, creator, &buyer, "canceled", 24 * HOUR).await;
+        let open = shop_order(&world, creator, &buyer, "open", 24 * HOUR).await;
+        orders.send(creator).await.unwrap();
+        ask(&world, creator, canceled, "cancel").await;
+        orders.read(creator).await;
+        orders.give(creator).await.unwrap();
+        orders.read(creator).await;
+
+        let states = async |buyer: &mut Buyer| {
+            let requests = buyer.requests().await;
+            let states = requests.into_iter().map(|it| (it.record, it.status));
+            let states: Vec<_> = states.collect();
+            let mut answers = Vec::new();
+            for id in [paid, canceled, open] {
+                let order = order(&world, id).await;
+                answers.push((
+                    order,
+                    owed(&world, id).await,
+                    shop_status(&world, creator, id).await,
+                ));
+            }
+            (states, answers, receipts(buyer).await)
+        };
+        let before = states(&mut buyer).await;
+        assert_eq!(receipted(&mut buyer).await, ["paid"]);
+        let everything = ResendSelection::default().with_accepted_from_ms(0);
+        let asked = buyer
+            .app
+            .request_resend(seller.identity.public(), everything);
+        asked.await.unwrap();
+        world.dispatch.unreachable("POST", "/inbox");
+        orders.read(creator).await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        world.dispatch.advance_ms(60 * 60 * 1000);
+        for _ in 0..2 {
+            orders.read(creator).await;
+            orders.feeds().wait_until_sent().await;
+            assert_eq!(states(&mut buyer).await, before);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// They can be out of reach for days, as when their Homeserver is away.
+#[test]
+fn everything_is_tried_once_an_hour_for_each_buyer_and_holds_up_no_order() {
+    run(async |mut world| {
+        let (seller, _, orders, homeservers) = silent_market(&mut world).await;
+        let creator = &seller.creator;
+        let key = seller.identity.public();
+        let away = ["away1", "away2", "away3"];
+        for name in away {
+            let mut buyer = world.buyer(name).await;
+            buyer.app.keep_peer(&key).await.unwrap();
+            homeservers.silence(&buyer);
+            shop_order(&world, creator, &buyer, name, 24 * HOUR).await;
+        }
+        SellerOrders::send(&orders, creator).await.unwrap();
+        give_up_on_all(&orders, &homeservers).await;
+
+        for round in ["first", "second"] {
+            world.dispatch.advance_ms(60 * 60 * 1000);
+            homeservers.take_given_up();
+            orders.feeds().read(creator).await.unwrap();
+            homeservers.until(true).await;
+            orders.feeds().read(creator).await.unwrap();
+            let mut buyer = world.buyer(round).await;
+            buyer.app.keep_peer(&key).await.unwrap();
+            let id = shop_order(&world, creator, &buyer, round, HOUR).await;
+            SellerOrders::send(&orders, creator).await.unwrap();
+            wait_for(&world, id, "delivered", Some("proposed")).await;
+            give_up_on_all(&orders, &homeservers).await;
+            let given_up = homeservers.take_given_up();
+            assert_eq!(given_up.len(), away.len());
+            assert!(given_up.values().all(|&times| times == 1), "{given_up:?}");
+
+            orders.feeds().read(creator).await.unwrap();
+            let nobody_asked = orders.feeds().wait_until_sent();
+            soon("a read with nothing to send", nobody_asked).await;
+        }
         world.database.cleanup().await;
     });
 }
@@ -459,9 +613,10 @@ fn a_cancellation_that_was_on_its_way_when_the_server_stopped_goes_out_after_a_m
     });
 }
 
-/// Once a day the server reads the feed of a seller whose app isn't open, and closes it again.
+/// Once a day the server reads the feed of a seller whose app isn't open. It also tries again to send what
+/// the app has queued, but the next seller's turn doesn't wait for that.
 #[test]
-fn the_daily_read_leaves_what_waits_for_a_buyer_in_the_app() {
+fn the_daily_read_does_not_wait_for_a_buyer_who_cannot_be_reached() {
     run(async |mut world| {
         let (seller, mut buyer, orders, homeservers) = silent_market(&mut world).await;
         let creator = &seller.creator;
@@ -478,7 +633,9 @@ fn the_daily_read_leaves_what_waits_for_a_buyer_in_the_app() {
         let started = Instant::now();
         feeds.read_quiet_sellers().await.unwrap();
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert!(!homeservers.keep_waiting());
+        homeservers.until(true).await;
+        homeservers.give_up();
+        feeds.wait_until_sent().await;
         assert_order(&world, id, "sent", Some("proposed")).await;
 
         homeservers.restore(&buyer);

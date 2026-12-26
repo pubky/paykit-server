@@ -57,6 +57,8 @@ const UNREADABLE_FOR: Duration = Duration::from_secs(10 * 60);
 /// How long a seller gets no new orders once their Dispatch had no room for something. The next order
 /// after that tries again.
 const FULL_FOR: Duration = Duration::from_secs(10 * 60);
+/// After how long an app that stays open tries again to send everything that hasn't got through.
+const SENT_AGAIN_MS: u64 = 60 * 60 * 1000;
 /// How long work that has time waits before it looks again whether an app is free.
 const LET_OTHERS_GO: Duration = Duration::from_millis(100);
 /// How many reads of a feed have to fail in a row before the log says so. The pauses between so many
@@ -111,6 +113,8 @@ struct OpenApp {
     without_room: HashSet<u64>,
     /// A task waits for the app to be free, and then sends what it has kept.
     sends_kept: bool,
+    /// When a read last had everything sent that the app has queued.
+    sent_at_ms: Option<u64>,
     /// The app was restored from an earlier copy of the database, and hasn't caught up yet.
     restoring: bool,
 }
@@ -127,6 +131,7 @@ impl OpenApp {
             proven: HashMap::new(),
             without_room: HashSet::new(),
             sends_kept: false,
+            sent_at_ms: None,
             restoring: false,
         }
     }
@@ -648,7 +653,10 @@ impl SellerFeeds {
         seat: &mut Option<OpenApp>,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
         let (requests, seller) = (self.host.requests().clone(), creator.clone());
-        let read = self.use_app(creator, seat, |app| read_news(app, requests, seller));
+        let now_ms = self.host.now_ms();
+        let read = self.use_app(creator, seat, move |app| {
+            read_news(app, requests, seller, now_ms)
+        });
         let (finished, complete, wait) = read.await?;
         if let Some(app) = seat
             && app.note_without_room().await
@@ -1232,6 +1240,7 @@ fn read_news(
     app: &mut OpenApp,
     requests: SellerRequests,
     creator: CreatorPubky,
+    now_ms: u64,
 ) -> BoxFuture<'_, Result<(bool, bool, FeedWait), SellerAppError>> {
     Box::pin(async move {
         let mut heard = HashSet::new();
@@ -1263,6 +1272,13 @@ fn read_news(
             Err(error) => return Err(error),
         };
         let complete = recorded? && complete;
+        // The server only tries again what its orders need. The app can have more that didn't get
+        // through.
+        let recent = |at: u64| now_ms.abs_diff(at) < SENT_AGAIN_MS;
+        if complete && !app.restoring && !app.sent_at_ms.is_some_and(recent) {
+            Box::pin(app.paykit.flush()).await?;
+            app.sent_at_ms = Some(now_ms);
+        }
         let wait = app.paykit.app().feed_wait(WAIT_SECONDS);
         Ok((finished, complete, wait))
     })

@@ -704,7 +704,7 @@ fn a_request_whose_payment_has_been_seen_does_not_arrive_with_another() {
         let (seller, buyer, orders) = market(&world).await;
         let creator = &seller.creator;
         let mut stranger = world.buyer("stranger").await;
-        let paid = shop_order(&world, creator, &stranger, "paid", HOUR).await;
+        let paid = shop_order(&world, creator, &stranger, "paid", 24 * HOUR).await;
         orders.send(creator).await.unwrap();
         assert_order(&world, paid, "waiting_for_buyer", Some("proposed")).await;
         let payment = Payment(1, &[("paid", AMOUNT)]);
@@ -727,6 +727,11 @@ fn a_request_whose_payment_has_been_seen_does_not_arrive_with_another() {
         send_again().await.unwrap();
         assert!(stranger.requests().await.is_empty());
         assert_order(&world, next, "delivered", Some("proposed")).await;
+        assert_owed(&world, paid, None).await;
+        // Once an hour, a read sends everything that waits.
+        world.dispatch.advance_ms(60 * 60 * 1000);
+        orders.read(creator).await;
+        assert!(stranger.requests().await.is_empty());
         assert_owed(&world, paid, None).await;
 
         // A block ends that.
@@ -798,10 +803,14 @@ fn a_server_that_is_out_of_date_closes_no_request() {
         world.dispatch.unreachable("POST", "/inbox");
         orders.send(creator).await.unwrap();
         assert_order(&world, next, "sent", Some("proposed")).await;
+        // It tries that one again as soon as it has the app.
+        let later = restarted(&world);
+        world.dispatch.unreachable("POST", "/inbox");
+        later.feeds().read(creator).await.unwrap();
+        later.feeds().wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
         let payment = Payment(1, &[("paid", AMOUNT)]);
         payment.seen(&world, Some(1), now()).await;
-        let later = restarted(&world);
-        later.feeds().read(creator).await.unwrap();
 
         let requests = world.setups.feeds.host().requests();
         let undelivered = requests.undelivered(creator).await.unwrap();
