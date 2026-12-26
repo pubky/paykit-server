@@ -22,7 +22,7 @@ use paykit_server::{
         locks::{CreatorPubky, parse_reader},
     },
     seller_connections::seller_preparation,
-    seller_feeds::SellerFeeds,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
 };
 use sellers::{Buyer, SellerWallet, World, run, soon};
@@ -585,6 +585,73 @@ fn nothing_is_tried_again_while_the_sellers_dispatch_does_not_answer() {
         for id in owed_ids {
             assert_eq!(owed(&world, id).await, None);
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// How `retry` ends if it waits for the app while an order finds out that the seller's Dispatch doesn't
+/// answer.
+async fn try_behind_an_order(
+    world: &World,
+    way: &SilentDispatch,
+    seller: &SellerWallet,
+    buyer: &Buyer,
+    orders: &Orders,
+    retry: impl Future<Output = Result<(), SellerFeedError>>,
+) -> Result<(), SellerFeedError> {
+    shop_order(world, &seller.creator, buyer, "new", HOUR).await;
+    way.silence(seller);
+    let sent = SellerOrders::send(orders, &seller.creator);
+    let tried = async {
+        way.until_waiting().await;
+        let give_up = async {
+            // The retry waits for the app by then.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            way.give_up();
+        };
+        tokio::join!(soon("a retry", retry), give_up).0
+    };
+    let (sent, tried) = tokio::join!(soon("an order", sent), tried);
+    sent.unwrap();
+    tried
+}
+
+#[test]
+fn a_request_that_waited_for_an_order_does_not_ask_a_silent_dispatch_again() {
+    run(async |mut world| {
+        let (seller, buyer, _) = market(&world).await;
+        let (orders, way) = ask_on_own_way(&mut world);
+        let creator = &seller.creator;
+        let stranger = world.buyer("stranger").await;
+        shop_order(&world, creator, &stranger, "request", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let requests = orders.feeds().host().requests();
+        let waiting = requests.undelivered(creator).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+
+        let retry = SellerOrders::send_again(&orders, creator, waiting);
+        let tried = try_behind_an_order(&world, &way, &seller, &buyer, &orders, retry).await;
+        assert!(tried.is_err());
+        world.database.cleanup().await;
+    });
+}
+
+/// Without a proof, the request of an order that is paid gets canceled. The server first reads the feed.
+#[test]
+fn a_cancellation_that_waited_for_an_order_does_not_ask_a_silent_dispatch_again() {
+    run(async |mut world| {
+        let (seller, buyer, _) = market(&world).await;
+        let (orders, way) = ask_on_own_way(&mut world);
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+
+        let retry = SellerOrders::give(&orders, creator);
+        let tried = try_behind_an_order(&world, &way, &seller, &buyer, &orders, retry).await;
+        assert!(tried.is_err());
+        assert_eq!(owed(&world, id).await.as_deref(), Some("closing"));
         world.database.cleanup().await;
     });
 }

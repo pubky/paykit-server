@@ -221,8 +221,11 @@ impl SellerOrders {
             return Ok(());
         }
         self.feeds.check_answers(creator)?;
-        let next = self.feeds.with(creator, |paykit| {
+        let (feeds, seller) = (Arc::clone(&self.feeds), creator.clone());
+        let next = self.feeds.with(creator, move |paykit| {
             Box::pin(async move {
+                // Someone else may have found that out while this waited for the app.
+                feeds.check_answers(&seller)?;
                 Box::pin(paykit.flush()).await?;
                 Ok(paykit.messages_to_send())
             })
@@ -272,8 +275,7 @@ impl SellerOrders {
             // The proof may have come in the meantime. For a USDT transfer this shows how an earlier
             // try ended, and without its Dispatch, Paykit can't tell whether the transfer has paid for
             // something else. And what a removed app sent may still come up in the present one's records.
-            let (finished, _) = self.feeds.read(creator).await?;
-            Some(finished)
+            Some(self.feeds.read_if_answered(creator).await?)
         } else {
             None
         };
