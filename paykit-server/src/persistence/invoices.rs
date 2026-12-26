@@ -1353,15 +1353,42 @@ impl InvoiceStore {
                 let full = row.present && record.observed_sats >= required;
                 // Without a deadline from Locks, one confirmation is all it needs.
                 let settled = invoice.minimum_confirmations.is_none() && row.confirmations > 0;
+                let ahead = in_time && row.confirmations < confirmations;
                 if record.outpoint == outpoint {
                     ObservationAction::Update
-                } else if full && !replaces_late_one && (settled || !in_time) {
-                    // Only another full payment in time takes the place of one.
+                } else if full && !replaces_late_one && (settled || !ahead) {
+                    // Only a payment in time with more confirmations takes the place of a full one.
                     ObservationAction::Ignore
                 } else {
                     ObservationAction::Replace
                 }
             });
+        // Kept for one that is ignored too, because it counts once the other one is gone.
+        if in_time {
+            sqlx::query(
+                "INSERT INTO invoice_timely_amount_matched_outpoints (
+                     invoice_id, outpoint_lookup_hash
+                 ) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(invoice.id)
+            .bind(outpoint_lookup_hash.as_bytes().as_slice())
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+            sqlx::query(
+                "INSERT INTO invoice_timely_spent_coins (
+                     invoice_id, outpoint_lookup_hash, coin_lookup_hash
+                 ) SELECT $1, $2, UNNEST($3::bytea[])
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(invoice.id)
+            .bind(outpoint_lookup_hash.as_bytes().as_slice())
+            .bind(&coins)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        }
         if action == Some(ObservationAction::Ignore) {
             return Ok(true);
         }
@@ -1423,31 +1450,6 @@ impl InvoiceStore {
         .map_err(|_| PersistenceError::Conflict)?;
         if observation_write.rows_affected() != 1 {
             return Err(PersistenceError::Conflict);
-        }
-        if in_time {
-            sqlx::query(
-                "INSERT INTO invoice_timely_amount_matched_outpoints (
-                     invoice_id, outpoint_lookup_hash
-                 ) VALUES ($1, $2)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(invoice.id)
-            .bind(outpoint_lookup_hash.as_bytes().as_slice())
-            .execute(&mut **tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
-            sqlx::query(
-                "INSERT INTO invoice_timely_spent_coins (
-                     invoice_id, outpoint_lookup_hash, coin_lookup_hash
-                 ) SELECT $1, $2, UNNEST($3::bytea[])
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(invoice.id)
-            .bind(outpoint_lookup_hash.as_bytes().as_slice())
-            .bind(&coins)
-            .execute(&mut **tx)
-            .await
-            .map_err(|_| PersistenceError::Unavailable)?;
         }
         super::seller_requests::note_payment(tx, invoice.id).await?;
         // With a deadline from Locks, a payment settles an invoice with the confirmations that
