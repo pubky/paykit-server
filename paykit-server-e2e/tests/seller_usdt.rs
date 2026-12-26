@@ -232,9 +232,11 @@ async fn cancel(world: &World, creator: &CreatorPubky, id: Uuid) -> StatusCode {
 /// or with a proxy in between that still answers.
 const OUTAGES: [&str; 3] = ["after the feed", "before the feed", "behind a proxy"];
 
+/// It is the next request for the feed or for a record that gets no answer, whatever else the app asks
+/// first. From time to time it asks for the seller's lists, and goes on without them.
 fn begin_outage(world: &World, outage: &str) {
     match outage {
-        "before the feed" => world.dispatch.unreachable("GET", "/"),
+        "before the feed" => world.dispatch.unreachable("GET", "/feed"),
         "after the feed" => world.dispatch.unreachable("GET", "/records/"),
         _ => world.dispatch.refuse("GET", "/records/", 404, "not_found"),
     }
