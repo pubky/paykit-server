@@ -448,7 +448,7 @@ fn spending(coins: &[u8], paid: Vec<ObservedOutput>) -> Vec<Payment> {
     paid.into_iter().map(spends).collect()
 }
 
-/// The payment with the higher fee spends a coin of the one that it replaces. The server sees that
+/// The payment with the higher fee spends the coins of the one that it replaces. The server sees that
 /// one is gone and the other there in the same look, or in two.
 #[test]
 fn a_payment_whose_fee_was_raised_counts_like_the_one_it_replaces() {
@@ -485,11 +485,11 @@ fn a_payment_whose_fee_was_raised_counts_like_the_one_it_replaces() {
             let ended = if apart { (0, 24) } else { (24, 0) };
             assert_eq!(shop.drain(&world).await, ended);
             look_twice(&world, at + SECONDS, &[&raised, &never]).await;
-            // The second time it spends only the coin that the first one added.
+            // The second time it leaves out the coin that the first one added.
             let raised_again = |confirmations, block_time| {
                 let once = paid(2, &once, confirmations, block_time);
                 let twice = paid(3, &twice, confirmations, block_time);
-                [spending(&[1, 2], once), spending(&[2, 4], twice)].concat()
+                [spending(&[1, 2], once), spending(&[1, 4], twice)].concat()
             };
             let at = deadline + 20 * MINUTES;
             look_twice(&world, at, &[&raised_again(0, at), &never]).await;
@@ -549,6 +549,40 @@ fn a_fee_raised_right_before_the_deadline_changes_nothing() {
         }
         for invoice in &asked {
             assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// A payment takes the place of one in time only if it spends all of its coins.
+#[test]
+fn a_payment_without_all_coins_of_one_in_time_stays_late() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let not_raised = shop.ask(&world, &KINDS).await;
+        let raised = shop.ask(&world, &KINDS).await;
+        let asked = [&not_raised[..], &raised].concat();
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        let first = spending(&[1, 2], paid(1, &asked, 0, deadline));
+        look_twice(&world, deadline - MINUTES, &[&first]).await;
+        let at = deadline + 10 * MINUTES;
+        let raise = spending(&[1, 2, 3], paid(2, &raised, 0, at));
+        look_twice(&world, at, &[&raise]).await;
+        for invoice in &raised {
+            let told = shop.told(&world, invoice).await;
+            assert_eq!(told, invoice.kind.seen(), "{invoice:?}");
+        }
+
+        for block in 0..=3 {
+            let time = at + 10 * MINUTES * (block + 1);
+            let some_of_it = spending(&[2, 4], paid(3, &not_raised, block, time));
+            let only_added = spending(&[3, 4], paid(3, &raised, block, time));
+            look_twice(&world, time, &[&some_of_it, &only_added]).await;
+            for invoice in &asked {
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, invoice.kind.gone(), "{invoice:?} {block}");
+            }
         }
         world.database.cleanup().await;
     });

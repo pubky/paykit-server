@@ -1437,11 +1437,13 @@ impl InvoiceStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
             sqlx::query(
-                "INSERT INTO invoice_timely_spent_coins (invoice_id, coin_lookup_hash)
-                 SELECT $1, UNNEST($2::bytea[])
+                "INSERT INTO invoice_timely_spent_coins (
+                     invoice_id, outpoint_lookup_hash, coin_lookup_hash
+                 ) SELECT $1, $2, UNNEST($3::bytea[])
                  ON CONFLICT DO NOTHING",
             )
             .bind(invoice.id)
+            .bind(outpoint_lookup_hash.as_bytes().as_slice())
             .bind(&coins)
             .execute(&mut **tx)
             .await
@@ -1998,16 +2000,16 @@ async fn came_in_time(
     .map_err(|_| PersistenceError::Unavailable)
 }
 
-/// Whether a payment spends a coin that a full one in time has spent. Only one of the two can get into
-/// a block, so it takes the place of that one, with a higher fee.
+/// Whether a payment spends all the coins that a full one in time has spent. Then it can only get into
+/// a block in place of that one, with a higher fee.
 async fn replaces_one_in_time(
     tx: &mut Transaction<'_, Postgres>,
     invoice: Uuid,
     coins: &[Vec<u8>],
 ) -> Result<bool, PersistenceError> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM invoice_timely_spent_coins
-         WHERE invoice_id = $1 AND coin_lookup_hash = ANY($2))",
+        "SELECT EXISTS (SELECT 1 FROM invoice_timely_spent_coins WHERE invoice_id = $1
+         GROUP BY outpoint_lookup_hash HAVING bool_and(coin_lookup_hash = ANY($2)))",
     )
     .bind(invoice)
     .bind(coins)

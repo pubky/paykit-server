@@ -252,7 +252,9 @@ fn observe_blocking(
     let mut observations = Vec::new();
     for transaction in response.tx_update.txs {
         let txid = transaction.compute_txid();
-        let coins = transaction.input.iter().map(|input| input.previous_output);
+        let inputs = transaction.input.iter().map(|input| input.previous_output);
+        // A coinbase spends no coin.
+        let coins = inputs.filter(|input| !input.is_null());
         if spent.insert(txid, coins.collect()).is_some() {
             continue;
         }
