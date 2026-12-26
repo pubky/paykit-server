@@ -38,6 +38,10 @@ const UNKNOWN_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
 
 /// An active order, of the Shop or of Locks.
 trait Order {
+    /// Whether a payment that the server has first seen after the deadline counts by the time of its
+    /// block.
+    const COUNTS_BY_ITS_BLOCK: bool;
+
     fn address(&self) -> &str;
     /// The exact amount in satoshis.
     fn amount(&self) -> u64;
@@ -136,6 +140,8 @@ impl ShopOrder {
 }
 
 impl Order for ShopOrder {
+    const COUNTS_BY_ITS_BLOCK: bool = false;
+
     fn address(&self) -> &str {
         &self.address
     }
@@ -251,6 +257,8 @@ impl LocksOrder {
 }
 
 impl Order for LocksOrder {
+    const COUNTS_BY_ITS_BLOCK: bool = true;
+
     fn address(&self) -> &str {
         LOCKS_ADDRESS
     }
@@ -289,7 +297,7 @@ impl Order for LocksOrder {
 }
 
 /// Each thing that can happen to an order's payment, one after the other.
-async fn assert_proof_follows_the_status(order: &impl Order) {
+async fn assert_proof_follows_the_status<O: Order>(order: &O) {
     let deadline = order.payment_deadline();
     let in_time = deadline - Duration::minutes(10);
     let late = deadline + Duration::minutes(10);
@@ -336,9 +344,17 @@ async fn assert_proof_follows_the_status(order: &impl Order) {
             "another one late",
             3,
             required,
-            Some(Some(in_time)),
+            Some(Some(block)),
             late,
             false,
+        ),
+        (
+            "a last one from before",
+            4,
+            required,
+            Some(Some(in_time)),
+            late,
+            O::COUNTS_BY_ITS_BLOCK,
         ),
     ] {
         let block_time = found.flatten();

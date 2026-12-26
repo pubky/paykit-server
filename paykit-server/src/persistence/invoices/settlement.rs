@@ -96,10 +96,17 @@ impl InvoiceStore {
         } else {
             "confirmed"
         };
+        // A payment in time that is known only later pays an expired invoice too. With a deadline
+        // from Locks it needs its confirmations first: a drain that has counted the invoice as
+        // ended doesn't take that back. If only this look has ended it, because the payment was
+        // replaced by one with a higher fee, nobody knows of that yet.
         sqlx::query(&format!("UPDATE invoices SET payment_status = $2, confirmation_count = $3, amount_matched = $4,
             first_amount_matched_observed_at = LEAST(first_amount_matched_observed_at, $5),
-            payment_expired_at = CASE WHEN $6 THEN NULL
-                WHEN payment_deadline < $7 AND NOT {TRANSFER_PENDING} AND NOT {TRANSFER_CREDITED} THEN COALESCE(payment_expired_at, $7)
+            payment_expired_at = CASE
+                WHEN $6 AND (payment_expired_at IS NULL OR payment_expired_at = $7 OR first_amount_matched_observed_at IS NOT NULL OR $5 IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence WHERE evidence.invoice_id = invoices.id
+                )) THEN NULL
+                WHEN payment_deadline < $7 - INTERVAL '2 minutes' AND NOT {TRANSFER_PENDING} AND NOT {TRANSFER_CREDITED} THEN COALESCE(payment_expired_at, $7)
                 ELSE payment_expired_at END,
             updated_at = NOW() WHERE id = $1"))
             .bind(invoice).bind(status).bind(bitcoin.confirmations).bind(bitcoin.matched)

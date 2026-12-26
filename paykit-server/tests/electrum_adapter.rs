@@ -13,8 +13,8 @@ use std::{
 
 use bdk_electrum::electrum_client::{ScriptHash, ToElectrumScriptHash};
 use bitcoin::{
-    Address, Amount, CompressedPublicKey, Network, OutPoint, ScriptBuf, Transaction, TxMerkleNode,
-    TxOut, absolute,
+    Address, Amount, CompressedPublicKey, Network, OutPoint, ScriptBuf, Transaction, TxIn,
+    TxMerkleNode, TxOut, Txid, absolute,
     consensus::encode::serialize_hex,
     hashes::Hash,
     secp256k1::{Secp256k1, SecretKey},
@@ -33,10 +33,15 @@ async fn emits_typed_output_identity_amount_and_confirmations_from_electrum() {
     )
     .unwrap();
     let address = Address::p2wpkh(&public_key, Network::Regtest);
+    let coins = [1, 2].map(|byte| OutPoint::new(Txid::from_byte_array([byte; 32]), 3));
+    let spend = |previous_output| TxIn {
+        previous_output,
+        ..TxIn::default()
+    };
     let transaction = Transaction {
         version: transaction::Version::TWO,
         lock_time: absolute::LockTime::ZERO,
-        input: Vec::new(),
+        input: coins.map(spend).to_vec(),
         output: vec![TxOut {
             value: Amount::from_sat(125_000),
             script_pubkey: address.script_pubkey(),
@@ -60,11 +65,11 @@ async fn emits_typed_output_identity_amount_and_confirmations_from_electrum() {
     .await
     .unwrap();
 
-    let observations = adapter
-        .observations(&[ObservationTarget::new(address.to_string(), None)])
-        .await
-        .unwrap();
+    let targets = [ObservationTarget::new(address.to_string(), None)];
+    let (observations, spent) = adapter.payments(&targets).await.unwrap();
 
+    assert_eq!(spent[&txid], coins);
+    assert_eq!(adapter.observations(&targets).await.unwrap(), observations);
     assert_eq!(observations.len(), 1);
     assert_eq!(observations[0].outpoint, OutPoint::new(txid, 0));
     assert_eq!(observations[0].sats, 125_000);

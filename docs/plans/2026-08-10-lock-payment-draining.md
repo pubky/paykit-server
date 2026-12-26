@@ -22,6 +22,9 @@
   deadline eligibility, and observed Bitcoin evidence orthogonal. Historical task
   descriptions below are updated where their old wording would otherwise direct a
   current implementation incorrectly.
+- Deadline amendment (2026-12-26): a reader can start to pay until the payment deadline, and a payment
+  in time counts however late the server learns of it or it gets its confirmations. Items 3, 6, and 8
+  to 12 describe that. Both windows are the payment window now.
 - Repository inspected: `/home/u/Projects/Synonym/Paykit/paykit-server`.
 - Planning base when written: clean `master` at `f38c791`.
 - Current Locks Core dependency is pinned to `df5ea1b...`; implementation must update it to the reviewed Locks revision containing required `payment_in`.
@@ -41,32 +44,31 @@
    lock criterion value. An omitted canonical criterion value also defaults to `24`;
    explicit mismatch rejects before invoice/outbox/allocation side effects. Omitted
    and explicit `24` normalize to the same idempotency binding.
-3. Paykit Server deployment config owns both windows and computes/persists:
+3. Paykit Server deployment config owns the window and computes/persists:
 
 ```text
 invoice_created_at = authoritative database creation timestamp
-proposal_expires_at = checked(invoice_created_at + proposal_acceptance_window)
 payment_deadline = checked(invoice_created_at + payment_window)
-0 < proposal_acceptance_window < payment_window
+proposal_expires_at = payment_deadline
 ```
 
-Defaults are one hour for proposal acceptance and 24 hours for payment. Both are
-configurable deployment policy.
+The default is 24 hours. It is configurable deployment policy.
 
 Production samples `clock_timestamp()` only after acquiring the decisive Creator or invoice row fence. This prevents lock wait from making a transaction-start timestamp stale across a deadline. Deterministic caller-time seams remain test-only.
 
 4. Integer-to-duration and timestamp addition are checked. Unrepresentable deadlines reject before side effects.
 5. Exact invoice replay resolves persisted state before mutable lock fetch and returns original timestamps without recomputation.
-6. Payment Request `proposal_expires_at` is strictly earlier than
-   `payment_deadline`; it governs proposal acceptance only. Once accepted, proposal
+6. Payment Request `proposal_expires_at` is `payment_deadline`, or a microsecond earlier with a
+   deadline from Locks; it governs proposal acceptance only. Once accepted, proposal
    expiry has no settlement effect.
 7. Post-acceptance expiry is Paykit Server/Locks application policy, not a Paykit protocol event or `paykit-sdk` lifecycle change.
-8. Payment is timely when Paykit’s durable first amount-matched observation satisfies `first_amount_matched_observed_at <= payment_deadline`. An earlier underpayment does not lend its timestamp to a later qualifying output.
-9. Bitcoin has no trusted broadcast time; miner block time is not used. Polling latency is accepted.
-10. After the inclusive deadline passes without a timely amount-matched observation,
+8. A Bitcoin payment is timely when an observation that began by `payment_deadline` shows it and was answered within two seconds after it, or when its block time is not after `payment_deadline`. A USDT transfer is timely by its block time. An earlier underpayment does not lend its timestamp to a later qualifying output.
+9. Bitcoin has no trusted broadcast time. One more observation begins right before each deadline, so polling latency does not decide.
+10. Two minutes after the inclusive deadline without a timely amount-matched observation,
     payment eligibility expires, but observation continues until factual Bitcoin
-    finality. Late or underpaid outputs remain durable evidence and cannot grant
-    automatic access.
+    finality, or for a week with a deadline from Locks. Late or underpaid outputs remain durable
+    evidence and cannot grant automatic access. A timely payment that is known only later makes the
+    expired invoice paid.
 11. An underpayment may be replaced by a qualifying output after the deadline for
     factual reconciliation, but that replacement is late and cannot become timely.
 12. Timely amount-matched payment has no second timeout and may keep graceful deletion blocked during unresolved confirmations/reorg behavior.

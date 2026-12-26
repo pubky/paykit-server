@@ -2,7 +2,6 @@ use super::{usdt::TRANSFER_CREDITED, *};
 
 use crate::application::payment_request_status::{BitcoinPaymentStatus, UsdtPaymentStatus};
 use crate::domain::{
-    payment::time_to_start,
     payment_request_lifecycle::PaymentRequestLifecycleState,
     provider_v2::{ProviderV2Asset, ProviderV2Sample, ProviderV2SampleStatus},
 };
@@ -272,7 +271,10 @@ impl InvoiceStore {
             Ok(None) => {}
             Err(_) => return Err(PersistenceError::Unavailable),
         }
-        if now >= input.deadline {
+        // The reader can start to pay until the deadline, but Locks refuses a request that doesn't
+        // expire before it. PostgreSQL stores microseconds.
+        let proposal_expires_at = input.deadline - Duration::microseconds(1);
+        if now >= proposal_expires_at {
             return Err(PersistenceError::DeadlineElapsed);
         }
         if let Some(maximum_payment_seconds) = input.invoice_payloads.maximum_payment_seconds() {
@@ -286,15 +288,6 @@ impl InvoiceStore {
                 return Err(PersistenceError::InvalidInput);
             }
         }
-        let proposal_expires_at = now + time_to_start((input.deadline - now).unsigned_abs());
-        // PostgreSQL stores microseconds, and the request must hold the same time.
-        let proposal_expires_at = proposal_expires_at
-            .replace_nanosecond(proposal_expires_at.nanosecond() / 1_000 * 1_000)
-            .map_err(|_| PersistenceError::InvalidInput)?;
-        // Locks ends a purchase for good if the request is still open by the time it is told, but the
-        // proof of a payment that began in time can come until the deadline. Only the request's terms
-        // hold the time by which the reader has to start.
-        let told_expiry = input.deadline - Duration::microseconds(1);
         if input
             .invoice_payloads
             .expected_bitcoin_account_generation()
@@ -459,7 +452,7 @@ impl InvoiceStore {
         )
         .bind(derivation_hash.as_bytes().as_slice())
         .bind(now)
-        .bind(told_expiry)
+        .bind(proposal_expires_at)
         .bind(input.deadline)
         .bind(creator.bitcoin_account_generation)
         .execute(&mut *tx)
@@ -476,7 +469,7 @@ impl InvoiceStore {
         .bind(input.deadline)
         .bind(asset.as_str())
         .bind(i16::from(input.minimum_confirmations))
-        .bind(told_expiry)
+        .bind(proposal_expires_at)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;
@@ -508,7 +501,7 @@ impl InvoiceStore {
         Ok(ProviderV2CreateResult {
             invoice_id,
             invoice_created_at: now,
-            proposal_expires_at: told_expiry,
+            proposal_expires_at,
             deadline: input.deadline,
             replayed: false,
         })
@@ -611,10 +604,10 @@ impl InvoiceStore {
         } else {
             None
         };
-        // Locks counts only the confirmations that a Bitcoin payment has by the deadline. One that
-        // settled the invoice later is expired for it, or else it would never delete a lock whose
-        // drain has waited for that payment. A USDT transfer pays the invoice all the same: Paykit
-        // has credited it, or it settled the invoice before, on Paykit v0.1.
+        // An earlier server could settle an invoice without evidence for Locks. That one is expired
+        // for it, or else it would never delete a lock whose drain has waited for that payment. A
+        // USDT transfer pays the invoice all the same: Paykit has credited it, or it settled the
+        // invoice before, on Paykit v0.1.
         let payment_state = if row.payment_expired {
             "expired"
         } else {
@@ -714,15 +707,16 @@ impl InvoiceStore {
         present: bool,
         confirmations: i32,
         amount_matched: bool,
+        in_time: bool,
     ) -> Result<(), PersistenceError> {
-        let binding: Option<(i16, OffsetDateTime)> = sqlx::query_as(
-            "SELECT minimum_confirmations, deadline FROM invoice_provider_v2 WHERE invoice_id = $1",
+        let binding: Option<i16> = sqlx::query_scalar(
+            "SELECT minimum_confirmations FROM invoice_provider_v2 WHERE invoice_id = $1",
         )
         .bind(invoice_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        let Some((minimum, deadline)) = binding else {
+        let Some(minimum) = binding else {
             return Ok(());
         };
         let bounded = confirmations.clamp(0, 6) as i16;
@@ -751,11 +745,19 @@ impl InvoiceStore {
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
-        if present && amount_matched && bounded >= minimum && observed_at <= deadline {
+        if in_time && bounded >= minimum {
+            // The confirmations can come after the deadline. Locks wants the time at which the
+            // payment itself counted, which can't be after it.
             sqlx::query(
                 "INSERT INTO invoice_provider_v2_first_threshold_evidence
                  (invoice_id, observation_id, observed_at, status, confirmations, amount_matched)
-                 VALUES ($1,$2,$3,$4,$5,TRUE) ON CONFLICT (invoice_id) DO NOTHING",
+                 SELECT provider.invoice_id, observation.id,
+                        CASE WHEN $3 <= provider.deadline THEN $3
+                             ELSE LEAST(observation.first_observed_at, provider.deadline) END,
+                        $4, $5, TRUE
+                 FROM invoice_provider_v2 provider, bitcoin_observations observation
+                 WHERE provider.invoice_id = $1 AND observation.id = $2
+                 ON CONFLICT (invoice_id) DO NOTHING",
             )
             .bind(invoice_id)
             .bind(observation_id)

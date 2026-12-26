@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid, hashes::Hash};
@@ -481,19 +478,6 @@ async fn provider_v2_threshold_zero_and_six_require_amount_matched_detected_outp
     database.cleanup().await;
 }
 
-struct CountingElectrum(Arc<AtomicUsize>);
-
-#[async_trait]
-impl ElectrumPort for CountingElectrum {
-    async fn observations(
-        &self,
-        _targets: &[ObservationTarget],
-    ) -> Result<Vec<ObservedOutput>, ObserverError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
-    }
-}
-
 struct ControlledElectrum {
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -573,7 +557,7 @@ async fn provider_v2_delayed_electrum_response_cannot_backdate_first_evidence() 
         .await
     });
     entered.notified().await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_300)).await;
     release.notify_one();
     assert_eq!(task.await.unwrap().unwrap(), 1);
 
@@ -625,7 +609,7 @@ async fn provider_v2_apply_lock_wait_cannot_backdate_first_evidence() {
         .await
         .unwrap();
     release.notify_one();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_400)).await;
     blocker.commit().await.unwrap();
     assert_eq!(task.await.unwrap().unwrap(), 1);
 
@@ -649,42 +633,30 @@ async fn provider_v2_apply_lock_wait_cannot_backdate_first_evidence() {
 }
 
 #[tokio::test]
-async fn provider_v2_observer_does_not_start_electrum_at_the_deadline() {
+async fn provider_v2_look_that_begins_after_the_deadline_gives_no_evidence() {
     let database = TestDatabase::create().await;
-    let store = store(&database).await;
-    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-    let _created = store
-        .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
-            creator: &creator(),
-            reader: &reader(),
-            bundle_binding: b"provider-v2-observer-deadline",
-            lock_resource_binding: b"provider-v2-observer-deadline",
-            request_hash: [82; 32],
-            deadline: now + time::Duration::milliseconds(100),
-            minimum_confirmations: 0,
-            invoice_payloads: &FixedPayloads(REGTEST_ADDRESS),
-        })
-        .await
-        .unwrap();
+    let (store, invoice_id, _) =
+        provider_v2_deadline_invoice(&database, time::Duration::milliseconds(100), [82; 32]).await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let port = CountingElectrum(calls.clone());
-    assert_eq!(
-        observe_once(
-            &port,
-            &store,
-            &BitcoinNetwork::Regtest,
-            &[ObservationTarget::new(REGTEST_ADDRESS, None)],
-        )
-        .await
-        .unwrap(),
-        0
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let applied = observe_once(
+        &FixedBatch(vec![matched_output(82)]),
+        &store,
+        &BitcoinNetwork::Regtest,
+        &[ObservationTarget::new(REGTEST_ADDRESS, None)],
+    )
+    .await;
+    assert_eq!(applied, Ok(1));
+    let evidence: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM invoice_timely_amount_matched_outpoints WHERE invoice_id = $1),
+                (SELECT COUNT(*) FROM invoice_provider_v2_first_threshold_evidence
+                 WHERE invoice_id = $1)",
+    )
+    .bind(invoice_id)
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(evidence, (0, 0));
 
     database.cleanup().await;
 }
@@ -1109,20 +1081,24 @@ async fn overdue_undetected_invoice_is_durably_expired_and_remains_observable_af
     let database = TestDatabase::create().await;
     let (store, invoice_id) = batch_invoice(&database).await;
     let deadline = timestamp("2030-01-02T00:00:00Z");
-    let after_deadline = deadline + time::Duration::microseconds(1);
+    // The server can learn of a payment in time a little later.
+    let known_by = deadline + time::Duration::minutes(2);
+    let after_deadline = known_by + time::Duration::microseconds(1);
     set_invoice_deadline(&database, invoice_id, deadline).await;
 
-    assert_eq!(
-        store.observation_targets_at(after_deadline).await.unwrap(),
-        vec![invoice_target()]
-    );
-    let expired_at: Option<OffsetDateTime> =
-        sqlx::query_scalar("SELECT payment_expired_at FROM invoices WHERE id = $1")
-            .bind(invoice_id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(expired_at, Some(after_deadline));
+    for (looked_at, expected) in [(known_by, None), (after_deadline, Some(after_deadline))] {
+        assert_eq!(
+            store.observation_targets_at(looked_at).await.unwrap(),
+            vec![invoice_target()]
+        );
+        let expired_at: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT payment_expired_at FROM invoices WHERE id = $1")
+                .bind(invoice_id)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(expired_at, expected);
+    }
 
     let restarted = InvoiceStore::new(database.pool(), crypto());
     assert_eq!(
@@ -1157,6 +1133,11 @@ async fn first_late_match_is_persisted_as_factual_evidence_but_remains_expired()
         facts(&database, invoice_id).await,
         ("detected".into(), 0, true)
     );
+    let looked_again = observed_at + time::Duration::hours(1);
+    assert_eq!(
+        store.observation_targets_at(looked_again).await.unwrap(),
+        vec![tracked_invoice_target(provider_outpoint, 100)]
+    );
     let lifecycle: (Option<OffsetDateTime>, Option<OffsetDateTime>, i64) = sqlx::query_as(
         "SELECT first_amount_matched_observed_at, payment_expired_at,
                 (SELECT COUNT(*) FROM bitcoin_observations WHERE invoice_id = $1)
@@ -1166,14 +1147,7 @@ async fn first_late_match_is_persisted_as_factual_evidence_but_remains_expired()
     .fetch_one(database.pool())
     .await
     .unwrap();
-    assert_eq!(lifecycle, (Some(observed_at), Some(observed_at), 1));
-    assert_eq!(
-        store
-            .observation_targets_at(observed_at + time::Duration::hours(1))
-            .await
-            .unwrap(),
-        vec![tracked_invoice_target(provider_outpoint, 100)]
-    );
+    assert_eq!(lifecycle, (Some(observed_at), Some(looked_again), 1));
 
     database.cleanup().await;
 }
@@ -1280,7 +1254,7 @@ async fn production_observation_samples_database_time_after_invoice_lock_wait() 
             .0
             .is_some_and(|first_observed_at| first_observed_at > deadline)
     );
-    assert!(lifecycle.1.is_some_and(|expired_at| expired_at > deadline));
+    assert_eq!(lifecycle.1, None);
     database.cleanup().await;
 }
 
@@ -1314,7 +1288,7 @@ async fn late_qualifying_replacement_is_factual_without_upgrading_timeliness() {
                 100,
                 0,
                 true,
-                deadline + time::Duration::microseconds(1),
+                deadline + time::Duration::minutes(3),
             )
             .await
             .unwrap()
@@ -1336,8 +1310,8 @@ async fn late_qualifying_replacement_is_factual_without_upgrading_timeliness() {
     assert_eq!(
         lifecycle,
         (
-            Some(deadline + time::Duration::microseconds(1)),
-            Some(deadline + time::Duration::microseconds(1)),
+            Some(deadline + time::Duration::minutes(3)),
+            Some(deadline + time::Duration::minutes(3)),
             2,
         )
     );
@@ -1405,7 +1379,7 @@ async fn expired_replacement_survives_stale_absence_applied_after_it() {
 }
 
 #[tokio::test]
-async fn underpayment_at_deadline_is_persisted_and_terminally_expired() {
+async fn underpayment_at_deadline_is_persisted_and_expires() {
     let database = TestDatabase::create().await;
     let (store, invoice_id) = batch_invoice(&database).await;
     let deadline = timestamp("2030-01-02T00:00:00Z");
@@ -1422,18 +1396,22 @@ async fn underpayment_at_deadline_is_persisted_and_terminally_expired() {
         facts(&database, invoice_id).await,
         ("detected".into(), 0, false)
     );
-    let lifecycle: (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
-        "SELECT first_amount_matched_observed_at, payment_expired_at FROM invoices WHERE id = $1",
-    )
-    .bind(invoice_id)
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(lifecycle, (None, Some(deadline)));
-    assert_eq!(
-        store.observation_targets_at(deadline).await.unwrap(),
-        vec![tracked_invoice_target(provider_outpoint(93), 99)]
-    );
+    let over = deadline + time::Duration::minutes(3);
+    for (looked_at, expired_at) in [(deadline, None), (over, Some(over))] {
+        assert_eq!(
+            store.observation_targets_at(looked_at).await.unwrap(),
+            vec![tracked_invoice_target(provider_outpoint(93), 99)]
+        );
+        let lifecycle: (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT first_amount_matched_observed_at, payment_expired_at
+             FROM invoices WHERE id = $1",
+        )
+        .bind(invoice_id)
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(lifecycle, (None, expired_at));
+    }
 
     database.cleanup().await;
 }
@@ -2012,6 +1990,10 @@ async fn direct_observation_persists_replacement_reorg_and_six_confirmation_fina
 
     store
         .apply_bitcoin_observation(&address, &persisted_outpoint("rbf-old"), 100, 0, true)
+        .await
+        .unwrap();
+    store
+        .apply_bitcoin_observation(&address, &persisted_outpoint("rbf-old"), 100, 0, false)
         .await
         .unwrap();
     store

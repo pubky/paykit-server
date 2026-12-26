@@ -45,7 +45,9 @@ Dispatch feed and the chain. Draining a lock takes one transaction and asks nobo
 the open requests, and those that haven't gone out never do. The order of one that may have gone out
 isn't canceled, because its reader can have paid before they heard of it: the drain waits until it is
 paid or declined, or until its deadline. A payment that came in time is watched until it has the
-confirmations that Locks asks for, at least one, also after the deadline.
+confirmations that Locks asks for, at least one, also after the deadline. An invoice that has expired
+becomes paid if the server learns only later of a payment in time, and a drain that has counted it as
+ended stays so.
 
 One seller's trouble, such as an unreachable Dispatch, delays only that seller's orders. It
 shows in `POST /setup/status` and on the orders, not in `GET /health/ready`.

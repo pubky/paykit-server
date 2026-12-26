@@ -28,7 +28,6 @@ use crate::{
     domain::{
         invoice::{CriterionAmount, CriterionAsset, CriterionPaymentWindowHours},
         locks::{BundleId, CreatorPubky, PubkyLockResource, ReaderPubky},
-        payment::time_to_start,
     },
     persistence::{
         AtomicInvoiceInput, AtomicInvoiceResult, InvoicePayloadFactory, InvoicePayloads,
@@ -738,7 +737,7 @@ impl CreateInvoiceService {
                     lock_resource_binding: &lock_resource_binding,
                     payment_request_binding: &payment_request_binding,
                     invoice_payloads: &invoice_payloads,
-                    proposal_acceptance_seconds: time_to_start(payment_window).as_secs(),
+                    proposal_acceptance_seconds: payment_window.as_secs(),
                     payment_window_seconds: payment_window.as_secs(),
                 })
                 .await

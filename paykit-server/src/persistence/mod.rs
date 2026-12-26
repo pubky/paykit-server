@@ -17,7 +17,7 @@ mod usdt_orders;
 pub use bitcoin_orders::{BitcoinOrder, BitcoinOrders};
 pub use deployment::{DeploymentStore, PersistenceError};
 pub use invoices::{
-    AtomicInvoiceInput, AtomicInvoiceResult, InvoicePayloadFactory, InvoicePayloads,
+    AtomicInvoiceInput, AtomicInvoiceResult, DeadlineLook, InvoicePayloadFactory, InvoicePayloads,
     InvoicePreflight, InvoiceStore, ProviderV2AtomicInvoiceInput, ProviderV2CreateResult,
     ProviderV2Status,
 };

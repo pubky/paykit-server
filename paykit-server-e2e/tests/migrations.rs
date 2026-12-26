@@ -5,7 +5,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgConnectOptions};
 use uuid::Uuid;
 
-const REQUIRED_TABLES: [&str; 17] = [
+const REQUIRED_TABLES: [&str; 18] = [
     "deployment_metadata",
     "creators",
     "reader_assignments",
@@ -19,6 +19,7 @@ const REQUIRED_TABLES: [&str; 17] = [
     "invoice_provider_v2",
     "invoice_provider_v2_current_sample",
     "invoice_provider_v2_first_threshold_evidence",
+    "invoice_timely_spent_coins",
     "marketplace_seller_receipts",
     "process_ownership",
     "seller_apps",
@@ -363,7 +364,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=48).collect();
+    let expected: Vec<i64> = (1..=48).chain([50, 51]).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.

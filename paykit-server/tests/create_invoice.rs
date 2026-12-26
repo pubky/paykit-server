@@ -1509,7 +1509,8 @@ async fn invoices_publish_both_approved_methods_with_fixed_rates_for_as_long_as_
         service.create(request()).await.unwrap();
         let created = store.created.lock().unwrap();
         let (intent, acceptance, payment) = &created[0];
-        assert_eq!((*acceptance, *payment), (window - 60, window));
+        // The reader can start to pay until the deadline.
+        assert_eq!((*acceptance, *payment), (window, window));
         let terms = intent.terms().unwrap();
         assert_eq!(terms.asset, asset.to_ascii_lowercase());
         assert_eq!(
@@ -1526,12 +1527,12 @@ async fn invoices_publish_both_approved_methods_with_fixed_rates_for_as_long_as_
 
 #[tokio::test]
 async fn an_invoice_with_one_method_is_payable_only_while_its_rate_holds() {
-    let (minute, hour) = (60, 60 * 60);
-    for (asset, amount, windows) in [
-        ("USD", "500", (hour - minute, hour)),
-        ("USDT", "5000000", (hour - minute, hour)),
+    let hour = 60 * 60;
+    for (asset, amount, window) in [
+        ("USD", "500", hour),
+        ("USDT", "5000000", hour),
         // Its amount depends on no rate.
-        ("BTC", "50000", (24 * hour - minute, 24 * hour)),
+        ("BTC", "50000", 24 * hour),
     ] {
         let store = Arc::new(FakeStore::with_preflight(InvoicePreflight::New));
         let mut lock = valid_lock();
@@ -1556,7 +1557,7 @@ async fn an_invoice_with_one_method_is_payable_only_while_its_rate_holds() {
         let created = store.created.lock().unwrap();
         let (intent, acceptance, payment) = &created[0];
         assert_eq!(intent.terms().unwrap().payment_endpoints.len(), 1);
-        assert_eq!((*acceptance, *payment), windows, "{asset}");
+        assert_eq!((*acceptance, *payment), (window, window), "{asset}");
     }
 }
 
