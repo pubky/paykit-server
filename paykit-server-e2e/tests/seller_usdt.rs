@@ -24,7 +24,7 @@ use paykit_server::{
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
 use pubky_dispatch_client::app::OpBatch;
-use sellers::{Buyer, SellerWallet, World, run};
+use sellers::{Buyer, SellerWallet, World, as_time_passes, run};
 use serde_json::Value;
 use sqlx::{Executor as _, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -1301,7 +1301,7 @@ fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
         for outage in OUTAGES {
             begin_outage(&world, outage);
             pass_pause(&world).await;
-            let _ = orders.give(creator).await;
+            let _ = as_time_passes(&world, orders.give(creator)).await;
             assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
             assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
         }
@@ -1338,13 +1338,14 @@ fn an_order_is_paid_however_long_the_dispatch_was_away() {
             look(&world, &arbitrum).await;
             for _ in 0..10 {
                 begin_outage(&world, outage);
-                let _ = orders.give(creator).await;
+                let _ = as_time_passes(&world, orders.give(creator)).await;
                 assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
                 assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
                 pass_pause(&world).await;
             }
             assert_eq!(cancel(&world, creator, id).await, StatusCode::CONFLICT);
-            orders.give(creator).await.unwrap();
+            let given = as_time_passes(&world, orders.give(creator)).await;
+            given.unwrap();
             assert_eq!(seen(&world, creator, id).await, paid(PRICE, false));
         }
         assert_eq!(receipted(&mut buyer).await, OUTAGES);
