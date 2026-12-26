@@ -226,16 +226,19 @@ impl SellerAppStore {
         .map_err(|_| PersistenceError::Unavailable)
     }
 
-    /// Records that the app can't go on; `false`, and nothing recorded, if a later opening has
-    /// taken it over.
+    /// Records that the app can't go on, and deletes the grant for the seller's Homeserver; `false`,
+    /// and nothing recorded, if a later opening has taken it over.
     pub async fn end(&self) -> Result<bool, PersistenceError> {
-        sqlx::query("UPDATE seller_apps SET stage = 'ended' WHERE id = $1 AND writer = $2")
-            .bind(self.seller_app_id)
-            .bind(self.writer)
-            .execute(&self.pool)
-            .await
-            .map(|ended| ended.rows_affected() == 1)
-            .map_err(|_| PersistenceError::Unavailable)
+        sqlx::query(
+            "UPDATE seller_apps SET stage = 'ended', homeserver_grant_envelope = NULL
+             WHERE id = $1 AND writer = $2",
+        )
+        .bind(self.seller_app_id)
+        .bind(self.writer)
+        .execute(&self.pool)
+        .await
+        .map(|ended| ended.rows_affected() == 1)
+        .map_err(|_| PersistenceError::Unavailable)
     }
 
     fn check_namespace(&self, namespace: &str) -> Result<(), StoreError> {

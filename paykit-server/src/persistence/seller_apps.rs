@@ -83,6 +83,15 @@ pub struct SellerApp {
     pub restore_due: bool,
 }
 
+/// What a seller lets the server do on their Homeserver.
+#[derive(Serialize, Deserialize)]
+pub struct HomeserverGrant {
+    /// As the seller has signed it.
+    pub grant: Zeroizing<String>,
+    /// The secret of the key that the grant names. Without it the grant is of no use.
+    pub client_key: Zeroizing<[u8; 32]>,
+}
+
 /// How far a seller's app is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SellerAppStage {
@@ -532,6 +541,51 @@ impl SellerApps {
         tx.commit().await.map_err(unavailable)
     }
 
+    /// Keeps the grant that came with the approval of `certified_at`, in the place of an earlier one.
+    /// Nothing is kept if the app has ended or the seller has approved again since.
+    pub async fn keep_grant(
+        &self,
+        id: Uuid,
+        creator: &CreatorPubky,
+        certified_at: u64,
+        grant: &HomeserverGrant,
+    ) -> Result<(), PersistenceError> {
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let envelope = self.seal(&EnvelopeContext::homeserver_grant(hash, id), grant)?;
+        sqlx::query(
+            "UPDATE seller_apps SET homeserver_grant_envelope = $3
+             WHERE id = $1 AND stage = 'ready' AND certified_at = $2",
+        )
+        .bind(id)
+        .bind(i64::try_from(certified_at).map_err(corrupt)?)
+        .bind(envelope)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
+    /// The grant that is kept with an app.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn homeserver_grant(
+        &self,
+        id: Uuid,
+        creator: &CreatorPubky,
+    ) -> Result<Option<HomeserverGrant>, PersistenceError> {
+        let envelope: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT homeserver_grant_envelope FROM seller_apps WHERE id = $1")
+                .bind(id)
+                .fetch_one(&self.pool)
+                .await
+                .map_err(unavailable)?;
+        let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let context = EnvelopeContext::homeserver_grant(hash, id);
+        envelope
+            .map(|envelope| self.unseal(&context, envelope))
+            .transpose()
+    }
+
     /// The apps that still have to join, oldest first.
     pub async fn not_joined(&self) -> Result<Vec<Uuid>, PersistenceError> {
         sqlx::query_scalar(
@@ -547,7 +601,7 @@ impl SellerApps {
     /// loaded.
     pub async fn never_joins(&self, app: &SellerApp) -> Result<(), PersistenceError> {
         sqlx::query(
-            "UPDATE seller_apps SET stage = 'ended'
+            "UPDATE seller_apps SET stage = 'ended', homeserver_grant_envelope = NULL
              WHERE id = $1 AND stage = 'approved' AND certified_at = $2",
         )
         .bind(app.id)

@@ -9,7 +9,7 @@ use std::{
 
 use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
-    Asset, Decimal, MessageDelivery, PayeeActivity, Paykit, PaykitError, PaymentAmount,
+    Asset, Decimal, MessageDelivery, NoticeKind, PayeeActivity, Paykit, PaykitError, PaymentAmount,
     PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
     RequestDestination, RequestDraft, SettlementSubject,
 };
@@ -198,9 +198,9 @@ impl SellerOrders {
     pub async fn send(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         self.requests.end_outdated(creator).await?;
         for id in self.requests.unsent(creator).await? {
-            let (requests, seller) = (self.requests.clone(), creator.clone());
+            let (feeds, seller) = (Arc::clone(&self.feeds), creator.clone());
             let sent = self.feeds.with(creator, move |paykit| {
-                Box::pin(async move { send_order(paykit, &requests, &seller, id).await })
+                Box::pin(async move { send_order(paykit, &feeds, &seller, id).await })
             });
             sent.await?;
         }
@@ -210,6 +210,8 @@ impl SellerOrders {
     /// Tries the requests again that haven't arrived, each with its first and only message. What waits
     /// in the app is sent to each buyer in a task of their own, which first cancels the requests that
     /// must not arrive any more, see [`cancel_ended`].
+    ///
+    /// Fails at once while the seller's Dispatch doesn't answer, see [`SellerFeeds::check_answers`].
     pub async fn send_again(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -218,6 +220,7 @@ impl SellerOrders {
         if waiting.is_empty() {
             return Ok(());
         }
+        self.feeds.check_answers(creator)?;
         let next = self.feeds.with(creator, |paykit| {
             Box::pin(async move {
                 Box::pin(paykit.flush()).await?;
@@ -228,9 +231,14 @@ impl SellerOrders {
         for waiting in waiting.chunks(BUYERS_PER_USE) {
             let (requests, next, waiting) =
                 (self.requests.clone(), Arc::clone(&next), waiting.to_vec());
+            let (feeds, seller) = (Arc::clone(&self.feeds), creator.clone());
             let tried = self.feeds.with(creator, move |paykit| {
                 Box::pin(async move {
                     for request in waiting {
+                        // One try without an answer is enough.
+                        if feeds.check_answers(&seller).is_err() {
+                            break;
+                        }
                         match try_again(paykit, &requests, &request, &next).await {
                             Err(error) if error.ends_use() => return Err(error),
                             // Trouble with one request doesn't hold up the others.
@@ -249,11 +257,14 @@ impl SellerOrders {
     ///
     /// What that is counts only once the app is free: until then an order can be canceled, or its
     /// payment undone.
+    ///
+    /// Fails at once while the seller's Dispatch doesn't answer, see [`SellerFeeds::check_answers`].
     pub async fn give(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         let owed = self.requests.owed(creator).await?;
         if owed.is_empty() {
             return Ok(());
         }
+        self.feeds.check_answers(creator)?;
         let read_first = |request: &OwedRequest| {
             request.owed == Owed::Closing || request.uncredited || request.app_removed
         };
@@ -282,6 +293,7 @@ impl SellerOrders {
         read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
+        let feeds = Arc::clone(&self.feeds);
         let given = self.feeds.with_store(creator, move |paykit, store| {
             Box::pin(async move {
                 // A proof can be in what waits until its sender has been looked up.
@@ -296,6 +308,10 @@ impl SellerOrders {
                 });
                 let sales = paykit.payee_activity().await?;
                 for mut request in owed {
+                    // One try without an answer is enough. The other orders haven't failed.
+                    if feeds.check_answers(&seller).is_err() {
+                        break;
+                    }
                     let Some(sale) = sale(&sales, &request.request_hash) else {
                         // Nobody can tell the buyer any more if the app that sent it is gone, unless
                         // it is in a record that the present one can't open yet.
@@ -320,7 +336,10 @@ impl SellerOrders {
                         }
                         Err(error) if error.ends_use() => return Err(error),
                         // Trouble with one order doesn't hold up the others.
-                        Ok(Given::Later) | Err(_) => {
+                        later @ (Ok(Given::Later) | Err(_)) => {
+                            if later.is_err_and(|error| error.is_full()) {
+                                feeds.note_full(&seller);
+                            }
                             in_time(requests.give_later(store, &request).await?)?;
                         }
                     }
@@ -350,10 +369,11 @@ impl Drop for Served {
 /// request went out.
 async fn send_order(
     paykit: &mut Paykit,
-    requests: &SellerRequests,
+    feeds: &SellerFeeds,
     creator: &CreatorPubky,
     id: Uuid,
 ) -> Result<(), SellerAppError> {
+    let requests = feeds.host().requests();
     let Some((attempt, intent)) = requests.start(creator, id).await? else {
         return Ok(());
     };
@@ -361,12 +381,11 @@ async fn send_order(
     else {
         return Ok(requests.not_sent(attempt, false).await?);
     };
-    // Whatever keeps the buyer out here meets the request too, or it goes out without this.
-    let _ = let_in(paykit, &buyer).await;
     match Box::pin(paykit.send_request(buyer, draft)).await {
         // The app tries that again, and can still have to drop it.
         Ok(sent) if matches!(sent.delivery, MessageDelivery::Kept { .. }) => Ok(()),
         Ok(sent) => {
+            feeds.note_room(creator);
             let request = sent.request.ok_or(PersistenceError::CorruptOrMissing)?;
             let request = SentRequest {
                 message_id: sent.msg_id,
@@ -385,26 +404,13 @@ async fn send_order(
                 requests.not_sent(attempt, can_go_later(&error)).await?;
             }
             let error = SellerAppError::from(error);
+            if error.is_full() {
+                feeds.note_full(creator);
+            }
             // Trouble with one order doesn't hold up the others.
             if error.ends_use() { Err(error) } else { Ok(()) }
         }
     }
-}
-
-/// Lets a new buyer write to the seller. Paykit does that itself, but only once the buyer's Dispatch
-/// has taken something, and the server hears that they have allowed the seller when they write.
-///
-/// Only a new order does it. A buyer whom the seller has removed since isn't let in again by the
-/// request that still waits for them.
-async fn let_in(paykit: &mut Paykit, buyer: &[u8; 32]) -> Result<(), PaykitError> {
-    if paykit.app().admits(buyer).await? {
-        return Ok(());
-    }
-    Box::pin(paykit.read_first_after_restore()).await?;
-    if Box::pin(paykit.counterparty_blocked_now(buyer)).await? == Some(false) {
-        paykit.app_mut().invite(buyer).await?;
-    }
-    Ok(())
 }
 
 /// Whether a request that didn't go out can go another time. Paykit always refuses one that breaks
@@ -778,6 +784,21 @@ async fn credited_elsewhere(paykit: &Paykit, record: &[u8; 32]) -> Result<bool, 
             Some(SettlementSubject::CreditedElsewhere { record: of, .. }) if of == *record
         )
     }))
+}
+
+/// Notes in the log that a buyer has reported another payment of an order, once for each order. It
+/// counts for nothing: a request takes one proof, and Paykit doesn't check the other.
+pub(crate) async fn note_second_payments(paykit: &mut Paykit) -> Result<(), PaykitError> {
+    for notice in paykit.notices().await? {
+        if notice.kind == NoticeKind::DuplicatePaymentProof {
+            paykit.acknowledge_notice(&notice.id).await?;
+            tracing::warn!(
+                event = "paykit_order_paid_twice",
+                "A buyer reports a second payment of an order. Only the first one counts for it"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The buyer and the request of an order.

@@ -364,7 +364,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=48).chain([50, 51]).collect();
+    let expected: Vec<i64> = (1..=51).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
@@ -516,6 +516,38 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
     .unwrap();
     assert_ne!(creator_id, Uuid::nil());
 
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_database_takes_a_migration_that_comes_after_later_ones() {
+    let _migration_test_guard = migration_test_lock().lock().await;
+    let database = TestDatabase::create().await;
+    let pool = database.pool();
+    run_migrations(pool).await.unwrap();
+    // The database of a server that had the ones after it, but not this one.
+    sqlx::raw_sql(
+        "ALTER TABLE seller_apps DROP COLUMN homeserver_grant_envelope;
+         DELETE FROM _sqlx_migrations WHERE version = 49;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    run_migrations(pool).await.unwrap();
+
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(applied, (1..=51).collect::<Vec<i64>>());
+    let grants: i64 =
+        sqlx::query_scalar("SELECT count(homeserver_grant_envelope) FROM seller_apps")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, 0);
     database.cleanup().await;
 }
 

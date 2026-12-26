@@ -35,8 +35,8 @@ impl Account {
 }
 
 /// Approves a setup link as Bitkit does: it posts the account, then the signed approval.
-/// Bitkit also posts the Pubky grant, which the server never reads. The account comes in the
-/// earlier form, see [`signed_account`] for today's.
+/// Bitkit then posts the Pubky grant too, which the seller is connected without. The account comes in
+/// the earlier form, see [`signed_account`] for today's.
 pub async fn approve_setup_link(
     signer: &mut Signer,
     key: &IdentityKey,

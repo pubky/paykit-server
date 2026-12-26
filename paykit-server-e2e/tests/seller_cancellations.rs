@@ -278,11 +278,11 @@ fn a_request_does_not_arrive_while_its_cancellation_is_tried_again() {
         assert_order(&world, delivered, "delivered", Some("proposed")).await;
         assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
 
-        // The app keeps the first cancellation, and takes no other one before it is through.
+        // The app keeps the first cancellation, and the other one waits until the Dispatch answers.
         for id in [delivered, waiting] {
             cancel(&world, creator, id).await;
-            world.dispatch.unreachable("POST", "/ops");
         }
+        world.dispatch.unreachable("POST", "/ops");
         orders.give(creator).await.unwrap();
         assert_eq!(world.dispatch.faults_left(), 0);
         for id in [delivered, waiting] {
@@ -292,12 +292,15 @@ fn a_request_does_not_arrive_while_its_cancellation_is_tried_again() {
         // Now the waiting request could arrive.
         stranger.allow(&seller).await;
         world.dispatch.advance_ms(60_000);
-        pass_pause(&world).await;
-        orders.give(creator).await.unwrap();
+        for _ in 0..2 {
+            pass_pause(&world).await;
+            orders.read(creator).await;
+            orders.give(creator).await.unwrap();
+            assert!(shown(&mut stranger).await.is_empty());
+        }
         for id in [delivered, waiting] {
             assert_eq!(owed(&world, id).await, None);
         }
-        assert!(shown(&mut stranger).await.is_empty());
         let canceled = ("delivered".to_owned(), RequestStatus::Cancelled);
         assert_eq!(shown(&mut buyer).await, [canceled]);
         world.database.cleanup().await;
@@ -314,22 +317,24 @@ fn a_canceled_request_does_not_arrive_with_that_of_another_order() {
         let waiting = shop_order(&world, creator, &stranger, "waiting", HOUR).await;
         orders.send(creator).await.unwrap();
         assert_order(&world, waiting, "waiting_for_buyer", Some("proposed")).await;
-        // The app keeps the first cancellation, and takes no other one before it is through.
-        for id in [delivered, waiting] {
-            cancel(&world, creator, id).await;
-            world.dispatch.unreachable("POST", "/ops");
-        }
-        orders.give(creator).await.unwrap();
-        assert_eq!(world.dispatch.faults_left(), 0);
-
-        // Now the canceled request could arrive.
-        stranger.allow(&seller).await;
-        world.dispatch.advance_ms(60_000);
         let next = shop_order(&world, creator, &buyer, "next", HOUR).await;
         world.dispatch.unreachable("POST", "/inbox");
         orders.send(creator).await.unwrap();
         assert_eq!(world.dispatch.faults_left(), 0);
         assert_order(&world, next, "sent", Some("proposed")).await;
+
+        // The app keeps the first cancellation until the next read, and the other one hasn't begun.
+        for id in [delivered, waiting] {
+            cancel(&world, creator, id).await;
+        }
+        world.dispatch.unreachable("POST", "/ops");
+        orders.give(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        orders.read(creator).await;
+
+        // Now the canceled request could arrive.
+        stranger.allow(&seller).await;
+        world.dispatch.advance_ms(60_000);
 
         // While it can't be canceled, it doesn't go out.
         let requests = world.setups.feeds.host().requests();
@@ -339,6 +344,7 @@ fn a_canceled_request_does_not_arrive_with_that_of_another_order() {
         assert!(shown(&mut stranger).await.is_empty());
         assert_eq!(world.dispatch.faults_left(), 0);
 
+        orders.read(creator).await;
         let undelivered = requests.undelivered(creator).await.unwrap();
         orders.send_again(creator, undelivered).await.unwrap();
         assert_order(&world, next, "delivered", Some("proposed")).await;

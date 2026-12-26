@@ -19,6 +19,7 @@ pub mod domain;
 pub mod http;
 /// Identifier-free operational metrics.
 pub mod metrics;
+mod own_dispatch;
 /// PostgreSQL persistence primitives and migrations.
 pub mod persistence;
 /// Server lifecycle, dependency checks, admission control, and shutdown.

@@ -260,11 +260,11 @@ impl SessionValidator for SellingSellers {
             _ if app.is_some_and(|app| self.0.is_unusable(app)) => {
                 Err(SessionValidationError::ReconnectRequired)
             }
-            Ok((true, _)) => Ok(()),
+            Ok((true, _)) if !self.0.is_full(creator) => Ok(()),
             Err(SellerFeedError::ReconnectRequired) => {
                 Err(SessionValidationError::ReconnectRequired)
             }
-            Ok((false, _)) | Err(_) => Err(SessionValidationError::Unavailable),
+            Ok(_) | Err(_) => Err(SessionValidationError::Unavailable),
         }
     }
 }
@@ -283,6 +283,9 @@ impl SessionValidator for KnownSellers {
             }
             // An approved app joins without the seller, so they have nothing to do.
             Some((_, SellerAppStage::Approved)) => Err(SessionValidationError::Unavailable),
+            Some((_, SellerAppStage::Ready)) if self.0.is_full(creator) => {
+                Err(SessionValidationError::Unavailable)
+            }
             Some((_, SellerAppStage::Ready)) => Ok(()),
             _ => Err(SessionValidationError::ReconnectRequired),
         }

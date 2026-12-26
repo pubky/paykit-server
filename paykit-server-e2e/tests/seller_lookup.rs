@@ -275,11 +275,14 @@ fn a_buyer_whom_a_crash_kept_out_is_let_in_after_it() {
         let id = shop_order(&world, creator, &stranger, "order", HOUR).await;
         crash_while_sending(&world, creator, id).await;
         let orders = restarted(&world);
-        orders.feeds().read(creator).await.unwrap();
-        orders.send(creator).await.unwrap();
+        orders.read(creator).await;
+        let undelivered = orders.feeds().host().requests().undelivered(creator).await;
+        orders
+            .send_again(creator, undelivered.unwrap())
+            .await
+            .unwrap();
         assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
-        world.setups.feeds.close_idle(Duration::ZERO);
-        assert!(is_let_in(&world, creator, &stranger).await);
+        assert!(is_let_in(orders.feeds(), creator, &stranger).await);
 
         stranger.allow(&seller).await;
         world.dispatch.advance_ms(60_000);
@@ -429,20 +432,20 @@ fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
                 cancel(&world, creator, id).await;
             }
 
-            // The server doesn't know yet about the first one, so the buyer's next request waits.
+            // The buyer's next request waits behind the first one, which the server doesn't know about yet.
             let orders = restarted(&world);
             let next = shop_order(&world, creator, &buyer, next, HOUR).await;
             orders.send(creator).await.unwrap();
-            assert_order(&world, next, "sent", Some("proposed")).await;
+            assert_order(&world, next, "sending", None).await;
+            assert_order(&world, id, "sending", None).await;
+
+            orders.feeds().read(creator).await.unwrap();
             let requests = orders.feeds().host().requests();
             let undelivered = requests.undelivered(creator).await.unwrap();
             orders.send_again(creator, undelivered).await.unwrap();
             let shown = buyer.requests().await;
             assert!(!references(&shown).contains(&ended));
-            assert_order(&world, next, "sent", Some("proposed")).await;
-            assert_order(&world, id, "sending", None).await;
 
-            orders.feeds().read(creator).await.unwrap();
             if confirmations.is_some() {
                 payment.seen(&world, Some(1), now()).await;
             }
@@ -779,6 +782,8 @@ fn what_a_removed_app_owed_ends_once_the_new_one_has_read_everything() {
                 assert!(owed(&world, id).await.is_some());
             }
             pass_pause(&world).await;
+            // The Dispatch answers again.
+            world.setups.feeds.read(&creator).await.unwrap();
         }
         orders.give(&creator).await.unwrap();
         for id in ended {
@@ -1353,8 +1358,9 @@ fn an_unfinished_read_tells_nothing_of_an_unclear_request() {
 
         world.dispatch.advance_ms(1_000);
         seller.set_rights(app, rights.to_vec()).await;
-        // The first read with the new rights can fail.
+        // The app asks for its keys with the first read, which can fail.
         orders.feeds().read(&creator).await.ok();
+        seller.answer_apps().await;
         orders.feeds().read(&creator).await.unwrap();
         assert_order(&world, id, "delivered", Some("rejected")).await;
         assert_eq!(owed(&world, id).await, None);

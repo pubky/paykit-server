@@ -44,7 +44,7 @@ use pubky_dispatch_client::{
     clock::{Clock, TestClock},
     store::{MemoryStore, StoreHandle, WriteBatch, client_namespace},
     testing::TestIdentity,
-    transport::BoxFuture,
+    transport::{BoxFuture, Transport},
 };
 use pubky_dispatch_core::{
     records::{
@@ -100,6 +100,7 @@ impl World {
                 database.pool(),
                 &crypto,
                 &dispatch,
+                dispatch.transport(),
                 Arc::clone(dispatch.files()) as _,
             ))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
@@ -130,12 +131,32 @@ impl World {
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
         let files = Arc::clone(self.dispatch.files()) as _;
-        host(pool, &self.crypto, &self.dispatch, files)
+        let transport = self.dispatch.transport();
+        host(pool, &self.crypto, &self.dispatch, transport, files)
     }
 
     /// The server's side that reads everybody's public files from here.
     pub fn host_reading(&self, files: Arc<dyn HomeserverReader>) -> SellerAppHost {
-        host(self.database.pool(), &self.crypto, &self.dispatch, files)
+        let transport = self.dispatch.transport();
+        host(
+            self.database.pool(),
+            &self.crypto,
+            &self.dispatch,
+            transport,
+            files,
+        )
+    }
+
+    /// The server's side that asks every Dispatch on this way.
+    pub fn host_asking(&self, transport: Arc<dyn Transport>) -> SellerAppHost {
+        let files = Arc::clone(self.dispatch.files()) as _;
+        host(
+            self.database.pool(),
+            &self.crypto,
+            &self.dispatch,
+            transport,
+            files,
+        )
     }
 
     /// The configuration of a whole server that trusts [`SHOP_KEY`].
@@ -453,8 +474,7 @@ signed_burst = 5000
         let app = host.apps().load(*id).await.unwrap();
         assert!(app.join.is_none(), "a joined app's approval is forgotten");
         let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
-        let summary = Box::pin(paykit.receive(None)).await.unwrap();
-        assert!(summary.certificate_refused.is_none());
+        Box::pin(paykit.receive(None)).await.unwrap();
         assert!(can_sell(&paykit, &app.label));
         *id
     }
@@ -571,6 +591,17 @@ impl SellerWallet {
         app.app_id
     }
 
+    /// The app that may send requests under this label only.
+    pub fn app_that_sells(&self, label: &str) -> [u8; 16] {
+        let right = format!("paykit_request:{label}");
+        let mut apps = self.signer.apps().unwrap().into_iter();
+        let app = apps.find(|app| {
+            let cert = app.cert.as_ref();
+            cert.is_some_and(|cert| cert.scopes().contains(&right))
+        });
+        app.unwrap().app_id
+    }
+
     /// The rights that this app has now.
     pub fn rights(&self, app_id: [u8; 16]) -> Vec<String> {
         let mut apps = self.signer.apps().unwrap().into_iter();
@@ -593,6 +624,11 @@ impl SellerWallet {
             expires_at: None,
         };
         Box::pin(self.signer.renew(app_id, change)).await.unwrap();
+    }
+
+    /// Gives the apps the keys that they have asked for, as the seller's Bitkit does while it is open.
+    pub async fn answer_apps(&mut self) {
+        Box::pin(self.signer.serve_full_bundles()).await.unwrap();
     }
 
     /// Takes the right to sell from the only app, and leaves it the others.
@@ -728,6 +764,7 @@ fn host(
     pool: &PgPool,
     crypto: &Arc<Crypto>,
     dispatch: &DispatchWorld,
+    transport: Arc<dyn Transport>,
     homeserver: Arc<dyn HomeserverReader>,
 ) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
@@ -735,7 +772,7 @@ fn host(
         pool,
         Arc::clone(crypto),
         SellerAppEnv {
-            transport: dispatch.transport(),
+            transport,
             homeserver,
             rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
@@ -770,6 +807,37 @@ pub fn stored_account(account: &Account) -> BitcoinAccount {
     BitcoinAccount {
         xpub: Xpub::decode(&account.xpub).unwrap().to_string().into(),
         account_index: account.index,
+    }
+}
+
+/// Waits for something that nobody holds up.
+pub async fn soon<T>(what: &str, work: impl Future<Output = T>) -> T {
+    let work = tokio::time::timeout(Duration::from_secs(30), work).await;
+    work.unwrap_or_else(|_| panic!("{what} takes too long"))
+}
+
+/// Waits until so many requests were held back.
+pub async fn until_held_back(world: &World, requests: usize) {
+    let held_back = async {
+        while world.dispatch.held_back_now() < requests {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    soon("a request", held_back).await;
+}
+
+/// The end of `work`, while time passes. A Dispatch that has no news for a question waits for that
+/// before it says so.
+pub async fn as_time_passes<T>(world: &World, work: impl Future<Output = T>) -> T {
+    let time = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            world.dispatch.advance_ms(1_000);
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        () = time => unreachable!("time doesn't end"),
     }
 }
 

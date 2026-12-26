@@ -718,7 +718,7 @@ fn a_request_that_still_waits_does_not_arrive_after_the_switch() {
     });
 }
 
-/// The app keeps a request that it couldn't get through, and sends it along with the next one.
+/// The app keeps a request that it couldn't get through, and saves the next one behind it.
 #[test]
 fn a_request_that_the_app_keeps_does_not_arrive_after_the_switch() {
     run(async |world| {
@@ -744,7 +744,7 @@ fn a_request_that_the_app_keeps_does_not_arrive_after_the_switch() {
         // It holds up what this buyer gets next.
         let next = shop_order(&world, &creator, &buyer, "next", HOUR).await;
         orders.send(&creator).await.unwrap();
-        assert_order(&world, next, "sent", Some("proposed")).await;
+        assert_order(&world, next, "sending", None).await;
         let requests = world.setups.feeds.host().requests();
         let send_again = async || {
             let undelivered = requests.undelivered(&creator).await.unwrap();

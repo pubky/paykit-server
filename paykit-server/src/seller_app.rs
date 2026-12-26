@@ -20,6 +20,7 @@ use paykit_sdk_v02::{
     Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
+    ClientError,
     app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
     clock::Clock,
     store::{StoreError, StoreHandle, client_namespace},
@@ -43,7 +44,8 @@ use crate::{
         marketplace_preparation::{BuyerWalletUnknown, BuyerWallets},
     },
     crypto::Crypto,
-    domain::locks::{ReaderPubky, parse_creator},
+    domain::locks::{CreatorPubky, ReaderPubky, parse_creator},
+    own_dispatch::{OwnDispatch, Unanswered},
     persistence::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
     },
@@ -60,6 +62,8 @@ const RIGHT_TO_PAY: &str = "paykit_pay";
 /// for an app that has joined. If the client words the reason differently one day, the app isn't
 /// loaded and goes on waiting.
 const NOT_REGISTERED: &str = "the app isn't registered";
+/// The limits of an account that each new record of a payment counts against.
+const RECORD_LIMITS: [&str; 2] = ["storage", "record_keys"];
 /// How long a read goes on while the Dispatch has more, before others can use the app.
 const LONGEST_READ: Duration = Duration::from_secs(60);
 
@@ -136,6 +140,18 @@ impl SellerAppError {
         }
     }
 
+    /// Whether the seller's Dispatch has no room for a record that the app wanted to store there.
+    pub(crate) fn is_full(&self) -> bool {
+        let Some(AppError::Dispatch(ClientError::Dispatch { code, current, .. })) = self.in_app()
+        else {
+            return false;
+        };
+        // The same code also stands for limits that end by themselves.
+        let limit = current.get("limit").and_then(|limit| limit.as_str());
+        *code == ErrorCode::QuotaExceeded
+            && limit.is_some_and(|limit| RECORD_LIMITS.contains(&limit))
+    }
+
     /// Whether this version can't read the state that another one stored.
     pub(crate) fn is_unreadable(&self) -> bool {
         matches!(self.in_app(), Some(AppError::Store(StoreError::Corrupt)))
@@ -174,6 +190,7 @@ pub struct SellerAppHost {
     apps: SellerApps,
     requests: SellerRequests,
     env: SellerAppEnv,
+    unanswered: Arc<Unanswered>,
 }
 
 impl SellerAppHost {
@@ -184,6 +201,7 @@ impl SellerAppHost {
             requests: SellerRequests::new(pool, Arc::clone(&crypto)),
             crypto,
             env,
+            unanswered: Arc::default(),
         }
     }
 
@@ -197,6 +215,12 @@ impl SellerAppHost {
 
     pub fn now_ms(&self) -> u64 {
         self.env.clock.now_ms()
+    }
+
+    /// Why the last request of the seller's app to their own Dispatch got no answer; `None` after an
+    /// answer.
+    pub(crate) fn unanswered(&self, creator: &CreatorPubky) -> Option<TransportError> {
+        self.unanswered.of(creator)
     }
 
     /// Everybody's public files.
@@ -248,7 +272,10 @@ impl SellerAppHost {
     }
 
     /// Somebody's public `identity.json`; `None` if they have none.
-    async fn identity(&self, pubky: &impl Display) -> Result<Option<IdentityDoc>, SellerAppError> {
+    pub(crate) async fn identity(
+        &self,
+        pubky: &impl Display,
+    ) -> Result<Option<IdentityDoc>, SellerAppError> {
         let key = identity_key(pubky)?;
         let file = self.env.homeserver.get(key, IDENTITY_PATH.into());
         let Some(file) = file.await.map_err(AppError::from)? else {
@@ -356,9 +383,11 @@ impl SellerAppHost {
         )
         .await?;
         let store = Arc::new(store);
+        let transport = Arc::clone(&self.env.transport);
+        let transport = OwnDispatch::of(&app.creator, transport, Arc::clone(&self.unanswered))?;
         let env = AppEnv {
             store: StoreHandle::blocking(Arc::clone(&store) as _),
-            transport: Arc::clone(&self.env.transport),
+            transport: Arc::new(transport),
             clock: Arc::clone(&self.env.clock),
             homeserver: Arc::clone(&self.env.homeserver),
             // The server has no public payment endpoint, so it publishes no app record.
@@ -435,7 +464,7 @@ pub(crate) fn same_rights(approved: &[String], asked: &[String]) -> bool {
 pub fn can_sell(paykit: &Paykit, label: &str) -> bool {
     let held = paykit.app().cert().scopes();
     let sells = |label| holds(held, &PaykitScope::RequestLabel(label));
-    paykit.certificate_refused().is_none() && Label::parse(label).is_ok_and(sells)
+    !paykit.app().record_waits_for_renewal() && Label::parse(label).is_ok_and(sells)
 }
 
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {

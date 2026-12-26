@@ -8,17 +8,23 @@ use paykit_server::{
     domain::receiving::UsdtAddress,
     persistence::{ApprovedApp, PersistenceError, Seller, identity_key},
     runtime::{PostgresDependency, Runtime},
-    seller_feeds::SellerFeeds,
+    seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::{SellerSetup, SellerSetupError},
 };
 use paykit_server_e2e::bitkit::{
     approve_setup_link, post_account, post_approval, post_message, signed_account,
 };
+use pubky::{
+    ClientId, EncryptedHttpRelayInboxChannel, GRANT_JWS_TYP, GrantClaims, GrantId, Keypair,
+    PubkyHttpClient, PubkySigner, PublicKey,
+};
+use pubky_dispatch_client::approval::ApprovalLink;
 use pubky_dispatch_core::{
+    enc::pubky_id,
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, app_record_path},
 };
-use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
+use sellers::{SellerWallet, WAIT, World, account, run, soon, stored_account};
 use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
@@ -28,6 +34,8 @@ mod sellers;
 
 /// For a read that finds nothing.
 const SHORT: Duration = Duration::from_millis(300);
+/// By then the server has read what was posted for a grant once more.
+const READ_AGAIN: Duration = Duration::from_secs(3);
 const FIVE_MINUTES_MS: u64 = 5 * 60 * 1000;
 /// No certificate lasts longer.
 const TWO_YEARS_MS: u64 = 730 * 24 * 60 * 60 * 1000;
@@ -288,6 +296,195 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
             Ok(Some(seller.creator.clone()))
         );
         assert_eq!(world.assert_one_working_app().await, app);
+        world.database.cleanup().await;
+    });
+}
+
+fn keypair(seller: &SellerWallet) -> Keypair {
+    Keypair::from_secret(&seller.identity.key().secret_bytes())
+}
+
+/// The seller lets the server use their Homeserver, as Bitkit does once it has posted the approval.
+async fn grant(seller: &SellerWallet, link: &str) {
+    let bitkit = PubkySigner::new(keypair(seller)).unwrap();
+    bitkit.approve_auth(link).await.unwrap();
+}
+
+/// A grant that names the seller and the key of the link, but that `by` has signed.
+fn signed_grant(seller: &SellerWallet, link: &str, by: &SellerWallet) -> String {
+    let link = ApprovalLink::parse(link).unwrap();
+    let claims = GrantClaims {
+        iss: keypair(seller).public_key(),
+        client_id: ClientId::new("paykit.server").unwrap(),
+        caps: Vec::new(),
+        cnf: PublicKey::try_from_z32(&pubky_id(&link.auth().client_key)).unwrap(),
+        jti: GrantId::generate(),
+        iat: 1,
+        exp: u64::MAX,
+    };
+    claims.sign(&keypair(by), GRANT_JWS_TYP)
+}
+
+/// Where the grant for this link is posted. Whoever knows the link can do that.
+fn grant_channel(world: &World, link: &str) -> EncryptedHttpRelayInboxChannel {
+    let secret = ApprovalLink::parse(link).unwrap().auth().secret;
+    EncryptedHttpRelayInboxChannel::new(world.setups.relay.clone(), secret).unwrap()
+}
+
+/// Waits until the server has dealt with the grant for this link.
+async fn wait_for_grant(world: &World, link: &str) {
+    let relay = grant_channel(world, link);
+    let http = PubkyHttpClient::new().unwrap();
+    let taken = async {
+        while relay.check_ack(&http).await.unwrap() != Some(true) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, taken).await.unwrap();
+}
+
+/// The grant that the server keeps with the seller's app.
+async fn kept_grant(world: &World, seller: &SellerWallet) -> Option<(String, [u8; 32])> {
+    let apps = world.setups.feeds.host().apps();
+    let (app, _) = apps.app_of(&seller.creator).await.unwrap().unwrap();
+    let kept = apps.homeserver_grant(app, &seller.creator).await.unwrap();
+    kept.map(|kept| (kept.grant.to_string(), *kept.client_key))
+}
+
+#[test]
+fn the_grant_for_a_sellers_homeserver_is_kept_until_they_remove_the_app() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        assert_eq!(kept_grant(&world, &seller).await, None);
+
+        let mut kept = None;
+        for _ in 0..2 {
+            world.dispatch.advance_ms(1_000);
+            let mut setup = world.begin(Some(&seller.creator)).await;
+            let connected = world.approve(&mut seller, &mut setup).await;
+            assert_eq!(connected, Ok(Some(seller.creator.clone())));
+            assert_eq!(kept_grant(&world, &seller).await, kept);
+            grant(&seller, setup.url()).await;
+            wait_for_grant(&world, setup.url()).await;
+            let (grant, key) = kept_grant(&world, &seller).await.unwrap();
+            let claims = GrantClaims::decode(&grant).unwrap();
+            assert_eq!(claims.iss.to_string(), seller.creator.to_string());
+            assert_eq!(claims.cnf, Keypair::from_secret(&key).public_key());
+            let asked = ApprovalLink::parse(setup.url())
+                .unwrap()
+                .auth()
+                .caps
+                .clone();
+            let granted: Vec<_> = claims.caps.iter().map(ToString::to_string).collect();
+            assert_eq!(granted.join(","), asked);
+            let stored: Vec<u8> =
+                sqlx::query_scalar("SELECT homeserver_grant_envelope FROM seller_apps")
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+            for secret in [grant.as_bytes(), &key] {
+                assert!(!stored.windows(secret.len()).any(|it| it == secret));
+            }
+            kept = Some((grant, key));
+        }
+
+        // Without a new one the server still has the last.
+        world.dispatch.advance_ms(1_000);
+        world.connect_again(&mut seller).await;
+        world.assert_one_working_app().await;
+        assert_eq!(kept_grant(&world, &seller).await, kept);
+
+        seller.remove(seller.app()).await;
+        let read = world.setups.feeds.read(&seller.creator).await;
+        assert!(
+            matches!(read, Err(SellerFeedError::ReconnectRequired)),
+            "{read:?}"
+        );
+        assert_eq!(kept_grant(&world, &seller).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+/// It comes last, and may never come.
+#[test]
+fn a_server_that_waits_for_a_grant_can_stop() {
+    run(async |mut world| {
+        let postgres = PostgresDependency::new(world.database.pool().clone());
+        let runtime = Arc::new(Runtime::new(Arc::new(postgres), 1));
+        let feeds = SellerFeeds::new(world.host()).with_runtime_for_test(Arc::clone(&runtime));
+        world.setups.feeds = Arc::new(feeds);
+        let mut seller = world.seller("seller", 0).await;
+        let ended = async || {
+            while runtime.in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        world.connect(&mut seller).await;
+        assert_eq!(runtime.in_flight(), 1);
+        // The database isn't this server's any more.
+        runtime.suspend_admission();
+        soon("the end without a database", ended()).await;
+
+        runtime.grant_ownership_until(Instant::now() + 2 * WAIT);
+        world.dispatch.advance_ms(1_000);
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        assert_eq!(runtime.in_flight(), 1);
+        runtime.begin_shutdown();
+        soon("the server's end", ended()).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn only_the_sellers_own_grant_for_their_last_approval_is_kept() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        let other = world.seller("other", 1).await;
+        let mut first = world.begin(None).await;
+        let connected = world.approve(&mut seller, &mut first).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        world.dispatch.advance_ms(1_000);
+        let mut last = world.begin(Some(&seller.creator)).await;
+        let connected = world.approve(&mut seller, &mut last).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+
+        grant(&seller, first.url()).await;
+        wait_for_grant(&world, first.url()).await;
+        assert_eq!(kept_grant(&world, &seller).await, None);
+
+        // The seller's own can still follow one that somebody else made.
+        grant(&other, last.url()).await;
+        tokio::time::sleep(SHORT).await;
+        assert_eq!(kept_grant(&world, &seller).await, None);
+        let (relay, http) = (
+            grant_channel(&world, last.url()),
+            PubkyHttpClient::new().unwrap(),
+        );
+        let mut changed = signed_grant(&seller, last.url(), &seller).into_bytes();
+        let signature = changed.iter().rposition(|byte| *byte == b'.').unwrap() + 1;
+        changed[signature] = if changed[signature] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        for forged in [
+            signed_grant(&seller, last.url(), &other).into_bytes(),
+            changed,
+        ] {
+            relay.produce(&http, &forged).await.unwrap();
+            tokio::time::sleep(READ_AGAIN).await;
+            assert_eq!(relay.check_ack(&http).await.unwrap(), Some(false));
+            assert_eq!(kept_grant(&world, &seller).await, None);
+        }
+        grant(&seller, last.url()).await;
+        wait_for_grant(&world, last.url()).await;
+        let (grant, _) = kept_grant(&world, &seller).await.unwrap();
+        let claims = GrantClaims::decode(&grant).unwrap();
+        assert_eq!(claims.iss.to_string(), seller.creator.to_string());
         world.database.cleanup().await;
     });
 }

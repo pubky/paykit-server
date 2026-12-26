@@ -46,7 +46,7 @@ Before submitting changes, read [`CONTRIBUTING.md`](CONTRIBUTING.md). Report sec
 
 The [architecture contract](docs/architecture.md) describes who owns which state and how payments
 find their order. Rust dependencies pin
-`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc9` release tag in `Cargo.toml`, as
+`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc10` release tag in `Cargo.toml`, as
 `paykit-sdk-v02` and `paykit-lib-v02`. `paykit-lib` `v0.1.1-rc9` is there for the types in which
 orders are stored. Paykit release candidates are published as Git tags, not on crates.io. Direct
 `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
@@ -220,8 +220,8 @@ Before anything is stored, prepare checks the two people:
 
 - **The seller.** It reads the seller's Dispatch feed first, which shows whether they have
   removed the server's app. A seller who isn't connected or has to reconnect is
-  `409 creator_session_invalid`; one whose Dispatch can't be read, or whose app can't send
-  for now, is `503 creator_session_unavailable`.
+  `409 creator_session_invalid`; one whose Dispatch can't be read or has no room, or whose app
+  can't send for now, is `503 creator_session_unavailable`.
 - **The buyer.** They need a wallet that takes Paykit requests, which their public Dispatch
   identity shows. Without one it is `409 buyer_wallet_required`; if the identity can't be
   read it is `503 dependency_unavailable`. The app with which the buyer sells on this
@@ -351,7 +351,9 @@ time, so they order two qualifying payments only approximately: a close race can
 either rail, and Bitcoin wins an exact tie. Consumers that must not depend on the order
 should read both rail objects, which stay populated. A second payment on the other rail
 leaves both rail objects populated for the consumer to flag; partial payments across rails
-are never combined. `payment_state` is `confirmed` when either rail has an included
+are never combined. A request takes one proof of payment. If the buyer reports another payment of
+the same order, it isn't credited, and the log says so once (`paykit_order_paid_twice`) without
+naming the order. `payment_state` is `confirmed` when either rail has an included
 payment, `detected` when a receipt is present with no confirmations, and `expired` once the
 deadline has passed with no qualifying payment on either rail. Fixtures captured from the
 real services are under `docs/fixtures/marketplace-payment-request-status/`.
@@ -376,7 +378,7 @@ non-retryable `500 internal_error`, not `503 dependency_unavailable`.
 - `ready`: the seller's app is connected and the server holds receiving details for what was asked.
 - `setup_required`: the seller is unknown, or has to connect again and the question named an asset, or hasn't shared what was asked for. A seller adds a USDT address by connecting again.
 - `reconnect_required`: the server knows the seller, who has to approve it again, for example after removing the app or taking a right from it that it needs. Only a question without an asset gets this answer.
-- `unavailable`: the app is approved but hasn't joined yet, or the database can't be read. Callers must not turn it into a new authorization flow.
+- `unavailable`: the app is approved but hasn't joined yet, the seller's Dispatch has no room for the record of another payment, or the database can't be read. Callers must not turn it into a new authorization flow.
 
 A seller's feed is read often while they have open orders, for one more day after an order that can be paid in USDT, or a week if it is for a lock, and otherwise once a day, so it can take a day until a removed app shows here. The seller can also give the app its rights back in their wallet: the server looks for that every minute, so the status is `ready` again soon after. `prepare` always reads the feed first.
 
@@ -877,6 +879,7 @@ a project still passes some.
 - `GET /health/ready` reports `postgres`, `electrum`, `paykit_delivery`, and `outbox` states. Overall `ready` and `degraded` return `200`; `not_ready` returns `503`.
 - PostgreSQL loss is `not_ready`. Electrum trouble is `degraded`, and so is it if the orders that wait to go out can't be looked up, which both `paykit_delivery` and `outbox` show.
 - Trouble with a single Creator, such as an unreachable Dispatch or a removed app, doesn't show here but in `POST /setup/status` and on their orders. The log says once when the feed of a Creator with open orders can't be read for some time (`paykit_seller_feed_unreadable`), and when it can again (`paykit_seller_feed_readable`), without naming them.
+- A Dispatch keeps a limited number of payments for each Creator. Once theirs has no room for another record, they get no new orders (`paykit_seller_dispatch_full`), and `paykit_sellers_without_room` in the metrics counts them. Whoever runs that Dispatch can give the account more room. New orders are taken again as soon as an open one gets through or the Creator connects again, and otherwise ten minutes after the last refusal (`paykit_seller_dispatch_tried_again`). What the open orders wait for is tried again by itself.
 - `GET /metrics` exports identifier-free Prometheus/OpenMetrics data.
 
 Health and metrics do not expose Creator/reader identities, addresses, URLs,
@@ -1002,6 +1005,13 @@ There is no payload-retention or pruning contract and no retention worker. Opera
 `seller_apps` and `seller_app_state` hold the state of each seller's Paykit v0.2
 app. Every key and value is encrypted with the
 deployment master key and bound to its row, app and Creator.
+
+`seller_apps` also keeps, encrypted in the same way, the Pubky grant that Bitkit
+sends after an approval and the secret key that it names. It takes only a grant
+that the seller has signed. With both, the server could read and write the folders
+that its setup link asks for on the seller's Homeserver. It doesn't use them yet.
+The grant of a later approval replaces them, and they are deleted when the seller
+removes the app.
 
 This state contains private keys and messages, and Paykit deletes parts of it on
 purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum removes

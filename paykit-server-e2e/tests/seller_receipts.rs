@@ -10,11 +10,12 @@ use orders::{
     report_changed, restarted, shop_order, shop_status,
 };
 use paykit_lib_v02::bodies::PaymentProof;
+use paykit_sdk_v02::NoticeKind;
 use paykit_server::{
     domain::payment_request_lifecycle::PaymentRequestLifecycleState, seller_feeds::SellerFeeds,
 };
 use pubky_dispatch::limits::Limits;
-use sellers::run;
+use sellers::{read_all, run};
 use serde_json::json;
 use tokio::task::JoinSet;
 
@@ -556,6 +557,39 @@ fn a_proof_of_a_payment_to_another_app_gets_no_receipt() {
         orders.give(creator).await.unwrap();
         assert_eq!(owed(&world, id).await, None, "it isn't tried again");
         assert!(receipted(&mut buyer).await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// The seller's own Bitkit shows them that the buyer has paid twice.
+#[test]
+fn only_the_first_payment_that_a_buyer_reports_counts_for_an_order() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let mut bitkit = world.sellers_bitkit(&mut seller).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        orders.read(creator).await;
+        let second = (BITCOIN, proof("another address"));
+        report_changed(&seller, &mut buyer, "order", second, |_| ()).await;
+        orders.read(creator).await;
+        read_all(&mut bitkit).await;
+        let told = bitkit.notices().await.unwrap();
+        let told: Vec<_> = told.iter().map(|notice| notice.kind).collect();
+        assert_eq!(told, [NoticeKind::DuplicatePaymentProof]);
+        // The server has it in the log.
+        let left = world.setups.feeds.with(creator, |paykit| {
+            Box::pin(async move { Ok(paykit.notices().await?) })
+        });
+        assert!(left.await.unwrap().is_empty());
+
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
+        assert_eq!(owed(&world, id).await, None);
         world.database.cleanup().await;
     });
 }
