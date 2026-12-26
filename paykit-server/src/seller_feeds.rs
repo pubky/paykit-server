@@ -793,6 +793,25 @@ impl SellerFeeds {
         }
     }
 
+    /// Runs `work` in a task of its own, which ends once the server stops or has lost its database.
+    pub(crate) fn run_apart(&self, work: impl Future<Output = ()> + Send + 'static) {
+        let Some(runtime) = self.runtime.clone() else {
+            tokio::spawn(work);
+            return;
+        };
+        let Some(guard) = runtime.try_enter_background_work() else {
+            return;
+        };
+        let ended = Arc::clone(&runtime);
+        runtime.spawn_tracked_background_task_with_guard(guard, async move {
+            tokio::select! {
+                biased;
+                () = ended.admission_revoked() => {}
+                () = work => {}
+            }
+        });
+    }
+
     /// Whether the server still has its database, and no other one works with it.
     pub(crate) fn owns_database(&self) -> bool {
         let runtime = self.runtime.as_ref();

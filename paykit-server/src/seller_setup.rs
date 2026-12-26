@@ -201,7 +201,6 @@ impl SellerSetups {
             loop {
                 if let Ok(message) = relay.receive_grant(&link).await
                     && let Some(grant) = own_grant(message, &creator, &client)
-                    && feeds.owns_database()
                 {
                     let apps = feeds.host().apps();
                     let kept = apps.keep_grant(app, &creator, certified_at, &grant).await;
@@ -213,7 +212,9 @@ impl SellerSetups {
                 tokio::time::sleep(GRANT_PAUSE).await;
             }
         };
-        tokio::spawn(tokio::time::timeout(LIFETIME, kept));
+        self.feeds.run_apart(async move {
+            let _ = tokio::time::timeout(LIFETIME, kept).await;
+        });
     }
 
     /// Checks and records the seller's answers; `false` if one of them isn't there yet.

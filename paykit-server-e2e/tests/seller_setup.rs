@@ -20,7 +20,7 @@ use pubky_dispatch_core::{
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, app_record_path},
 };
-use sellers::{SellerWallet, WAIT, World, account, run, stored_account};
+use sellers::{SellerWallet, WAIT, World, account, run, soon, stored_account};
 use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
@@ -374,6 +374,39 @@ fn the_grant_for_a_sellers_homeserver_is_kept_until_they_remove_the_app() {
             "{read:?}"
         );
         assert_eq!(kept_grant(&world, &seller).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+/// It comes last, and may never come.
+#[test]
+fn a_server_that_waits_for_a_grant_can_stop() {
+    run(async |mut world| {
+        let postgres = PostgresDependency::new(world.database.pool().clone());
+        let runtime = Arc::new(Runtime::new(Arc::new(postgres), 1));
+        let feeds = SellerFeeds::new(world.host()).with_runtime_for_test(Arc::clone(&runtime));
+        world.setups.feeds = Arc::new(feeds);
+        let mut seller = world.seller("seller", 0).await;
+        let ended = async || {
+            while runtime.in_flight() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+
+        world.connect(&mut seller).await;
+        assert_eq!(runtime.in_flight(), 1);
+        // The database isn't this server's any more.
+        runtime.suspend_admission();
+        soon("the end without a database", ended()).await;
+
+        runtime.grant_ownership_until(Instant::now() + 2 * WAIT);
+        world.dispatch.advance_ms(1_000);
+        let mut setup = world.begin(Some(&seller.creator)).await;
+        let connected = world.approve(&mut seller, &mut setup).await;
+        assert_eq!(connected, Ok(Some(seller.creator.clone())));
+        assert_eq!(runtime.in_flight(), 1);
+        runtime.begin_shutdown();
+        soon("the server's end", ended()).await;
         world.database.cleanup().await;
     });
 }
