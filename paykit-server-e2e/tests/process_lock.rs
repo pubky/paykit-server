@@ -1105,7 +1105,7 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
     let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "1s");
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "1s");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
@@ -1118,28 +1118,28 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
         .await
         .unwrap();
     let pool_a = initialize_database(&config_a).await.unwrap();
-    let server_a_builder = Server::build(config_a, pool_a)
-        .await
-        .unwrap()
-        .with_test_settling_pass({
-            let entered = settling_entered.clone();
-            let settled = settled_cleanly.clone();
-            let settled_at = settled_at.clone();
-            move || async move {
-                entered.notify_one();
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                *settled_at.lock().unwrap() = Some(Instant::now());
-                settled.store(true, Ordering::SeqCst);
-            }
-        });
+    let server_a_builder = Server::build(config_a, pool_a).await.unwrap();
+    let runtime_a = server_a_builder.runtime();
+    let server_a_builder = server_a_builder.with_test_settling_pass({
+        let entered = settling_entered.clone();
+        let settled = settled_cleanly.clone();
+        let settled_at = settled_at.clone();
+        move || async move {
+            entered.notify_one();
+            // Server A stops once it has lost its lock, and this work still takes a while.
+            runtime_a.cancelled().await;
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            *settled_at.lock().unwrap() = Some(Instant::now());
+            settled.store(true, Ordering::SeqCst);
+        }
+    });
     let server_a = spawn_running_server(server_a_builder, lock_a, timing).await;
     settling_entered.notified().await;
     let [holder_a] = lock_holder_pids(&database).await[..] else {
         panic!("server A must hold the advisory lock");
     };
 
-    let replacement =
-        start_queued_replacement_server(&database, config_b, SERVER_LOCK_TIMING).await;
+    let replacement = start_queued_replacement_server(&database, config_b, timing).await;
     let addr_b = replacement.address;
     let stop_probing = Arc::new(AtomicBool::new(false));
     let b_first_admitted_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
