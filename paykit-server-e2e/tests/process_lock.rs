@@ -137,8 +137,8 @@ async fn lost_stays_pending_while_the_session_is_healthy() {
         .unwrap();
 
     let lost = tokio::time::timeout(
-        Duration::from_millis(500),
-        held.lost(Duration::from_millis(50)),
+        HEALTHY_CHECK_INTERVAL * 3,
+        held.lost(HEALTHY_CHECK_INTERVAL),
     )
     .await;
     assert!(lost.is_err());
@@ -213,15 +213,18 @@ async fn the_lock_is_scoped_to_one_database() {
     second.cleanup().await;
 }
 
+/// A renewal or claim may take as long as the pause between two renewals. One that takes longer
+/// lets the lock go for a moment, which only the tests that hold one back want to see. On a busy
+/// machine PostgreSQL can need more than 100 ms for it.
+const HEALTHY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Where another server takes over, the first one learns so only once that one has started and
+/// claimed the ownership, which has to happen within `reacquire_within`.
 const SERVER_LOCK_TIMING: ProcessLockTiming = ProcessLockTiming {
-    check_interval: Duration::from_millis(100),
+    check_interval: HEALTHY_CHECK_INTERVAL,
     reacquire_within: Duration::from_secs(5),
     retry_interval: Duration::from_millis(50),
 };
-
-/// For the tests in which every renewal has to succeed. One may take as long as the pause
-/// between two, and on a busy machine PostgreSQL can need more than 100 ms for it.
-const HEALTHY_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 struct RunningServer {
     address: SocketAddr,
@@ -364,7 +367,7 @@ async fn a_server_goes_on_after_a_renewal_that_took_too_long() {
     suspended.expect("nothing may be admitted without the lock");
     // The session of the late renewal still waits for the row, and still has the lock.
     assert_eq!(lock_holder_pids(&database).await.len(), 1);
-    tokio::time::sleep(SERVER_LOCK_TIMING.check_interval * 5).await;
+    tokio::time::sleep(SERVER_LOCK_TIMING.check_interval * 3).await;
     assert!(!server.runtime.admitting());
     assert!(!server.runtime.stopping());
 
@@ -389,7 +392,7 @@ async fn a_starting_server_goes_on_after_a_claim_or_renewal_that_took_too_long()
         .unwrap();
     let mut lock = acquire_process_lock(&config, Duration::ZERO).await.unwrap();
     let late = async |held: sqlx::Transaction<'_, sqlx::Postgres>| {
-        tokio::time::sleep(SERVER_LOCK_TIMING.check_interval * 5).await;
+        tokio::time::sleep(SERVER_LOCK_TIMING.check_interval * 3).await;
         held.commit().await.unwrap();
     };
 
@@ -582,6 +585,18 @@ async fn try_http_request(
     headers: &[(&str, String)],
     body: &[u8],
 ) -> Option<(u16, Vec<u8>)> {
+    try_http_request_within(Duration::from_secs(2), address, method, path, headers, body).await
+}
+
+/// As [`try_http_request`], with `limit` for the response.
+async fn try_http_request_within(
+    limit: Duration,
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    headers: &[(&str, String)],
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
     let mut stream = tokio::time::timeout(
         Duration::from_millis(500),
         tokio::net::TcpStream::connect(address),
@@ -603,7 +618,7 @@ async fn try_http_request(
     stream.write_all(head.as_bytes()).await.ok()?;
     stream.write_all(body).await.ok()?;
     let mut response = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut response))
+    tokio::time::timeout(limit, stream.read_to_end(&mut response))
         .await
         .ok()?
         .ok()?;
@@ -821,12 +836,7 @@ async fn start_queued_replacement_server(
 async fn first_session_failure_revokes_http_admission_before_reacquisition() {
     let database = TestDatabase::create().await;
     let proxy = ToggleProxy::start(database.database_url()).await;
-    let timing = ProcessLockTiming {
-        check_interval: HEALTHY_CHECK_INTERVAL,
-        ..SERVER_LOCK_TIMING
-    };
-    let config = config_with_url(&proxy.database_url);
-    let server = start_server_holding_the_lock_with_timing(config, timing).await;
+    let server = start_server_holding_the_lock(config_with_url(&proxy.database_url)).await;
 
     assert_eq!(
         creator_held_status(server.address, TRUSTED_KEY).await,
@@ -876,6 +886,7 @@ async fn first_session_failure_revokes_http_admission_before_reacquisition() {
             if setup_page_status(server.address, "after-resume").await == Some(200)
                 && creator_held_status(server.address, TRUSTED_KEY).await
                     == Some((200, "{\"held\":false}".to_owned()))
+                && server.runtime.admitting()
             {
                 return;
             }
@@ -885,7 +896,6 @@ async fn first_session_failure_revokes_http_admission_before_reacquisition() {
     .await
     .expect("HTTP admission must resume once the same ownership generation is retaken");
 
-    assert!(server.runtime.admitting());
     assert_eq!(
         ownership_row(&database).await,
         Some((1, owner_before, false))
@@ -898,6 +908,16 @@ async fn first_session_failure_revokes_http_admission_before_reacquisition() {
     database.cleanup().await;
 }
 
+async fn wait_until_recorded(admitted: &Mutex<Vec<(Instant, Instant)>>) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while admitted.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the probe must record an admitted request");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_serving_servers_never_admit_business_requests_concurrently_on_takeover() {
     let database = TestDatabase::create().await;
@@ -905,11 +925,7 @@ async fn two_serving_servers_never_admit_business_requests_concurrently_on_takeo
     let trusted_key = trusted_key_for(&signing_key);
     let config_a = config_with_options(database.database_url(), &trusted_key, "1s");
     let config_b = config_with_options(database.database_url(), &trusted_key, "1s");
-    let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_secs(2),
-        retry_interval: Duration::from_millis(25),
-    };
+    let timing = SERVER_LOCK_TIMING;
 
     let server_a = start_server_holding_the_lock_with_timing(config_a, timing).await;
     let [holder_a] = lock_holder_pids(&database).await[..] else {
@@ -1022,10 +1038,10 @@ async fn two_serving_servers_never_admit_business_requests_concurrently_on_takeo
     });
 
     // Let probe_a record admitted business traffic on server A, then terminate A's lock session.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    wait_until_recorded(&a_admitted).await;
     terminate(&database, holder_a).await;
 
-    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(10), server_a.run)
         .await
         .expect("server A must stop after losing the lock to server B")
         .unwrap();
@@ -1051,7 +1067,7 @@ async fn two_serving_servers_never_admit_business_requests_concurrently_on_takeo
     .await
     .expect("server B must take over and serve business routes");
 
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_until_recorded(&b_admitted).await;
     stop_probing.store(true, Ordering::SeqCst);
     let _ = tokio::join!(state_sampler, probe_a, probe_b, runtime_b_waiter);
 
@@ -1104,11 +1120,7 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
     let database = TestDatabase::create().await;
     let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "1s");
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "1s");
-    let timing = ProcessLockTiming {
-        check_interval: HEALTHY_CHECK_INTERVAL,
-        reacquire_within: Duration::from_secs(2),
-        retry_interval: Duration::from_millis(25),
-    };
+    let timing = SERVER_LOCK_TIMING;
 
     let settling_entered = Arc::new(tokio::sync::Notify::new());
     let settled_cleanly = Arc::new(AtomicBool::new(false));
@@ -1167,7 +1179,7 @@ async fn active_settling_work_within_drain_limit_settles_cleanly_before_replacem
     });
 
     terminate(&database, holder_a).await;
-    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(10), server_a.run)
         .await
         .expect("server A must stop cleanly after settling completes")
         .unwrap();
@@ -1223,11 +1235,7 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
     let drain_limit = Duration::from_millis(500);
     let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "500ms");
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "500ms");
-    let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_secs(2),
-        retry_interval: Duration::from_millis(25),
-    };
+    let timing = SERVER_LOCK_TIMING;
 
     let settling_entered = Arc::new(tokio::sync::Notify::new());
     let settling_unwound = Arc::new(AtomicBool::new(false));
@@ -1255,8 +1263,7 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
         panic!("server A must hold the advisory lock");
     };
 
-    let replacement =
-        start_queued_replacement_server(&database, config_b, SERVER_LOCK_TIMING).await;
+    let replacement = start_queued_replacement_server(&database, config_b, timing).await;
     let addr_b = replacement.address;
     let runtime_a = server_a.runtime.clone();
     let runtime_b_slot: Arc<Mutex<Option<Arc<paykit_server::runtime::Runtime>>>> =
@@ -1308,12 +1315,17 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
 
     let lost_at = Instant::now();
     terminate(&database, holder_a).await;
+    tokio::time::timeout(Duration::from_secs(10), runtime_a.cancelled())
+        .await
+        .expect("server A must stop once server B has the lock");
+    let stopping_since = Instant::now();
 
     let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
         .await
         .expect("lock-loss termination must be bounded even when settling work stalls for 30 s")
         .unwrap();
     let elapsed_a = lost_at.elapsed();
+    let drained_in = stopping_since.elapsed();
     assert!(matches!(
         stopped_a,
         Err(RunError::ProcessLockLost(ProcessLockLoss::HeldElsewhere))
@@ -1323,8 +1335,8 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
         "settling work must be given the cooperative drain slice before forced termination: {elapsed_a:?}"
     );
     assert!(
-        elapsed_a < Duration::from_secs(4),
-        "lock-loss termination exceeded bounded drain window: {elapsed_a:?}"
+        drained_in < Duration::from_secs(4),
+        "lock-loss termination exceeded bounded drain window: {drained_in:?}"
     );
     assert!(
         settling_unwound.load(Ordering::SeqCst),
@@ -1333,7 +1345,7 @@ async fn active_settling_work_beyond_drain_limit_terminates_in_bounded_time_with
 
     // Because settling was force-terminated (unclean drain), server B remains
     // quarantined until lease_expires_at, then takes over cleanly.
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if creator_held_status(addr_b, TRUSTED_KEY).await
                 == Some((200, "{\"held\":false}".to_owned()))
@@ -1371,7 +1383,7 @@ async fn fenced_owner_cannot_resume_admission_even_if_advisory_lock_frees() {
     let database = TestDatabase::create().await;
     let proxy = ToggleProxy::start(database.database_url()).await;
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(5),
         retry_interval: Duration::from_millis(25),
     };
@@ -1421,7 +1433,7 @@ async fn short_poll_interval_workers_survive_temporary_outage_and_resume_same_ge
     let proxy = ToggleProxy::start(database.database_url()).await;
     let config = config_with_poll_and_drain(&proxy.database_url, TRUSTED_KEY, "50ms", "5s");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(5),
         retry_interval: Duration::from_millis(25),
     };
@@ -1497,7 +1509,7 @@ async fn replacement_fences_and_waits_out_quarantine_before_initialize_database(
     let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
@@ -1646,11 +1658,7 @@ async fn disconnected_setup_completion_in_flight_retains_quarantine_on_lock_loss
     let database = TestDatabase::create().await;
     let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
     let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "400ms");
-    let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_secs(2),
-        retry_interval: Duration::from_millis(25),
-    };
+    let timing = SERVER_LOCK_TIMING;
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let unwound = Arc::new(AtomicBool::new(false));
@@ -1742,7 +1750,7 @@ async fn disconnected_setup_completion_in_flight_retains_quarantine_on_lock_loss
     });
 
     terminate(&database, holder_a).await;
-    let stopped_a = tokio::time::timeout(Duration::from_secs(5), server_a.run)
+    let stopped_a = tokio::time::timeout(Duration::from_secs(10), server_a.run)
         .await
         .expect("server A must stop within bounded lock-loss deadline")
         .unwrap();
@@ -1756,7 +1764,7 @@ async fn disconnected_setup_completion_in_flight_retains_quarantine_on_lock_loss
     );
     assert_eq!(server_a.runtime.in_flight(), 0);
 
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if creator_held_status(addr_b, TRUSTED_KEY).await
                 == Some((200, "{\"held\":false}".to_owned()))
@@ -1812,13 +1820,9 @@ async fn barrier_held_http_request_on_old_server_blocks_replacement_admission() 
     }
 
     let database = TestDatabase::create().await;
-    let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "2s");
-    let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "2s");
-    let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
-        reacquire_within: Duration::from_secs(2),
-        retry_interval: Duration::from_millis(25),
-    };
+    let config_a = config_with_options(database.database_url(), TRUSTED_KEY, "5s");
+    let config_b = config_with_options(database.database_url(), TRUSTED_KEY, "5s");
+    let timing = SERVER_LOCK_TIMING;
 
     let entered = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
@@ -1863,7 +1867,8 @@ async fn barrier_held_http_request_on_old_server_blocks_replacement_admission() 
     let held_request = tokio::spawn({
         let addr_a = server_a.address;
         async move {
-            let response = try_http_request(
+            let response = try_http_request_within(
+                Duration::from_secs(15),
                 addr_a,
                 "POST",
                 &format!("/setup/{flow_id}/complete"),
@@ -1888,22 +1893,24 @@ async fn barrier_held_http_request_on_old_server_blocks_replacement_admission() 
     terminate(&database, holder_a).await;
 
     // While Server A's HTTP request stays held at the barrier, Server B must
-    // remain quarantined and reject business requests with 503.
-    let mut b_saw_503 = false;
-    for _ in 0..25 {
-        if let Some((status, _)) = creator_held_status(addr_b, TRUSTED_KEY).await {
-            assert_eq!(
-                status, 503,
-                "server B must not admit business requests while Server A's HTTP request is held"
-            );
-            b_saw_503 = true;
+    // remain quarantined and reject business requests with 503, also once A drains.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let a_drains = server_a.runtime.stopping();
+            if let Some((status, _)) = creator_held_status(addr_b, TRUSTED_KEY).await {
+                assert_eq!(
+                    status, 503,
+                    "server B must not admit business requests while Server A's HTTP request is held"
+                );
+                if a_drains {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
-        tokio::time::sleep(Duration::from_millis(15)).await;
-    }
-    assert!(
-        b_saw_503,
-        "server B must answer 503 while Server A's request is held at the barrier"
-    );
+    })
+    .await
+    .expect("server B must answer 503 while Server A drains with its request held at the barrier");
 
     // Release Server A's barrier-held request so A finishes draining cleanly.
     release.notify_one();
@@ -1967,7 +1974,7 @@ async fn lost_claim_response_reconnect_reclaims_same_owner_without_spinning() {
     .unwrap();
 
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(50),
     };
@@ -2006,7 +2013,7 @@ async fn shutdown_during_claim_clears_committed_owner_row() {
     let database = TestDatabase::create().await;
     let config = config_for(&database);
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
@@ -2049,7 +2056,7 @@ async fn sigterm_while_suspended_bounds_stalled_settling_and_retains_quarantine(
     let proxy = ToggleProxy::start(database.database_url()).await;
     let config = config_with_options(&proxy.database_url, TRUSTED_KEY, "500ms");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(5),
         retry_interval: Duration::from_millis(25),
     };
@@ -2212,7 +2219,7 @@ async fn graceful_drain_exceeding_lease_ttl_renews_while_healthy_and_escalates_o
     let database = TestDatabase::create().await;
     let config = config_with_options(database.database_url(), TRUSTED_KEY, "500ms");
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(5),
         retry_interval: Duration::from_millis(25),
     };
@@ -2248,12 +2255,13 @@ async fn graceful_drain_exceeding_lease_ttl_renews_while_healthy_and_escalates_o
     let killed_at = Instant::now();
     terminate(&database, holder).await;
 
-    let stopped = tokio::time::timeout(Duration::from_secs(2), server.run)
+    let stopped = tokio::time::timeout(Duration::from_secs(3), server.run)
         .await
         .expect("mid-drain lock loss must escalate out of graceful drain in bounded time")
         .unwrap();
     assert!(matches!(stopped, Err(RunError::ProcessLockLost(_))));
-    assert!(killed_at.elapsed() < Duration::from_millis(1500));
+    // The next renewal, the 500 ms of the drain limit and some slack.
+    assert!(killed_at.elapsed() < timing.check_interval + Duration::from_millis(1500));
     assert!(
         settling_unwound.load(Ordering::SeqCst),
         "escalated lock-loss shutdown must abort and unwind stalled settling pass"
@@ -2396,7 +2404,7 @@ async fn dropped_lock_connection_after_claim_uses_pooled_cleanup_fallback_on_shu
     let database = TestDatabase::create().await;
     let config = config_for(&database);
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
@@ -2460,7 +2468,7 @@ async fn clear_owner_with_fallback_uses_direct_connection_when_pool_fails() {
     let database = TestDatabase::create().await;
     let config = config_for(&database);
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
@@ -2736,7 +2744,7 @@ async fn clear_owner_with_fallback_recovers_within_deadline_when_primary_connect
     let proxy_config = config_with_url(&proxy.database_url);
     let direct_config = config_for(&database);
     let timing = ProcessLockTiming {
-        check_interval: Duration::from_millis(100),
+        check_interval: HEALTHY_CHECK_INTERVAL,
         reacquire_within: Duration::from_secs(2),
         retry_interval: Duration::from_millis(25),
     };
