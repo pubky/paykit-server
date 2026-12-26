@@ -699,6 +699,38 @@ fn a_payment_in_time_takes_the_place_of_a_late_one_that_is_final() {
     });
 }
 
+/// How long the server goes on watching the address of an invoice that nobody has paid in time.
+#[test]
+fn a_late_payment_that_is_final_is_watched_for_a_week() {
+    run(async |world| {
+        let shop = Shop::open(&world).await;
+        let late = shop.ask(&world, &[Kind::V1, Kind::V1Usdt]).await;
+        let unpaid = shop.ask(&world, &[Kind::V1, Kind::V1Usdt]).await;
+        let deadline = an_hour_ago();
+        end_payment_at(&world, deadline).await;
+        let week = 7 * 24 * 60 * MINUTES;
+        let shown = |blocks| paid(1, &late, blocks, deadline + MINUTES);
+        look(&world, deadline + 10 * MINUTES, shown(5)).await;
+        let invoices = invoices(&world);
+        for (blocks, at, watched) in [
+            (5, week + MINUTES, [&late[..], &unpaid].concat()),
+            (6, week - MINUTES, [&late[..], &unpaid].concat()),
+            (6, week + MINUTES, unpaid),
+        ] {
+            look(&world, deadline + 20 * MINUTES, shown(blocks)).await;
+            let targets = invoices.observation_targets_at(deadline + at).await;
+            let mut told: Vec<_> = (targets.unwrap().iter())
+                .map(|target| target.address().to_owned())
+                .collect();
+            let mut expected: Vec<_> = watched.iter().map(|one| address(&one.bundle)).collect();
+            told.sort_unstable();
+            expected.sort_unstable();
+            assert_eq!(told, expected, "{blocks} {at}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
 #[test]
 fn an_old_purchase_that_turns_out_paid_leaves_the_new_one_alone() {
     run(async |world| {

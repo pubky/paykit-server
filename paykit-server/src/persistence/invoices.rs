@@ -679,11 +679,15 @@ impl InvoiceStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        // A look needs a request of its own for each payment, so a late one isn't watched for good.
         let rows = sqlx::query_as::<_, ObservationTargetRow>(&targets_where(&format!(
             "CASE WHEN EXISTS (SELECT 1 FROM invoice_provider_v2 provider WHERE provider.invoice_id = invoices.id)
              THEN {WATCHED_FOR_LOCKS}
              ELSE NOT EXISTS (SELECT 1 FROM timely_payments
-                 WHERE order_id = invoices.id AND confirmations >= 6) END"
+                 WHERE order_id = invoices.id AND confirmations >= 6)
+               AND (invoices.payment_deadline > $1 - INTERVAL '7 days'
+                 OR invoices.first_amount_matched_observed_at IS NULL
+                 OR (observations.present AND observations.confirmations >= 6) IS NOT TRUE) END"
         )))
         .bind(observed_at)
         .fetch_all(&mut *tx)
