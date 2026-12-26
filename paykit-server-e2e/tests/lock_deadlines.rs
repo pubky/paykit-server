@@ -246,6 +246,14 @@ fn a_payment_counts_if_the_server_saw_it_by_the_deadline() {
         assert_eq!(expired(&world).await, 0);
         look(&world, still + SECONDS, sent(&[&before, &at, &after])).await;
         assert_eq!(expired(&world).await, 6);
+        for invoice in before.iter().chain(&at) {
+            let expected = match invoice.kind {
+                Kind::V1 | Kind::V1Usdt => ("proposed", "detected", false),
+                // Without a proof, Locks sees the payment only once it is in a block.
+                Kind::V2(_) | Kind::V2Usdt => OPEN,
+            };
+            assert_eq!(shop.told(&world, invoice).await, expected, "{invoice:?}");
+        }
 
         for block in 1..=3 {
             let time = deadline + 10 * MINUTES * block;
@@ -322,27 +330,36 @@ fn a_late_payment_never_takes_the_place_of_one_in_time() {
         let late_first = shop.ask(&world, &KINDS).await;
         let late_last = shop.ask(&world, &KINDS).await;
         let late_known_first = shop.ask(&world, &KINDS).await;
+        let late_confirmed_first = shop.ask(&world, &KINDS).await;
         let deadline = an_hour_ago();
         end_payment_at(&world, deadline).await;
         let [in_time, late] = [deadline - MINUTES, deadline + MINUTES];
+        look(&world, in_time, paid(1, &late_confirmed_first, 0, in_time)).await;
         let shown = [
             paid(1, &late_first, 6, late),
             paid(2, &late_first, 7, in_time),
             paid(2, &late_last, 7, in_time),
             paid(1, &late_last, 6, late),
             paid(1, &late_known_first, 1, late),
+            paid(1, &late_confirmed_first, 0, late),
+            paid(2, &late_confirmed_first, 6, late),
         ];
         let at = deadline + 10 * MINUTES;
         look(&world, at, shown.concat()).await;
         let shown = [
             paid(2, &late_known_first, 6, in_time),
             paid(1, &late_known_first, 1, late),
+            paid(1, &late_confirmed_first, 6, at),
+            paid(2, &late_confirmed_first, 7, late),
         ];
         look(&world, at + MINUTES, shown.concat()).await;
-        for invoice in [&late_first, &late_last, &late_known_first]
-            .into_iter()
-            .flatten()
-        {
+        let asked = [
+            late_first,
+            late_last,
+            late_known_first,
+            late_confirmed_first,
+        ];
+        for invoice in asked.iter().flatten() {
             assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
         }
         world.database.cleanup().await;
@@ -451,9 +468,10 @@ fn a_look_is_due_right_before_each_deadline() {
     });
 }
 
-/// Shows these payments once they are there.
+/// Shows these payments once they are there, and takes a while to answer.
 struct LastMoment {
     paid: Vec<ObservedOutput>,
+    takes: Duration,
     /// Whether the server has looked.
     asked: AtomicBool,
     there: AtomicBool,
@@ -463,22 +481,30 @@ struct LastMoment {
 impl ElectrumPort for LastMoment {
     async fn observations(
         &self,
-        _: &[ObservationTarget],
+        targets: &[ObservationTarget],
     ) -> Result<Vec<ObservedOutput>, ObserverError> {
-        self.asked.store(true, Ordering::SeqCst);
         let there = self.there.load(Ordering::SeqCst);
-        Ok(if there { self.paid.clone() } else { Vec::new() })
+        self.asked.store(true, Ordering::SeqCst);
+        tokio::time::sleep(self.takes).await;
+        let mut paid = self.paid.clone();
+        paid.retain(|output| {
+            let mut targets = targets.iter();
+            there && targets.any(|target| target.address() == output.address)
+        });
+        Ok(paid)
     }
 }
 
-/// The server's other looks can be too far apart for a payment in the last seconds.
+/// The server's other looks can be too far apart for a payment in the last seconds. And the next
+/// deadline can come while Electrum still answers for this one.
 #[test]
-fn a_running_server_looks_once_more_right_before_the_deadline() {
+fn a_running_server_looks_once_more_right_before_each_deadline() {
     run(async |world| {
         let shop = Shop::open(&world).await;
         let asked = shop.ask(&world, &KINDS).await;
         let chain = Arc::new(LastMoment {
             paid: paid(1, &asked, 0, now()),
+            takes: Duration::from_millis(1_500),
             asked: AtomicBool::new(false),
             there: AtomicBool::new(false),
         });
@@ -495,7 +521,17 @@ fn a_running_server_looks_once_more_right_before_the_deadline() {
             .unwrap();
         chain.there.store(true, Ordering::SeqCst);
         end_payment_at(&world, now() + Duration::from_secs(12)).await;
-        tokio::time::sleep(Duration::from_secs(14)).await;
+        sqlx::query(
+            "UPDATE invoices
+             SET invoice_created_at = invoice_created_at + INTERVAL '0.5 seconds',
+                 proposal_expires_at = proposal_expires_at + INTERVAL '0.5 seconds',
+                 payment_deadline = payment_deadline + INTERVAL '0.5 seconds'
+             WHERE id NOT IN (SELECT invoice_id FROM invoice_provider_v2)",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_secs(15)).await;
         server.stop().await;
         let in_time: i64 =
             sqlx::query_scalar("SELECT COUNT(*) FROM invoice_timely_amount_matched_outpoints")

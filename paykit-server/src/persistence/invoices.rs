@@ -34,7 +34,7 @@ use crate::{
         payment_status::PersistedPaymentStatus,
         semantic_intent::DeliveryIntentV1,
     },
-    bitcoin::{DirectBinding, ObservationAction, ObservationTarget, TrackedOutput},
+    bitcoin::{ObservationAction, ObservationTarget, TrackedOutput},
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::{
         locks::{BundleId, CreatorPubky, ReaderPubky},
@@ -1351,32 +1351,17 @@ impl InvoiceStore {
             .as_ref()
             .zip(active_record.as_ref())
             .map(|(row, record)| {
-                if replaces_late_one && record.outpoint != outpoint {
-                    return ObservationAction::Replace;
+                let full = row.present && record.observed_sats >= required;
+                // Without a deadline from Locks, one confirmation is all it needs.
+                let settled = invoice.minimum_confirmations.is_none() && row.confirmations > 0;
+                if record.outpoint == outpoint {
+                    ObservationAction::Update
+                } else if full && !replaces_late_one && (settled || !in_time) {
+                    // Only another full payment in time takes the place of one.
+                    ObservationAction::Ignore
+                } else {
+                    ObservationAction::Replace
                 }
-                if invoice.minimum_confirmations.is_some() {
-                    return if record.outpoint == outpoint || !present {
-                        ObservationAction::Update
-                    } else if row.present && record.observed_sats >= required && !in_time {
-                        // Only another full payment in time takes the place of one.
-                        ObservationAction::Ignore
-                    } else {
-                        ObservationAction::Replace
-                    };
-                }
-                DirectBinding::new(
-                    &record.outpoint,
-                    record.observed_sats,
-                    u32::try_from(row.confirmations).unwrap_or_default(),
-                    row.present,
-                )
-                .action_for_values(
-                    &outpoint,
-                    observed_sats,
-                    incoming_confirmations,
-                    present,
-                    required,
-                )
             });
         if action == Some(ObservationAction::Ignore) {
             return Ok(true);

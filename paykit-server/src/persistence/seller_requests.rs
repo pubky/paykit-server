@@ -108,7 +108,7 @@ const OPEN_REQUESTS: &str = "open_orders AS (
 
 /// The requests that a buyer can have paid in USDT, also after the deadline: only their proof tells
 /// of that, and it can come later than the payment. The server waits for a day, and for a week if
-/// the payment opens a lock that the creator hasn't given up.
+/// the payment opens a lock that the creator didn't give up while the request was open.
 const AWAITED_PROOFS: &str = "awaited_proofs AS (
     SELECT outbox.creator_id FROM outbox
     JOIN payment_request_lifecycles lifecycle

@@ -160,11 +160,13 @@ that or until it has its confirmations:
   its Electrum server was down.
 
 The `observed_at` of the evidence is the time at which the payment counted, never after the deadline.
-A payment in time that still waits for its `minimum_confirmations`, at least one, shows in
-`current_sample` also after the deadline. Without one, `payment_state` is `expired` from two minutes
-after the deadline on. That can still change: the server watches the address for a week, and an
-expired invoice becomes paid once such a payment has its confirmations. A payment that came late
-stays late, however many it gets.
+A payment in time that still waits for its `minimum_confirmations`, at least one, keeps the invoice
+from expiring. It shows in `current_sample`, also after the deadline, once the request is
+`accepted`: the reader's proof has arrived, or the payment is in a block. Until then the request
+stays `proposed`. Without such a payment, `payment_state` is `expired` from two minutes after the
+deadline on. That can still change: the server watches the address for a week, and an expired
+invoice becomes paid once such a payment has its confirmations. A payment that came late stays late,
+however many it gets.
 The status route performs no Pubky, Paykit SDK, registry, pricing, or Electrum call.
 
 Marketplace prepare and activate carry one request for every asset the buyer may pay
@@ -1196,8 +1198,8 @@ policy, not assume Bitcoin timing.
 
 A proof can also arrive after the deadline, for example if the Reader's Bitkit was offline. The time
 of the transfer's block decides whether it came in time. For a week after the deadline the server
-reads the Creator's feed often for that, for one day if the lock has been drained, and once a day
-after that. An invoice that has expired by then becomes paid.
+reads the Creator's feed often for that, for one day if the lock was drained while the request was
+open, and once a day after that. An invoice that has expired by then becomes paid.
 
 No public transaction-hash submission API is added. Proofs must arrive through
 Paykit's authenticated request flow. Address sharing is not proof of a purchase.

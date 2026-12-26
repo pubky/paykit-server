@@ -1622,12 +1622,17 @@ async fn deadline_observer_loop(workers: Arc<WorkerComponents>, runtime: Arc<Run
     const LOOKS_FOR_DEADLINES: Duration = Duration::from_secs(10);
     /// An answer after that counts no more.
     const ANSWERS_WITHIN: Duration = Duration::from_secs(3);
+    /// Less than such a look begins before a deadline.
+    const LOOKS_APART: Duration = Duration::from_millis(250);
+    // Side by side, because the next deadline doesn't wait for a slow answer.
+    let mut looks = JoinSet::new();
     let mut looked_until = None;
     let mut next_look = tokio::time::Instant::now();
     loop {
         tokio::select! {
             biased;
             _ = runtime.cancelled() => break,
+            Some(_) = looks.join_next() => continue,
             () = tokio::time::sleep_until(next_look) => {}
         }
         let now = tokio::time::Instant::now();
@@ -1643,24 +1648,27 @@ async fn deadline_observer_loop(workers: Arc<WorkerComponents>, runtime: Arc<Run
         };
         looked_until = Some(look.until);
         if let Some(next) = look.next {
-            next_look = next_look.min(now + next);
+            next_look = next_look.min(now + next.max(LOOKS_APART));
         }
         if look.targets.is_empty() {
             continue;
         }
-        let looked = observe_once(
-            workers.electrum.as_ref(),
-            &workers.invoices,
-            &workers.bitcoin_network,
-            &look.targets,
-        );
-        let looked = tokio::time::timeout(ANSWERS_WITHIN, looked).await;
-        if !matches!(looked, Ok(Ok(_))) {
-            tracing::warn!(
-                event = "deadline_observation_failed",
-                "The payments right before a deadline can't be looked up"
+        let workers = workers.clone();
+        looks.spawn(async move {
+            let looked = observe_once(
+                workers.electrum.as_ref(),
+                &workers.invoices,
+                &workers.bitcoin_network,
+                &look.targets,
             );
-        }
+            let looked = tokio::time::timeout(ANSWERS_WITHIN, looked).await;
+            if !matches!(looked, Ok(Ok(_))) {
+                tracing::warn!(
+                    event = "deadline_observation_failed",
+                    "The payments right before a deadline can't be looked up"
+                );
+            }
+        });
     }
 }
 
