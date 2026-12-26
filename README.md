@@ -133,22 +133,16 @@ the Creator changes the account or USDT address while an invoice is created on e
 answer is `503 dependency_unavailable`, and the next try names the new one. A
 successful `POST /payment-request-drains` durably fences this canonical lock
 resource before acknowledging its immutable snapshot. Provider-v2 creates that
-won the database order are included; later new creates return `409`. The drain withdraws
-the requests that are still open, and ends once those that the Reader has accepted or begun
-to pay, or that are just going out, are paid or past their deadline. The drain first reads the
-Creator's feed, which can hold a Reader's answer, and returns `503` until it has read all of it and
-looked up those Readers of the lock who wrote something. It waits for each of them for a minute and a
-half at most, or until it has tried once to look up everybody who wrote something, if that takes
-longer. So a Homeserver that can't be reached doesn't hold it up for good. A drain that is
-asked for again only after more than ten minutes begins to wait anew.
-A Creator who has removed the app, or whose app can't be opened by this server or can't sell with
-its certificate, can drain a lock without that, but it waits for every request that has gone out,
-because nobody can tell its Reader. Then the drain looks on the chain for payments of the lock's
-invoices that it still watches, and returns `503` if it can't. A
-provider-v2 invoice is paid once a full payment that came in time has its `minimum_confirmations`,
-also if it gets them after the deadline. Exact replay
-of an included provider-v2 invoice remains valid. Operational drain cleanup keeps
-this provider-v2 tombstone while preserving the existing v1 generation boundary.
+won the database order are included; later new creates return `409`. The drain needs only the
+database, so it also begins while the Creator's Dispatch, a Homeserver or Electrum can't be reached.
+It withdraws at once the requests that nobody has accepted or paid yet, and their Readers hear of
+that as soon as the Creator's app can tell them. A payment that a Reader has already made still counts
+until the deadline, however the server learns of it. So a withdrawn request stays `proposed`, and the
+drain is `active` until each request that may have gone out is paid or declined, or its deadline has
+passed. One that hasn't gone out never does, and is `canceled`. A provider-v2 invoice is paid once a
+full payment that came in time has its `minimum_confirmations`, also if it gets them after the
+deadline. Exact replay of an included provider-v2 invoice remains valid. Operational drain cleanup
+keeps this provider-v2 tombstone while preserving the existing v1 generation boundary.
 
 `POST /v2/invoices/status` is a pure persisted read keyed by `creator` and
 `bundle_id`. It returns the persisted denomination and request/payment state.
@@ -948,8 +942,9 @@ are never combined across rails.
 
 A request is `accepted` once the Reader's proof of payment has arrived, or once a full payment
 that came in time is in a block, with or without a proof. Until the payment deadline a request
-without either stays `proposed`, because a payment that began in time can still show up. What the
-Reader declined or the Creator's side withdrew stays `rejected` or `canceled`.
+without either stays `proposed`, because a payment that began in time can still show up, also after a
+drain has withdrawn the request. What the Reader declined stays `rejected`. What the Creator's side
+withdrew for another reason, or before it went out, stays `canceled`.
 
 In USDT, an invoice is paid once Paykit has credited the transfer to it. Until then
 `usdt_arbitrum` shows `confirmations: 0`, and `payment_state` is `detected`. A transfer that is
@@ -1049,8 +1044,8 @@ paid and requests sent since, and it would do some of that again. Follow
 - Only the apps that the seller has at that time can read a buyer's USDT proof. If the seller
   removes the server's app before it has read the proof, the order shows no payment until the
   seller's Bitkit has read it.
-- A Reader who pays for a lock in USDT at the moment the Creator changes their payout or removes
-  the lock gets no access by itself.
+- A Reader who pays for a lock in USDT at the moment the Creator changes their payout gets no access
+  by itself.
 - If two sellers of a deployment have the same USDT address, a transfer that fits an open order of
   one of them never pays an order of the other.
 - The rate of a converted order can be up to 15 minutes older than its payment window: it is

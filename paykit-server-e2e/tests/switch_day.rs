@@ -1060,9 +1060,15 @@ fn a_transfer_that_the_old_server_saw_becomes_final() {
     });
 }
 
+/// The old server could ask a reader more than once. This one has declined one of the requests, and
+/// can still pay the other.
 #[test]
 fn a_lock_that_was_being_drained_still_comes_to_its_end() {
     before(async |world, left| {
+        let declined = "INSERT INTO payment_request_lifecycles
+            (sdk_payment_request_id, invoice_id, request_state, last_event_at, last_stream_item_id)
+            VALUES ('declined', $1, 'rejected', NOW(), 1)";
+        change(&world, &left, "drained-accepted", declined).await;
         let (server, _arbitrum) = switch(&world, &left).await;
         let accepted = &left.orders["drained-accepted"];
         let asked = json!({"lock_resource": accepted.lock});

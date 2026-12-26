@@ -41,10 +41,10 @@ Bitkit knows that the request is for a lock. A buyer who hasn't allowed the sell
 order waiting.
 
 The status routes answer from PostgreSQL, which the server keeps up to date from the seller's
-Dispatch feed and the chain. Draining a lock withdraws the requests that are still open and waits
-for those that the reader has accepted or begun to pay. A request that is just going out, that went
-out through v0.1, or whose seller has no working app any more, can't be withdrawn, so the drain waits
-for its payment or its deadline. A payment that came in time is watched until it has the
+Dispatch feed and the chain. Draining a lock takes one transaction and asks nobody else. It withdraws
+the open requests, and those that haven't gone out never do. The order of one that may have gone out
+isn't canceled, because its reader can have paid before they heard of it: the drain waits until it is
+paid or declined, or until its deadline. A payment that came in time is watched until it has the
 confirmations that Locks asks for, at least one, also after the deadline.
 
 One seller's trouble, such as an unreachable Dispatch, delays only that seller's orders. It

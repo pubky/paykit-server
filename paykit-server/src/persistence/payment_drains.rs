@@ -10,10 +10,30 @@ use crate::{
     crypto::{Crypto, EncryptedEnvelope, EnvelopeContext, LookupHash},
     domain::locks::PubkyLockResource,
     persistence::{
-        PersistenceError, bitcoin_orders::PAID_ORDERS, invoices::REQUEST_STATE,
-        seller_requests::WITHDRAWAL,
+        PersistenceError,
+        bitcoin_orders::PAID_ORDERS,
+        invoices::REQUEST_STATE,
+        seller_requests::{DRAIN_WITHDRAWAL, UNSENT, WITHDRAWAL},
     },
 };
+
+/// Whether a drain has nothing more to wait for from an `invoice` that was still open at its start: it
+/// is paid in time, its Reader has declined it, or its deadline has passed. Paykit v0.1 could ask a Reader
+/// more than once, and they can pay as long as they haven't declined every request.
+const OVER: &str = "(
+    invoice.payment_expired_at IS NOT NULL
+    OR invoice.first_amount_matched_observed_at IS NOT NULL
+        AND invoice.first_amount_matched_observed_at <= invoice.payment_deadline
+        AND NOT invoice.usdt_credit_reconcile
+    OR EXISTS (
+        SELECT 1 FROM invoice_provider_v2_first_threshold_evidence evidence
+        WHERE evidence.invoice_id = invoice.id
+    )
+    OR COALESCE((
+        SELECT BOOL_AND(request.request_state = 'rejected') FROM payment_request_lifecycles request
+        WHERE request.invoice_id = invoice.id
+    ), FALSE)
+)";
 
 #[derive(Clone, Debug)]
 pub struct PaymentDrainStore {
@@ -172,41 +192,15 @@ impl PaymentDrainStore {
         }
         self.validate_frozen_sets(&mut transaction, &existing)
             .await?;
-        let progressed = sqlx::query_as::<_, ExistingDrainRow>(
+        let progressed = sqlx::query_as::<_, ExistingDrainRow>(&format!(
             "WITH frozen AS (
                  SELECT
                      COUNT(*) FILTER (
-                         WHERE item.classification = 'accepted'
-                           AND invoice.payment_expired_at IS NULL
-                           AND NOT (
-                               invoice.first_amount_matched_observed_at IS NOT NULL
-                               AND invoice.first_amount_matched_observed_at <= invoice.payment_deadline
-                               AND NOT invoice.usdt_credit_reconcile
-                               OR EXISTS (
-                                   SELECT 1
-                                   FROM invoice_provider_v2_first_threshold_evidence evidence
-                                   WHERE evidence.invoice_id = invoice.id
-                               )
-                           )
+                         WHERE item.classification = 'accepted' AND NOT {OVER}
                      ) AS accepted_count,
                      COUNT(*) FILTER (
                          WHERE item.classification IN ('rejected', 'canceled', 'proposal_expired')
-                            OR (
-                                item.classification = 'accepted'
-                                AND (
-                                    invoice.payment_expired_at IS NOT NULL
-                                    OR (
-                                        invoice.first_amount_matched_observed_at IS NOT NULL
-                                        AND invoice.first_amount_matched_observed_at <= invoice.payment_deadline
-                                        AND NOT invoice.usdt_credit_reconcile
-                                    )
-                                    OR EXISTS (
-                                        SELECT 1
-                                        FROM invoice_provider_v2_first_threshold_evidence evidence
-                                        WHERE evidence.invoice_id = invoice.id
-                                    )
-                                )
-                            )
+                            OR item.classification = 'accepted' AND {OVER}
                      ) AS terminal_count,
                      (SELECT COUNT(*)
                       FROM payment_drain_cancellations cancellation
@@ -235,8 +229,8 @@ impl PaymentDrainStore {
              RETURNING drain.id, drain.lock_resource_envelope, drain.accepted_count,
                        drain.terminal_count, drain.cancellation_enqueued_count,
                        drain.cancellation_set_hash, drain.item_set_hash,
-                       drain.status, drain.created_at",
-        )
+                       drain.status, drain.created_at"
+        ))
         .bind(existing.id)
         .fetch_optional(&mut *transaction)
         .await
@@ -366,42 +360,19 @@ impl PaymentDrainStore {
             return Err(PersistenceError::CorruptOrMissing);
         }
         self.validate_frozen_sets(&mut transaction, &drain).await?;
-        let canonical: (i64, i64, i64, i64) = sqlx::query_as(
+        let canonical: (i64, i64, i64, i64) = sqlx::query_as(&format!(
             "SELECT
-                 COUNT(*) FILTER (
-                     WHERE item.classification = 'accepted'
-                       AND invoice.payment_expired_at IS NULL
-                       AND NOT (
-                           invoice.first_amount_matched_observed_at IS NOT NULL
-                           AND invoice.first_amount_matched_observed_at <= invoice.payment_deadline
-                           AND NOT invoice.usdt_credit_reconcile
-                           OR EXISTS (
-                               SELECT 1
-                               FROM invoice_provider_v2_first_threshold_evidence evidence
-                               WHERE evidence.invoice_id = invoice.id
-                           )
-                       )
-                 ),
+                 COUNT(*) FILTER (WHERE item.classification = 'accepted' AND NOT {OVER}),
                  COUNT(*) FILTER (
                      WHERE item.classification IN ('rejected', 'canceled', 'proposal_expired')
-                        OR (item.classification = 'accepted' AND (
-                            invoice.payment_expired_at IS NOT NULL
-                            OR (invoice.first_amount_matched_observed_at IS NOT NULL
-                                AND invoice.first_amount_matched_observed_at <= invoice.payment_deadline
-                                AND NOT invoice.usdt_credit_reconcile)
-                            OR EXISTS (
-                                SELECT 1
-                                FROM invoice_provider_v2_first_threshold_evidence evidence
-                                WHERE evidence.invoice_id = invoice.id
-                            )
-                        ))
+                        OR item.classification = 'accepted' AND {OVER}
                  ),
                  COUNT(*),
                  (SELECT COUNT(*) FROM payment_drain_cancellations WHERE drain_id = $1)
              FROM payment_drain_items item
              JOIN invoices invoice ON invoice.id = item.invoice_id
-             WHERE item.drain_id = $1",
-        )
+             WHERE item.drain_id = $1"
+        ))
         .bind(drain.id)
         .fetch_one(&mut *transaction)
         .await
@@ -449,16 +420,13 @@ impl PaymentDrainStore {
             .map_err(|_| PersistenceError::Unavailable)
     }
 
-    /// Creates or exactly replays the drain of a lock. It waits for the invoices whose requests are
-    /// accepted, or whose payment has been seen, and withdraws the requests that are still open. One
-    /// that is on its way, or that may have gone out through Paykit v0.1, can't be withdrawn, so the
-    /// drain waits for its payment or its deadline too. So it does for every request that went out
-    /// unless `feed_read` says that the creator's app has just read its feed to the end: an app that
-    /// can't do that can't withdraw a request either.
+    /// Creates or exactly replays the drain of a lock, from the database alone. The requests that nobody
+    /// has accepted or paid yet are withdrawn. Their readers can have paid before they hear that, so the
+    /// drain waits for each request that may have gone out until it is paid or declined, or until its
+    /// deadline. One that hasn't gone out never does.
     pub async fn create(
         &self,
         lock_resource: &PubkyLockResource,
-        feed_read: bool,
     ) -> Result<PaymentDrainSnapshot, PersistenceError> {
         self.reconcile_usdt_credits(lock_resource).await?;
         let canonical_lock = lock_resource.to_string();
@@ -563,21 +531,13 @@ impl PaymentDrainStore {
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
         }
-        let invoices: Vec<(Uuid, String, bool)> = sqlx::query_as(&format!(
+        let invoices: Vec<(Uuid, String, bool, bool)> = sqlx::query_as(&format!(
             "WITH {PAID_ORDERS}
              SELECT invoices.id, {REQUEST_STATE},
-                    EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id)
-                    OR EXISTS (
+                    EXISTS (SELECT 1 FROM timely_payments WHERE order_id = invoices.id),
+                    EXISTS (
                         SELECT 1 FROM outbox
-                        WHERE outbox.invoice_id = invoices.id
-                          AND outbox.intent_kind = 'payment_request_proposal'
-                          AND CASE WHEN outbox.request_hash IS NULL
-                              THEN outbox.status IN ('sending', 'handed_off', 'delivered')
-                              ELSE NOT ($4 AND EXISTS (
-                                  SELECT 1 FROM seller_apps
-                                  WHERE seller_apps.creator_id = outbox.creator_id
-                                    AND seller_apps.stage = 'ready'
-                              )) END
+                        WHERE outbox.invoice_id = invoices.id AND {UNSENT}
                     )
              FROM invoices
              WHERE creator_id = $1 AND lock_resource_lookup_hash = $2
@@ -587,21 +547,24 @@ impl PaymentDrainStore {
         .bind(creator.id)
         .bind(lock_hash.as_bytes().as_slice())
         .bind(lock_resource_generation)
-        .bind(feed_read)
         .fetch_all(&mut *transaction)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
 
         let drain_id = Uuid::new_v4();
-        let mut withdrawn = Vec::new();
+        let (mut never_sent, mut withdrawn) = (Vec::new(), Vec::new());
         let mut classifications = Vec::new();
-        for (invoice_id, request_state, not_withdrawn) in invoices {
+        for (invoice_id, request_state, paid, unsent) in invoices {
             let classification = match request_state.as_str() {
                 "accepted" => "accepted",
-                "proposed" if not_withdrawn => "accepted",
+                "proposed" if paid => "accepted",
+                "proposed" if unsent => {
+                    never_sent.push(invoice_id);
+                    "canceled"
+                }
                 "proposed" => {
                     withdrawn.push(invoice_id);
-                    "canceled"
+                    "accepted"
                 }
                 "rejected" => "rejected",
                 "canceled" => "canceled",
@@ -682,14 +645,16 @@ impl PaymentDrainStore {
             return Err(PersistenceError::Conflict);
         }
 
-        sqlx::query(&format!(
-            "UPDATE outbox SET {WITHDRAWAL}
-             WHERE invoice_id = ANY($1) AND intent_kind = 'payment_request_proposal'"
-        ))
-        .bind(withdrawn)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
+        for (change, invoices) in [(WITHDRAWAL, never_sent), (DRAIN_WITHDRAWAL, withdrawn)] {
+            sqlx::query(&format!(
+                "UPDATE outbox SET {change}
+                 WHERE invoice_id = ANY($1) AND intent_kind = 'payment_request_proposal'"
+            ))
+            .bind(invoices)
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        }
         for (invoice_id, classification) in classifications {
             sqlx::query(
                 "INSERT INTO payment_drain_items (

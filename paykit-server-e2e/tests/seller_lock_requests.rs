@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use orders::{
     AMOUNT, Payment, assert_order, invoices, lock, locks_order, locks_order_v2, market, now, order,
-    owed, pass_proposal_expiry, pay,
+    owed, pass_proposal_expiry, pay, prove_payment_of, receipted, restarted,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
@@ -89,7 +89,7 @@ async fn reject(buyer: &mut Buyer, reference: &str) {
 
 async fn drain(world: &World, lock: &PubkyLockResource) -> PaymentDrainSnapshot {
     let drains = PaymentDrainStore::new(world.database.pool(), Arc::clone(&world.crypto));
-    drains.create(lock, true).await.unwrap()
+    drains.create(lock).await.unwrap()
 }
 
 /// How many invoices a drain still waits for, how many have ended, and whether it is complete.
@@ -253,7 +253,7 @@ fn a_drain_withdraws_the_requests_that_are_open() {
         let unsent = locks_order(&world, creator, &reader, &lock_g, FOURTH).await;
 
         let drained = drain(&world, &lock_g).await;
-        assert_eq!(progress(&drained), (0, 3, true));
+        assert_eq!(progress(&drained), (1, 2, false));
         assert_order(&world, unsent, "permanently_failed", None).await;
         assert_eq!(owed(&world, unsent).await, None);
         assert_eq!(owed(&world, sent).await.as_deref(), Some("cancellation"));
@@ -273,8 +273,10 @@ fn a_drain_withdraws_the_requests_that_are_open() {
             ]
         );
         assert_order(&world, other, "delivered", Some("proposed")).await;
+        // The first reader can have paid before they heard that.
+        world.setups.feeds.read(creator).await.unwrap();
         for (bundle, state) in [
-            (FIRST, "canceled"),
+            (FIRST, "proposed"),
             (SECOND, "rejected"),
             (THIRD, "proposed"),
             (FOURTH, "canceled"),
@@ -285,12 +287,151 @@ fn a_drain_withdraws_the_requests_that_are_open() {
         // Locks may ask again.
         let again = drain(&world, &lock_g).await;
         assert_eq!(again.drain_id(), drained.drain_id());
-        assert_eq!(progress(&again), (0, 3, true));
+        assert_eq!(progress(&again), (1, 2, false));
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(told(&world, creator, FIRST).await, "proposal_expired");
+        assert_eq!(progress(&drain(&world, &lock_g).await), (0, 3, true));
         world.database.cleanup().await;
     });
 }
 
-/// Its buyer can't be told any more that the request is over, and may pay it until its deadline.
+/// The first reader has declined before the creator gives up the lock. The second one has too, but the
+/// server hears of it only afterwards.
+#[test]
+fn a_drain_ends_once_every_reader_has_declined() {
+    run(async |world| {
+        let (seller, mut reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let [both, first] = ['G', '0'].map(|last| lock(creator, last));
+        for (lock, bundle) in [(&both, FIRST), (&both, SECOND), (&first, THIRD)] {
+            locks_order(&world, creator, &reader, lock, bundle).await;
+        }
+        orders.send(creator).await.unwrap();
+        for bundle in [FIRST, THIRD] {
+            reject(&mut reader, bundle).await;
+        }
+        world.setups.feeds.read(creator).await.unwrap();
+        reject(&mut reader, SECOND).await;
+        assert_eq!(progress(&drain(&world, &first).await), (0, 1, true));
+        assert_eq!(progress(&drain(&world, &both).await), (1, 1, false));
+        world.setups.feeds.read(creator).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(told(&world, creator, SECOND).await, "rejected");
+            assert_eq!(progress(&drain(&world, &both).await), (0, 2, true));
+            orders.give(creator).await.unwrap();
+            world.setups.feeds.read(creator).await.unwrap();
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The app shows their request only as canceled then.
+#[test]
+fn a_drain_lasts_until_the_deadline_when_a_reader_declines_as_their_request_is_withdrawn() {
+    run(async |world| {
+        let (seller, mut reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        locks_order(&world, creator, &reader, &lock, FIRST).await;
+        orders.send(creator).await.unwrap();
+        reject(&mut reader, FIRST).await;
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+        orders.give(creator).await.unwrap();
+        world.setups.feeds.read(creator).await.unwrap();
+        assert_eq!(told(&world, creator, FIRST).await, "proposed");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(told(&world, creator, FIRST).await, "proposal_expired");
+        assert_eq!(progress(&drain(&world, &lock).await), (0, 1, true));
+        world.database.cleanup().await;
+    });
+}
+
+/// The first reader paid in Bitkit, which reports it later, the second one from another wallet, and
+/// the third one too late.
+#[test]
+fn a_bitcoin_payment_counts_until_the_deadline_of_a_withdrawn_request() {
+    run(async |world| {
+        let (seller, mut reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        locks_order(&world, creator, &reader, &lock, FIRST).await;
+        orders.send(creator).await.unwrap();
+        let request = reader.open_request().await;
+        prove_payment_of(&world, &request);
+        world.dispatch.unreachable_after("POST", "/inbox", 1);
+        reader.try_pay(&request).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        locks_order_v2(&world, creator, &reader, &lock, SECOND, 1).await;
+        locks_order(&world, creator, &reader, &lock, THIRD).await;
+        orders.send(creator).await.unwrap();
+
+        assert_eq!(progress(&drain(&world, &lock).await), (3, 0, false));
+        // The reader hears that the requests are withdrawn.
+        orders.give(creator).await.unwrap();
+        assert_eq!(watched(&world).await, 3);
+        let payment = Payment(1, &[(FIRST, AMOUNT), (SECOND, AMOUNT)]);
+        payment.seen(&world, Some(0), now()).await;
+        let open = ("proposed", "undetected", false);
+        assert_eq!(told_v2(&world, creator, SECOND).await, open);
+        let mut shown = Vec::new();
+        for request in reader.requests().await {
+            shown.push((request.payment_reference, request.status));
+        }
+        shown.sort_by(|(one, _), (other, _)| one.cmp(other));
+        let expected = [
+            (FIRST, RequestStatus::Paid),
+            (SECOND, RequestStatus::Cancelled),
+            (THIRD, RequestStatus::Cancelled),
+        ];
+        assert_eq!(shown, expected.map(|(bundle, is)| (bundle.to_owned(), is)));
+
+        world.setups.feeds.read(creator).await.unwrap();
+        payment.seen(&world, Some(1), now()).await;
+        orders.give(creator).await.unwrap();
+        assert_eq!(told(&world, creator, FIRST).await, "accepted");
+        let paid = ("accepted", "confirmed", true);
+        assert_eq!(told_v2(&world, creator, SECOND).await, paid);
+        assert_eq!(told(&world, creator, THIRD).await, "proposed");
+        assert_eq!(receipted(&mut reader).await, [FIRST]);
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 2, false));
+
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        for _ in 0..2 {
+            assert_eq!(told(&world, creator, THIRD).await, "proposal_expired");
+            assert_eq!(progress(&drain(&world, &lock).await), (0, 3, true));
+            let late = Payment(2, &[(THIRD, AMOUNT)]);
+            late.seen(&world, Some(1), now()).await;
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// A payment that is undone takes nothing back of what the reader has to hear.
+#[test]
+fn a_reader_hears_that_their_request_is_withdrawn_also_after_a_payment_that_is_undone() {
+    run(async |world| {
+        let (seller, mut reader, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        let id = locks_order(&world, creator, &reader, &lock, FIRST).await;
+        orders.send(creator).await.unwrap();
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+        let payment = Payment(1, &[(FIRST, AMOUNT)]);
+        for (confirmations, expected) in [(Some(1), "closing"), (None, "cancellation")] {
+            payment.seen(&world, confirmations, now()).await;
+            assert_eq!(owed(&world, id).await.as_deref(), Some(expected));
+        }
+        orders.give(creator).await.unwrap();
+        assert_eq!(reader.requests().await[0].status, RequestStatus::Cancelled);
+        world.database.cleanup().await;
+    });
+}
+
+/// Nobody can be told that such a request is over.
 #[test]
 fn a_drain_waits_for_requests_from_before_the_creator_moved() {
     run(async |world| {
@@ -368,8 +509,68 @@ fn a_drain_waits_for_a_request_that_is_on_its_way() {
     });
 }
 
-/// Without the creator's app nobody can tell a reader that their request is over, and they may pay
-/// it until its deadline.
+/// The server stopped after it had sent the request, and before it knew that.
+#[test]
+fn a_request_that_was_on_its_way_is_withdrawn_too() {
+    run(async |world| {
+        let (seller, mut reader, _) = market(&world).await;
+        let creator = &seller.creator;
+        let lock = lock(creator, 'G');
+        let id = locks_order(&world, creator, &reader, &lock, FIRST).await;
+        world.dispatch.lose_answer("POST", "/ops");
+        restarted(&world).send(creator).await.unwrap();
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let host = world.host();
+        let app = host.apps().load(world.apps().await[0].0).await.unwrap();
+        let (mut paykit, _) = Box::pin(host.open(&app)).await.unwrap();
+        paykit.send_apart(false);
+        Box::pin(paykit.flush()).await.unwrap();
+        assert_eq!(reader.requests().await[0].status, RequestStatus::Open);
+        assert_eq!(order(&world, id).await.0, "sending");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+
+        let orders = restarted(&world);
+        orders.read(creator).await;
+        orders.give(creator).await.unwrap();
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert_eq!(reader.requests().await[0].status, RequestStatus::Cancelled);
+        assert_eq!(told(&world, creator, FIRST).await, "proposed");
+        assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+        world.database.cleanup().await;
+    });
+}
+
+/// The creator removes the app, or takes the right to sell from it, after they gave up the lock.
+#[test]
+fn a_drain_ends_with_the_deadline_also_without_the_creators_app() {
+    for removed in [true, false] {
+        run(async move |world| {
+            let (mut seller, reader, orders) = market(&world).await;
+            let creator = seller.creator.clone();
+            let lock = lock(&creator, 'G');
+            locks_order(&world, &creator, &reader, &lock, FIRST).await;
+            orders.send(&creator).await.unwrap();
+            assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+            if removed {
+                seller.remove(seller.app()).await;
+            } else {
+                seller.take_right_to_sell().await;
+            }
+            // Without its rights, the app may not be able to tell the reader.
+            let _ = orders.give(&creator).await;
+            let read = world.setups.feeds.read(&creator).await;
+            assert!(!removed || read.is_err());
+            assert_eq!(told(&world, &creator, FIRST).await, "proposed");
+            assert_eq!(progress(&drain(&world, &lock).await), (1, 0, false));
+            pass_deadlines(&world).await;
+            watched(&world).await;
+            assert_eq!(told(&world, &creator, FIRST).await, "proposal_expired");
+            assert_eq!(progress(&drain(&world, &lock).await), (0, 1, true));
+            world.database.cleanup().await;
+        });
+    }
+}
+
 #[test]
 fn a_drain_waits_for_the_requests_that_a_removed_app_has_sent() {
     run(async |world| {
@@ -432,7 +633,7 @@ fn locks_hears_which_requests_end_when_a_creator_changes_the_account() {
         let states = [
             (FIRST, "canceled"),
             (SECOND, "accepted"),
-            (THIRD, "canceled"),
+            (THIRD, "proposed"),
         ];
         for (bundle, state) in states {
             assert_eq!(told(&world, &creator, bundle).await, state);
@@ -446,6 +647,7 @@ fn locks_hears_which_requests_end_when_a_creator_changes_the_account() {
         pass_deadlines(&world).await;
         watched(&world).await;
         assert_eq!(progress(&drain(&world, &second).await), (0, 1, true));
+        assert_eq!(told(&world, &creator, THIRD).await, "proposal_expired");
         world.database.cleanup().await;
     });
 }
@@ -470,7 +672,7 @@ fn a_payment_that_came_in_time_is_watched_until_it_has_its_confirmations() {
             }
             let in_block = Payment(6, &[(FOURTH, AMOUNT)]);
             in_block.seen(&world, Some(1), now()).await;
-            assert_eq!(progress(&drain(&world, &lock).await), (3, 1, false));
+            assert_eq!(progress(&drain(&world, &lock).await), (4, 0, false));
             // A drain waits for no more confirmations than Locks.
             let (waiting, targets) = match minimum {
                 0 => ((0, 4, true), 2),
@@ -631,25 +833,41 @@ fn a_drain_waits_for_what_readers_pay_to_the_account_from_before() {
         orders.send(&creator).await.unwrap();
         let payment = Payment(1, &[(FIRST, AMOUNT), (THIRD, AMOUNT)]);
         payment.seen(&world, Some(0), now()).await;
-        assert_eq!(progress(&drain(&world, &before).await), (1, 1, false));
+        assert_eq!(progress(&drain(&world, &before).await), (2, 0, false));
 
         seller.account = account(1);
         world.connect_again(&mut seller).await;
-        for bundle in [SECOND, FOURTH] {
-            let ended = ("canceled", "undetected", false);
-            assert_eq!(told_v2(&world, &creator, bundle).await, ended);
+        // The reader of the second one can have paid before the creator gave up its lock.
+        for (bundle, state) in [(SECOND, "proposed"), (FOURTH, "canceled")] {
+            let unpaid = (state, "undetected", false);
+            assert_eq!(told_v2(&world, &creator, bundle).await, unpaid);
         }
         for (confirmations, state, ended) in [
-            (0, ("proposed", "undetected", false), (1, 1, false)),
-            (1, ("accepted", "confirmed", false), (1, 1, false)),
-            (2, ("accepted", "confirmed", true), (0, 2, true)),
+            (
+                0,
+                ("proposed", "undetected", false),
+                [(2, 0, false), (1, 1, false)],
+            ),
+            (
+                1,
+                ("accepted", "confirmed", false),
+                [(2, 0, false), (1, 1, false)],
+            ),
+            (
+                2,
+                ("accepted", "confirmed", true),
+                [(1, 1, false), (0, 2, true)],
+            ),
         ] {
             payment.seen(&world, Some(confirmations), now()).await;
-            for (lock, bundle) in [(&before, FIRST), (&after, THIRD)] {
+            for (lock, bundle, ended) in [(&before, FIRST, ended[0]), (&after, THIRD, ended[1])] {
                 assert_eq!(told_v2(&world, &creator, bundle).await, state);
                 assert_eq!(progress(&drain(&world, lock).await), ended);
             }
         }
+        pass_deadlines(&world).await;
+        watched(&world).await;
+        assert_eq!(progress(&drain(&world, &before).await), (0, 2, true));
         world.database.cleanup().await;
     });
 }
