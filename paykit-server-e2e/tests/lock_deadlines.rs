@@ -649,27 +649,52 @@ fn a_second_payment_in_time_counts_once_the_first_is_gone() {
     });
 }
 
-/// The reader has paid twice, and the chain has lost the payment in time for a while.
+/// The reader has paid twice, and the server sees the late payment alone at first. It has seen the one
+/// in time before, but the chain has lost it for a while, or it learns of it only later.
 #[test]
-fn a_payment_in_time_that_comes_back_takes_the_place_of_a_late_one() {
+fn a_payment_in_time_takes_the_place_of_a_late_one_that_is_final() {
     run(async |world| {
         let shop = Shop::open(&world).await;
-        let asked = shop.ask(&world, &KINDS).await;
+        let lost = shop.ask(&world, &KINDS).await;
+        let unknown = shop.ask(&world, &KINDS).await;
+        let asked = [&lost[..], &unknown].concat();
         let deadline = an_hour_ago();
         end_payment_at(&world, deadline).await;
-        let at = deadline + 10 * MINUTES;
-        let in_time = |blocks| spending(&[1], paid(1, &asked, blocks, at + MINUTES));
-        let late = |blocks| spending(&[2], paid(2, &asked, blocks, at));
-        look_twice(&world, deadline - MINUTES, &[&in_time(0)]).await;
-        look_twice(&world, at, &[&late(6)]).await;
-        for invoice in &asked {
-            let told = shop.told(&world, invoice).await;
-            assert_eq!(told, invoice.kind.gone(), "{invoice:?}");
+        let at = |minutes: u32| deadline + MINUTES * minutes;
+        let late = |blocks| spending(&[2], paid(2, &asked, blocks, at(5)));
+        let back = |blocks| spending(&[1], paid(1, &lost, blocks, at(85)));
+        let found = |blocks| spending(&[1], paid(1, &unknown, blocks, deadline));
+        look_twice(&world, deadline - MINUTES, &[&back(0)]).await;
+        for blocks in [0, 1, 6] {
+            look_twice(&world, at(10 + 10 * blocks), &[&late(blocks)]).await;
+            for invoice in &lost {
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, invoice.kind.gone(), "{invoice:?} {blocks}");
+            }
+            for invoice in &unknown {
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, OVER, "{invoice:?} {blocks}");
+            }
         }
-        look_twice(&world, at + 10 * MINUTES, &[&in_time(3), &late(9)]).await;
-        for invoice in &asked {
-            assert_eq!(shop.told(&world, invoice).await, PAID, "{invoice:?}");
+        look_twice(&world, at(80), &[&late(7), &back(0)]).await;
+        for (minutes, blocks) in [(110, 3), (170, 9)] {
+            let shown = [&late(7 + blocks)[..], &back(blocks), &found(8 + blocks)];
+            look_twice(&world, at(minutes), &shown).await;
+            for invoice in &asked {
+                let told = shop.told(&world, invoice).await;
+                assert_eq!(told, PAID, "{invoice:?} {blocks}");
+            }
         }
+        // Only the one in time counts.
+        let counted: (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE active)
+             FROM invoice_timely_amount_matched_outpoints
+             JOIN bitcoin_observations USING (invoice_id, outpoint_lookup_hash)",
+        )
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap();
+        assert_eq!(counted, (12, 12));
         world.database.cleanup().await;
     });
 }
