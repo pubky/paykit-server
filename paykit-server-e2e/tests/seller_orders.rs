@@ -9,9 +9,9 @@ use std::{
 use common::marketplace_rig::Batch;
 use homeservers::Homeservers;
 use orders::{
-    HOUR, Orders, address, assert_order, is_let_in, lock, locks_order, market, pass_pause,
-    pass_payment_deadlines, pass_proposal_expiry, payable_script, references, restarted,
-    shop_order, wait_for,
+    HOUR, Orders, address, assert_order, is_let_in, lock, locks_order, market, market_with,
+    pass_pause, pass_payment_deadlines, pass_proposal_expiry, payable_script, references,
+    restarted, shop_order, wait_for,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
 use paykit_sdk_v02::{MessageDelivery, ResendSelection};
@@ -24,6 +24,7 @@ use paykit_server::{
     seller_orders::SellerOrders,
     startup::{StartupError, initialize_database},
 };
+use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::UserConfirmed;
@@ -481,6 +482,55 @@ async fn send_unreachable(world: &World, orders: &Orders, creator: &CreatorPubky
     assert_eq!(world.dispatch.faults_left(), 0);
 }
 
+/// Reads the seller's feed, which also sends what the app has kept, and tries what hasn't arrived.
+async fn next_round(orders: &Orders, creator: &CreatorPubky) {
+    orders.read(creator).await;
+    let undelivered = orders.feeds().host().requests().undelivered(creator).await;
+    let sent = orders.send_again(creator, undelivered.unwrap()).await;
+    sent.unwrap();
+}
+
+/// The app keeps a request that its Dispatch doesn't take now, and saves the next one behind it.
+#[test]
+fn requests_that_the_app_has_kept_go_out_after_the_next_read() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let dispatch = &world.dispatch;
+        let troubles: [(&str, &dyn Fn()); 3] = [
+            ("unreachable", &|| dispatch.unreachable("POST", "/ops")),
+            ("refused", &|| {
+                dispatch.refuse("POST", "/ops", 403, "not_current")
+            }),
+            ("recovering", &|| {
+                dispatch.refuse("POST", "/ops", 503, "recovery_required")
+            }),
+        ];
+        let mut expected = Vec::new();
+        for (name, trouble) in troubles {
+            let mut kept = Vec::new();
+            for number in 1..=2 {
+                let reference = format!("{name} {number}");
+                kept.push(shop_order(&world, creator, &buyer, &reference, HOUR).await);
+                expected.push(reference);
+            }
+            trouble();
+            orders.send(creator).await.unwrap();
+            assert_eq!(dispatch.faults_left(), 0, "{name}");
+            for &id in &kept {
+                assert_order(&world, id, "sending", None).await;
+            }
+            next_round(&orders, creator).await;
+            for &id in &kept {
+                assert_order(&world, id, "delivered", Some("proposed")).await;
+            }
+        }
+        expected.sort_unstable();
+        assert_eq!(references(&buyer.requests().await), expected);
+        world.database.cleanup().await;
+    });
+}
+
 /// The app keeps a request that it couldn't send. If the seller removes another of their apps, which
 /// changes the keys, it may have to drop that one.
 #[test]
@@ -512,11 +562,8 @@ fn a_request_that_the_app_has_dropped_is_sent_anew() {
                 assert_order(&world, id, "queued", None).await;
             }
             for _ in 0..2 {
-                feeds.read(&creator).await.unwrap();
                 orders.send(&creator).await.unwrap();
-                let undelivered = feeds.host().requests().undelivered(&creator).await;
-                let sent = orders.send_again(&creator, undelivered.unwrap()).await;
-                sent.unwrap();
+                next_round(&orders, &creator).await;
             }
             assert_order(&world, id, "delivered", Some("proposed")).await;
             assert_eq!(references(&buyer.requests().await), ["order"]);
@@ -525,71 +572,37 @@ fn a_request_that_the_app_has_dropped_is_sent_anew() {
     }
 }
 
-/// What the Dispatch refuses the app concerns all of its orders.
-#[test]
-fn orders_whose_request_was_refused_go_out_in_the_next_round() {
-    run(async |world| {
-        let (seller, mut buyer, orders) = market(&world).await;
-        let creator = &seller.creator;
-        for (status, code) in [(403, "not_current"), (503, "recovery_required")] {
-            shop_order(&world, creator, &buyer, &format!("{code} kept"), HOUR).await;
-            send_unreachable(&world, &orders, creator).await;
-            let mut refused = Vec::new();
-            for number in 1..=2 {
-                let reference = format!("{code} {number}");
-                refused.push(shop_order(&world, creator, &buyer, &reference, HOUR).await);
-                world.dispatch.refuse("POST", "/ops", status, code);
-            }
-            orders.send(creator).await.unwrap();
-            assert_eq!(world.dispatch.faults_left(), 0);
-            for &id in &refused {
-                assert_order(&world, id, "queued", None).await;
-            }
-            for _ in 0..2 {
-                orders.send(creator).await.unwrap();
-                for &id in &refused {
-                    assert_order(&world, id, "delivered", Some("proposed")).await;
-                }
-            }
-        }
-        // The kept ones are not tried again here.
-        let expected = [
-            "not_current 1",
-            "not_current 2",
-            "recovery_required 1",
-            "recovery_required 2",
-        ];
-        assert_eq!(references(&buyer.requests().await), expected);
-        world.database.cleanup().await;
-    });
-}
-
+/// The Dispatch has room for one payment only.
 #[test]
 fn a_request_that_is_refused_again_and_again_is_tried_less_often_until_its_order_ends() {
     run(async |world| {
-        let (seller, buyer, orders) = market(&world).await;
+        let limits = Limits {
+            max_record_keys: 1,
+            ..Limits::default()
+        };
+        let (seller, mut buyer, orders) = market_with(&world, limits).await;
         let creator = &seller.creator;
-        shop_order(&world, creator, &buyer, "kept", HOUR).await;
-        send_unreachable(&world, &orders, creator).await;
-        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
-        let refuse = || world.dispatch.refuse("POST", "/ops", 403, "not_current");
-        refuse();
+        shop_order(&world, creator, &buyer, "first", HOUR).await;
         orders.send(creator).await.unwrap();
-        for _ in 0..3 {
-            refuse();
+        let id = shop_order(&world, creator, &buyer, "second", HOUR).await;
+        let is_tried = async || {
+            let before = writes(&world);
             orders.send(creator).await.unwrap();
-            assert_eq!(world.dispatch.faults_left(), 0);
-            // The next try has to wait.
-            refuse();
-            orders.send(creator).await.unwrap();
-            assert_eq!(world.dispatch.faults_left(), 1);
-            pass_pause(&world).await;
-            orders.send(creator).await.unwrap();
-            assert_eq!(world.dispatch.faults_left(), 0);
             assert_order(&world, id, "queued", None).await;
-            pass_pause(&world).await;
+            writes(&world) > before
+        };
+        for _ in 0..2 {
+            assert!(is_tried().await);
         }
+        for _ in 0..3 {
+            // The next try has to wait.
+            assert!(!is_tried().await);
+            pass_pause(&world).await;
+            assert!(is_tried().await);
+        }
+        assert_eq!(references(&buyer.requests().await), ["first"]);
         pass_payment_deadlines(&world).await;
+        pass_pause(&world).await;
         orders.send(creator).await.unwrap();
         assert_order(&world, id, "permanently_failed", None).await;
         world.database.cleanup().await;

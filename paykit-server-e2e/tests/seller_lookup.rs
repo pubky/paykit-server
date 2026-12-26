@@ -432,20 +432,20 @@ fn a_request_from_before_a_crash_does_not_arrive_once_its_order_has_ended() {
                 cancel(&world, creator, id).await;
             }
 
-            // The server doesn't know yet about the first one, so the buyer's next request waits.
+            // The buyer's next request waits behind the first one, which the server doesn't know about yet.
             let orders = restarted(&world);
             let next = shop_order(&world, creator, &buyer, next, HOUR).await;
             orders.send(creator).await.unwrap();
-            assert_order(&world, next, "sent", Some("proposed")).await;
+            assert_order(&world, next, "sending", None).await;
+            assert_order(&world, id, "sending", None).await;
+
+            orders.feeds().read(creator).await.unwrap();
             let requests = orders.feeds().host().requests();
             let undelivered = requests.undelivered(creator).await.unwrap();
             orders.send_again(creator, undelivered).await.unwrap();
             let shown = buyer.requests().await;
             assert!(!references(&shown).contains(&ended));
-            assert_order(&world, next, "sent", Some("proposed")).await;
-            assert_order(&world, id, "sending", None).await;
 
-            orders.feeds().read(creator).await.unwrap();
             if confirmations.is_some() {
                 payment.seen(&world, Some(1), now()).await;
             }

@@ -39,6 +39,7 @@ use paykit_server::{
     seller_orders::SellerOrders,
     workers::observer::{observe_marketplace_once_at, observe_once_at},
 };
+use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::app::{OpBatch, OutgoingMessage};
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -579,8 +580,13 @@ impl Deref for Orders {
 /// A connected seller, a buyer who has allowed them, and the server's sender. The seller has let the
 /// buyer in too, so an order's first message is its request.
 pub async fn market(world: &World) -> (SellerWallet, Buyer, Orders) {
+    market_with(world, Limits::default()).await
+}
+
+/// The same with a seller whose Dispatch has these limits.
+pub async fn market_with(world: &World, limits: Limits) -> (SellerWallet, Buyer, Orders) {
     pay_with(world, BITCOIN);
-    let mut seller = world.seller("seller", 0).await;
+    let mut seller = world.seller_on("seller", 0, limits).await;
     world.connect(&mut seller).await;
     let mut buyer = world.buyer("buyer").await;
     buyer.allow(&seller).await;
