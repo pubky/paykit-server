@@ -27,7 +27,8 @@ use pubky_dispatch_client::{
     store::StoreError,
     transport::{BoxFuture, TransportError},
 };
-use sellers::{SellerWallet, WAIT, World, run};
+use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
+use sellers::{SellerWallet, WAIT, World, as_time_passes, run, soon, until_held_back};
 use sqlx::Executor as _;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -669,6 +670,87 @@ fn a_quiet_seller_whose_dispatch_hangs_holds_up_no_other() {
         let due = feeds.host().apps().unread_for_a_day().await.unwrap();
         assert_eq!(due.len(), 1);
         world.dispatch.let_go();
+        world.database.cleanup().await;
+    });
+}
+
+/// Whether an error says that the seller's Dispatch gave no answer.
+fn is_unanswered<T>(read: &Result<T, SellerFeedError>) -> bool {
+    matches!(
+        read,
+        Err(SellerFeedError::App(SellerAppError::Paykit(
+            PaykitError::Client(AppError::Transport(_))
+        )))
+    )
+}
+
+/// Once a seller's Dispatch has given no answer, a read first asks it for one without the app.
+#[test]
+fn nobody_waits_for_a_read_of_a_dispatch_that_does_not_answer() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (feeds, creator) = (&world.setups.feeds, &seller.creator);
+        let reads: [(&str, BoxFuture<'_, ()>); 3] = [
+            (
+                "a read",
+                Box::pin(async { drop(feeds.read(creator).await.unwrap()) }),
+            ),
+            (
+                "the daily read",
+                Box::pin(async { feeds.read_quiet_sellers().await.unwrap() }),
+            ),
+            ("a reader", Box::pin(feeds.follow(creator))),
+        ];
+        for (held_back, (name, read)) in reads.into_iter().enumerate() {
+            let_a_day_pass(&world).await;
+            world.dispatch.unreachable("GET", "/feed");
+            assert!(is_unanswered(&feeds.read(creator).await), "{name}");
+            world.dispatch.hold_back("GET", "/feed");
+            let used = async {
+                until_held_back(&world, held_back + 1).await;
+                feeds.with(creator, |_| Box::pin(async { Ok(()) })).await
+            };
+            tokio::select! {
+                () = read => panic!("{name} can't end yet"),
+                used = soon(name, used) => used.unwrap(),
+            }
+            world.dispatch.let_go();
+            let read = as_time_passes(&world, feeds.read(creator));
+            soon(name, read).await.unwrap();
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// That one question decides, unless the seller's account has left this Dispatch.
+#[test]
+fn a_read_of_a_dispatch_that_does_not_answer_ends_with_the_question() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (feeds, creator) = (&world.setups.feeds, &seller.creator);
+        let unreachable = || world.dispatch.unreachable("GET", "/feed");
+        unreachable();
+        assert!(is_unanswered(&feeds.read(creator).await));
+        unreachable();
+        unreachable();
+        assert!(is_unanswered(&feeds.read(creator).await));
+        assert_eq!(world.dispatch.faults_left(), 1);
+
+        let identity = feeds.with(creator, |paykit| {
+            Box::pin(async move { Ok(paykit.app().own_identity().clone()) })
+        });
+        let mut identity = identity.await.unwrap().next_base().unwrap();
+        identity.version += 1;
+        identity.generation += 1;
+        let identity = IdentityDoc::sign(seller.identity.key(), identity).unwrap();
+        let file = serde_json::to_vec(identity.signed()).unwrap();
+        let files = world.dispatch.files();
+        files.put(seller.identity.public(), IDENTITY_PATH, file);
+        unreachable();
+        assert!(feeds.read(creator).await.is_err());
+        assert_eq!(world.dispatch.faults_left(), 0);
         world.database.cleanup().await;
     });
 }

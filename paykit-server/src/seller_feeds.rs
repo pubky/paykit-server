@@ -14,7 +14,7 @@ use paykit_sdk_v02::{
     StepAnswer, StepAsk,
 };
 use pubky_dispatch_client::{
-    app::{FeedWait, ParkReason, WaitPace},
+    app::{AppError, FeedWait, ParkReason, WaitPace, Woken},
     transport::BoxFuture,
 };
 use thiserror::Error;
@@ -550,10 +550,60 @@ impl SellerFeeds {
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
+        self.dispatch_answers(creator).await?;
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(feeds.read_app(creator, seat))
         })
         .await
+    }
+
+    /// Asks the seller's Dispatch for the feed if it gave their app no answer the last time, and fails
+    /// as a read without an answer does while there is none. The read that follows would keep the app
+    /// from everybody else until its request's time limit, and this doesn't. What the answer says isn't
+    /// used.
+    ///
+    /// An app whose reads wait for something else asks nothing, and an account that has left this
+    /// Dispatch needs no answer from it.
+    async fn dispatch_answers(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+    ) -> Result<(), SellerFeedError> {
+        if self.host.unanswered(creator).is_none() {
+            return Ok(());
+        }
+        let wait = self.on_seat(creator, |feeds, creator, seat| {
+            Box::pin(async move {
+                if seat.is_none() {
+                    return Ok(None);
+                }
+                let wait = feeds.use_app(creator, seat, |app| {
+                    Box::pin(async move {
+                        // After a failed call the app first has to load its state again. While it
+                        // can't, the read says why.
+                        let _ = app.paykit.app_mut().pending_duty_events().await;
+                        let app = app.paykit.app();
+                        Ok((app.feed_wait(0), app.own_identity().generation()))
+                    })
+                });
+                wait.await.map(Some)
+            })
+        });
+        let Some((wait, generation)) = wait.await?.filter(|(wait, _)| wait.seconds() > 0) else {
+            return Ok(());
+        };
+        let woken = wait.wait().await;
+        let Some(error) = self
+            .host
+            .unanswered(creator)
+            .filter(|_| woken == Woken::ReadNow)
+        else {
+            return Ok(());
+        };
+        let newest = self.host.identity(creator).await.ok().flatten();
+        if newest.is_some_and(|newest| newest.generation() > generation) {
+            return Ok(());
+        }
+        Err(SellerAppError::from(AppError::Transport(error)).into())
     }
 
     async fn read_app(
@@ -594,6 +644,7 @@ impl SellerFeeds {
     /// Like [`Self::read`], but leaves the app open only if it was so before, or isn't done yet. It is
     /// closed then once nobody has used it for a while.
     async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
+        self.dispatch_answers(creator).await?;
         self.on_seat(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let was_open = seat.is_some();

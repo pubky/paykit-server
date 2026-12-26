@@ -804,6 +804,21 @@ pub async fn until_held_back(world: &World, requests: usize) {
     soon("a request", held_back).await;
 }
 
+/// The end of `work`, while time passes. A Dispatch that has no news for a question waits for that
+/// before it says so.
+pub async fn as_time_passes<T>(world: &World, work: impl Future<Output = T>) -> T {
+    let time = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            world.dispatch.advance_ms(1_000);
+        }
+    };
+    tokio::select! {
+        done = work => done,
+        () = time => unreachable!("time doesn't end"),
+    }
+}
+
 /// Runs `test` on a runtime with several threads, as the server's, whose stacks hold the SDK's
 /// futures in a debug build.
 pub fn run<F: Future<Output = ()>>(test: impl FnOnce(World) -> F + Send + 'static) {
