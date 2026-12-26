@@ -15,7 +15,7 @@ use std::{sync::Arc, time::Duration};
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::bip32::Xpub;
-use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use ed25519_dalek::{Signature, VerifyingKey};
 use paykit_lib_v02::{Label, scopes::check_own_certificate};
 use paykit_sdk_v02::{JoinRequest, PaykitProtocol};
 use pubky::{
@@ -565,7 +565,7 @@ fn check_signature(grant: &str, signer: &VerifyingKey) -> Option<()> {
         return None;
     }
     let signature = Signature::from_slice(&URL_SAFE_NO_PAD.decode(signature).ok()?).ok()?;
-    signer.verify(signed.as_bytes(), &signature).ok()
+    signer.verify_strict(signed.as_bytes(), &signature).ok()
 }
 
 /// Buyers see the label, so it says nothing. It is random because the seller's apps on two
