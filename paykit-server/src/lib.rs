@@ -34,6 +34,10 @@ pub mod seller_connections;
 mod seller_environment;
 /// The sellers' open apps, and reading their feeds.
 pub mod seller_feeds;
+/// Keeping the sellers' finished payments on their own Homeservers.
+pub mod seller_history;
+/// The folders on a seller's Homeserver that they let the server into.
+mod seller_homeserver;
 /// Finding out what became of a request whose sending had an unclear end.
 mod seller_lookup;
 /// Sending the sellers' orders to their buyers.

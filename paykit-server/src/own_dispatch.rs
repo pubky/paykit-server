@@ -85,6 +85,10 @@ impl Transport for OwnDispatch {
         Box::pin(self.noted(is_own, self.transport.send(request)))
     }
 
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.transport.send_to_another(request)
+    }
+
     fn send_before<'a>(
         &'a self,
         request: Request,
@@ -96,6 +100,10 @@ impl Transport for OwnDispatch {
 
     fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
         self.transport.limit_ms(class)
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.transport.sleep(ms)
     }
 }
 
@@ -113,10 +121,51 @@ mod tests {
         fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             Box::pin(async { self.0.clone() })
         }
+
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    /// Only a request to somebody else that says so is answered.
+    struct OnlyOthers;
+
+    impl Transport for OnlyOthers {
+        fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            Box::pin(async { Err(TransportError::Timeout) })
+        }
+
+        fn send_to_another(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            Box::pin(async { status(200) })
+        }
+
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
     }
 
     const SELLER: [u8; 32] = [1; 32];
     const BUYER: [u8; 32] = [2; 32];
+
+    fn key(secret: [u8; 32]) -> [u8; 32] {
+        Keypair::from_secret(&secret).public_key().to_bytes()
+    }
+
+    fn seller() -> CreatorPubky {
+        parse_creator(&format!("pubky{}", pubky_id(&key(SELLER)))).unwrap()
+    }
+
+    /// A request to the account of the person with this `secret`.
+    fn request(secret: [u8; 32]) -> Request {
+        Request {
+            method: "GET".into(),
+            origin: "https://dispatch.example".into(),
+            path_and_query: format!("/v1/{}/feed?limit=1", pubky_id(&key(secret))),
+            headers: Vec::new(),
+            body: Vec::new(),
+            timeout: TimeoutClass::Ordinary,
+        }
+    }
 
     /// What is noted once a request to the seller's own account got no answer, and one to the account
     /// of the person with this `secret` then ended in `answer`.
@@ -124,21 +173,12 @@ mod tests {
         secret: [u8; 32],
         answer: Result<Response, TransportError>,
     ) -> Option<TransportError> {
-        let key = |secret| Keypair::from_secret(&secret).public_key().to_bytes();
-        let seller = parse_creator(&format!("pubky{}", pubky_id(&key(SELLER)))).unwrap();
+        let seller = seller();
         let unanswered = Arc::<Unanswered>::default();
         for (secret, answer) in [(SELLER, Err(TransportError::Timeout)), (secret, answer)] {
             let transport = Arc::new(Always(answer.clone()));
             let dispatch = OwnDispatch::of(&seller, transport, Arc::clone(&unanswered)).unwrap();
-            let request = Request {
-                method: "GET".into(),
-                origin: "https://dispatch.example".into(),
-                path_and_query: format!("/v1/{}/feed?limit=1", pubky_id(&key(secret))),
-                headers: Vec::new(),
-                body: Vec::new(),
-                timeout: TimeoutClass::Ordinary,
-            };
-            assert_eq!(dispatch.send(request).await, answer);
+            assert_eq!(dispatch.send(request(secret)).await, answer);
         }
         unanswered.of(&seller)
     }
@@ -180,5 +220,17 @@ mod tests {
         for answer in [status(200), Err(TransportError::Other("closed".into()))] {
             assert_eq!(noted(BUYER, answer).await, Some(TransportError::Timeout));
         }
+    }
+
+    /// The way to the Dispatch keeps the servers of others apart from the seller's own.
+    #[tokio::test]
+    async fn a_request_to_somebody_else_still_says_so() {
+        let (seller, unanswered) = (seller(), Arc::<Unanswered>::default());
+        let dispatch = OwnDispatch::of(&seller, Arc::new(OnlyOthers), Arc::clone(&unanswered));
+        let dispatch = dispatch.unwrap();
+        let own = dispatch.send(request(SELLER)).await;
+        assert_eq!(own, Err(TransportError::Timeout));
+        assert_eq!(dispatch.send_to_another(request(BUYER)).await, status(200));
+        assert_eq!(unanswered.of(&seller), Some(TransportError::Timeout));
     }
 }

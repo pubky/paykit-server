@@ -12,12 +12,13 @@ use std::{
 use async_trait::async_trait;
 use paykit_lib_v02::{
     Label, PaykitScope,
+    collections::Collection,
     records::{ActivityRecord, ActivitySide},
     scopes::holds,
 };
 use paykit_sdk_v02::{
-    AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, ReconcileFinish,
-    Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
+    ActivityList, AppEnv, AppScopes, PayeeActivity, Paykit, PaykitConfig, PaykitError, PeerWork,
+    ReconcileFinish, Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
     ClientError,
@@ -49,6 +50,7 @@ use crate::{
     persistence::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
     },
+    seller_history::SellerHomeservers,
 };
 
 /// The name of Paykit among an app's protocols.
@@ -169,6 +171,8 @@ impl From<AppError> for SellerAppError {
 pub struct SellerAppEnv {
     pub transport: Arc<dyn Transport>,
     pub homeserver: Arc<dyn HomeserverReader>,
+    /// The sellers' own folders.
+    pub homeservers: Arc<dyn SellerHomeservers>,
     pub clock: Arc<dyn Clock>,
     pub rail: Arc<dyn Rail>,
     pub timer: Arc<dyn Timer>,
@@ -228,6 +232,10 @@ impl SellerAppHost {
         &self.env.homeserver
     }
 
+    pub(crate) fn homeservers(&self) -> &Arc<dyn SellerHomeservers> {
+        &self.env.homeservers
+    }
+
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
     /// the app's feed. Returns the app, and whether that read left nothing waiting, as [`read`]
     /// says. It still has to be [`SellerApps::connected`].
@@ -239,7 +247,7 @@ impl SellerAppHost {
         let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read. What waits for a buyer who has written goes out
-        // at its usual time.
+        // once the app is connected.
         let read = read(&mut paykit, &app.label, &mut HashSet::new(), true).await;
         // To an app that is out of date, what a later opening did can look like trouble that only
         // the seller can end.
@@ -277,7 +285,7 @@ impl SellerAppHost {
         pubky: &impl Display,
     ) -> Result<Option<IdentityDoc>, SellerAppError> {
         let key = identity_key(pubky)?;
-        let file = self.env.homeserver.get(key, IDENTITY_PATH.into());
+        let file = self.env.homeserver.get(key, IDENTITY_PATH.into(), None);
         let Some(file) = file.await.map_err(AppError::from)? else {
             return Ok(None);
         };
@@ -307,7 +315,7 @@ impl SellerAppHost {
         let file = self
             .env
             .homeserver
-            .get(identity, app_record_path(&app.app_id));
+            .get(identity, app_record_path(&app.app_id), None);
         let Some(file) = file.await? else {
             return Ok(true);
         };
@@ -472,17 +480,37 @@ fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     Ok(PaykitConfig::default().with_selling_label(label))
 }
 
-/// What the app has in its record `key` of a request.
+/// The requests and payments that the app has a record of. [`SellerAppError::Unfinished`] while some can
+/// be missing, or behind, as before a restored app has listed them: nothing can be decided by them.
+pub(crate) async fn sales(paykit: &Paykit) -> Result<ActivityList<PayeeActivity>, SellerAppError> {
+    let sales = paykit.payee_activity().await?;
+    if sales.complete {
+        Ok(sales)
+    } else {
+        Err(SellerAppError::Unfinished)
+    }
+}
+
+/// What the app shows of its record `key` of a request. As in its lists, a payment that was moved to
+/// the seller's Homeserver is as the files there have it, whatever the Dispatch still has of it.
 pub(crate) async fn activity(
     paykit: &Paykit,
     key: &[u8; 32],
 ) -> Result<ActivityRecord, SellerAppError> {
-    let held = paykit.app().shared_record(key).await?;
+    let (app, seller) = (paykit.app(), paykit.identity());
+    let read = |value: &[u8]| ActivityRecord::read(value, &seller, ActivitySide::Payee);
+    let moved = app
+        .filed_record(Collection::PayeeActivity.name(), key)
+        .await?;
+    let mut moved = moved.iter().filter_map(|copy| read(&copy.value).ok());
+    if let Some(credited) = moved.find(|record| record.receipt.is_some()) {
+        return Ok(credited);
+    }
+    let held = app.shared_record(key).await?;
     let Some(RecordContent::Value(content)) = held.map(|held| held.content) else {
         return Err(PersistenceError::CorruptOrMissing.into());
     };
-    let record = ActivityRecord::read(&content, &paykit.identity(), ActivitySide::Payee);
-    Ok(record.map_err(PaykitError::Lib)?)
+    Ok(read(&content).map_err(PaykitError::Lib)?)
 }
 
 /// A later opening has taken the app over.
@@ -593,10 +621,8 @@ async fn look_up_senders(paykit: &mut Paykit, longest: Duration) -> Result<(), S
     let started = Instant::now();
     let mut asked = JoinSet::new();
     loop {
-        for work in paykit.work_due() {
-            if work.looks_up()
-                && let Some(ask) = Box::pin(paykit.peer_step(&work, None)).await?
-            {
+        for work in look_ups_due(paykit) {
+            if let Some(ask) = Box::pin(paykit.peer_step(&work, None)).await? {
                 asked.spawn(async move { (work, ask.ask().await) });
             }
         }
@@ -606,6 +632,22 @@ async fn look_up_senders(paykit: &mut Paykit, longest: Duration) -> Result<(), S
         };
         if let Ok((work, answer)) = answered {
             Box::pin(paykit.peer_step(&work, Some(answer))).await?;
+        }
+    }
+}
+
+/// Whom the app has to look up now, for a caller who sends nothing. What it has to send is put off until
+/// its next flush: a message that is due and doesn't go out can take the place of somebody who has to be
+/// looked up.
+pub(crate) fn look_ups_due(paykit: &mut Paykit) -> Vec<PeerWork> {
+    loop {
+        let due = paykit.work_due();
+        if due.iter().all(PeerWork::looks_up) {
+            return due;
+        }
+        // Nothing gets due meanwhile, so each round leaves fewer messages.
+        for message in due.iter().filter(|work| !work.looks_up()) {
+            paykit.app_mut().put_off(message);
         }
     }
 }

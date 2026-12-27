@@ -9,9 +9,9 @@ use std::{
 
 use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
-    Asset, Decimal, MessageDelivery, NoticeKind, PayeeActivity, Paykit, PaykitError, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
-    RequestDestination, RequestDraft, SettlementSubject,
+    Asset, Decimal, HistoryStep, HistoryWork, MessageDelivery, NoticeKind, PayeeActivity, Paykit,
+    PaykitError, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, Refusal, RequestDestination, RequestDraft, SettlementSubject,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::Notify, task::JoinSet};
@@ -30,6 +30,7 @@ use crate::{
     },
     seller_app::{self, PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
+    seller_history::End,
     seller_payments::is_refused,
     usdt_proof::is_usdt,
 };
@@ -294,6 +295,29 @@ impl SellerOrders {
         due: Vec<Uuid>,
         read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
+        let moved = self.give_known(creator, due, read, LookUp::Due).await?;
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let (due, work) = moved.into_iter().unzip();
+        let look_up = match self.feeds.read_moved(creator, work).await {
+            Ok(End::Done | End::Refused) => LookUp::Over,
+            Ok(End::Failed) | Err(_) => LookUp::CutOff,
+        };
+        self.give_known(creator, due, read, look_up).await?;
+        Ok(())
+    }
+
+    /// Like [`Self::give_some`], but returns each payment that may be in the seller's files, credited,
+    /// with the work that reads them, if that is still due. After it, Paykit judges by what it has
+    /// read of them.
+    async fn give_known(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        due: Vec<Uuid>,
+        read: Option<bool>,
+        look_up: LookUp,
+    ) -> Result<Vec<(Uuid, (HistoryWork, HistoryStep))>, SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
         let feeds = Arc::clone(&self.feeds);
         let given = self.feeds.with_store(creator, move |paykit, store| {
@@ -308,7 +332,8 @@ impl SellerOrders {
                             _ => read == Some(true) || !request.uncredited,
                         }
                 });
-                let sales = paykit.payee_activity().await?;
+                let sales = seller_app::sales(paykit).await?;
+                let mut moved = Vec::new();
                 for mut request in owed {
                     // One try without an answer is enough. The other orders haven't failed.
                     if feeds.check_answers(&seller).is_err() {
@@ -328,17 +353,26 @@ impl SellerOrders {
                             continue;
                         }
                     }
+                    if look_up == LookUp::Due && request.owed == Owed::Receipt {
+                        let mut work = HistoryWork::before_credit(&sale.record);
+                        // After a failure, the credit itself says what is wrong.
+                        if let Ok(Some(step)) = paykit.next_history_step(&mut work).await {
+                            moved.push((request.id, (work, step)));
+                            continue;
+                        }
+                    }
                     match give(paykit, store, &requests, sale, &request).await {
                         Ok(Given::Done) => {}
                         Ok(Given::Queued) => {
                             in_time(requests.being_given(store, &request).await?)?;
                         }
-                        Ok(Given::Refused) => {
+                        Ok(Given::Refused) if look_up != LookUp::CutOff => {
                             in_time(requests.refused(store, &request, false).await?)?;
                         }
                         Err(error) if error.ends_use() => return Err(error),
-                        // Trouble with one order doesn't hold up the others.
-                        later @ (Ok(Given::Later) | Err(_)) => {
+                        // Trouble with one order doesn't hold up the others. And while the files
+                        // aren't read, Paykit can't tell whether they say that it is credited.
+                        later @ (Ok(Given::Later | Given::Refused) | Err(_)) => {
                             if later.is_err_and(|error| error.is_full()) {
                                 feeds.note_full(&seller);
                             }
@@ -346,7 +380,7 @@ impl SellerOrders {
                         }
                     }
                 }
-                Ok(())
+                Ok(moved)
             })
         });
         given.await
@@ -355,6 +389,16 @@ impl SellerOrders {
     fn served(&self) -> MutexGuard<'_, HashMap<CreatorPubky, Seller>> {
         self.served.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Whether the files on a seller's own Homeserver were read for the payments that may be in them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LookUp {
+    Due,
+    /// Also if the seller doesn't let the server read them.
+    Over,
+    /// The Homeserver gave no answer, or not in time.
+    CutOff,
 }
 
 /// Takes the seller off the list, also when serving them panicked or was stopped.
@@ -539,7 +583,7 @@ pub(crate) async fn owed_next(
     if owed.is_empty() {
         return Ok(Vec::new());
     }
-    let sales = paykit.payee_activity().await?;
+    let sales = seller_app::sales(paykit).await?;
     let mut next = Vec::new();
     for request in owed {
         let Some(sale) = sale(&sales, &request.request_hash) else {
@@ -699,7 +743,7 @@ pub(crate) async fn cancel_ended(
     if ended.is_empty() {
         return Ok(false);
     }
-    let sales = paykit.payee_activity().await?;
+    let sales = seller_app::sales(paykit).await?;
     let mut all_canceled = true;
     for (_, request) in ended {
         match cancel_request(paykit, store, requests, &sales, request).await {

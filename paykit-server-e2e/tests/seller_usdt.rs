@@ -1309,6 +1309,7 @@ fn a_transfer_that_paykit_leaves_to_the_seller_does_not_wait_for_ever() {
             begin_outage(&world, outage);
             pass_pause(&world).await;
             let _ = as_time_passes(&world, orders.give(creator)).await;
+            assert_eq!(world.dispatch.faults_left(), 0, "{outage}");
             assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
             assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
             end_outage(&world, &orders, creator).await;
@@ -1347,6 +1348,7 @@ fn an_order_is_paid_however_long_the_dispatch_was_away() {
             for _ in 0..10 {
                 begin_outage(&world, outage);
                 let _ = as_time_passes(&world, orders.give(creator)).await;
+                assert_eq!(world.dispatch.faults_left(), 0, "{outage}");
                 assert_eq!(seen(&world, creator, id).await, detected(), "{outage}");
                 assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
                 end_outage(&world, &orders, creator).await;

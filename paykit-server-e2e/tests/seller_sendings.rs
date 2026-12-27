@@ -13,7 +13,7 @@ use orders::{
     AMOUNT, HOUR, Orders, Payment, ask, assert_order, market, now, order, owed, pass_pause, pay,
     receipted, receipts, references, shop, shop_order, shop_status, wait_for,
 };
-use paykit_sdk_v02::{RequestStatus, ResendSelection};
+use paykit_sdk_v02::{PaykitError, RequestStatus, ResendSelection};
 use paykit_server::{
     application::marketplace_preparation::PrepareMarketplaceRequest,
     config::BitcoinNetwork,
@@ -21,12 +21,16 @@ use paykit_server::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, parse_reader},
     },
+    seller_app::SellerAppError,
     seller_connections::seller_preparation,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
 };
-use pubky_dispatch_client::app::Delivery;
-use sellers::{Buyer, SellerWallet, World, run, soon};
+use pubky_dispatch_client::{
+    app::{AppError, Delivery},
+    transport::TransportError,
+};
+use sellers::{Buyer, SellerWallet, World, at_once, run, soon};
 use silent_dispatch::SilentDispatch;
 use uuid::Uuid;
 
@@ -196,12 +200,25 @@ fn a_seller_who_connects_again_while_a_buyer_is_looked_up_sends_the_request_once
         world.connect_again(&mut seller).await;
         assert!(homeservers.keep_waiting());
         answer(&orders, &buyer, &homeservers).await;
-        // The app has been opened again for that, so its request goes out with the next try.
-        let requests = orders.feeds().host().requests();
-        let waiting = requests.undelivered(&creator).await.unwrap();
-        orders.send_again(&creator, waiting).await.unwrap();
         assert_order(&world, id, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Its buyer asks for their request again, and the app reads that when the seller connects.
+#[test]
+fn what_an_app_finds_to_send_as_its_seller_connects_goes_out() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        ask_again_for(&mut buyer, &seller, 0).await;
+
+        world.dispatch.lose_answer("POST", "/inbox");
+        world.connect_again(&mut seller).await;
+        orders.feeds().wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
         world.database.cleanup().await;
     });
 }
@@ -348,19 +365,23 @@ fn a_payment_gets_its_receipt_although_sending_what_is_queued_fails() {
     });
 }
 
-/// They can be out of reach for days, as when their Homeserver is away.
+/// Many can be out of reach at the same time and for days, as when the Homeserver of all of them is away.
 #[test]
 fn everything_is_tried_once_an_hour_for_each_buyer_and_holds_up_no_order() {
     run(async |mut world| {
         let (seller, _, orders, homeservers) = silent_market(&mut world).await;
         let creator = &seller.creator;
         let key = seller.identity.public();
-        let away = ["away1", "away2", "away3"];
-        for name in away {
-            let mut buyer = world.buyer(name).await;
+        let create = async |index| {
+            let mut buyer = world.buyer(&format!("away{index}")).await;
             buyer.app.keep_peer(&key).await.unwrap();
-            homeservers.silence(&buyer);
-            shop_order(&world, creator, &buyer, name, 24 * HOUR).await;
+            buyer
+        };
+        let away = at_once(0..70, create);
+        for (index, buyer) in away.iter().enumerate() {
+            homeservers.silence(buyer);
+            let reference = format!("away{index}");
+            shop_order(&world, creator, buyer, &reference, 24 * HOUR).await;
         }
         SellerOrders::send(&orders, creator).await.unwrap();
         give_up_on_all(&orders, &homeservers).await;
@@ -375,11 +396,14 @@ fn everything_is_tried_once_an_hour_for_each_buyer_and_holds_up_no_order() {
             buyer.app.keep_peer(&key).await.unwrap();
             let id = shop_order(&world, creator, &buyer, round, HOUR).await;
             SellerOrders::send(&orders, creator).await.unwrap();
+            // At worst it waits until one of those who are being looked up has taken too long.
+            homeservers.give_up();
             wait_for(&world, id, "delivered", Some("proposed")).await;
             give_up_on_all(&orders, &homeservers).await;
             let given_up = homeservers.take_given_up();
             assert_eq!(given_up.len(), away.len());
-            assert!(given_up.values().all(|&times| times == 1), "{given_up:?}");
+            // When many are looked up at once, some get only a short time at first, and one more look.
+            assert!(given_up.values().all(|&times| times <= 2), "{given_up:?}");
 
             orders.feeds().read(creator).await.unwrap();
             let nobody_asked = orders.feeds().wait_until_sent();
@@ -837,8 +861,9 @@ async fn try_behind_an_order(
     let tried = async {
         way.until_waiting().await;
         let give_up = async {
-            // The retry waits for the app by then.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The retry waits for the app then.
+            let waits = orders.feeds().wait_until_needed(&seller.creator);
+            soon("the retry", waits).await;
             way.give_up();
         };
         tokio::join!(soon("a retry", retry), give_up).0
@@ -846,6 +871,16 @@ async fn try_behind_an_order(
     let (sent, tried) = tokio::join!(soon("an order", sent), tried);
     sent.unwrap();
     tried
+}
+
+/// Whether a request to the seller's Dispatch took too long.
+fn is_timeout(tried: &Result<(), SellerFeedError>) -> bool {
+    matches!(
+        tried,
+        Err(SellerFeedError::App(SellerAppError::Paykit(
+            PaykitError::Client(AppError::Transport(TransportError::Timeout))
+        )))
+    )
 }
 
 #[test]
@@ -863,7 +898,7 @@ fn a_request_that_waited_for_an_order_does_not_ask_a_silent_dispatch_again() {
 
         let retry = SellerOrders::send_again(&orders, creator, waiting);
         let tried = try_behind_an_order(&world, &way, &seller, &buyer, &orders, retry).await;
-        assert!(tried.is_err());
+        assert!(is_timeout(&tried), "{tried:?}");
         world.database.cleanup().await;
     });
 }
@@ -882,7 +917,7 @@ fn a_cancellation_that_waited_for_an_order_does_not_ask_a_silent_dispatch_again(
 
         let retry = SellerOrders::give(&orders, creator);
         let tried = try_behind_an_order(&world, &way, &seller, &buyer, &orders, retry).await;
-        assert!(tried.is_err());
+        assert!(is_timeout(&tried), "{tried:?}");
         assert_eq!(owed(&world, id).await.as_deref(), Some("closing"));
         world.database.cleanup().await;
     });

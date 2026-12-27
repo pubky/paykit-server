@@ -15,6 +15,7 @@ use paykit_server::{
     application::setup_status::SetupStatus,
     bitcoin::{ObservationTarget, ObservedOutput},
     config::BitcoinNetwork,
+    domain::locks::CreatorPubky,
     runtime::{PostgresDependency, Runtime},
     seller_app::SellerAppError,
     seller_connections::seller_status,
@@ -28,7 +29,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
-use sellers::{SellerWallet, WAIT, World, as_time_passes, run, soon, until_held_back};
+use sellers::{SellerWallet, WAIT, World, as_time_passes, occupy, run, soon, until_held_back};
 use sqlx::Executor as _;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -94,26 +95,6 @@ fn an_app_stays_open_until_it_is_idle() {
         assert_ne!(opening(&world).await, first);
         world.database.cleanup().await;
     });
-}
-
-/// Begins work on the app that nobody waits for, and that ends when it is told to go on.
-async fn occupy(feeds: &Arc<SellerFeeds>, seller: &SellerWallet) -> Arc<Notify> {
-    let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let work = feeds.with(&seller.creator, {
-        let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
-        move |_| {
-            Box::pin(async move {
-                started.notify_one();
-                go_on.notified().await;
-                Ok(())
-            })
-        }
-    });
-    tokio::select! {
-        _ = work => panic!("the work can't end yet"),
-        () = started.notified() => {}
-    }
-    go_on
 }
 
 #[test]
@@ -684,6 +665,20 @@ fn is_unanswered<T>(read: &Result<T, SellerFeedError>) -> bool {
     )
 }
 
+/// Everything that reads the seller's feed. The last one goes on for ever.
+fn reads<'a>(
+    feeds: &'a Arc<SellerFeeds>,
+    creator: &'a CreatorPubky,
+) -> [(&'static str, BoxFuture<'a, ()>); 3] {
+    let read = async { drop(feeds.read(creator).await) };
+    let daily_read = async { feeds.read_quiet_sellers().await.unwrap() };
+    [
+        ("a read", Box::pin(read)),
+        ("the daily read", Box::pin(daily_read)),
+        ("a reader", Box::pin(feeds.follow(creator))),
+    ]
+}
+
 /// Once a seller's Dispatch has given no answer, a read first asks it for one without the app.
 #[test]
 fn nobody_waits_for_a_read_of_a_dispatch_that_does_not_answer() {
@@ -691,18 +686,7 @@ fn nobody_waits_for_a_read_of_a_dispatch_that_does_not_answer() {
         let mut seller = world.seller("seller", 0).await;
         world.connect(&mut seller).await;
         let (feeds, creator) = (&world.setups.feeds, &seller.creator);
-        let reads: [(&str, BoxFuture<'_, ()>); 3] = [
-            (
-                "a read",
-                Box::pin(async { drop(feeds.read(creator).await.unwrap()) }),
-            ),
-            (
-                "the daily read",
-                Box::pin(async { feeds.read_quiet_sellers().await.unwrap() }),
-            ),
-            ("a reader", Box::pin(feeds.follow(creator))),
-        ];
-        for (held_back, (name, read)) in reads.into_iter().enumerate() {
+        for (held_back, (name, read)) in reads(feeds, creator).into_iter().enumerate() {
             let_a_day_pass(&world).await;
             world.dispatch.unreachable("GET", "/feed");
             assert!(is_unanswered(&feeds.read(creator).await), "{name}");
@@ -715,6 +699,59 @@ fn nobody_waits_for_a_read_of_a_dispatch_that_does_not_answer() {
                 () = read => panic!("{name} can't end yet"),
                 used = soon(name, used) => used.unwrap(),
             }
+            world.dispatch.let_go();
+            let read = as_time_passes(&world, feeds.read(creator));
+            soon(name, read).await.unwrap();
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// It gives none to somebody whose use of the app these reads wait for.
+#[test]
+fn nobody_waits_for_a_read_that_waited_while_the_dispatch_fell_silent() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let (feeds, creator) = (&world.setups.feeds, &seller.creator);
+        for (name, read) in reads(feeds, creator) {
+            let_a_day_pass(&world).await;
+            let (began, failed, go_on) = <(Arc<Notify>, Arc<Notify>, Arc<Notify>)>::default();
+            let earlier_use = feeds.with(creator, {
+                let (began, failed, go_on) = (began.clone(), failed.clone(), go_on.clone());
+                move |paykit| {
+                    Box::pin(async move {
+                        began.notify_one();
+                        go_on.notified().await;
+                        let read = Box::pin(paykit.receive(None)).await;
+                        failed.notify_one();
+                        go_on.notified().await;
+                        read?;
+                        Ok(())
+                    })
+                }
+            });
+            let used = async {
+                feeds.wait_until_needed(creator).await;
+                world.dispatch.unreachable("GET", "/feed");
+                go_on.notify_one();
+                failed.notified().await;
+                world.dispatch.hold_back("GET", "/feed");
+                go_on.notify_one();
+                feeds.with(creator, |_| Box::pin(async { Ok(()) })).await
+            };
+            let used = soon(name, async { tokio::join!(earlier_use, used) });
+            let read = async {
+                began.notified().await;
+                read.await;
+                std::future::pending::<()>().await;
+            };
+            let (failed, used) = tokio::select! {
+                () = read => unreachable!("it never ends"),
+                used = used => used,
+            };
+            assert!(is_unanswered(&failed), "{name}");
+            used.unwrap();
             world.dispatch.let_go();
             let read = as_time_passes(&world, feeds.read(creator));
             soon(name, read).await.unwrap();

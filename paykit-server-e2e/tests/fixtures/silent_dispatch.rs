@@ -80,6 +80,11 @@ impl Transport for SilentDispatch {
         Box::pin(self.answer(path, self.dispatch.send(request)))
     }
 
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let path = request.path_and_query.clone();
+        Box::pin(self.answer(path, self.dispatch.send_to_another(request)))
+    }
+
     fn send_before<'a>(
         &'a self,
         request: Request,
@@ -91,5 +96,9 @@ impl Transport for SilentDispatch {
 
     fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
         self.dispatch.limit_ms(class)
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.dispatch.sleep(ms)
     }
 }

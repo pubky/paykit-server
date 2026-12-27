@@ -49,7 +49,7 @@ use pubky_dispatch_client::{
     app::HomeserverReader,
     transport::{BoxFuture, TransportError},
 };
-use sellers::{Buyer, SellerWallet, WAIT, World, account, run, stored_account};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, at_once, run, stored_account};
 use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Notify;
@@ -606,6 +606,7 @@ impl HomeserverReader for SlowHomeserver {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             let waits = |buyer: &mut _| *buyer == identity;
@@ -614,7 +615,7 @@ impl HomeserverReader for SlowHomeserver {
                 self.asked.notify_one();
                 self.answers.notified().await;
             }
-            self.files.get(identity, path).await
+            self.files.get(identity, path, limit_ms).await
         })
     }
 }
@@ -630,6 +631,65 @@ fn what_a_restored_app_has_to_send_goes_out_once_it_has_caught_up() {
         assert!(feeds.read(creator).await.unwrap().0);
         feeds.wait_until_sent().await;
         assert_eq!(world.dispatch.faults_left(), 0);
+        world.database.cleanup().await;
+    });
+}
+
+/// Requests of a copy can go out again to buyers who have allowed the seller since. These buyers are more
+/// than an app may ask at the same time.
+#[test]
+fn a_restored_app_looks_up_who_has_paid_however_many_requests_wait() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let paid = shop_order(&world, creator, &buyer, "paid", HOUR).await;
+        let create = async |index| world.buyer(&format!("stranger{index}")).await;
+        let mut strangers = at_once(0..70, create);
+        let mut waiting = Vec::new();
+        for (index, stranger) in strangers.iter().enumerate() {
+            let reference = format!("waiting-{index}");
+            waiting.push(shop_order(&world, creator, stranger, &reference, HOUR).await);
+        }
+        orders.send(creator).await.unwrap();
+        for &id in &waiting {
+            assert_order(&world, id, "waiting_for_buyer", Some("proposed")).await;
+        }
+        world.back_up().await;
+        let key = seller.identity.public();
+        let allow = async |stranger: &mut Buyer| stranger.app.keep_peer(&key).await.unwrap();
+        at_once(strangers.iter_mut(), allow);
+
+        // The app stays behind while nobody can tell which addresses somebody has paid to.
+        world.put_back().await;
+        let restored_at = now().format(&Rfc3339).unwrap();
+        let chain = Arc::<Chain>::default();
+        chain.set_away(true);
+        let orders = start(&mut world, &chain, &restored_at).await;
+        orders.feeds().read(creator).await.unwrap();
+        orders.feeds().wait_until_sent().await;
+        assert!(orders.feeds().read(creator).await.is_err());
+        let sent = || {
+            let lines = world.dispatch.trace().lines.into_iter();
+            let labels = lines.map(|line| line.label);
+            let sent = labels.filter(|it| it.starts_with("{seller/?} POST /v1/{stranger"));
+            sent.collect::<Vec<_>>()
+        };
+        assert!(sent().is_empty());
+
+        pay(&world, &mut buyer, "paid").await;
+        // The app knows this buyer for ten minutes without another look-up.
+        world.dispatch.advance_ms(11 * 60 * 1_000);
+        chain.set_away(false);
+        assert!(orders.read(creator).await);
+        assert_eq!(restores_due(&world).await, 0);
+        assert_order(&world, paid, "delivered", Some("proof_submitted")).await;
+
+        // Each request goes out, once.
+        orders.feeds().wait_until_sent().await;
+        assert_eq!(sent().len(), waiting.len());
+        for id in waiting {
+            assert_order(&world, id, "delivered", Some("proposed")).await;
+        }
         world.database.cleanup().await;
     });
 }
@@ -847,6 +907,39 @@ fn a_payment_counts_although_the_restored_app_cannot_tell_of_its_request() {
         requests.not_sent(unclear[0].attempt, true).await.unwrap();
         assert_order(&world, id, "permanently_failed", None).await;
         assert_eq!(references(&buyer.requests().await), ["damaged"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// What the app knew when the copy was made can be behind, and some of it can be missing.
+#[test]
+fn a_restored_app_decides_nothing_until_it_has_listed_its_requests() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        // The app of the copy has the payment, but the server hasn't recorded it.
+        let read = orders.feeds().with(creator, |paykit| {
+            Box::pin(async move { Ok(Box::pin(paykit.receive(None)).await?) })
+        });
+        read.await.unwrap();
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        world.dispatch.unreachable("GET", "/records?collection");
+        assert!(orders.feeds().read(creator).await.is_err());
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert_eq!(restores_due(&world).await, 1);
+        assert_eq!(world.next_address().await, 1);
+
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        assert_eq!(restores_due(&world).await, 0);
+        assert_eq!(world.next_address().await, 1 + 20);
         world.database.cleanup().await;
     });
 }

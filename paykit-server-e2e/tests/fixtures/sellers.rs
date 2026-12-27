@@ -2,7 +2,7 @@
 //! PostgreSQL and a scripted Dispatch.
 #![allow(dead_code)]
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, thread, time::Duration};
 
 use bitcoin::{
     Network,
@@ -23,9 +23,10 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
         receiving::{BitcoinAccount, UsdtAddress},
     },
-    persistence::{Seller, SellerApps, run_migrations},
+    persistence::{HomeserverGrant, Seller, SellerApps, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost, can_sell},
     seller_feeds::SellerFeeds,
+    seller_history::SellerHomeservers,
     seller_payments::SellerPayments,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
     setup_orchestration::PubkyCompanionRelay,
@@ -39,12 +40,12 @@ use paykit_server_e2e::{
 };
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::{
-    app::{HomeserverReader, Protocol as _},
+    app::{HistoryHomeserver, HomeserverReader, Protocol as _},
     approval::ApprovalLink,
     clock::{Clock, TestClock},
     store::{MemoryStore, StoreHandle, WriteBatch, client_namespace},
     testing::TestIdentity,
-    transport::{BoxFuture, Transport},
+    transport::{BoxFuture, Transport, TransportError},
 };
 use pubky_dispatch_core::{
     records::{
@@ -58,6 +59,7 @@ use pubky_dispatch_signer::{
     AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
 };
 use sqlx::{Executor, PgPool};
+use tokio::sync::Notify;
 use url::Url;
 use uuid::Uuid;
 
@@ -102,6 +104,7 @@ impl World {
                 &dispatch,
                 dispatch.transport(),
                 Arc::clone(dispatch.files()) as _,
+                Arc::new(ClosedHomeservers),
             ))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
@@ -130,33 +133,49 @@ impl World {
 
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
-        let files = Arc::clone(self.dispatch.files()) as _;
-        let transport = self.dispatch.transport();
-        host(pool, &self.crypto, &self.dispatch, transport, files)
+        let (transport, files) = (self.dispatch.transport(), self.files());
+        let closed = Arc::new(ClosedHomeservers);
+        host(pool, &self.crypto, &self.dispatch, transport, files, closed)
     }
 
     /// The server's side that reads everybody's public files from here.
     pub fn host_reading(&self, files: Arc<dyn HomeserverReader>) -> SellerAppHost {
-        let transport = self.dispatch.transport();
-        host(
-            self.database.pool(),
-            &self.crypto,
-            &self.dispatch,
-            transport,
+        self.host_with(
+            self.dispatch.transport(),
             files,
+            Arc::new(ClosedHomeservers),
         )
+    }
+
+    /// The server's side that is let into the sellers' own Homeservers.
+    pub fn host_keeping(&self, homeservers: Arc<dyn SellerHomeservers>) -> SellerAppHost {
+        self.host_with(self.dispatch.transport(), self.files(), homeservers)
     }
 
     /// The server's side that asks every Dispatch on this way.
     pub fn host_asking(&self, transport: Arc<dyn Transport>) -> SellerAppHost {
-        let files = Arc::clone(self.dispatch.files()) as _;
+        self.host_with(transport, self.files(), Arc::new(ClosedHomeservers))
+    }
+
+    fn host_with(
+        &self,
+        transport: Arc<dyn Transport>,
+        files: Arc<dyn HomeserverReader>,
+        homeservers: Arc<dyn SellerHomeservers>,
+    ) -> SellerAppHost {
         host(
             self.database.pool(),
             &self.crypto,
             &self.dispatch,
             transport,
             files,
+            homeservers,
         )
+    }
+
+    /// Everybody's public files.
+    fn files(&self) -> Arc<dyn HomeserverReader> {
+        Arc::clone(self.dispatch.files()) as _
     }
 
     /// The configuration of a whole server that trusts [`SHOP_KEY`].
@@ -434,6 +453,23 @@ signed_burst = 5000
             .set_account_missing(&seller.origin, &seller.identity, lost)
             .await
             .unwrap();
+    }
+
+    /// The seller's Dispatch has lost their account for good, and they go on at another one.
+    pub async fn go_on_elsewhere(&self, seller: &mut SellerWallet) {
+        self.lose_account(seller, true).await;
+        let origin = seller.origin.replace("https://", "https://next-");
+        self.dispatch
+            .add_dispatch(&origin, &[&seller.identity])
+            .await
+            .unwrap();
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let declared = Box::pin(seller.signer.declare_provider_loss(&origin, confirmed));
+        declared.await.unwrap();
+        Box::pin(seller.signer.end_staged_admission())
+            .await
+            .unwrap();
+        seller.origin = origin;
     }
 
     /// Connects a seller with a link for whoever approves it.
@@ -766,6 +802,7 @@ fn host(
     dispatch: &DispatchWorld,
     transport: Arc<dyn Transport>,
     homeserver: Arc<dyn HomeserverReader>,
+    homeservers: Arc<dyn SellerHomeservers>,
 ) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
@@ -774,11 +811,25 @@ fn host(
         SellerAppEnv {
             transport,
             homeserver,
+            homeservers,
             rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,
         },
     )
+}
+
+/// Sellers' Homeservers that let nobody in.
+struct ClosedHomeservers;
+
+impl SellerHomeservers for ClosedHomeservers {
+    fn open(
+        &self,
+        _: [u8; 32],
+        _: HomeserverGrant,
+    ) -> BoxFuture<'_, Result<Box<dyn HistoryHomeserver>, TransportError>> {
+        Box::pin(async { Err(TransportError::Refused("closed".into())) })
+    }
 }
 
 pub struct TestTimer(Arc<TestClock>);
@@ -808,6 +859,26 @@ pub fn stored_account(account: &Account) -> BitcoinAccount {
         xpub: Xpub::decode(&account.xpub).unwrap().to_string().into(),
         account_index: account.index,
     }
+}
+
+/// Begins work on the app that nobody waits for, and that ends when it is told to go on.
+pub async fn occupy(feeds: &Arc<SellerFeeds>, seller: &SellerWallet) -> Arc<Notify> {
+    let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let work = feeds.with(&seller.creator, {
+        let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
+        move |_| {
+            Box::pin(async move {
+                started.notify_one();
+                go_on.notified().await;
+                Ok(())
+            })
+        }
+    });
+    tokio::select! {
+        _ = work => panic!("the work can't end yet"),
+        () = started.notified() => {}
+    }
+    go_on
 }
 
 /// Waits for something that nobody holds up.
@@ -866,4 +937,29 @@ pub fn run_in<W, C: Future<Output = W>, F: Future<Output = ()>>(
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Does `work` for all of them at the same time, because it takes seconds for each.
+pub fn at_once<T: Send, R: Send>(
+    all: impl Iterator<Item = T>,
+    work: impl AsyncFn(T) -> R + Sync,
+) -> Vec<R> {
+    let work = |one| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(work(one))
+    };
+    let in_threads = || {
+        thread::scope(|scope| {
+            let threads = all.map(|one| {
+                let thread = thread::Builder::new().stack_size(16 << 20);
+                let work = &work;
+                thread.spawn_scoped(scope, move || work(one)).unwrap()
+            });
+            let threads: Vec<_> = threads.collect();
+            threads.into_iter().map(|it| it.join().unwrap()).collect()
+        })
+    };
+    tokio::task::block_in_place(in_threads)
 }

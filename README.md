@@ -46,7 +46,7 @@ Before submitting changes, read [`CONTRIBUTING.md`](CONTRIBUTING.md). Report sec
 
 The [architecture contract](docs/architecture.md) describes who owns which state and how payments
 find their order. Rust dependencies pin
-`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc10` release tag in `Cargo.toml`, as
+`paykit-sdk` and `paykit-lib` to the paykit-rs `v0.2.0-rc11` release tag in `Cargo.toml`, as
 `paykit-sdk-v02` and `paykit-lib-v02`. `paykit-lib` `v0.1.1-rc9` is there for the types in which
 orders are stored. Paykit release candidates are published as Git tags, not on crates.io. Direct
 `pubky` and `pubky-testnet` dependencies are pinned to `0.16.2`.
@@ -295,9 +295,10 @@ small, and otherwise one of:
 - `request_ended`: the order was canceled or declined before the credit.
 - `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
-  A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
-  order that isn't paid otherwise can still be canceled then. It is the same if another seller here
-  with the same address tried to credit the transfer, and nobody knows how that ended, or if one
+  A try counts only if the seller's Dispatch answered, and for an old payment also their Homeserver,
+  so an outage only delays the credit. An order that isn't paid otherwise can still be canceled then.
+  It is the same if another seller here with the same address tried to credit the transfer, and nobody
+  knows how that ended, or if one
   [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
@@ -1008,10 +1009,15 @@ deployment master key and bound to its row, app and Creator.
 
 `seller_apps` also keeps, encrypted in the same way, the Pubky grant that Bitkit
 sends after an approval and the secret key that it names. It takes only a grant
-that the seller has signed. With both, the server could read and write the folders
-that its setup link asks for on the seller's Homeserver. It doesn't use them yet.
-The grant of a later approval replaces them, and they are deleted when the seller
-removes the app.
+that the seller has signed. With both, the server moves the seller's finished
+payments to their own Homeserver, into the folders that its setup link asks for. It
+does so a step at a time, while nothing else needs the app. Without the grant, or
+while the Homeserver is away, the payments stay in `seller_app_state`. Once five tries
+in a row have failed for a seller, within about five hours, the log says so
+(`paykit_seller_history_failed`), and again when one works (`paykit_seller_history_works`).
+Neither names the seller, and neither needs anything from the operator.
+The grant of a later approval replaces the one before, and both the grant and its key
+are deleted when the seller removes the app.
 
 This state contains private keys and messages, and Paykit deletes parts of it on
 purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum removes
