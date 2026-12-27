@@ -1124,10 +1124,13 @@ fn an_order_gets_one_receipt_when_the_files_are_read_while_it_is_on_its_way() {
         look(&world, &paid.arbitrum).await;
         hold_up_receipt(&world, &paid.orders, creator, paid.id).await;
 
-        for trouble in [Some(Trouble::Away), None] {
+        // Another payment of the seller is in a file.
+        let history = begin_history(&world, &keeper.feeds, &paid.seller).await;
+        for (trouble, reads) in [(Some(Trouble::Away), [0, 0]), (None, [1, 1])] {
             keeper.homeservers.set(&paid.seller, trouble);
             world.dispatch.advance_ms(2 * PAUSE_MS);
             soon("a read", keeper.read_all_and_keep(&world)).await;
+            assert_eq!(keeper.homeservers.reads(&paid.seller, &history), reads);
         }
         assert_one_receipt(&world, &paid.orders, creator, &mut paid.buyer, paid.id).await;
         assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
