@@ -854,6 +854,8 @@ impl SellerRequests {
     /// is the one that counts. The order is paid with it at once, and the caller has locked that:
     /// otherwise it would be without a payment for a moment, and could be canceled or expire. A request
     /// that isn't the server's is passed over.
+    ///
+    /// If Paykit has credited the one recorded first to something else, that pays no other order.
     async fn keep_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -877,7 +879,29 @@ impl SellerRequests {
         let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
         if transfer.credited {
-            StoredProof::lock_transfer(tx, named.as_bytes()).await?;
+            // Only a caller that has locked the order changes these.
+            let replaced: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
+                "SELECT transfer_lookup_hash, creator_id
+                 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+                 WHERE outbox_id = $1 AND credited_elsewhere AND NOT credited
+                   AND transfer_lookup_hash <> $2",
+            )
+            .bind(id)
+            .bind(named.as_bytes().as_slice())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+            let mut transfers = vec![named.as_bytes().as_slice()];
+            transfers.extend(replaced.iter().map(|(replaced, _)| replaced.as_slice()));
+            // Always in this order, so that no two wait for each other.
+            transfers.sort_unstable();
+            for transfer in transfers {
+                StoredProof::lock_transfer(tx, transfer).await?;
+            }
+            // Only the proof said that Paykit has credited it to something else.
+            if let Some((replaced, creator_id)) = &replaced {
+                StoredProof::take_transfer(tx, replaced, *creator_id, None).await?;
+            }
         }
         sqlx::query(
             "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)

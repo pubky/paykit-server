@@ -20,7 +20,7 @@ use paykit_server::{
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
     persistence::{OwedRequest, PaymentDrainStore, SellerRequests, identity_key},
-    usdt::{Fit, OrderTerms, VerificationError},
+    usdt::{Fit, OrderTerms, ProvenTransfer, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
 use pubky_dispatch_client::app::OpBatch;
@@ -2066,6 +2066,56 @@ fn a_transfer_that_paid_a_seller_for_something_else_pays_no_other_seller() {
             states.push((after, seen(&world, &second.creator, other_id).await));
         }
         assert_eq!(states, [("cancellation", nothing()), ("reorg", nothing())]);
+        world.database.cleanup().await;
+    });
+}
+
+/// It was credited for something else than the order whose buyer named it. That order is paid with
+/// another one then.
+#[test]
+fn a_replaced_transfer_that_was_credited_elsewhere_pays_no_other_seller() {
+    run(async |world| {
+        let (first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        let accounts = [1, 2].map(Account::new);
+        let mut states = Vec::new();
+        for elsewhere in [true, false] {
+            let references = ["order", "other"].map(|name| format!("{name}, {elsewhere}"));
+            let [order, other] = &references;
+            let order_id = offer(&world, &orders, &first, &buyer, order).await;
+            let other_id = offer(&world, &orders, &second, &buyer, other).await;
+            let [named, credited] = &accounts;
+            let sent = transfer(&arbitrum, &mut buyer, order, named, PRICE, now()).await;
+            report_transfer(&world, &mut buyer, &first, order, named, sent).await;
+            world.setups.feeds.read(&first.creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            let owed = start_credit(&world, &first.creator, order_id).await;
+            if elsewhere {
+                requests.given(&owed, true).await.unwrap();
+            }
+
+            let paid = transfer(&arbitrum, &mut buyer, order, credited, PRICE, now()).await;
+            let (payer, payee) = (buyer.app.identity(), first.identity.public());
+            let proof = credited.proof(&payer, &payee, paid);
+            let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+            let transfer = ProvenTransfer {
+                signed: signed_by(&endpoint, &proof, &payer, &payee).unwrap(),
+                requested_at: now() - HOUR,
+                credited: true,
+            };
+            let credits = [(owed.request_hash, transfer)];
+            requests.credited(&first.creator, &credits).await.unwrap();
+            assert_eq!(proof_of(&world, order_id).await, (false, true));
+
+            report_transfer(&world, &mut buyer, &second, other, named, sent).await;
+            settle(&world, &orders, &arbitrum, &second.creator).await;
+            let paid = seen(&world, &second.creator, other_id).await.paid;
+            states.push((elsewhere, paid));
+        }
+        assert_eq!(states, [(true, false), (false, true)]);
         world.database.cleanup().await;
     });
 }

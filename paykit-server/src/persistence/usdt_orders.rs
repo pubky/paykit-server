@@ -140,9 +140,9 @@ impl StoredProof {
     }
 
     /// Records that Paykit has credited this transfer to a request of the seller `creator_id` that no
-    /// order here is paid with: that of a canceled `order`, or one without an order. No order `pays`
-    /// with it any more, also not one whose credit has just started: Paykit still asks the server
-    /// whether the transfer pays that one.
+    /// order here is paid with: that of a canceled `order`, one without an order, or one that Paykit
+    /// doesn't name. No order `pays` with it any more, also not one whose credit has just started:
+    /// Paykit still asks the server whether the transfer pays that one.
     ///
     /// After a restore the seller's order may only not be linked to its request yet. It still gets its
     /// credit then.
