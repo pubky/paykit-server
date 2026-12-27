@@ -1527,6 +1527,25 @@ impl SellerRequests {
         store.commit_changes(tx).await
     }
 
+    /// Ends the pauses of all orders of the seller whose buyer couldn't be given what they are owed. After
+    /// another failure they go on as before.
+    pub(crate) async fn try_now(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "UPDATE outbox SET next_attempt_at = NOW(), updated_at = NOW()
+             WHERE id IN (
+                 SELECT outbox.id FROM outbox JOIN creators ON creators.id = outbox.creator_id
+                 WHERE creators.creator_lookup_hash = $1
+                   AND outbox.owed IS NOT NULL AND outbox.failure_count > 0
+                 ORDER BY outbox.id FOR UPDATE OF outbox
+             )",
+        )
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+    }
+
     /// Records that what a buyer is owed is being sent, so that nobody tries the same meanwhile. After
     /// a minute they do, because the server may have stopped. `false`, and nothing recorded, if a later
     /// opening than `store` has taken over the seller's app.

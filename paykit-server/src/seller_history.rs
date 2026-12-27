@@ -225,6 +225,22 @@ impl Run {
         self.end = end;
     }
 
+    /// Everything in the seller's files is read. If the app hadn't come so far before, the orders are
+    /// tried at once that may have waited for it.
+    pub(crate) async fn done(self) {
+        let (feeds, creator, app) = (Arc::clone(&self.feeds), self.creator.clone(), self.app);
+        let has_read = || {
+            let now = feeds.host().now_ms();
+            feeds.histories().has_read(&creator, app, now)
+        };
+        let had_read = has_read();
+        self.end(End::Done);
+        if !had_read && has_read() {
+            // If this fails, they are tried after their pause.
+            let _ = feeds.host().requests().try_now(&creator).await;
+        }
+    }
+
     /// Goes on with the run in a task of its own, from its first `step` on.
     pub(crate) fn go_on(self, work: HistoryWork, step: HistoryStep) {
         let feeds = Arc::clone(&self.feeds);
@@ -233,12 +249,15 @@ impl Run {
         let task = tokio::spawn(async move {
             let _under_way = under_way;
             // It ends before the task does.
-            let mut run = self;
+            let run = self;
             let feeds = Arc::clone(&run.feeds);
             let Ok(_turn) = feeds.histories().turns.acquire().await else {
                 return;
             };
-            run.end = run.run(work, step).await;
+            match run.run(work, step).await {
+                End::Done => run.done().await,
+                end => run.end(end),
+            }
         });
         histories.tasks.attach(id, task.abort_handle());
     }

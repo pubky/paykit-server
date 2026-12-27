@@ -479,7 +479,7 @@ impl SellerFeeds {
         let first = self.step_history(creator, seat, HistoryWork::idle(), None);
         match first.await {
             Ok(Some((work, step))) => run.go_on(work, step),
-            Ok(None) => run.end(End::Done),
+            Ok(None) => run.done().await,
             Err(_) => run.end(End::Failed),
         }
     }

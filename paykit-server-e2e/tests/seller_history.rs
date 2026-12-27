@@ -982,6 +982,33 @@ fn an_order_that_waits_for_a_file_brings_the_server_back_to_the_homeserver() {
 }
 
 #[test]
+fn an_order_is_tried_as_soon_as_the_files_are_read() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        paid.replace_the_app(&world).await;
+        let (keeper, seller) = (&paid.keeper, &paid.seller);
+        grant(keeper.feeds.host(), seller).await;
+        keeper.homeservers.set(seller, Some(Trouble::Away));
+        for _ in 0..5 {
+            pass_pause(&world).await;
+            paid.give_and_keep().await;
+        }
+        paid.give_and_keep().await;
+        assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+
+        // The pause before the next try is minutes long by now.
+        keeper.homeservers.set(seller, None);
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        paid.give_and_keep().await;
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
     run(async |mut world| {
         let mut paid = Paid::new(&mut world, LONG).await;
