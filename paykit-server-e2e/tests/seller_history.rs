@@ -16,7 +16,7 @@ use histories::{
 };
 use orders::{
     HOUR, Orders, ask, end_payment_at, invoices, lock, locks_usdt_order, market, now, owed,
-    pass_pause, pay_with, references, shop_order, usdt_order, waiting, write_record,
+    pass_pause, pay_with, receipted, references, shop_order, usdt_order, waiting, write_record,
 };
 use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
@@ -37,7 +37,7 @@ use sellers::{Buyer, SellerWallet, WAIT, World, occupy, read_all, run, soon, wai
 use serde_json::{Map, Value};
 use tokio::{sync::Notify, time::timeout};
 use usdt::{
-    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, record_of,
+    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, record_of, report,
     report_transfer, request_of, seen,
 };
 use uuid::Uuid;
@@ -554,14 +554,9 @@ impl Paid {
     async fn pay_twice(&mut self) {
         let proof = self.second_proof().await;
         let request = request_of(&mut self.buyer, "order").await;
-        self.record(request.request.request_hash, &proof).await;
-    }
-
-    /// The server has recorded that the buyer answered this request with this proof.
-    async fn record(&self, request: [u8; 32], proof: &Map<String, Value>) {
         let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
         let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
-        let signed = signed_by(&endpoint, proof, &payer, &payee).unwrap();
+        let signed = signed_by(&endpoint, &proof, &payer, &payee).unwrap();
         let requested_at = now() - HOUR;
         let answer = PaymentRequestLifecycleState::ProofSubmitted;
         let transfer = ProvenTransfer {
@@ -569,6 +564,7 @@ impl Paid {
             requested_at,
             credited: false,
         };
+        let request = request.request.request_hash;
         let creator = &self.seller.creator;
         let feeds = &self.keeper.feeds;
         let requests = feeds.host().requests();
@@ -578,29 +574,35 @@ impl Paid {
             .unwrap();
     }
 
-    /// Another order of the buyer, with the hash of its request.
-    async fn other_order(&mut self, world: &World) -> (Uuid, [u8; 32]) {
+    /// Another order of the buyer, who names the first transfer for that too.
+    async fn other_order(&mut self, world: &World) -> Uuid {
         let creator = &self.seller.creator;
         let id = usdt_order(world, creator, &self.buyer, "other").await;
         self.orders.send(creator).await.unwrap();
-        let request = request_of(&mut self.buyer, "other").await;
-        (id, request.request.request_hash)
+        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
+        let proof = Account::new(1).proof(&payer, &payee, self.transfer);
+        report(world, &mut self.buyer, "other", proof).await;
+        id
     }
 
-    /// The order is paid by the first transfer, and that pays no `other` one.
-    async fn assert_paid_by_the_first(&self, world: &World, other: (Uuid, [u8; 32])) {
+    /// The order is paid by the first transfer, and that pays no `other` one, however often the server
+    /// tries.
+    async fn assert_paid_by_the_first(&mut self, world: &World, other: Uuid) {
         assert_eq!(self.units(world).await, Some(PRICE.to_string()));
         let (creator, account) = (&self.seller.creator, Account::new(1));
         let status = ask(world, creator, self.id, "status").await.1;
         let sender = &status["usdt_arbitrum"]["payment_address"];
         assert_eq!(*sender, format!("{:#x}", account.address()));
 
-        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
-        let proof = account.proof(&payer, &payee, self.transfer);
-        self.record(other.1, &proof).await;
-        look(world, &self.arbitrum).await;
-        let other = seen(world, creator, other.0).await;
+        for _ in 0..3 {
+            pass_pause(world).await;
+            self.keeper.feeds.read(creator).await.unwrap();
+            look(world, &self.arbitrum).await;
+            self.orders.give(creator).await.unwrap();
+        }
+        let other = seen(world, creator, other).await;
         assert_eq!((other.paid, other.usdt), (false, None));
+        assert_eq!(receipted(&mut self.buyer).await, ["order"]);
     }
 
     /// The seller's Bitkit has credited the payment and moved it, and then their Dispatch is lost.
@@ -1056,6 +1058,10 @@ fn a_credit_in_a_file_counts_for_the_transfer_that_it_names() {
         paid.pay_twice().await;
         paid.come_too_late(&world).await;
         paid.lose_the_dispatch(&world).await;
+        // The server is about to have the same transfer credited to both.
+        for id in [paid.id, other] {
+            assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        }
         paid.keeper.homeservers.set(&paid.seller, None);
         paid.orders.give(&paid.seller.creator).await.unwrap();
         assert_eq!(owed(&world, paid.id).await, None);
