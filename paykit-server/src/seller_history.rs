@@ -16,6 +16,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use tokio::{sync::Semaphore, time::timeout};
+use uuid::Uuid;
 
 use crate::{
     domain::locks::CreatorPubky,
@@ -123,12 +124,17 @@ impl Histories {
 pub(crate) struct Run {
     feeds: Arc<SellerFeeds>,
     creator: CreatorPubky,
+    app: Uuid,
     end: End,
 }
 
 impl Run {
-    /// `None` while the seller has a run already, or a pause.
-    pub(crate) fn begin(feeds: &Arc<SellerFeeds>, creator: &CreatorPubky) -> Option<Self> {
+    /// A run with this `app` of the seller. `None` while they have a run already, or a pause.
+    pub(crate) fn begin(
+        feeds: &Arc<SellerFeeds>,
+        creator: &CreatorPubky,
+        app: Uuid,
+    ) -> Option<Self> {
         let mut sellers = lock(&feeds.histories().sellers);
         let seller = sellers.entry(creator.clone()).or_default();
         if seller.under_way || feeds.host().now_ms() < seller.next_at {
@@ -138,8 +144,16 @@ impl Run {
         Some(Self {
             feeds: Arc::clone(feeds),
             creator: creator.clone(),
+            app,
             end: End::Failed,
         })
+    }
+
+    /// The grant that is kept with the app now. Without one the run is over: it goes with the app.
+    pub(crate) async fn grant(&self) -> Result<HomeserverGrant, End> {
+        let apps = self.feeds.host().apps();
+        let grant = apps.homeserver_grant(self.app, &self.creator).await;
+        grant.map_err(|_| End::Failed)?.ok_or(End::Done)
     }
 
     pub(crate) fn end(mut self, end: End) {
@@ -147,7 +161,7 @@ impl Run {
     }
 
     /// Goes on with the run in a task of its own, from its first `step` on.
-    pub(crate) fn go_on(self, grant: HomeserverGrant, work: HistoryWork, step: HistoryStep) {
+    pub(crate) fn go_on(self, work: HistoryWork, step: HistoryStep) {
         let feeds = Arc::clone(&self.feeds);
         let histories = feeds.histories();
         let (id, under_way) = histories.tasks.reserve();
@@ -160,18 +174,21 @@ impl Run {
                 return;
             };
             // Whatever it hasn't done by then, it did something.
-            let end = timeout(RUN, run.run(grant, work, step)).await;
+            let end = timeout(RUN, run.run(work, step)).await;
             run.end = end.unwrap_or(End::Done);
         });
         histories.tasks.attach(id, task.abort_handle());
     }
 
-    async fn run(&self, grant: HomeserverGrant, work: HistoryWork, step: HistoryStep) -> End {
-        let homeserver = match open(&self.feeds, &self.creator, grant).await {
+    async fn run(&self, work: HistoryWork, step: HistoryStep) -> End {
+        let (feeds, creator) = (&self.feeds, &self.creator);
+        // The seller can have removed the app while others had their turn.
+        let opened = async { open(feeds, creator, self.grant().await?).await };
+        let homeserver = match opened.await {
             Ok(homeserver) => homeserver,
             Err(end) => return end,
         };
-        match finish(&self.feeds, &self.creator, &homeserver, work, step).await {
+        match finish(feeds, creator, &homeserver, work, step).await {
             Ok(()) => homeserver.end(),
             Err(_) => End::Failed,
         }

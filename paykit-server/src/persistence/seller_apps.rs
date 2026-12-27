@@ -565,21 +565,22 @@ impl SellerApps {
         .map_err(unavailable)
     }
 
-    /// The grant that is kept with an app.
+    /// The grant that is kept with an app. An app that the seller has replaced has none any more.
     pub async fn homeserver_grant(
         &self,
         id: Uuid,
         creator: &CreatorPubky,
     ) -> Result<Option<HomeserverGrant>, PersistenceError> {
-        let envelope: Option<Vec<u8>> =
+        let envelope: Option<Option<Vec<u8>>> =
             sqlx::query_scalar("SELECT homeserver_grant_envelope FROM seller_apps WHERE id = $1")
                 .bind(id)
-                .fetch_one(&self.pool)
+                .fetch_optional(&self.pool)
                 .await
                 .map_err(unavailable)?;
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
         let context = EnvelopeContext::homeserver_grant(hash, id);
         envelope
+            .flatten()
             .map(|envelope| self.unseal(&context, envelope))
             .transpose()
     }

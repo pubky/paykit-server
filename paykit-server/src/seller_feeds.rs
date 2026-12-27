@@ -469,15 +469,16 @@ impl SellerFeeds {
         let Some(app) = seat.as_ref().map(|app| app.id) else {
             return;
         };
-        let Some(run) = Run::begin(self, creator) else {
+        let Some(run) = Run::begin(self, creator, app) else {
             return;
         };
-        let Ok(Some(grant)) = self.host.apps().homeserver_grant(app, creator).await else {
-            return run.end(End::Done);
-        };
+        // It is read again once the run has its turn.
+        if let Err(end) = run.grant().await {
+            return run.end(end);
+        }
         let first = self.step_history(creator, seat, HistoryWork::idle(), None);
         match first.await {
-            Ok(Some((work, step))) => run.go_on(grant, work, step),
+            Ok(Some((work, step))) => run.go_on(work, step),
             Ok(None) => run.end(End::Done),
             Err(_) => run.end(End::Failed),
         }
@@ -501,6 +502,7 @@ impl SellerFeeds {
     }
 
     /// Goes on with `work` after an `answer`, once nobody else needs the app. Returns the next step.
+    /// Paykit ignores the answer if the seller has replaced the app since the work began.
     pub(crate) async fn history_step(
         self: &Arc<Self>,
         creator: &CreatorPubky,

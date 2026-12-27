@@ -16,7 +16,10 @@ use orders::{
     HOUR, Orders, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
 };
 use paykit_sdk_v02::Paykit;
-use paykit_server::{domain::receiving::USDT_ENDPOINT, seller_feeds::SellerFeeds};
+use paykit_server::{
+    domain::receiving::USDT_ENDPOINT,
+    seller_feeds::{SellerFeedError, SellerFeeds},
+};
 use running::Running;
 use sellers::{SellerWallet, World, occupy, run, soon};
 use tokio::time::timeout;
@@ -629,6 +632,58 @@ fn a_payment_counts_that_was_moved_before_the_server_read_of_it() {
         paid.orders.give(&seller.creator).await.unwrap();
         assert!(seen(&world, &seller.creator, paid.id).await.paid);
         assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_removes_the_app_before_their_turn_is_left_alone() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, 1, LONG);
+        let homeservers = &keeper.homeservers;
+        let (first, _) = keeper.seller(&world, "first", 0).await;
+        homeservers.set(&first, Some(Trouble::Silent));
+        keeper.read_all(&world).await;
+        homeservers.until(1).await;
+
+        // The next one waits until the server is done there.
+        let (mut next, _) = keeper.seller(&world, "next", 1).await;
+        keeper.read_all(&world).await;
+        next.remove(next.app()).await;
+        let read = keeper.feeds.read(&next.creator).await;
+        assert!(matches!(read, Err(SellerFeedError::ReconnectRequired)));
+
+        homeservers.set(&first, None);
+        let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeservers");
+        assert_eq!(homeservers.visits(&first), 1);
+        assert_eq!(homeservers.visits(&next), 0);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_server_goes_on_with_no_step_for_an_app_that_the_seller_has_replaced() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (mut seller, history) = keeper.seller(&world, "seller", 0).await;
+        let homeservers = &keeper.homeservers;
+        homeservers.set(&seller, Some(Trouble::Silent));
+        keeper.read_all(&world).await;
+        homeservers.until(1).await;
+        seller.remove(seller.app()).await;
+        world.connect_again(&mut seller).await;
+        grant(keeper.feeds.host(), &seller).await;
+
+        homeservers.set(&seller, None);
+        let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeserver");
+        assert_eq!(homeservers.reads(&seller, &history), [1, 0]);
+
+        world.dispatch.advance_ms(2 * PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(homeservers.visits(&seller), 2);
+        assert_eq!(homeservers.reads(&seller, &history), [2, 1]);
         world.database.cleanup().await;
     });
 }
