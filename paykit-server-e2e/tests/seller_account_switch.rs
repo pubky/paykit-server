@@ -1272,7 +1272,8 @@ fn another_usdt_address_ends_the_open_orders_that_name_the_old_one() {
 
         connect_in(&world, &bitkit, &mut seller, Some([0x33; 20])).await;
         stored(0, [0x33; 20]).await;
-        assert_eq!(world.next_address().await, 6);
+        // The account is still the same, and three of the orders have an address of it.
+        assert_eq!(world.next_address().await, 3);
         assert!(is_canceled(&world, locks).await);
         let states = [
             (bitcoin, "proposed"),

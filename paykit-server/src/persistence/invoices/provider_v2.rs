@@ -376,8 +376,7 @@ impl InvoiceStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;
-        sqlx::query("UPDATE creators SET next_child_index = next_child_index + 1, updated_at = NOW() WHERE id = $1")
-            .bind(creator.id).execute(&mut *tx).await.map_err(|_| PersistenceError::Unavailable)?;
+        use_up_address(&mut tx, creator.id, payment_record.has_bitcoin()).await?;
 
         let intent_plaintext = postcard::to_allocvec(&payloads.payment_request_intent)
             .map_err(|_| PersistenceError::CorruptOrMissing)?;

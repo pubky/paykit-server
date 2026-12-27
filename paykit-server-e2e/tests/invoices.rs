@@ -19,6 +19,7 @@ use paykit_server::{
         create_invoice::{
             CreatorReceivingProvider, ReaderWallet, ReaderWalletError, ReaderWallets,
             ReceivingDetails, SessionValidationError, SessionValidator,
+            derive_bip84_p2wpkh_address,
         },
         provider_v2::{
             ProviderV2CreateRequest, ProviderV2Error, ProviderV2Service, provider_v2_request_hash,
@@ -812,6 +813,72 @@ async fn a_usdt_price_needs_a_usdt_address_and_usdt_turned_on() {
         assert_eq!(stored, (0, 0));
         database.cleanup().await;
     }
+}
+
+#[tokio::test]
+async fn a_price_in_usdt_uses_up_no_bitcoin_address() {
+    let database = TestDatabase::create().await;
+    let service = provider_v2_service(&database, Some(common::arbitrum::RECIPIENT)).await;
+    let service = service.with_usdt(true);
+    let in_usdt = usdt_request(OffsetDateTime::now_utc() + Duration::from_secs(60 * 60));
+    let in_bitcoin = ProviderV2CreateRequest {
+        bundle_id: parse_bundle_id("000G40R40M30E209185GR38E2W").unwrap(),
+        ..provider_request(reader(), "21000", in_usdt.deadline)
+    };
+    service.create(in_usdt).await.unwrap();
+    assert_eq!(next_address(&database).await, 0);
+    service.create(in_bitcoin).await.unwrap();
+    assert_eq!(next_address(&database).await, 1);
+    let network = &BitcoinNetwork::Regtest;
+    let first = derive_bip84_p2wpkh_address(&regtest_account_xpub(), 0, network, 0).unwrap();
+    assert_eq!(bitcoin_addresses(&database).await, [first]);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_invoice_in_usdt_alone_uses_up_no_bitcoin_address() {
+    let database = TestDatabase::create().await;
+    let store = invoice_store(&database).await;
+    let (creator, reader) = (creator(), reader());
+    let payloads = UsdtPayloads {
+        reader: reader.clone(),
+        amount: "0.05",
+        reference: "usdt".to_owned(),
+        bitcoin: None,
+    };
+    let in_usdt = AtomicInvoiceInput {
+        invoice_payloads: &payloads,
+        ..input(&creator, &reader, b"usdt", b"usdt")
+    };
+    store.create_atomic(in_usdt).await.unwrap();
+    assert_eq!(next_address(&database).await, 0);
+    let in_bitcoin = input(&creator, &reader, b"bitcoin", b"bitcoin");
+    store.create_atomic(in_bitcoin).await.unwrap();
+    assert_eq!(next_address(&database).await, 1);
+    assert_eq!(bitcoin_addresses(&database).await, ["test-address-0"]);
+    database.cleanup().await;
+}
+
+async fn next_address(database: &TestDatabase) -> i64 {
+    sqlx::query_scalar("SELECT next_child_index FROM creators")
+        .fetch_one(database.pool())
+        .await
+        .unwrap()
+}
+
+/// The Bitcoin addresses that the requests of the creator name.
+async fn bitcoin_addresses(database: &TestDatabase) -> Vec<String> {
+    let requests = common::queued_requests(database.pool(), &crypto(), &creator()).await;
+    let endpoints = requests
+        .iter()
+        .flat_map(|request| request.terms().unwrap().payment_endpoints.clone());
+    endpoints
+        .filter(|(endpoint, _)| endpoint.starts_with("btc-"))
+        .map(|(_, payload)| {
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            payload["value"].as_str().unwrap().to_owned()
+        })
+        .collect()
 }
 
 /// An invoice from before offers what it was stored with.

@@ -18,7 +18,8 @@ use homeservers::Homeservers;
 use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, ask, assert_order, damage_record, invoices, lock,
     locks_order, locks_order_v2, market, now, pass_pause, pay_with, prepared_order,
-    prove_payment_of, receipted, references, shop, shop_order, shop_status, usdt_order,
+    prove_payment_of, receipted, references, shop, shop_order, shop_status, usdt_only_order,
+    usdt_order,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, Paykit, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -556,6 +557,26 @@ fn a_restored_seller_leaves_out_an_address_paid_after_many_unpaid_ones() {
             world.database.cleanup().await;
         });
     }
+}
+
+/// The server looks for used addresses up to 1,000 past the ones it knows. An order in USDT alone
+/// doesn't move the next one out of its sight.
+#[test]
+fn an_order_in_usdt_alone_hides_no_used_address_from_a_restored_seller() {
+    run(async |mut world| {
+        let (seller, buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        world.back_up().await;
+        world.set_next_address(999).await;
+        usdt_only_order(&world, creator, &buyer, "usdt").await;
+        order_something(&world, &seller, &buyer).await;
+        orders.send(creator).await.unwrap();
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        assert_eq!(world.next_address().await, 999 + 1 + 20);
+        world.database.cleanup().await;
+    });
 }
 
 #[test]

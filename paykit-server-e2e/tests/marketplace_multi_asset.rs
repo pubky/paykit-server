@@ -370,6 +370,22 @@ async fn unavailable_or_stale_rate_at_prepare_persists_nothing_and_keeps_the_add
 }
 
 #[tokio::test]
+async fn an_order_in_usdt_alone_uses_up_no_bitcoin_address() {
+    let rig = rig(BOTH_RAILS, true).await;
+    for (operation, accepted, stored) in [
+        ("usdt", vec!["USDT"], (1, 0)),
+        ("both", vec!["BTC", "USDT"], (2, 1)),
+        ("usdt-again", vec!["USDT"], (3, 1)),
+        ("bitcoin", vec!["BTC"], (4, 2)),
+    ] {
+        let (status, _) = rig.prepare(operation, "500", "USD", &accepted, 1_800).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count_preparations(&rig).await, stored, "{operation}");
+    }
+    rig.cleanup().await;
+}
+
+#[tokio::test]
 async fn typed_refusals_persist_nothing_and_have_stable_bodies() {
     let usdt_less = rig(
         Seller {

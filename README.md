@@ -1087,9 +1087,10 @@ paid and requests sent since, and it would do some of that again. Follow
 - No spending custody, refunds, credits, or change.
 - No output aggregation: only a single payment that reaches the amount pays an order. No
   deep-reorg repair after finality.
-- Every prepared order uses up a Bitcoin address, paid or not. Bitkit looks for payments
-  up to 1,000 addresses past the last one it knows, so after about 1,000 unpaid orders in
-  a row a seller's Bitkit no longer shows new payments. The server still observes them.
+- Every prepared order that can be paid in Bitcoin uses up an address, paid or not. Bitkit
+  looks for payments up to 1,000 addresses past the last one it knows, so after about 1,000
+  unpaid orders in a row a seller's Bitkit no longer shows new payments. The server still
+  observes them.
 - No retention/pruning contract.
 - End-to-end tests run against a local Pubky testnet and a scripted Dispatch, not a remote production homeserver or the complete Bitkit user-approval journey.
 - Live Electrum evidence proves one exact mainnet Fulcrum snapshot over plaintext protocol; it is not a production TLS endorsement.
