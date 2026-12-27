@@ -514,11 +514,11 @@ fn what_the_app_has_kept_goes_out_only_while_nobody_needs_the_app() {
         shop_order(&world, creator, &buyer, "first", HOUR).await;
         send_unreachable(&world, &orders, creator).await;
         world.dispatch.hold_back("POST", "/ops");
-        for (tried, name) in ["second", "third"].into_iter().enumerate() {
+        for name in ["second", "third"] {
             shop_order(&world, creator, &buyer, name, HOUR).await;
             let sent = soon("an order", SellerOrders::send(&orders, creator)).await;
             sent.unwrap();
-            until_held_back(&world, tried + 1).await;
+            until_held_back(&world).await;
         }
         world.dispatch.let_go();
         let sent = orders.feeds().wait_until_sent();
@@ -543,7 +543,7 @@ fn an_order_that_cuts_off_what_the_app_saves_goes_out_at_once() {
         world.dispatch.hold_back("POST", "/ops");
         ids.push(shop_order(&world, creator, &buyer, "second", HOUR).await);
         SellerOrders::send(&orders, creator).await.unwrap();
-        until_held_back(&world, 1).await;
+        until_held_back(&world).await;
         ids.push(shop_order(&world, creator, &buyer, "third", HOUR).await);
 
         // The Dispatch answers, and what it says waits to be stored.
