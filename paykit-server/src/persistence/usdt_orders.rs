@@ -139,6 +139,29 @@ impl StoredProof {
             .map_err(|_| PersistenceError::Unavailable)
     }
 
+    /// Whether another order of the seller `creator_id` than `order` waits for the credit of this
+    /// transfer. The transfer is locked by [`Self::lock_transfer`].
+    pub(super) async fn waits_for_another_order(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+        creator_id: Uuid,
+        order: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM usdt_proofs other JOIN outbox ON outbox.id = other.outbox_id
+                 WHERE other.transfer_lookup_hash = $1 AND outbox.creator_id = $2
+                   AND other.outbox_id <> $3 AND (other.pays OR other.crediting)
+             )",
+        )
+        .bind(transfer)
+        .bind(creator_id)
+        .bind(order)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)
+    }
+
     /// Records that Paykit has credited this transfer to a request of the seller `creator_id` that no
     /// order here is paid with: that of a canceled `order`, one without an order, or one that Paykit
     /// doesn't name. No order `pays` with it any more, also not one whose credit has just started:

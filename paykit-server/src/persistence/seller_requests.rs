@@ -855,7 +855,8 @@ impl SellerRequests {
     /// otherwise it would be without a payment for a moment, and could be canceled or expire. A request
     /// that isn't the server's is passed over.
     ///
-    /// If Paykit has credited the one recorded first to something else, that pays no other order.
+    /// Paykit may have credited the one recorded first to something else. That still counts, unless
+    /// another order of the seller waits for that credit.
     async fn keep_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -898,8 +899,11 @@ impl SellerRequests {
             for transfer in transfers {
                 StoredProof::lock_transfer(tx, transfer).await?;
             }
-            // Only the proof said that Paykit has credited it to something else.
-            if let Some((replaced, creator_id)) = &replaced {
+            // Only the proof said that Paykit has credited it to something else. If another order of the
+            // seller waits for that credit, it keeps the transfer from other sellers, and shows it.
+            if let Some((replaced, creator_id)) = &replaced
+                && !StoredProof::waits_for_another_order(tx, replaced, *creator_id, id).await?
+            {
                 StoredProof::take_transfer(tx, replaced, *creator_id, None).await?;
             }
         }
