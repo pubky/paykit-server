@@ -1012,9 +1012,12 @@ sends after an approval and the secret key that it names. It takes only a grant
 that the seller has signed. With both, the server moves the seller's finished
 payments to their own Homeserver, into the folders that its setup link asks for. It
 does so a step at a time, while nothing else needs the app. Without the grant, or
-while the Homeserver is away, the payments stay in `seller_app_state`. The grant of
-a later approval replaces the one before, and both the grant and its key are deleted
-when the seller removes the app.
+while the Homeserver is away, the payments stay in `seller_app_state`. Once five tries
+in a row have failed for a seller, within about five hours, the log says so
+(`paykit_seller_history_failed`), and again when one works (`paykit_seller_history_works`).
+Neither names the seller, and neither needs anything from the operator.
+The grant of a later approval replaces the one before, and both the grant and its key
+are deleted when the seller removes the app.
 
 This state contains private keys and messages, and Paykit deletes parts of it on
 purpose. In PostgreSQL a deleted or replaced row stays on disk until vacuum removes
