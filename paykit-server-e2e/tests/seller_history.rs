@@ -15,8 +15,9 @@ use histories::{
     Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
 };
 use orders::{
-    HOUR, Orders, ask, end_payment_at, invoices, lock, locks_usdt_order, market, now, owed,
-    pass_pause, pay_with, receipted, references, shop_order, usdt_order, waiting, write_record,
+    HOUR, Orders, ask, assert_one_receipt, end_payment_at, hold_up_receipt, invoices, lock,
+    locks_usdt_order, market, now, owed, pass_pause, pay_with, receipted, references, shop_order,
+    usdt_order, waiting, write_record,
 };
 use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
@@ -129,6 +130,16 @@ async fn let_a_day_pass(world: &World) {
         .execute(world.database.pool())
         .await
         .unwrap();
+}
+
+/// Whether the server has read a feed since [`let_a_day_pass`].
+async fn is_read(world: &World) -> bool {
+    sqlx::query_scalar(
+        "SELECT COALESCE(BOOL_OR(read_at > NOW() - INTERVAL '1 hour'), FALSE) FROM seller_apps",
+    )
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
 }
 
 #[test]
@@ -675,6 +686,18 @@ impl Paid {
         self.seller.remove(app).await;
     }
 
+    /// The server tries to give the buyer what they are owed, and then does what it can at the
+    /// Homeserver.
+    async fn give_and_keep(&self) {
+        self.orders.give(&self.seller.creator).await.unwrap();
+        self.wait_until_kept().await;
+    }
+
+    async fn wait_until_kept(&self) {
+        let kept = timeout(SOON, self.keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeserver");
+    }
+
     /// The server has no grant yet, and the order waits for it.
     async fn assert_waits_for_the_grant(&self, world: &World) {
         self.keeper.read_all_and_keep(world).await;
@@ -699,6 +722,37 @@ impl Paid {
         assert!(kept.is_ok(), "the server is done at the Homeserver");
         self.orders.give(&self.seller.creator).await.unwrap();
         assert!(seen(world, &self.seller.creator, self.id).await.paid);
+        assert_eq!(owed(world, self.id).await, None);
+    }
+
+    /// The seller's Bitkit posts the grant for this link. Returns once the server has read the feed
+    /// after that, and has begun at the Homeserver if it can.
+    async fn grant_and_read(&self, world: &World, link: &str) {
+        let_a_day_pass(world).await;
+        self.seller.grant(link).await;
+        let read = async {
+            while !is_read(world).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let read = timeout(SOON, read).await;
+        assert!(read.is_ok(), "the server reads the feed");
+        // Whoever has read the feed uses the app until then.
+        let feeds = &self.keeper.feeds;
+        let used = feeds.with(&self.seller.creator, |_| Box::pin(async { Ok(()) }));
+        used.await.unwrap();
+    }
+
+    /// The server is at the Homeserver, and the seller has connected again or given a new grant since.
+    /// Once it is done there, the order is paid without waiting for the end of its pause.
+    async fn assert_paid_after_the_run(&self, world: &World) {
+        let (homeservers, creator) = (&self.keeper.homeservers, &self.seller.creator);
+        assert_eq!(owed(world, self.id).await.as_deref(), Some("receipt"));
+        assert_eq!(homeservers.visits(&self.seller), 1);
+        homeservers.set(&self.seller, None);
+        self.wait_until_kept().await;
+        self.orders.give(creator).await.unwrap();
+        assert!(seen(world, creator, self.id).await.paid);
         assert_eq!(owed(world, self.id).await, None);
     }
 
@@ -788,6 +842,14 @@ async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWal
     paid.come_too_late(world).await;
     paid.lose_the_dispatch(world, Trouble::NoFiles).await;
     (paid.keeper, paid.seller, paid.orders, paid.id)
+}
+
+/// The order has failed so often that the pause after another failure is an hour.
+async fn fail_often(world: &World) {
+    sqlx::query("UPDATE outbox SET failure_count = 20")
+        .execute(world.database.pool())
+        .await
+        .unwrap();
 }
 
 /// How often Paykit has refused to credit the payment of the order.
@@ -947,6 +1009,188 @@ fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
 }
 
 #[test]
+fn an_order_that_waits_for_a_file_brings_the_server_back_to_the_homeserver() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        paid.replace_the_app(&world).await;
+        let (keeper, seller) = (&paid.keeper, &paid.seller);
+        grant(keeper.feeds.host(), seller).await;
+        keeper.homeservers.set(seller, Some(Trouble::Away));
+        for tries in 1..=6 {
+            paid.give_and_keep().await;
+            assert_eq!(keeper.homeservers.visits(seller), tries);
+            assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+            pass_pause(&world).await;
+        }
+
+        keeper.homeservers.set(seller, None);
+        paid.give_and_keep().await;
+        assert_eq!(keeper.homeservers.visits(seller), 7);
+        pass_pause(&world).await;
+        paid.give_and_keep().await;
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_is_tried_as_soon_as_the_files_are_read() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        paid.replace_the_app(&world).await;
+        let (keeper, seller) = (&paid.keeper, &paid.seller);
+        grant(keeper.feeds.host(), seller).await;
+        keeper.homeservers.set(seller, Some(Trouble::Away));
+        for _ in 0..5 {
+            pass_pause(&world).await;
+            paid.give_and_keep().await;
+        }
+        paid.give_and_keep().await;
+        assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+
+        // The pause before the next try is minutes long by now.
+        keeper.homeservers.set(seller, None);
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        paid.give_and_keep().await;
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_is_tried_at_once_after_the_seller_has_connected_again() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        let homeservers = Arc::clone(&paid.keeper.homeservers);
+        homeservers.set(&paid.seller, Some(Trouble::Away));
+        for _ in 0..5 {
+            pass_pause(&world).await;
+            paid.give_and_keep().await;
+        }
+        assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+
+        paid.replace_the_app(&world).await;
+        grant(paid.keeper.feeds.host(), &paid.seller).await;
+        let before = homeservers.visits(&paid.seller);
+        paid.give_and_keep().await;
+        assert_eq!(homeservers.visits(&paid.seller), before + 1);
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit is asked nine times whether it credits a payment, and has some time to find out.
+#[test]
+fn an_order_that_paykit_has_refused_keeps_its_pause() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        let creator = &paid.seller.creator.clone();
+        paid.keeper.feeds.read(creator).await.unwrap();
+        look(&world, &paid.arbitrum).await;
+        // The seller's app can't open the record of another order, so it can't tell whether that has
+        // the same transfer.
+        usdt_order(&world, creator, &paid.buyer, "other").await;
+        paid.orders.send(creator).await.unwrap();
+        let damaged = paid.keeper.feeds.with(creator, |paykit| {
+            Box::pin(async move {
+                let record = record_of(paykit, "other").await;
+                write_record(paykit, &record, br#"{"v":99}"#).await
+            })
+        });
+        damaged.await.unwrap();
+        for tries in 1..=3 {
+            pass_pause(&world).await;
+            fail_often(&world).await;
+            paid.orders.give(creator).await.unwrap();
+            assert_eq!(refusals(&world).await, tries);
+        }
+
+        let link = world.connect_again(&mut paid.seller).await;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(refusals(&world).await, 3);
+        paid.seller.grant(&link).await;
+        wait_for_grant(&world, &link).await;
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        paid.keeper.read_all_and_keep(&world).await;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(refusals(&world).await, 3);
+
+        pass_pause(&world).await;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(refusals(&world).await, 4);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_is_paid_soon_after_a_run_that_began_with_an_earlier_app() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let homeservers = Arc::clone(&paid.keeper.homeservers);
+        homeservers.set(&paid.seller, Some(Trouble::Silent));
+        paid.keeper.read_all(&world).await;
+        homeservers.until(1).await;
+
+        let link = paid.replace_the_app(&world).await;
+        paid.grant_and_read(&world, &link).await;
+        fail_often(&world).await;
+        paid.orders.give(&paid.seller.creator).await.unwrap();
+        paid.assert_paid_after_the_run(&world).await;
+        assert_eq!(homeservers.visits(&paid.seller), 2);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_is_paid_soon_after_a_run_that_began_with_an_earlier_grant() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let link = paid.replace_the_app(&world).await;
+        grant(paid.keeper.feeds.host(), &paid.seller).await;
+        let homeservers = Arc::clone(&paid.keeper.homeservers);
+        homeservers.set(&paid.seller, Some(Trouble::Silent));
+        // The order needs what is in the files, so the server goes there.
+        fail_often(&world).await;
+        paid.orders.give(&paid.seller.creator).await.unwrap();
+        homeservers.until(1).await;
+
+        paid.grant_and_read(&world, &link).await;
+        paid.assert_paid_after_the_run(&world).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_gets_one_receipt_when_the_files_are_read_while_it_is_on_its_way() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+        keeper.feeds.read(creator).await.unwrap();
+        look(&world, &paid.arbitrum).await;
+        hold_up_receipt(&world, &paid.orders, creator, paid.id).await;
+
+        // The server reads the index there. The file that it names is missing.
+        let history = begin_history(&world, &keeper.feeds, &paid.seller).await;
+        for (trouble, reads) in [(Some(Trouble::Away), [0, 0]), (None, [1, 1])] {
+            keeper.homeservers.set(&paid.seller, trouble);
+            world.dispatch.advance_ms(2 * PAUSE_MS);
+            soon("a read", keeper.read_all_and_keep(&world)).await;
+            assert_eq!(keeper.homeservers.reads(&paid.seller, &history), reads);
+        }
+        assert_one_receipt(&world, &paid.orders, creator, &mut paid.buyer, paid.id).await;
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
     run(async |mut world| {
         let mut paid = Paid::new(&mut world, LONG).await;
@@ -1097,11 +1341,9 @@ fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
             let mut paid = Paid::new(&mut world, LONG).await;
             paid.be_paid_again_after_a_loss(&world, trouble).await;
             let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
-            keeper.homeservers.set(&paid.seller, None);
-            // The Homeserver answers again, and the next run there is still to come. After nine refusals,
-            // the seller would have to decide.
+            // After nine refusals, the seller would have to decide.
             for tries in 1..=10 {
-                paid.orders.give(creator).await.unwrap();
+                paid.give_and_keep().await;
                 let owed = owed(&world, paid.id).await;
                 assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}, try {tries}");
                 pass_pause(&world).await;
@@ -1111,9 +1353,8 @@ fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
             let canceled = ask(&world, creator, paid.id, "cancel").await.0;
             assert_eq!(canceled, StatusCode::CONFLICT);
 
-            world.dispatch.advance_ms(LONGEST_PAUSE_MS);
-            keeper.read_all_and_keep(&world).await;
-            keeper.feeds.read(creator).await.unwrap();
+            keeper.homeservers.set(&paid.seller, None);
+            paid.give_and_keep().await;
             paid.orders.give(creator).await.unwrap();
             assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
             assert_eq!(owed(&world, paid.id).await, None);
@@ -1260,13 +1501,11 @@ fn the_server_goes_on_with_no_step_for_an_app_that_the_seller_has_replaced() {
         world.connect_again(&mut seller).await;
         grant(keeper.feeds.host(), &seller).await;
 
+        // The run for the earlier app ends with the file that it was waiting for, and the next one
+        // reads all with the new app.
         homeservers.set(&seller, None);
         let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
         assert!(kept.is_ok(), "the server is done at the Homeserver");
-        assert_eq!(homeservers.reads(&seller, &history), [1, 0]);
-
-        world.dispatch.advance_ms(2 * PAUSE_MS);
-        keeper.read_all_and_keep(&world).await;
         assert_eq!(homeservers.visits(&seller), 2);
         assert_eq!(homeservers.reads(&seller, &history), [2, 1]);
         world.database.cleanup().await;

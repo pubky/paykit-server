@@ -1013,9 +1013,10 @@ that the seller has signed. With both, the server moves the seller's finished
 payments to their own Homeserver, into the folders that its setup link asks for. It
 does so a step at a time, while nothing else needs the app. Without the grant, or
 while the Homeserver is away, the payments stay in `seller_app_state`. Once five tries
-in a row have failed for a seller, within about five hours, the log says so
-(`paykit_seller_history_failed`), and again when one works (`paykit_seller_history_works`).
-Neither names the seller, and neither needs anything from the operator.
+in a row have failed for a seller, the log says so (`paykit_seller_history_failed`), and
+again when one works (`paykit_seller_history_works`). Five tries take about five hours, or
+a few minutes while an order waits for a payment that is in these folders. Neither line
+names the seller, and neither needs anything from the operator.
 The grant of a later approval replaces the one before, and both the grant and its key
 are deleted when the seller removes the app.
 

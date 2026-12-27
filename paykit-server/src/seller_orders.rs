@@ -284,6 +284,10 @@ impl SellerOrders {
             let due = due.iter().map(|request| request.id).collect();
             self.give_some(creator, due, read).await?;
         }
+        if self.feeds.histories().is_awaited(creator) {
+            // The run begins after a read. Without orders under way, the next one comes a day later.
+            self.feeds.read_in_turn(creator).await;
+        }
         Ok(())
     }
 
@@ -344,6 +348,7 @@ impl SellerOrders {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
                         // It can be in a file that the app reads later.
                         if sales.not_loaded > 0 && !has_read {
+                            feeds.histories().needed(&seller);
                             in_time(requests.give_later(store, &request).await?)?;
                             continue;
                         }
@@ -372,14 +377,17 @@ impl SellerOrders {
                     // While the files aren't read, Paykit can't tell whether they say that it is
                     // credited. And it also refuses if one shows a receipt for another payment of the
                     // order, which counts once the app keeps that file.
-                    if let Ok(Given::Refused) = given
-                        && (look_up == LookUp::CutOff
-                            || !has_read
-                                && seller_app::is_in_a_file(paykit, &sale.record)
-                                    .await
-                                    .unwrap_or(true))
-                    {
-                        given = Ok(Given::Later);
+                    if let Ok(Given::Refused) = given {
+                        if look_up == LookUp::CutOff {
+                            given = Ok(Given::Later);
+                        } else if !has_read
+                            && seller_app::is_in_a_file(paykit, &sale.record)
+                                .await
+                                .unwrap_or(true)
+                        {
+                            feeds.histories().needed(&seller);
+                            given = Ok(Given::Later);
+                        }
                     }
                     match given {
                         Ok(Given::Done) => {}

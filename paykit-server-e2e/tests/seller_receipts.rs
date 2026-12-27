@@ -5,9 +5,9 @@ use std::{sync::Arc, time::Duration};
 
 use homeservers::Homeservers;
 use orders::{
-    AMOUNT, BITCOIN, HOUR, Orders, Payment, assert_order, lock, locks_order, market, now, order,
-    orders, owed, pass_pause, pass_payment_deadlines, pay, pay_with, proof, receipted, receipts,
-    report_changed, restarted, shop_order, shop_status,
+    AMOUNT, BITCOIN, HOUR, Orders, Payment, assert_one_receipt, assert_order, hold_up_receipt,
+    lock, locks_order, market, now, order, orders, owed, pass_pause, pass_payment_deadlines, pay,
+    pay_with, proof, receipted, receipts, report_changed, restarted, shop_order, shop_status,
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::NoticeKind;
@@ -15,7 +15,7 @@ use paykit_server::{
     domain::payment_request_lifecycle::PaymentRequestLifecycleState, seller_feeds::SellerFeeds,
 };
 use pubky_dispatch::limits::Limits;
-use sellers::{read_all, run};
+use sellers::{read_all, run, soon};
 use serde_json::json;
 use tokio::task::JoinSet;
 
@@ -318,6 +318,26 @@ fn a_receipt_that_did_not_get_through_goes_out_again() {
         orders.give(creator).await.unwrap();
         assert_eq!(receipted(&mut buyer).await, ["order"]);
         assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_gets_one_receipt_when_the_seller_connects_again_while_it_is_on_its_way() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator.clone();
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+        orders.feeds().read(creator).await.unwrap();
+
+        hold_up_receipt(&world, &orders, creator, id).await;
+        let connected = world.connect_again(&mut seller);
+        soon("connecting", connected).await;
+        assert_one_receipt(&world, &orders, creator, &mut buyer, id).await;
         world.database.cleanup().await;
     });
 }

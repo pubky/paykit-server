@@ -479,7 +479,7 @@ impl SellerFeeds {
         let first = self.step_history(creator, seat, HistoryWork::idle(), None);
         match first.await {
             Ok(Some((work, step))) => run.go_on(work, step),
-            Ok(None) => run.end(End::Done),
+            Ok(None) => run.done().await,
             Err(_) => run.end(End::Failed),
         }
     }
@@ -575,6 +575,9 @@ impl SellerFeeds {
                 if connected.is_ok() {
                     // They can have another Dispatch now. The next order finds out whether it has room.
                     feeds.note_room(creator);
+                    // What failed before says nothing about the app that they have now. If this fails,
+                    // the orders are tried after their pause.
+                    let _ = feeds.host.requests().try_now(creator).await;
                 }
                 // What the read left to send goes out now. An app that keeps something could send a
                 // request that the server doesn't know of, so it goes on with its next read.

@@ -36,7 +36,7 @@ const RUN: Duration = Duration::from_secs(5 * 60);
 const PAUSE_MS: u64 = 10 * 60 * 1_000;
 const LONGEST_PAUSE_MS: u64 = 24 * 60 * 60 * 1_000;
 /// How many runs have to fail in a row before the log says so. The pauses between so many take five
-/// hours.
+/// hours, or some minutes if an order waits for the files.
 const FAILED_RUNS: u32 = 5;
 
 /// Opens the sellers' own Homeservers with the grants that the sellers have given.
@@ -69,6 +69,9 @@ struct Seller {
     grant_until: u64,
     /// When the next run may begin, in Unix milliseconds.
     next_at: u64,
+    /// An order waits for what the next run reads, or the one under way is `outdated`. So the next one
+    /// needs no pause.
+    awaited: bool,
     failed_runs: u32,
     /// The log says that they fail.
     logged: bool,
@@ -140,6 +143,30 @@ impl Histories {
         seller.begin_anew();
     }
 
+    /// Lets the seller's next run begin without a pause, because an order waits for what is in their
+    /// files. The order's own pauses get longer with each try.
+    pub(crate) fn needed(&self, creator: &CreatorPubky) {
+        let mut sellers = lock(&self.sellers);
+        sellers.entry(creator.clone()).or_default().awaited = true;
+    }
+
+    /// Whether the seller needs a run without a pause, and it hasn't begun.
+    pub(crate) fn is_awaited(&self, creator: &CreatorPubky) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers
+            .get(creator)
+            .is_some_and(|seller| seller.awaited && !seller.under_way)
+    }
+
+    /// Whether the seller needs a run that nothing holds up: the last one began before they connected
+    /// again, or gave a new grant.
+    fn is_overdue(&self, creator: &CreatorPubky) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers
+            .get(creator)
+            .is_some_and(|seller| seller.awaited && !seller.under_way && seller.next_at == 0)
+    }
+
     /// Whether this `app` of the seller knows all that it can learn from their files. What it lacks
     /// then is in none, or the seller doesn't let the server read it.
     pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid, now: u64) -> bool {
@@ -183,10 +210,12 @@ impl Run {
     ) -> Option<Self> {
         let mut sellers = lock(&feeds.histories().sellers);
         let seller = sellers.entry(creator.clone()).or_default();
-        if seller.under_way || feeds.host().now_ms() < seller.next_at {
+        let pauses = feeds.host().now_ms() < seller.next_at && !seller.awaited;
+        if seller.under_way || pauses {
             return None;
         }
         seller.under_way = true;
+        seller.awaited = false;
         Some(Self {
             feeds: Arc::clone(feeds),
             creator: creator.clone(),
@@ -206,6 +235,22 @@ impl Run {
         self.end = end;
     }
 
+    /// Everything in the seller's files is read. If the app hadn't come so far before, the orders are
+    /// tried at once that may have waited for it.
+    pub(crate) async fn done(self) {
+        let (feeds, creator, app) = (Arc::clone(&self.feeds), self.creator.clone(), self.app);
+        let has_read = || {
+            let now = feeds.host().now_ms();
+            feeds.histories().has_read(&creator, app, now)
+        };
+        let had_read = has_read();
+        self.end(End::Done);
+        if !had_read && has_read() {
+            // If this fails, they are tried after their pause.
+            let _ = feeds.host().requests().try_now(&creator).await;
+        }
+    }
+
     /// Goes on with the run in a task of its own, from its first `step` on.
     pub(crate) fn go_on(self, work: HistoryWork, step: HistoryStep) {
         let feeds = Arc::clone(&self.feeds);
@@ -214,12 +259,20 @@ impl Run {
         let task = tokio::spawn(async move {
             let _under_way = under_way;
             // It ends before the task does.
-            let mut run = self;
-            let feeds = Arc::clone(&run.feeds);
-            let Ok(_turn) = feeds.histories().turns.acquire().await else {
+            let run = self;
+            let (feeds, creator) = (Arc::clone(&run.feeds), run.creator.clone());
+            let Ok(turn) = feeds.histories().turns.acquire().await else {
                 return;
             };
-            run.end = run.run(work, step).await;
+            match run.run(work, step).await {
+                End::Done => run.done().await,
+                end => run.end(end),
+            }
+            drop(turn);
+            if feeds.histories().is_overdue(&creator) {
+                // Nobody could begin it while this one was under way.
+                feeds.read_in_turn(&creator).await;
+            }
         });
         histories.tasks.attach(id, task.abort_handle());
     }
@@ -310,6 +363,8 @@ impl Drop for Run {
 impl Seller {
     fn begin_anew(&mut self) {
         self.outdated = self.under_way;
+        // It may have begun for an order, which still waits then.
+        self.awaited |= self.under_way;
         self.next_at = 0;
         self.failed_runs = 0;
         self.has_read = None;
@@ -326,6 +381,7 @@ impl Seller {
             End::Done | End::Refused => Some(app),
             End::Unfinished | End::Failed => None,
         };
+        self.awaited &= self.has_read.is_none();
         self.failed_runs = match end {
             End::Done | End::Unfinished => 0,
             End::Refused | End::Failed => self.failed_runs.saturating_add(1),
