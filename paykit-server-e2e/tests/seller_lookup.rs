@@ -8,6 +8,7 @@ use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, address, ask, assert_order, damage_record, invoices,
     is_let_in, lock, locks_order, market, now, owed, pass_pause, pass_payment_deadlines, pay,
     receipted, references, repair_record, repeated_order, restarted, shop, shop_order, shop_status,
+    usdt_order,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -673,6 +674,66 @@ fn a_new_app_finds_out_what_the_removed_one_sent() {
         assert_arrives_once(&world, &creator, &mut buyer, unsent, &expected).await;
         // The new app can't tell whether that one has arrived.
         assert_order(&world, sent, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A new app that doesn't list the request of an order can't tell for sure whether it went out. A
+/// payment in Bitcoin counts whichever request the buyer pays, so that order goes out again.
+#[test]
+fn an_order_in_usdt_is_asked_for_once() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let bitcoin = shop_order(&world, &creator, &buyer, "bitcoin", HOUR).await;
+        crash_before_saving(&world, &creator, bitcoin).await;
+        let usdt = usdt_order(&world, &creator, &buyer, "usdt").await;
+        crash_before_saving(&world, &creator, usdt).await;
+        assert_order(&world, bitcoin, "sending", None).await;
+        assert_eq!(references(&buyer.requests().await), ["bitcoin", "usdt"]);
+
+        let orders = restarted(&world);
+        let records = orders.feeds().with(&creator, |paykit| {
+            Box::pin(async move {
+                Box::pin(paykit.receive(None)).await?;
+                let sales = paykit.payee_activity().await?;
+                Ok(sales.iter().map(|sale| sale.record).collect::<Vec<_>>())
+            })
+        });
+        let records = records.await.unwrap();
+        assert_eq!(records.len(), 2);
+        seller.remove(seller.app()).await;
+        for record in &records {
+            let dropped = world
+                .dispatch
+                .drop_record(&seller.origin, &seller.identity, record);
+            dropped.await.unwrap();
+        }
+        world.connect_again(&mut seller).await;
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(&creator).await.unwrap();
+            orders.send(&creator).await.unwrap();
+            assert_order(&world, bitcoin, "delivered", Some("proposed")).await;
+            assert_order(&world, usdt, "sending", None).await;
+        }
+        let expected = ["bitcoin", "bitcoin", "usdt"];
+        assert_eq!(references(&buyer.requests().await), expected);
+
+        // It ends as any other order that nobody has paid.
+        let waits = [Value::Null, "undetected".into()];
+        assert_eq!(shop_status(&world, &creator, usdt).await, waits);
+        sqlx::query(
+            "UPDATE marketplace_payment_preparations SET payment_deadline = CLOCK_TIMESTAMP()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let requests = world.setups.feeds.host().requests();
+        requests.expire().await.unwrap();
+        let over = [Value::Null, "expired".into()];
+        assert_eq!(shop_status(&world, &creator, usdt).await, over);
+        assert!(!requests.has_work(&creator).await.unwrap());
         world.database.cleanup().await;
     });
 }

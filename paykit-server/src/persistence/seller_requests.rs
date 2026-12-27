@@ -194,7 +194,7 @@ pub struct Attempt {
     token: Uuid,
 }
 
-type UnclearRow = (Uuid, Option<Uuid>, Vec<u8>, Vec<Vec<u8>>);
+type UnclearRow = (Uuid, Option<Uuid>, Vec<u8>, Vec<Vec<u8>>, bool);
 
 /// An order whose request may have gone out.
 #[derive(Clone, Debug)]
@@ -207,6 +207,10 @@ pub struct UnclearRequest {
     /// now has a reference of its own.
     pub others: Vec<Vec<u8>>,
     pub proposal_expires_at: Option<OffsetDateTime>,
+    /// Whether it stays unclear if the seller's app doesn't list the request. The order can be paid in
+    /// USDT, and the seller has removed the app that was sending it. One that was [`WITHHELD`] never
+    /// goes out anyway, so it ends then.
+    pub asked_once: bool,
 }
 
 /// A request that the buyer's Dispatch hasn't taken yet.
@@ -458,7 +462,9 @@ impl SellerRequests {
                  WHERE other.creator_id = outbox.creator_id
                    AND other.proposal_lookup_hash = outbox.proposal_lookup_hash
                    AND other.request_hash IS NOT NULL
-             )
+             ),
+             outbox.usdt_proof_until IS NOT NULL AND outbox.next_attempt_at < '{WITHHELD}'
+                 AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE id = outbox.seller_app_id)
              FROM outbox JOIN creators ON creators.id = outbox.creator_id
              WHERE creators.creator_lookup_hash = $1 AND {UNCLEAR}"
         ))
@@ -467,7 +473,7 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         let mut unclear = Vec::new();
-        for (order, token, envelope, others) in rows {
+        for (order, token, envelope, others, asked_once) in rows {
             let request = self
                 .open_intent(creator, order, envelope)
                 .and_then(|intent| {
@@ -481,6 +487,7 @@ impl SellerRequests {
                             .to_owned(),
                         others,
                         proposal_expires_at: intent.proposal_expires_at().map_err(corrupt)?,
+                        asked_once,
                     })
                 });
             match request {

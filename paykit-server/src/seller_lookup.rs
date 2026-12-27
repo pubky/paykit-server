@@ -10,6 +10,10 @@
 //!
 //! The app doesn't list a record that it can't open, and only counts it. That can be of any order
 //! whose request it doesn't show. Nobody can tell then whether the request went out.
+//!
+//! Nor can another app than the one that was sending it be sure. An order that can be paid in USDT
+//! isn't sent again then, because such a payment counts only for the request that its proof names. One
+//! in Bitcoin counts whichever request the buyer pays.
 
 use paykit_sdk_v02::{
     ActivityList, PayeeActivity, PayeeStatus, Paykit, PaykitError, PaymentReference, Refusal,
@@ -78,7 +82,14 @@ pub(crate) async fn look_up(
                 );
                 Outcome::Unknown
             }
-            (None, _) if lists_all => Outcome::NotSent,
+            (None, _) if lists_all && !order.asked_once => Outcome::NotSent,
+            (None, _) if lists_all => {
+                tracing::warn!(
+                    event = "paykit_unclear_request_not_listed",
+                    "A seller's new app doesn't list the request of an order, which isn't sent again"
+                );
+                Outcome::Unknown
+            }
             (None, _) => {
                 tracing::warn!(
                     event = "paykit_unclear_request_unreadable",

@@ -904,8 +904,10 @@ A successful new invoice transaction atomically allocates an address and persist
 
 A request goes out at most once. The server saves that it is sending it before it hands it to the
 Creator's app, and after a crash it looks in the app for a request with the same payment reference
-before it sends one. A Reader who hasn't allowed the Creator yet keeps the request waiting. The
-Creator's Bitkit adds the Readers of their locks to the contacts, this server can't.
+before it sends one. If a new app of the Creator can't tell whether the request of an order that can
+be paid in USDT went out, it isn't sent again, and without a payment the order ends at its deadline.
+A Reader who hasn't allowed the Creator yet keeps the request waiting. The Creator's Bitkit adds the
+Readers of their locks to the contacts, this server can't.
 
 The invoice API returns after durable intent commit. It does not wait for the request to go out.
 
