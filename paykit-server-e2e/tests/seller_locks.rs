@@ -269,7 +269,7 @@ fn a_reader_pays_for_locks_in_usdt() {
                 PAYMENT_STATUS_V2
             };
             let answer = locks.wait_for_answer(status, about, paid).await;
-            assert_eq!(answer["bitcoin"], Value::Null);
+            assert_eq!(answer.get("bitcoin"), Some(&Value::Null));
             let usdt = json!({
                 "confirmations": 1, "amount_matched": true, "paid_on_time": true, "finalized": false,
             });

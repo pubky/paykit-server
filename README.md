@@ -137,9 +137,10 @@ It withdraws at once the requests that nobody has accepted or paid yet, and thei
 that as soon as the Creator's app can tell them. A payment that a Reader has already made still counts
 until the deadline, however the server learns of it. So a withdrawn request stays `proposed`, and the
 drain is `active` until each request that may have gone out is paid or declined, or its deadline has
-passed two minutes ago. One that hasn't gone out never does, and is `canceled`. A provider-v2 invoice is paid once a
-full payment that came in time has its `minimum_confirmations`, also if it gets them after the
-deadline. Exact replay of an included provider-v2 invoice remains valid. Operational drain cleanup
+passed two minutes ago. One that hasn't gone out never does, and is `canceled`. A provider-v2 invoice
+in BTC is paid once a full payment that came in time has its `minimum_confirmations`, also if it gets
+them after the deadline. One in USDT is paid once Paykit has credited its transfer. Exact replay of
+an included provider-v2 invoice remains valid. Operational drain cleanup
 keeps this provider-v2 tombstone while preserving the existing v1 generation boundary.
 
 `POST /v2/invoices/status` is a pure persisted read keyed by `creator` and
@@ -1191,7 +1192,8 @@ The server does not reprice a received payment at the current market rate.
 
 `paykit.conversion_payment_window` defaults to `"1h"` for invoices offering BTC
 conversion, capped by `paykit.payment_window`. Same-asset and USD/USDT-only
-invoices retain the ordinary configured window. A payment for a lock can be started until the
+invoices retain the ordinary configured window, and those of `POST /v2/invoices` have the
+deadline of their call. A payment for a lock can be started until the
 deadline, at the published rates. One for an order of the Shop has to start a minute before it; a
 window below two minutes keeps half of it. `paykit.proposal_acceptance_window` has no effect any more, and a
 configuration that still sets it starts the server. Unavailable or stale market
