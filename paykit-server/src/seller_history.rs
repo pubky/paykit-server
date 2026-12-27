@@ -1,11 +1,42 @@
 //! Keeping the sellers' finished payments on their own Homeservers.
+//!
+//! Paykit says what there is to do, one step at a time. A step runs without the seller's app, which is
+//! used only between two of them, and only when nobody else needs it. So neither an order nor another
+//! seller waits for a Homeserver. A run that ends early loses nothing: the next one goes on from there.
 
-use pubky_dispatch_client::{
-    app::HistoryHomeserver,
-    transport::{BoxFuture, TransportError},
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
-use crate::persistence::HomeserverGrant;
+use paykit_sdk_v02::{HistoryStep, HistoryWork};
+use pubky_dispatch_client::{
+    app::{HistoryHomeserver, HomeserverReader, HomeserverWriter},
+    transport::{BoxFuture, TransportError},
+};
+use tokio::{sync::Semaphore, time::timeout};
+
+use crate::{
+    domain::locks::CreatorPubky,
+    persistence::{HomeserverGrant, identity_key},
+    runtime::TaskRegistry,
+    seller_feeds::{SellerFeedError, SellerFeeds},
+};
+
+/// How many runs go on at once. The others wait for their turn. A Homeserver that doesn't answer is
+/// soon left alone, so a few dozen of them hold up nobody.
+const RUNS: usize = 64;
+/// How long a Homeserver may take for one answer.
+const ANSWER: Duration = Duration::from_secs(10);
+/// How long a run may take. The next one goes on from there.
+const RUN: Duration = Duration::from_secs(5 * 60);
+/// The pause after a run. It doubles with each one that fails in a row.
+const PAUSE_MS: u64 = 10 * 60 * 1_000;
+const LONGEST_PAUSE_MS: u64 = 24 * 60 * 60 * 1_000;
+/// How many runs have to fail in a row before the log says so. The pauses between so many take five
+/// hours.
+const FAILED_RUNS: u32 = 5;
 
 /// Opens the sellers' own Homeservers with the grants that the sellers have given.
 pub trait SellerHomeservers: Send + Sync {
@@ -16,4 +47,358 @@ pub trait SellerHomeservers: Send + Sync {
         seller: [u8; 32],
         grant: HomeserverGrant,
     ) -> BoxFuture<'_, Result<Box<dyn HistoryHomeserver>, TransportError>>;
+}
+
+pub(crate) struct Histories {
+    sellers: StdMutex<HashMap<CreatorPubky, Seller>>,
+    turns: Semaphore,
+    /// [`ANSWER`], or less in a test.
+    answer: Duration,
+    tasks: Arc<TaskRegistry>,
+}
+
+/// It isn't stored: a server that starts tries everybody once.
+#[derive(Default)]
+struct Seller {
+    under_way: bool,
+    /// When the next run may begin, in Unix milliseconds.
+    next_at: u64,
+    failed_runs: u32,
+    /// The log says that they fail.
+    logged: bool,
+}
+
+/// What a run came to, the worst last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum End {
+    /// Nothing is left to do for now.
+    Done,
+    /// The seller doesn't let the server into the folder. They have declined it or taken the grant back,
+    /// so this is no trouble that anybody has to know of.
+    Refused,
+    Failed,
+}
+
+impl Default for Histories {
+    fn default() -> Self {
+        Self::new(RUNS, ANSWER)
+    }
+}
+
+impl Histories {
+    pub(crate) fn new(runs: usize, answer: Duration) -> Self {
+        Self {
+            sellers: StdMutex::default(),
+            turns: Semaphore::new(runs),
+            answer,
+            tasks: Arc::default(),
+        }
+    }
+
+    pub(crate) fn is_under_way(&self, creator: &CreatorPubky) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers.get(creator).is_some_and(|seller| seller.under_way)
+    }
+
+    /// Lets the seller's next run begin without a pause, because they have connected again.
+    pub(crate) fn connected(&self, creator: &CreatorPubky) {
+        if let Some(seller) = lock(&self.sellers).get_mut(creator) {
+            seller.next_at = 0;
+            seller.failed_runs = 0;
+        }
+    }
+
+    /// Begins to stop all runs, for good. A step under way on an app still goes on to its end.
+    pub(crate) fn stop(&self) {
+        self.tasks.abort_all();
+    }
+
+    #[cfg(feature = "test-utils")]
+    pub(crate) async fn wait_until_done(&self) {
+        self.tasks.wait_until_empty().await;
+    }
+}
+
+/// One seller's run. It ends when this is dropped, also if its task panics or is stopped.
+pub(crate) struct Run {
+    feeds: Arc<SellerFeeds>,
+    creator: CreatorPubky,
+    end: End,
+}
+
+impl Run {
+    /// `None` while the seller has a run already, or a pause.
+    pub(crate) fn begin(feeds: &Arc<SellerFeeds>, creator: &CreatorPubky) -> Option<Self> {
+        let mut sellers = lock(&feeds.histories().sellers);
+        let seller = sellers.entry(creator.clone()).or_default();
+        if seller.under_way || feeds.host().now_ms() < seller.next_at {
+            return None;
+        }
+        seller.under_way = true;
+        Some(Self {
+            feeds: Arc::clone(feeds),
+            creator: creator.clone(),
+            end: End::Failed,
+        })
+    }
+
+    pub(crate) fn end(mut self, end: End) {
+        self.end = end;
+    }
+
+    /// Goes on with the run in a task of its own, from its first `step` on.
+    pub(crate) fn go_on(self, grant: HomeserverGrant, work: HistoryWork, step: HistoryStep) {
+        let feeds = Arc::clone(&self.feeds);
+        let histories = feeds.histories();
+        let (id, under_way) = histories.tasks.reserve();
+        let task = tokio::spawn(async move {
+            let _under_way = under_way;
+            // It ends before the task does.
+            let mut run = self;
+            let feeds = Arc::clone(&run.feeds);
+            let Ok(_turn) = feeds.histories().turns.acquire().await else {
+                return;
+            };
+            // Whatever it hasn't done by then, it did something.
+            let end = timeout(RUN, run.run(grant, work, step)).await;
+            run.end = end.unwrap_or(End::Done);
+        });
+        histories.tasks.attach(id, task.abort_handle());
+    }
+
+    async fn run(&self, grant: HomeserverGrant, work: HistoryWork, step: HistoryStep) -> End {
+        let homeserver = match open(&self.feeds, &self.creator, grant).await {
+            Ok(homeserver) => homeserver,
+            Err(end) => return end,
+        };
+        match finish(&self.feeds, &self.creator, &homeserver, work, step).await {
+            Ok(()) => homeserver.end(),
+            Err(_) => End::Failed,
+        }
+    }
+}
+
+async fn open(
+    feeds: &SellerFeeds,
+    creator: &CreatorPubky,
+    grant: HomeserverGrant,
+) -> Result<Patience, End> {
+    let seller = identity_key(creator).map_err(|_| End::Failed)?;
+    let answer = feeds.histories().answer;
+    let opened = feeds.host().homeservers().open(seller, grant);
+    match timeout(answer, opened).await {
+        Ok(Ok(homeserver)) => Ok(Patience::new(homeserver, answer)),
+        Ok(Err(TransportError::Refused(_))) => Err(End::Refused),
+        Ok(Err(_)) | Err(_) => Err(End::Failed),
+    }
+}
+
+/// Takes this `step` of the `work`, and all that follow.
+async fn finish(
+    feeds: &Arc<SellerFeeds>,
+    creator: &CreatorPubky,
+    homeserver: &Patience,
+    work: HistoryWork,
+    step: HistoryStep,
+) -> Result<(), SellerFeedError> {
+    let mut next = Some((work, step));
+    while let Some((work, step)) = next {
+        let answer = step.run(homeserver).await;
+        next = feeds.history_step(creator, work, answer).await?;
+    }
+    Ok(())
+}
+
+impl Drop for Run {
+    fn drop(&mut self) {
+        let now = self.feeds.host().now_ms();
+        let mut sellers = lock(&self.feeds.histories().sellers);
+        sellers
+            .entry(self.creator.clone())
+            .or_default()
+            .end(self.end, now);
+    }
+}
+
+impl Seller {
+    /// Tells the operators once that a seller's runs fail, and once that they don't any more.
+    fn end(&mut self, end: End, now: u64) {
+        self.under_way = false;
+        self.failed_runs = match end {
+            End::Done => 0,
+            End::Refused | End::Failed => self.failed_runs.saturating_add(1),
+        };
+        let pause = PAUSE_MS.saturating_mul(1 << self.failed_runs.min(16));
+        self.next_at = now.saturating_add(pause.min(LONGEST_PAUSE_MS));
+        if end == End::Failed && self.failed_runs >= FAILED_RUNS && !self.logged {
+            self.logged = true;
+            tracing::warn!(
+                event = "paykit_seller_history_failed",
+                "A seller's finished payments can't be kept on their Homeserver. They stay where they \
+                 are, and the server goes on trying"
+            );
+        } else if end == End::Done && self.logged {
+            self.logged = false;
+            tracing::info!(
+                event = "paykit_seller_history_works",
+                "A seller's finished payments can be kept on their Homeserver again"
+            );
+        }
+    }
+}
+
+/// A Homeserver that has a limited time for each answer. Once it has failed to give one, the run asks
+/// it for nothing more.
+struct Patience {
+    homeserver: Box<dyn HistoryHomeserver>,
+    limit: Duration,
+    /// The worst that came of its answers.
+    end: StdMutex<End>,
+}
+
+impl Patience {
+    fn new(homeserver: Box<dyn HistoryHomeserver>, limit: Duration) -> Self {
+        Self {
+            homeserver,
+            limit,
+            end: StdMutex::new(End::Done),
+        }
+    }
+
+    async fn ask<T>(
+        &self,
+        answer: BoxFuture<'_, Result<T, TransportError>>,
+    ) -> Result<T, TransportError> {
+        if self.end() == End::Failed {
+            return Err(TransportError::Timeout);
+        }
+        let answer = timeout(self.limit, answer).await;
+        let answer = answer.unwrap_or(Err(TransportError::Timeout));
+        let end = match &answer {
+            // Paykit can go on with a file that is too large.
+            Ok(_) | Err(TransportError::TooLarge(_)) => End::Done,
+            Err(TransportError::Refused(_)) => End::Refused,
+            Err(_) => End::Failed,
+        };
+        let mut worst = lock(&self.end);
+        *worst = end.max(*worst);
+        answer
+    }
+
+    fn end(&self) -> End {
+        *lock(&self.end)
+    }
+}
+
+impl HomeserverReader for Patience {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        limit_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(self.ask(self.homeserver.get(identity, path, limit_ms)))
+    }
+}
+
+impl HomeserverWriter for Patience {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(self.ask(self.homeserver.put(identity, path, bytes)))
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(self.ask(self.homeserver.delete(identity, path)))
+    }
+}
+
+impl HistoryHomeserver for Patience {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        Box::pin(self.ask(self.homeserver.list(identity, folder)))
+    }
+
+    fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        Box::pin(self.ask(self.homeserver.is_current(identity)))
+    }
+}
+
+/// Every change under these locks is a single one, so a panic leaves nothing half done.
+fn lock<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing::{Event, Level, Subscriber};
+    use tracing_subscriber::{Layer, layer::Context, prelude::*};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Levels(Arc<StdMutex<Vec<Level>>>);
+
+    impl<S: Subscriber> Layer<S> for Levels {
+        fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+            lock(&self.0).push(*event.metadata().level());
+        }
+    }
+
+    #[test]
+    fn the_pause_grows_with_each_failed_run_and_the_log_says_once_that_they_fail() {
+        use End::{Done, Failed, Refused};
+        const DAY: u64 = 24 * 60;
+        // Each run with the minutes of the pause after it, and what the log says about it.
+        let runs: [(End, u64, &[Level]); 20] = [
+            (Done, 10, &[]),
+            (Failed, 20, &[]),
+            (Done, 10, &[]),
+            (Failed, 20, &[]),
+            (Failed, 40, &[]),
+            (Failed, 80, &[]),
+            (Failed, 160, &[]),
+            (Failed, 320, &[Level::WARN]),
+            (Failed, 640, &[]),
+            (Failed, 1_280, &[]),
+            (Failed, DAY, &[]),
+            (Refused, DAY, &[]),
+            (Done, 10, &[Level::INFO]),
+            // A seller who has declined it, and later has other trouble.
+            (Refused, 20, &[]),
+            (Refused, 40, &[]),
+            (Refused, 80, &[]),
+            (Refused, 160, &[]),
+            (Refused, 320, &[]),
+            (Failed, 640, &[Level::WARN]),
+            (Done, 10, &[Level::INFO]),
+        ];
+        let levels = Levels::default();
+        let subscriber = tracing_subscriber::registry().with(levels.clone());
+        tracing::subscriber::with_default(subscriber, || {
+            let mut seller = Seller::default();
+            let now = 1_000;
+            for (at, (end, minutes, logged)) in runs.into_iter().enumerate() {
+                seller.under_way = true;
+                seller.end(end, now);
+                assert!(!seller.under_way);
+                assert_eq!(seller.next_at - now, minutes * 60_000, "run {at}");
+                assert_eq!(std::mem::take(&mut *lock(&levels.0)), logged, "run {at}");
+            }
+            for _ in 0..100 {
+                seller.end(Failed, now);
+            }
+            assert_eq!(seller.next_at - now, DAY * 60_000);
+        });
+    }
 }

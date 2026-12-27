@@ -59,6 +59,7 @@ use pubky_dispatch_signer::{
     AppStanding, CertChange, Protocol, Protocols, ScopeDef, Signer, UserConfirmed,
 };
 use sqlx::{Executor, PgPool};
+use tokio::sync::Notify;
 use url::Url;
 use uuid::Uuid;
 
@@ -454,6 +455,23 @@ signed_burst = 5000
             .unwrap();
     }
 
+    /// The seller's Dispatch has lost their account for good, and they go on at another one.
+    pub async fn go_on_elsewhere(&self, seller: &mut SellerWallet) {
+        self.lose_account(seller, true).await;
+        let origin = seller.origin.replace("https://", "https://next-");
+        self.dispatch
+            .add_dispatch(&origin, &[&seller.identity])
+            .await
+            .unwrap();
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let declared = Box::pin(seller.signer.declare_provider_loss(&origin, confirmed));
+        declared.await.unwrap();
+        Box::pin(seller.signer.end_staged_admission())
+            .await
+            .unwrap();
+        seller.origin = origin;
+    }
+
     /// Connects a seller with a link for whoever approves it.
     pub async fn connect(&self, seller: &mut SellerWallet) {
         let mut setup = self.begin(None).await;
@@ -841,6 +859,26 @@ pub fn stored_account(account: &Account) -> BitcoinAccount {
         xpub: Xpub::decode(&account.xpub).unwrap().to_string().into(),
         account_index: account.index,
     }
+}
+
+/// Begins work on the app that nobody waits for, and that ends when it is told to go on.
+pub async fn occupy(feeds: &Arc<SellerFeeds>, seller: &SellerWallet) -> Arc<Notify> {
+    let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let work = feeds.with(&seller.creator, {
+        let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
+        move |_| {
+            Box::pin(async move {
+                started.notify_one();
+                go_on.notified().await;
+                Ok(())
+            })
+        }
+    });
+    tokio::select! {
+        _ = work => panic!("the work can't end yet"),
+        () = started.notified() => {}
+    }
+    go_on
 }
 
 /// Waits for something that nobody holds up.

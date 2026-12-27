@@ -231,6 +231,10 @@ impl SellerAppHost {
         &self.env.homeserver
     }
 
+    pub(crate) fn homeservers(&self) -> &Arc<dyn SellerHomeservers> {
+        &self.env.homeservers
+    }
+
     /// Joins with an accepted approval, or takes the certificate of a renewed one, and reads
     /// the app's feed. Returns the app, and whether that read left nothing waiting, as [`read`]
     /// says. It still has to be [`SellerApps::connected`].

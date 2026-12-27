@@ -10,7 +10,8 @@ use std::{
 };
 
 use paykit_sdk_v02::{
-    PayeeActivity, PayeeStatus, Paykit, PeerWork, RequestDestination, StepAnswer, StepAsk,
+    HistoryStep, HistoryStepAnswer, HistoryWork, PayeeActivity, PayeeStatus, Paykit, PeerWork,
+    RequestDestination, StepAnswer, StepAsk,
 };
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, ParkReason, WaitPace, Woken},
@@ -32,6 +33,7 @@ use crate::{
     runtime::{Runtime, TaskRegistry},
     seller_addresses::{MARGIN, NextAddress},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
+    seller_history::{End, Histories, Run},
     seller_lookup::{Outcome, answer, look_up},
     seller_orders::{cancel_ended, note_second_payments, note_sent, owed_next},
     seller_payments::usdt_transfer,
@@ -194,6 +196,7 @@ pub struct SellerFeeds {
     host: SellerAppHost,
     seats: StdMutex<HashMap<CreatorPubky, Arc<Seat>>>,
     sendings: Sendings,
+    histories: Histories,
     /// The apps that could do nothing the last time. It isn't stored, so another version still serves
     /// them.
     unusable: StdMutex<HashMap<Uuid, Noted>>,
@@ -214,6 +217,7 @@ impl SellerFeeds {
             host,
             seats: StdMutex::default(),
             sendings: Sendings::default(),
+            histories: Histories::default(),
             unusable: StdMutex::default(),
             full: StdMutex::default(),
             work: Arc::default(),
@@ -241,8 +245,21 @@ impl SellerFeeds {
         self.with_runtime(runtime)
     }
 
+    /// Works on the finished payments of only so many sellers at once, whose Homeservers have this long
+    /// for an answer.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub fn with_histories_for_test(mut self, at_once: usize, answer: Duration) -> Self {
+        self.histories = Histories::new(at_once, answer);
+        self
+    }
+
     pub fn host(&self) -> &SellerAppHost {
         &self.host
+    }
+
+    pub(crate) fn histories(&self) -> &Histories {
+        &self.histories
     }
 
     /// Runs `work` on the seller's app, which is loaded first if it isn't open. One caller at
@@ -442,6 +459,76 @@ impl SellerFeeds {
         self.sendings.wait_until_done().await;
     }
 
+    /// Begins to keep the seller's finished payments on their own Homeserver. Does nothing if the last
+    /// time is not long ago, or if the seller hasn't let the server into the folder.
+    ///
+    /// Whoever waits for the app meanwhile waits for one look at what there is to do. It can't be left
+    /// for the next read, which comes a day later if the seller is quiet.
+    async fn begin_history(self: &Arc<Self>, creator: &CreatorPubky, seat: &mut Option<OpenApp>) {
+        let Some(app) = seat.as_ref().map(|app| app.id) else {
+            return;
+        };
+        let Some(run) = Run::begin(self, creator) else {
+            return;
+        };
+        let Ok(Some(grant)) = self.host.apps().homeserver_grant(app, creator).await else {
+            return run.end(End::Done);
+        };
+        let first = self.step_history(creator, seat, HistoryWork::idle(), None);
+        match first.await {
+            Ok(Some((work, step))) => run.go_on(grant, work, step),
+            Ok(None) => run.end(End::Done),
+            Err(_) => run.end(End::Failed),
+        }
+    }
+
+    /// Goes on with `work` after an `answer`, once nobody else needs the app. Returns the next step.
+    pub(crate) async fn history_step(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        work: HistoryWork,
+        answer: HistoryStepAnswer,
+    ) -> Result<Option<(HistoryWork, HistoryStep)>, SellerFeedError> {
+        let seat = self.free_seat(creator).await;
+        self.work_on(seat, creator, move |feeds, creator, seat| {
+            Box::pin(async move {
+                // An app that has been closed knows nothing of it. The next run begins again.
+                if seat.is_none() {
+                    return Ok(None);
+                }
+                let step = feeds.step_history(creator, seat, work, Some(answer));
+                step.await
+            })
+        })
+        .await
+    }
+
+    async fn step_history(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+        mut work: HistoryWork,
+        answer: Option<HistoryStepAnswer>,
+    ) -> Result<Option<(HistoryWork, HistoryStep)>, SellerFeedError> {
+        let step = self.use_app(creator, seat, |app| {
+            Box::pin(async move {
+                if let Some(answer) = answer {
+                    app.paykit.finish_history_step(&mut work, answer).await?;
+                }
+                let next = app.paykit.next_history_step(&mut work).await?;
+                Ok(next.map(|step| (work, step)))
+            })
+        });
+        step.await
+    }
+
+    /// Waits until everything was tried at the sellers' Homeservers that has begun so far.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn wait_until_kept(&self) {
+        self.histories.wait_until_done().await;
+    }
+
     /// Joins with an accepted approval, or takes a renewed certificate. A failure is the app's own
     /// [`SellerFeedError::App`], also when the seller has to connect again.
     pub async fn connect(self: &Arc<Self>, id: Uuid) -> Result<(), SellerFeedError> {
@@ -452,6 +539,9 @@ impl SellerFeeds {
                 // Two openings of one app would shut each other out.
                 *seat = None;
                 let connected = Box::pin(feeds.take_over(creator, id)).await;
+                if connected.is_ok() {
+                    feeds.histories.connected(creator);
+                }
                 feeds.note_usable(creator, id, &connected, true);
                 if connected.is_ok() {
                     // They can have another Dispatch now. The next order finds out whether it has room.
@@ -694,14 +784,30 @@ impl SellerFeeds {
         Ok((finished, wait))
     }
 
+    /// Like [`Self::read_app`], for a read that nobody waits for. Once that was all of the feed, there
+    /// is time for the seller's finished payments.
+    async fn read_with_time(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        seat: &mut Option<OpenApp>,
+    ) -> Result<(bool, FeedWait), SellerFeedError> {
+        let read = self.read_app(creator, seat).await;
+        if let Ok((true, _)) = read {
+            self.begin_history(creator, seat).await;
+        }
+        read
+    }
+
     /// Like [`Self::read`], but leaves the app open only if it was so before, or isn't done yet. It is
     /// closed then once nobody has used it for a while.
     async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
         self.on_seat_to_read(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let was_open = seat.is_some();
-                let read = feeds.read_app(creator, seat).await;
-                if !was_open && seat.as_ref().is_some_and(OpenApp::is_done) {
+                let read = feeds.read_with_time(creator, seat).await;
+                let is_done = seat.as_ref().is_some_and(OpenApp::is_done)
+                    && !feeds.histories.is_under_way(creator);
+                if !was_open && is_done {
                     *seat = None;
                 }
                 read.map(|_| ())
@@ -745,7 +851,10 @@ impl SellerFeeds {
         let mut pace = WaitPace::new();
         let mut trouble = Trouble::default();
         loop {
-            let read = self.read(creator).await;
+            let read = self.on_seat_to_read(creator, |feeds, creator, seat| {
+                Box::pin(feeds.read_with_time(creator, seat))
+            });
+            let read = read.await;
             if let Err(SellerFeedError::ReconnectRequired) = read {
                 break;
             }
@@ -867,6 +976,7 @@ impl SellerFeeds {
     /// before.
     pub(crate) async fn settle(&self) {
         self.sendings.stop();
+        self.histories.stop();
         self.work.wait_until_empty().await;
     }
 

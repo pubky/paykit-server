@@ -566,8 +566,6 @@ impl SellerApps {
     }
 
     /// The grant that is kept with an app.
-    #[cfg(feature = "test-utils")]
-    #[doc(hidden)]
     pub async fn homeserver_grant(
         &self,
         id: Uuid,

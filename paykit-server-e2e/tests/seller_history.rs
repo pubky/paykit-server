@@ -1,0 +1,440 @@
+//! Keeping the sellers' finished payments on their own Homeservers, without anybody waiting for one.
+#![recursion_limit = "256"]
+
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use histories::{Door, History, OwnHomeservers, Trouble, begin_history, grant, until};
+use orders::{HOUR, Orders, market, references, shop_order};
+use paykit_server::seller_feeds::SellerFeeds;
+use running::Running;
+use sellers::{SellerWallet, World, occupy, run};
+use tokio::time::timeout;
+
+mod common;
+#[path = "fixtures/histories.rs"]
+mod histories;
+#[path = "fixtures/orders.rs"]
+mod orders;
+#[path = "fixtures/running.rs"]
+mod running;
+#[path = "fixtures/sellers.rs"]
+mod sellers;
+
+const MINUTE_MS: u64 = 60_000;
+/// The pause after a run that has done everything. It doubles with each one that fails.
+const PAUSE_MS: u64 = 10 * MINUTE_MS;
+/// More sellers than a test has.
+const ALL: usize = 100;
+/// Longer than any test waits for a Homeserver.
+const LONG: Duration = Duration::from_secs(600);
+const SHORT: Duration = Duration::from_millis(300);
+/// What nobody has to wait for is there much sooner.
+const SOON: Duration = Duration::from_secs(20);
+
+/// The server, with the sellers' own Homeservers.
+struct Keeper {
+    feeds: Arc<SellerFeeds>,
+    homeservers: Arc<OwnHomeservers>,
+}
+
+impl Keeper {
+    /// The world's server is this one from now on. It is at the Homeservers of so many sellers at
+    /// once, and each has this long for an answer.
+    fn begin(world: &mut World, at_once: usize, answer: Duration) -> Self {
+        let homeservers = OwnHomeservers::new(world);
+        let keeper = Self::with(world, &homeservers, at_once, answer);
+        world.setups.feeds = Arc::clone(&keeper.feeds);
+        keeper
+    }
+
+    fn with(
+        world: &World,
+        homeservers: &Arc<OwnHomeservers>,
+        at_once: usize,
+        answer: Duration,
+    ) -> Self {
+        let host = world.host_keeping(Arc::new(Door(Arc::clone(homeservers))));
+        let feeds = SellerFeeds::new(host).with_histories_for_test(at_once, answer);
+        Self {
+            feeds: Arc::new(feeds),
+            homeservers: Arc::clone(homeservers),
+        }
+    }
+
+    /// A connected seller, some of whose payments have moved. The server hasn't looked yet.
+    async fn seller(&self, world: &World, name: &str, account: u32) -> (SellerWallet, History) {
+        let mut seller = world.seller(name, account).await;
+        world.connect(&mut seller).await;
+        let history = begin_history(world, &self.feeds, &seller).await;
+        grant(self.feeds.host(), &seller).await;
+        (seller, history)
+    }
+
+    /// Reads every seller's feed, as the server does once a day.
+    async fn read_all(&self, world: &World) {
+        let_a_day_pass(world).await;
+        self.feeds.read_quiet_sellers().await.unwrap();
+    }
+
+    /// The same, until everything is done at the Homeservers that began with it.
+    async fn read_all_and_keep(&self, world: &World) {
+        self.read_all(world).await;
+        let kept = timeout(SOON, self.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeservers");
+    }
+}
+
+/// Makes the last read of every feed a day old.
+async fn let_a_day_pass(world: &World) {
+    sqlx::query("UPDATE seller_apps SET read_at = read_at - INTERVAL '1 day'")
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+}
+
+#[test]
+fn a_history_is_read_once_the_seller_allows_it_and_then_left_alone() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        // Nothing has moved yet.
+        grant(keeper.feeds.host(), &seller).await;
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(&seller), 0);
+
+        // An approval from before the server kept grants.
+        sqlx::query("UPDATE seller_apps SET homeserver_grant_envelope = NULL")
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+        let history = begin_history(&world, &keeper.feeds, &seller).await;
+        world.dispatch.advance_ms(PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(&seller), 0);
+
+        grant(keeper.feeds.host(), &seller).await;
+        world.dispatch.advance_ms(PAUSE_MS);
+        for _ in 0..3 {
+            keeper.read_all_and_keep(&world).await;
+            assert_eq!(keeper.homeservers.visits(&seller), 1);
+            assert_eq!(keeper.homeservers.reads(&seller, &history), [1, 1]);
+            world.dispatch.advance_ms(PAUSE_MS);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_server_comes_only_after_it_has_read_the_whole_feed() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (seller, history) = keeper.seller(&world, "seller", 0).await;
+        world.dispatch.unreachable("GET", "/feed");
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_eq!(keeper.homeservers.visits(&seller), 0);
+        world.lose_account(&seller, true).await;
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(&seller), 0);
+
+        world.lose_account(&seller, false).await;
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(&seller), 1);
+        assert_eq!(keeper.homeservers.reads(&seller, &history), [1, 1]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_homeserver_that_fails_is_tried_less_and_less_often() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, SHORT);
+        let troubles = [Trouble::Away, Trouble::Silent, Trouble::NoSession];
+        for (account, trouble) in (0..).zip(troubles) {
+            let name = format!("seller-{account}");
+            let (seller, history) = keeper.seller(&world, &name, account).await;
+            let visits = || keeper.homeservers.visits(&seller);
+            keeper.homeservers.set(&seller, Some(trouble));
+            keeper.read_all_and_keep(&world).await;
+            assert_eq!(visits(), 1, "{trouble:?}");
+            for tries in 1..4 {
+                world.dispatch.advance_ms((PAUSE_MS << tries) - 1);
+                keeper.read_all_and_keep(&world).await;
+                assert_eq!(visits(), tries, "{trouble:?}");
+                world.dispatch.advance_ms(1);
+                keeper.read_all_and_keep(&world).await;
+                assert_eq!(visits(), tries + 1, "{trouble:?}");
+            }
+
+            let before = keeper.homeservers.reads(&seller, &history);
+            keeper.homeservers.set(&seller, None);
+            world.dispatch.advance_ms(PAUSE_MS << 4);
+            keeper.read_all_and_keep(&world).await;
+            let after = keeper.homeservers.reads(&seller, &history);
+            assert_eq!(after, [before[0] + 1, 1], "{trouble:?}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_has_moved_is_looked_for_again_after_the_usual_pause() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (seller, history) = keeper.seller(&world, "seller", 0).await;
+        keeper.homeservers.set(&seller, Some(Trouble::Left));
+        keeper.read_all_and_keep(&world).await;
+        // What the one before has says nothing.
+        assert_eq!(keeper.homeservers.reads(&seller, &history), [1, 0]);
+
+        keeper.homeservers.set(&seller, None);
+        world.dispatch.advance_ms(PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(&seller), 2);
+        assert_eq!(keeper.homeservers.reads(&seller, &history), [2, 1]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_seller_who_lets_nobody_in_is_asked_again_once_they_have_connected_again() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        for (account, trouble) in (0..).zip([Trouble::NoGrant, Trouble::NoFolder]) {
+            let name = format!("seller-{account}");
+            let (mut seller, history) = keeper.seller(&world, &name, account).await;
+            keeper.homeservers.set(&seller, Some(trouble));
+            keeper.read_all_and_keep(&world).await;
+            assert_eq!(keeper.homeservers.visits(&seller), 1, "{trouble:?}");
+            let refused = keeper.homeservers.reads(&seller, &history);
+
+            keeper.homeservers.set(&seller, None);
+            world.dispatch.advance_ms(MINUTE_MS);
+            keeper.read_all_and_keep(&world).await;
+            assert_eq!(keeper.homeservers.visits(&seller), 1, "{trouble:?}");
+            world.connect_again(&mut seller).await;
+            grant(keeper.feeds.host(), &seller).await;
+            keeper.read_all_and_keep(&world).await;
+            assert_eq!(keeper.homeservers.visits(&seller), 2, "{trouble:?}");
+            let read = keeper.homeservers.reads(&seller, &history);
+            assert_eq!(read, [refused[0] + 1, 1], "{trouble:?}");
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_goes_out_while_the_sellers_homeserver_is_silent() {
+    run(async |mut world| {
+        let (seller, mut buyer, _) = market(&world).await;
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let history = begin_history(&world, &keeper.feeds, &seller).await;
+        grant(keeper.feeds.host(), &seller).await;
+        keeper.homeservers.set(&seller, Some(Trouble::Silent));
+        keeper.read_all(&world).await;
+        keeper.homeservers.until(1).await;
+
+        let orders = Orders::new(Arc::clone(&keeper.feeds));
+        let sold = async {
+            shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+            orders.send(&seller.creator).await.unwrap();
+        };
+        assert!(timeout(SOON, sold).await.is_ok(), "the order goes out");
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        assert_eq!(keeper.homeservers.now(), 1);
+
+        // Then the server goes on from where it was.
+        keeper.homeservers.set(&seller, None);
+        keeper.homeservers.until(0).await;
+        assert_eq!(keeper.homeservers.visits(&seller), 1);
+        assert_eq!(keeper.homeservers.reads(&seller, &history), [1, 1]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_run_begins_also_while_somebody_waits_for_the_app() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (seller, history) = keeper.seller(&world, "seller", 0).await;
+        let go_on = occupy(&keeper.feeds, &seller).await;
+        let next = async {
+            // By then the read waits for the app, and this comes after it.
+            tokio::time::sleep(SHORT).await;
+            let next = keeper
+                .feeds
+                .with(&seller.creator, |_| Box::pin(async { Ok(()) }));
+            let go_on = async {
+                tokio::time::sleep(SHORT).await;
+                go_on.notify_one();
+            };
+            tokio::join!(next, go_on).0.unwrap();
+        };
+        tokio::join!(keeper.read_all_and_keep(&world), next);
+        assert_eq!(keeper.homeservers.visits(&seller), 1);
+        assert_eq!(keeper.homeservers.reads(&seller, &history), [1, 1]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_next_step_waits_until_nobody_needs_the_app() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (seller, history) = keeper.seller(&world, "seller", 0).await;
+        let homeservers = &keeper.homeservers;
+        homeservers.set(&seller, Some(Trouble::Silent));
+        keeper.read_all(&world).await;
+        homeservers.until(1).await;
+
+        let go_on = occupy(&keeper.feeds, &seller).await;
+        let pages = Arc::new(AtomicU64::new(u64::MAX));
+        let next = keeper.feeds.with(&seller.creator, {
+            let (pages, read) = (Arc::clone(&pages), homeservers.reader(&seller, &history));
+            move |_| {
+                Box::pin(async move {
+                    pages.store(read()[1], Ordering::SeqCst);
+                    Ok(())
+                })
+            }
+        });
+        let answers = async {
+            homeservers.set(&seller, None);
+            until("the first step is answered", || {
+                homeservers.reads(&seller, &history)[0] == 1
+            })
+            .await;
+            tokio::time::sleep(SHORT).await;
+            assert_eq!(homeservers.reads(&seller, &history), [1, 0]);
+            go_on.notify_one();
+        };
+        tokio::join!(next, answers).0.unwrap();
+        assert_eq!(pages.load(Ordering::SeqCst), 0, "the step comes last");
+        homeservers.until(0).await;
+        assert_eq!(homeservers.reads(&seller, &history), [1, 1]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_step_ends_with_its_server_and_the_next_one_begins_again() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (seller, history) = keeper.seller(&world, "seller", 0).await;
+        let homeservers = &keeper.homeservers;
+        homeservers.set(&seller, Some(Trouble::Silent));
+        let start = async || {
+            let_a_day_pass(&world).await;
+            let host = world.host_keeping(Arc::new(Door(Arc::clone(homeservers))));
+            let config = world.config();
+            Running::start_for(&world, Arc::<running::Chain>::default(), config, host).await
+        };
+        let server = start().await;
+        homeservers.until(1).await;
+        let stopped = timeout(SOON, server.stop()).await;
+        assert!(stopped.is_ok(), "the server stops");
+        homeservers.until(0).await;
+        assert_eq!(homeservers.reads(&seller, &history), [0, 0]);
+
+        homeservers.set(&seller, None);
+        let server = start().await;
+        until("the index is read", || {
+            homeservers.reads(&seller, &history) == [1, 1]
+        })
+        .await;
+        server.stop().await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_server_goes_on_with_no_step_once_another_one_has_the_app() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, ALL, LONG);
+        let (seller, history) = keeper.seller(&world, "seller", 0).await;
+        let homeservers = &keeper.homeservers;
+        homeservers.set(&seller, Some(Trouble::Silent));
+        keeper.read_all(&world).await;
+        homeservers.until(1).await;
+        let later = Keeper::with(&world, homeservers, ALL, LONG);
+        later.read_all(&world).await;
+        homeservers.until(2).await;
+
+        homeservers.set(&seller, None);
+        for keeper in [&keeper, &later] {
+            let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
+            assert!(kept.is_ok(), "both servers are done");
+        }
+        // Only the later one has asked for the page.
+        assert_eq!(homeservers.reads(&seller, &history), [2, 1]);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn silent_homeservers_hold_up_nobody_else() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, 64, LONG);
+        let mut sellers = Vec::new();
+        for account in 0..50 {
+            let name = format!("seller-{account}");
+            let (seller, history) = keeper.seller(&world, &name, account).await;
+            let is_silent = account % 10 != 9;
+            keeper
+                .homeservers
+                .set(&seller, is_silent.then_some(Trouble::Silent));
+            sellers.push((is_silent, seller, history));
+        }
+        keeper.read_all(&world).await;
+        for (_, seller, history) in sellers.iter().filter(|(is_silent, ..)| !is_silent) {
+            until("the history of a seller who isn't silent is read", || {
+                keeper.homeservers.reads(seller, history) == [1, 1]
+            })
+            .await;
+        }
+        keeper.homeservers.until(45).await;
+        for (is_silent, seller, history) in &sellers {
+            assert_eq!(keeper.homeservers.visits(seller), 1);
+            let read = u64::from(!is_silent);
+            assert_eq!(keeper.homeservers.reads(seller, history), [read; 2]);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_server_is_at_a_few_homeservers_at_once_and_every_seller_gets_a_turn() {
+    run(async |mut world| {
+        let keeper = Keeper::begin(&mut world, 2, LONG);
+        let mut sellers = Vec::new();
+        for account in 0..5 {
+            let name = format!("seller-{account}");
+            let (seller, history) = keeper.seller(&world, &name, account).await;
+            keeper.homeservers.set(&seller, Some(Trouble::Silent));
+            sellers.push((seller, history));
+        }
+        keeper.read_all(&world).await;
+        keeper.homeservers.until(2).await;
+        tokio::time::sleep(SHORT).await;
+        assert_eq!(keeper.homeservers.now(), 2);
+
+        for (seller, _) in &sellers {
+            keeper.homeservers.set(seller, None);
+        }
+        let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "every seller gets a turn");
+        assert_eq!(keeper.homeservers.most(), 2);
+        for (seller, history) in &sellers {
+            assert_eq!(keeper.homeservers.visits(seller), 1);
+            assert_eq!(keeper.homeservers.reads(seller, history), [1, 1]);
+        }
+        world.database.cleanup().await;
+    });
+}

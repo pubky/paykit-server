@@ -189,8 +189,8 @@ impl SellerSetups {
         Ok(setup.approved_by.clone())
     }
 
-    /// Keeps the grant for the seller's Homeserver with the key that it names, so that the seller
-    /// needn't approve again once the server writes there. Nothing uses the two yet.
+    /// Keeps the grant for the seller's Homeserver with the key that it names. With both, the server
+    /// keeps their finished payments there.
     ///
     /// Bitkit posts the grant last, and may fail to. So nobody waits for it, and the seller is
     /// connected without it.

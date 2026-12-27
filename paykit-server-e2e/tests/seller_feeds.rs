@@ -29,7 +29,7 @@ use pubky_dispatch_client::{
     transport::{BoxFuture, TransportError},
 };
 use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
-use sellers::{SellerWallet, WAIT, World, as_time_passes, run, soon, until_held_back};
+use sellers::{SellerWallet, WAIT, World, as_time_passes, occupy, run, soon, until_held_back};
 use sqlx::Executor as _;
 use tokio::sync::Notify;
 use uuid::Uuid;
@@ -95,26 +95,6 @@ fn an_app_stays_open_until_it_is_idle() {
         assert_ne!(opening(&world).await, first);
         world.database.cleanup().await;
     });
-}
-
-/// Begins work on the app that nobody waits for, and that ends when it is told to go on.
-async fn occupy(feeds: &Arc<SellerFeeds>, seller: &SellerWallet) -> Arc<Notify> {
-    let (started, go_on) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let work = feeds.with(&seller.creator, {
-        let (started, go_on) = (Arc::clone(&started), Arc::clone(&go_on));
-        move |_| {
-            Box::pin(async move {
-                started.notify_one();
-                go_on.notified().await;
-                Ok(())
-            })
-        }
-    });
-    tokio::select! {
-        _ = work => panic!("the work can't end yet"),
-        () = started.notified() => {}
-    }
-    go_on
 }
 
 #[test]
