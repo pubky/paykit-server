@@ -580,8 +580,7 @@ impl SellerFeeds {
         self: &Arc<Self>,
         creator: &CreatorPubky,
     ) -> Result<(bool, FeedWait), SellerFeedError> {
-        self.dispatch_answers(creator).await?;
-        self.on_seat(creator, |feeds, creator, seat| {
+        self.on_seat_to_read(creator, |feeds, creator, seat| {
             Box::pin(feeds.read_app(creator, seat))
         })
         .await
@@ -698,8 +697,7 @@ impl SellerFeeds {
     /// Like [`Self::read`], but leaves the app open only if it was so before, or isn't done yet. It is
     /// closed then once nobody has used it for a while.
     async fn read_quiet(self: &Arc<Self>, creator: &CreatorPubky) -> Result<(), SellerFeedError> {
-        self.dispatch_answers(creator).await?;
-        self.on_seat(creator, |feeds, creator, seat| {
+        self.on_seat_to_read(creator, |feeds, creator, seat| {
             Box::pin(async move {
                 let was_open = seat.is_some();
                 let read = feeds.read_app(creator, seat).await;
@@ -1086,6 +1084,36 @@ impl SellerFeeds {
         self.work_on(seat, creator, work).await
     }
 
+    /// Like [`Self::on_seat`], for `work` that reads the feed, once the seller's Dispatch answers, see
+    /// [`Self::dispatch_answers`]. If somebody finds out that it doesn't while this waits for the app,
+    /// this fails instead of asking again with the app.
+    async fn on_seat_to_read<T, W>(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        work: W,
+    ) -> Result<T, SellerFeedError>
+    where
+        T: Send + 'static,
+        W: for<'a> FnOnce(
+                &'a Arc<Self>,
+                &'a CreatorPubky,
+                &'a mut Option<OpenApp>,
+            ) -> BoxFuture<'a, Result<T, SellerFeedError>>
+            + Send
+            + 'static,
+    {
+        self.dispatch_answers(creator).await?;
+        // Not every read needs its answer.
+        let answered = self.check_answers(creator).is_ok();
+        self.on_seat(creator, move |feeds, creator, seat| {
+            if answered && let Err(error) = feeds.check_answers(creator) {
+                return Box::pin(async { Err(error.into()) });
+            }
+            work(feeds, creator, seat)
+        })
+        .await
+    }
+
     /// Like [`Self::on_seat`], with the app's `seat` taken already.
     async fn work_on<T, W>(
         self: &Arc<Self>,
@@ -1165,6 +1193,13 @@ impl SellerFeeds {
             }
             tokio::time::sleep(LET_OTHERS_GO).await;
         }
+    }
+
+    /// Waits until somebody waits for the seller's app, which is in use.
+    #[cfg(feature = "test-utils")]
+    #[doc(hidden)]
+    pub async fn wait_until_needed(&self, creator: &CreatorPubky) {
+        self.until_needed(creator).await;
     }
 
     /// Ends once somebody else waits for the seller's app, which is in use, or once the server stops.

@@ -13,7 +13,7 @@ use orders::{
     AMOUNT, HOUR, Orders, Payment, ask, assert_order, market, now, order, owed, pass_pause, pay,
     receipted, receipts, references, shop, shop_order, shop_status, wait_for,
 };
-use paykit_sdk_v02::{RequestStatus, ResendSelection};
+use paykit_sdk_v02::{PaykitError, RequestStatus, ResendSelection};
 use paykit_server::{
     application::marketplace_preparation::PrepareMarketplaceRequest,
     config::BitcoinNetwork,
@@ -21,11 +21,15 @@ use paykit_server::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, parse_reader},
     },
+    seller_app::SellerAppError,
     seller_connections::seller_preparation,
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
 };
-use pubky_dispatch_client::app::Delivery;
+use pubky_dispatch_client::{
+    app::{AppError, Delivery},
+    transport::TransportError,
+};
 use sellers::{Buyer, SellerWallet, World, at_once, run, soon};
 use silent_dispatch::SilentDispatch;
 use uuid::Uuid;
@@ -857,8 +861,9 @@ async fn try_behind_an_order(
     let tried = async {
         way.until_waiting().await;
         let give_up = async {
-            // The retry waits for the app by then.
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            // The retry waits for the app then.
+            let waits = orders.feeds().wait_until_needed(&seller.creator);
+            soon("the retry", waits).await;
             way.give_up();
         };
         tokio::join!(soon("a retry", retry), give_up).0
@@ -866,6 +871,16 @@ async fn try_behind_an_order(
     let (sent, tried) = tokio::join!(soon("an order", sent), tried);
     sent.unwrap();
     tried
+}
+
+/// Whether a request to the seller's Dispatch took too long.
+fn is_timeout(tried: &Result<(), SellerFeedError>) -> bool {
+    matches!(
+        tried,
+        Err(SellerFeedError::App(SellerAppError::Paykit(
+            PaykitError::Client(AppError::Transport(TransportError::Timeout))
+        )))
+    )
 }
 
 #[test]
@@ -883,7 +898,7 @@ fn a_request_that_waited_for_an_order_does_not_ask_a_silent_dispatch_again() {
 
         let retry = SellerOrders::send_again(&orders, creator, waiting);
         let tried = try_behind_an_order(&world, &way, &seller, &buyer, &orders, retry).await;
-        assert!(tried.is_err());
+        assert!(is_timeout(&tried), "{tried:?}");
         world.database.cleanup().await;
     });
 }
@@ -902,7 +917,7 @@ fn a_cancellation_that_waited_for_an_order_does_not_ask_a_silent_dispatch_again(
 
         let retry = SellerOrders::give(&orders, creator);
         let tried = try_behind_an_order(&world, &way, &seller, &buyer, &orders, retry).await;
-        assert!(tried.is_err());
+        assert!(is_timeout(&tried), "{tried:?}");
         assert_eq!(owed(&world, id).await.as_deref(), Some("closing"));
         world.database.cleanup().await;
     });
