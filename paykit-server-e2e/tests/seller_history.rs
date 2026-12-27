@@ -680,6 +680,10 @@ impl Paid {
     /// Homeserver.
     async fn give_and_keep(&self) {
         self.orders.give(&self.seller.creator).await.unwrap();
+        self.wait_until_kept().await;
+    }
+
+    async fn wait_until_kept(&self) {
         let kept = timeout(SOON, self.keeper.feeds.wait_until_kept()).await;
         assert!(kept.is_ok(), "the server is done at the Homeserver");
     }
@@ -1078,6 +1082,35 @@ fn an_order_that_paykit_has_refused_keeps_its_pause() {
         pass_pause(&world).await;
         paid.orders.give(creator).await.unwrap();
         assert_eq!(refusals(&world).await, 4);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_is_paid_soon_after_a_run_that_began_with_an_earlier_app() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let homeservers = Arc::clone(&paid.keeper.homeservers);
+        homeservers.set(&paid.seller, Some(Trouble::Silent));
+        paid.keeper.read_all(&world).await;
+        homeservers.until(1).await;
+
+        let link = paid.replace_the_app(&world).await;
+        paid.seller.grant(&link).await;
+        wait_for_grant(&world, &link).await;
+        fail_often(&world).await;
+        let creator = &paid.seller.creator;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+        assert_eq!(homeservers.visits(&paid.seller), 1);
+
+        homeservers.set(&paid.seller, None);
+        paid.wait_until_kept().await;
+        assert_eq!(homeservers.visits(&paid.seller), 2);
+        paid.orders.give(creator).await.unwrap();
+        assert!(seen(&world, creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
         world.database.cleanup().await;
     });
 }

@@ -157,6 +157,15 @@ impl Histories {
             .is_some_and(|seller| seller.awaited && !seller.under_way)
     }
 
+    /// Whether an order waits for a run of the seller that nothing holds up: the last one began before
+    /// they connected again, or gave a new grant.
+    fn is_overdue(&self, creator: &CreatorPubky) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers
+            .get(creator)
+            .is_some_and(|seller| seller.awaited && !seller.under_way && seller.next_at == 0)
+    }
+
     /// Whether this `app` of the seller knows all that it can learn from their files. What it lacks
     /// then is in none, or the seller doesn't let the server read it.
     pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid, now: u64) -> bool {
@@ -250,13 +259,18 @@ impl Run {
             let _under_way = under_way;
             // It ends before the task does.
             let run = self;
-            let feeds = Arc::clone(&run.feeds);
-            let Ok(_turn) = feeds.histories().turns.acquire().await else {
+            let (feeds, creator) = (Arc::clone(&run.feeds), run.creator.clone());
+            let Ok(turn) = feeds.histories().turns.acquire().await else {
                 return;
             };
             match run.run(work, step).await {
                 End::Done => run.done().await,
                 end => run.end(end),
+            }
+            drop(turn);
+            if feeds.histories().is_overdue(&creator) {
+                // Nobody could begin it while this one was under way.
+                feeds.read_in_turn(&creator).await;
             }
         });
         histories.tasks.attach(id, task.abort_handle());
