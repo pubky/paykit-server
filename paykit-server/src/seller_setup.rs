@@ -209,11 +209,15 @@ impl SellerSetups {
                 {
                     let apps = feeds.host().apps();
                     let kept = apps.keep_grant(app, &creator, certified_at, &grant).await;
-                    if kept.is_ok() {
-                        feeds.histories().granted(&creator);
+                    if let Ok(kept) = kept {
+                        if kept {
+                            feeds.histories().granted(&creator);
+                        }
                         let _ = relay.acknowledge_grant(&link).await;
-                        // Otherwise a quiet seller's files are read a day later.
-                        feeds.read_in_turn(&creator).await;
+                        if kept {
+                            // Otherwise a quiet seller's files are read a day later.
+                            feeds.read_in_turn(&creator).await;
+                        }
                         return;
                     }
                 }

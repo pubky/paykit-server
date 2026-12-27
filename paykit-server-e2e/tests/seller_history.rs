@@ -30,7 +30,7 @@ use paykit_server::{
 };
 use pubky_dispatch_core::message::new_msg_id;
 use running::Running;
-use sellers::{Buyer, SellerWallet, World, occupy, read_all, run, soon};
+use sellers::{Buyer, SellerWallet, World, occupy, read_all, run, soon, wait_for_grant};
 use serde_json::{Map, Value};
 use tokio::time::timeout;
 use usdt::{
@@ -656,9 +656,40 @@ impl Paid {
     /// The seller has removed the app that sent the request. The next one hasn't seen it. Returns its
     /// link.
     async fn replace_the_app(&mut self, world: &World) -> String {
+        self.remove_the_app(world).await;
+        world.connect_again(&mut self.seller).await
+    }
+
+    async fn remove_the_app(&mut self, world: &World) {
         let app = world.app_id(world.apps().await[0].0).await;
         self.seller.remove(app).await;
-        world.connect_again(&mut self.seller).await
+    }
+
+    /// The server has no grant yet, and the order waits for it.
+    async fn assert_waits_for_the_grant(&self, world: &World) {
+        self.keeper.read_all_and_keep(world).await;
+        assert_eq!(self.keeper.homeservers.visits(&self.seller), 0);
+        for _ in 0..2 {
+            self.orders.give(&self.seller.creator).await.unwrap();
+            assert_eq!(owed(world, self.id).await.as_deref(), Some("receipt"));
+            pass_pause(world).await;
+        }
+        assert_eq!(refusals(world).await, 0);
+    }
+
+    /// The order is paid once the seller's Bitkit has posted the grant for this link, which it does
+    /// last.
+    async fn assert_paid_with_the_grant(&self, world: &World, link: &str) {
+        self.seller.grant(link).await;
+        until("the server comes to the Homeserver", || {
+            self.keeper.homeservers.visits(&self.seller) == 1
+        })
+        .await;
+        let kept = timeout(SOON, self.keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeserver");
+        self.orders.give(&self.seller.creator).await.unwrap();
+        assert!(seen(world, &self.seller.creator, self.id).await.paid);
+        assert_eq!(owed(world, self.id).await, None);
     }
 
     /// The Shop asks to cancel the order. Nothing of the order changes until the server is about to
@@ -877,27 +908,23 @@ fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
         let mut paid = Paid::new(&mut world, LONG).await;
         paid.come_too_late(&world).await;
         let link = paid.replace_the_app(&world).await;
-        let (keeper, seller, orders) = (&paid.keeper, &paid.seller, &paid.orders);
-        keeper.read_all_and_keep(&world).await;
-        assert_eq!(keeper.homeservers.visits(seller), 0);
-        for _ in 0..2 {
-            orders.give(&seller.creator).await.unwrap();
-            assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
-            pass_pause(&world).await;
-        }
-        assert_eq!(refusals(&world).await, 0);
+        paid.assert_waits_for_the_grant(&world).await;
+        paid.assert_paid_with_the_grant(&world, &link).await;
+        world.database.cleanup().await;
+    });
+}
 
-        // The seller's Bitkit posts it last.
-        seller.grant(&link).await;
-        until("the server comes to the Homeserver", || {
-            keeper.homeservers.visits(seller) == 1
-        })
-        .await;
-        let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
-        assert!(kept.is_ok(), "the server is done at the Homeserver");
-        orders.give(&seller.creator).await.unwrap();
-        assert!(seen(&world, &seller.creator, paid.id).await.paid);
-        assert_eq!(owed(&world, paid.id).await, None);
+#[test]
+fn an_order_waits_for_the_grant_of_the_sellers_last_approval() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let first = paid.replace_the_app(&world).await;
+        let last = world.connect_again(&mut paid.seller).await;
+        paid.seller.grant(&first).await;
+        wait_for_grant(&world, &first).await;
+        paid.assert_waits_for_the_grant(&world).await;
+        paid.assert_paid_with_the_grant(&world, &last).await;
         world.database.cleanup().await;
     });
 }

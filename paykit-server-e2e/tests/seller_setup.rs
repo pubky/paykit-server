@@ -14,17 +14,16 @@ use paykit_server::{
 use paykit_server_e2e::bitkit::{
     approve_setup_link, post_account, post_approval, post_message, signed_account,
 };
-use pubky::{
-    ClientId, EncryptedHttpRelayInboxChannel, GRANT_JWS_TYP, GrantClaims, GrantId, Keypair,
-    PubkyHttpClient, PublicKey,
-};
+use pubky::{ClientId, GRANT_JWS_TYP, GrantClaims, GrantId, Keypair, PubkyHttpClient, PublicKey};
 use pubky_dispatch_client::approval::ApprovalLink;
 use pubky_dispatch_core::{
     enc::pubky_id,
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, app_record_path},
 };
-use sellers::{SellerWallet, WAIT, World, account, run, soon, stored_account};
+use sellers::{
+    SellerWallet, WAIT, World, account, grant_channel, run, soon, stored_account, wait_for_grant,
+};
 use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
@@ -313,24 +312,6 @@ fn signed_grant(seller: &SellerWallet, link: &str, by: &SellerWallet) -> String 
         exp: u64::MAX,
     };
     claims.sign(&by.keypair(), GRANT_JWS_TYP)
-}
-
-/// Where the grant for this link is posted. Whoever knows the link can do that.
-fn grant_channel(world: &World, link: &str) -> EncryptedHttpRelayInboxChannel {
-    let secret = ApprovalLink::parse(link).unwrap().auth().secret;
-    EncryptedHttpRelayInboxChannel::new(world.setups.relay.clone(), secret).unwrap()
-}
-
-/// Waits until the server has dealt with the grant for this link.
-async fn wait_for_grant(world: &World, link: &str) {
-    let relay = grant_channel(world, link);
-    let http = PubkyHttpClient::new().unwrap();
-    let taken = async {
-        while relay.check_ack(&http).await.unwrap() != Some(true) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::time::timeout(WAIT, taken).await.unwrap();
 }
 
 /// The grant that the server keeps with the seller's app.

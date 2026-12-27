@@ -38,7 +38,7 @@ use paykit_server_e2e::{
     },
     postgres::TestDatabase,
 };
-use pubky::{Keypair, PubkySigner};
+use pubky::{EncryptedHttpRelayInboxChannel, Keypair, PubkyHttpClient, PubkySigner};
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::{
     app::{HistoryHomeserver, HomeserverReader, Protocol as _},
@@ -69,6 +69,24 @@ pub const WAIT: Duration = Duration::from_secs(5);
 
 /// The key that the Shop's server signs its requests with.
 pub const SHOP_KEY: [u8; 32] = [11; 32];
+
+/// Where the grant for this link is posted. Whoever knows the link can do that.
+pub fn grant_channel(world: &World, link: &str) -> EncryptedHttpRelayInboxChannel {
+    let secret = ApprovalLink::parse(link).unwrap().auth().secret;
+    EncryptedHttpRelayInboxChannel::new(world.setups.relay.clone(), secret).unwrap()
+}
+
+/// Waits until the server has dealt with the grant for this link.
+pub async fn wait_for_grant(world: &World, link: &str) {
+    let relay = grant_channel(world, link);
+    let http = PubkyHttpClient::new().unwrap();
+    let taken = async {
+        while relay.check_ack(&http).await.unwrap() != Some(true) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, taken).await.unwrap();
+}
 
 pub struct World {
     pub database: TestDatabase,
