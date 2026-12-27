@@ -33,7 +33,7 @@ use crate::{
     runtime::{Runtime, TaskRegistry},
     seller_addresses::{MARGIN, NextAddress},
     seller_app::{self, EarlierApp, SellerAppError, SellerAppHost},
-    seller_history::{End, Histories, Run},
+    seller_history::{End, Histories, Run, read_moved},
     seller_lookup::{Outcome, answer, look_up},
     seller_orders::{cancel_ended, note_second_payments, note_sent, owed_next},
     seller_payments::usdt_transfer,
@@ -479,6 +479,22 @@ impl SellerFeeds {
             Ok(Some((work, step))) => run.go_on(grant, work, step),
             Ok(None) => run.end(End::Done),
             Err(_) => run.end(End::Failed),
+        }
+    }
+
+    /// Reads what the seller's own Homeserver says about payments that are about to be credited, if
+    /// the seller has let the server into the folder. Everybody can use their app meanwhile.
+    pub(crate) async fn read_moved(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        work: Vec<(HistoryWork, HistoryStep)>,
+    ) {
+        let apps = self.host.apps();
+        let Ok(Some((app, _))) = apps.app_of(creator).await else {
+            return;
+        };
+        if let Ok(Some(grant)) = apps.homeserver_grant(app, creator).await {
+            read_moved(self, creator, grant, work).await;
         }
     }
 

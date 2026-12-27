@@ -9,12 +9,21 @@ use std::{
     time::Duration,
 };
 
-use histories::{Door, History, OwnHomeservers, Trouble, begin_history, grant, until};
-use orders::{HOUR, Orders, market, references, shop_order};
-use paykit_server::seller_feeds::SellerFeeds;
+use histories::{
+    Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
+};
+use orders::{
+    HOUR, Orders, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
+};
+use paykit_server::{domain::receiving::USDT_ENDPOINT, seller_feeds::SellerFeeds};
 use running::Running;
-use sellers::{SellerWallet, World, occupy, run};
+use sellers::{SellerWallet, World, occupy, run, soon};
 use tokio::time::timeout;
+use usdt::{
+    Account, Arbitrum, BitkitRail, PRICE, account_of, credit_in, look, record_of, report_transfer,
+    request_of, seen,
+};
+use uuid::Uuid;
 
 mod common;
 #[path = "fixtures/histories.rs"]
@@ -25,10 +34,14 @@ mod orders;
 mod running;
 #[path = "fixtures/sellers.rs"]
 mod sellers;
+#[path = "fixtures/usdt.rs"]
+mod usdt;
 
 const MINUTE_MS: u64 = 60_000;
 /// The pause after a run that has done everything. It doubles with each one that fails.
 const PAUSE_MS: u64 = 10 * MINUTE_MS;
+/// How old a payment is before Paykit moves it, and more.
+const MOVED_AFTER_MS: u64 = 31 * 24 * 60 * MINUTE_MS;
 /// More sellers than a test has.
 const ALL: usize = 100;
 /// Longer than any test waits for a Homeserver.
@@ -435,6 +448,79 @@ fn the_server_is_at_a_few_homeservers_at_once_and_every_seller_gets_a_turn() {
             assert_eq!(keeper.homeservers.visits(seller), 1);
             assert_eq!(keeper.homeservers.reads(seller, history), [1, 1]);
         }
+        world.database.cleanup().await;
+    });
+}
+
+/// An order that the server is about to have credited. The seller's Bitkit has done it already and
+/// moved the payment, and after that their Dispatch was lost. What the server's app knows is older, and
+/// its last run at the Homeserver got no file.
+async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWallet, Orders, Uuid) {
+    let keeper = Keeper::begin(world, ALL, answer);
+    let (mut seller, mut buyer, orders) = market(world).await;
+    pay_with(world, USDT_ENDPOINT);
+    grant(keeper.feeds.host(), &seller).await;
+    let arbitrum = Arbitrum::start().await;
+    let rail = BitkitRail::new(world, &arbitrum);
+    let mut bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
+
+    let id = usdt_order(world, &seller.creator, &buyer, "order").await;
+    orders.send(&seller.creator).await.unwrap();
+    let account = Account::new(1);
+    let address = account_of(&request_of(&mut buyer, "order").await);
+    let transfer = arbitrum.transfer(&account, address, PRICE, now());
+    report_transfer(world, &mut buyer, &seller, "order", &account, transfer).await;
+    keeper.feeds.read(&seller.creator).await.unwrap();
+    look(world, &arbitrum).await;
+    credit_in(&mut bitkit, "order").await;
+    world.dispatch.advance_ms(MOVED_AFTER_MS);
+    let record = record_of(&mut bitkit, "order").await;
+    move_payment(world, &keeper.feeds, &seller, &mut bitkit, &record).await;
+    world.go_on_elsewhere(&mut seller).await;
+    let homeservers = &keeper.homeservers;
+    homeservers.set(&seller, Some(Trouble::NoFiles));
+    keeper.read_all_and_keep(world).await;
+    assert_eq!(homeservers.visits(&seller), 1);
+    (keeper, seller, orders, id)
+}
+
+#[test]
+fn a_credit_that_was_moved_counts_after_the_dispatch_was_lost() {
+    run(async |mut world| {
+        let (keeper, seller, orders, id) = moved_credit(&mut world, LONG).await;
+        let creator = &seller.creator;
+        keeper.homeservers.set(&seller, Some(Trouble::Silent));
+        let used = async {
+            keeper.homeservers.until(1).await;
+            let used = keeper.feeds.with(creator, |_| Box::pin(async { Ok(()) }));
+            soon("a use of the app", used).await.unwrap();
+        };
+        tokio::select! {
+            given = orders.give(creator) => panic!("the order can't be given yet: {given:?}"),
+            () = used => {}
+        }
+        keeper.homeservers.set(&seller, None);
+        orders.give(creator).await.unwrap();
+        assert!(seen(&world, creator, id).await.paid);
+        assert_eq!(owed(&world, id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_does_not_wait_for_a_homeserver_that_is_silent() {
+    run(async |mut world| {
+        let (keeper, seller, orders, id) = moved_credit(&mut world, SHORT).await;
+        let creator = &seller.creator;
+        keeper.homeservers.set(&seller, Some(Trouble::Silent));
+        soon("the order", orders.give(creator)).await.unwrap();
+        assert!(!seen(&world, creator, id).await.paid);
+        assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+
+        keeper.homeservers.set(&seller, None);
+        pass_pause(&world).await;
+        orders.give(creator).await.unwrap();
+        assert!(seen(&world, creator, id).await.paid);
         world.database.cleanup().await;
     });
 }

@@ -9,9 +9,9 @@ use std::{
 
 use paykit_lib_v02::{Kind, Rate, bodies::Conversion};
 use paykit_sdk_v02::{
-    Asset, Decimal, MessageDelivery, NoticeKind, PayeeActivity, Paykit, PaykitError, PaymentAmount,
-    PaymentEndpointIdentifier, PaymentEndpointPayload, PaymentReference, Refusal,
-    RequestDestination, RequestDraft, SettlementSubject,
+    Asset, Decimal, HistoryStep, HistoryWork, MessageDelivery, NoticeKind, PayeeActivity, Paykit,
+    PaykitError, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference, Refusal, RequestDestination, RequestDraft, SettlementSubject,
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{sync::Notify, task::JoinSet};
@@ -294,6 +294,25 @@ impl SellerOrders {
         due: Vec<Uuid>,
         read: Option<bool>,
     ) -> Result<(), SellerFeedError> {
+        let moved = self.give_known(creator, due, read, true).await?;
+        if moved.is_empty() {
+            return Ok(());
+        }
+        let (due, work) = moved.into_iter().unzip();
+        self.feeds.read_moved(creator, work).await;
+        self.give_known(creator, due, read, false).await?;
+        Ok(())
+    }
+
+    /// Like [`Self::give_some`], but returns each payment that may be in the seller's files, credited,
+    /// with the work that reads them. Without `look_up`, Paykit judges it by what it has read of them.
+    async fn give_known(
+        self: &Arc<Self>,
+        creator: &CreatorPubky,
+        due: Vec<Uuid>,
+        read: Option<bool>,
+        look_up: bool,
+    ) -> Result<Vec<(Uuid, (HistoryWork, HistoryStep))>, SellerFeedError> {
         let (requests, seller) = (self.requests.clone(), creator.clone());
         let feeds = Arc::clone(&self.feeds);
         let given = self.feeds.with_store(creator, move |paykit, store| {
@@ -309,6 +328,7 @@ impl SellerOrders {
                         }
                 });
                 let sales = seller_app::sales(paykit).await?;
+                let mut moved = Vec::new();
                 for mut request in owed {
                     // One try without an answer is enough. The other orders haven't failed.
                     if feeds.check_answers(&seller).is_err() {
@@ -325,6 +345,14 @@ impl SellerOrders {
                     if request.owed == Owed::Closing {
                         let closing = requests.close(store, &mut request).await?;
                         if !closing.ok_or_else(seller_app::in_use)? {
+                            continue;
+                        }
+                    }
+                    if look_up && request.owed == Owed::Receipt {
+                        let mut work = HistoryWork::before_credit(&sale.record);
+                        // After a failure, the credit itself says what is wrong.
+                        if let Ok(Some(step)) = paykit.next_history_step(&mut work).await {
+                            moved.push((request.id, (work, step)));
                             continue;
                         }
                     }
@@ -346,7 +374,7 @@ impl SellerOrders {
                         }
                     }
                 }
-                Ok(())
+                Ok(moved)
             })
         });
         given.await
