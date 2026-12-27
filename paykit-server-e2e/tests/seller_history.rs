@@ -132,6 +132,16 @@ async fn let_a_day_pass(world: &World) {
         .unwrap();
 }
 
+/// Whether the server has read a feed since [`let_a_day_pass`].
+async fn is_read(world: &World) -> bool {
+    sqlx::query_scalar(
+        "SELECT COALESCE(BOOL_OR(read_at > NOW() - INTERVAL '1 hour'), FALSE) FROM seller_apps",
+    )
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
+}
+
 #[test]
 fn a_history_is_read_once_the_seller_allows_it_and_then_left_alone() {
     run(async |mut world| {
@@ -715,6 +725,37 @@ impl Paid {
         assert_eq!(owed(world, self.id).await, None);
     }
 
+    /// The seller's Bitkit posts the grant for this link. Returns once the server has read the feed
+    /// after that, and has begun at the Homeserver if it can.
+    async fn grant_and_read(&self, world: &World, link: &str) {
+        let_a_day_pass(world).await;
+        self.seller.grant(link).await;
+        let read = async {
+            while !is_read(world).await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let read = timeout(SOON, read).await;
+        assert!(read.is_ok(), "the server reads the feed");
+        // Whoever has read the feed uses the app until then.
+        let feeds = &self.keeper.feeds;
+        let used = feeds.with(&self.seller.creator, |_| Box::pin(async { Ok(()) }));
+        used.await.unwrap();
+    }
+
+    /// The server is at the Homeserver, and the seller has connected again or given a new grant since.
+    /// Once it is done there, the order is paid without waiting for the end of its pause.
+    async fn assert_paid_after_the_run(&self, world: &World) {
+        let (homeservers, creator) = (&self.keeper.homeservers, &self.seller.creator);
+        assert_eq!(owed(world, self.id).await.as_deref(), Some("receipt"));
+        assert_eq!(homeservers.visits(&self.seller), 1);
+        homeservers.set(&self.seller, None);
+        self.wait_until_kept().await;
+        self.orders.give(creator).await.unwrap();
+        assert!(seen(world, creator, self.id).await.paid);
+        assert_eq!(owed(world, self.id).await, None);
+    }
+
     /// The Shop asks to cancel the order. Nothing of the order changes until the server is about to
     /// `record` something of it, and then the Shop comes first.
     async fn cancel_before(&self, world: &World, record: impl Future<Output = ()>) -> StatusCode {
@@ -1097,20 +1138,11 @@ fn an_order_is_paid_soon_after_a_run_that_began_with_an_earlier_app() {
         homeservers.until(1).await;
 
         let link = paid.replace_the_app(&world).await;
-        paid.seller.grant(&link).await;
-        wait_for_grant(&world, &link).await;
+        paid.grant_and_read(&world, &link).await;
         fail_often(&world).await;
-        let creator = &paid.seller.creator;
-        paid.orders.give(creator).await.unwrap();
-        assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
-        assert_eq!(homeservers.visits(&paid.seller), 1);
-
-        homeservers.set(&paid.seller, None);
-        paid.wait_until_kept().await;
+        paid.orders.give(&paid.seller.creator).await.unwrap();
+        paid.assert_paid_after_the_run(&world).await;
         assert_eq!(homeservers.visits(&paid.seller), 2);
-        paid.orders.give(creator).await.unwrap();
-        assert!(seen(&world, creator, paid.id).await.paid);
-        assert_eq!(owed(&world, paid.id).await, None);
         world.database.cleanup().await;
     });
 }
@@ -1124,7 +1156,7 @@ fn an_order_gets_one_receipt_when_the_files_are_read_while_it_is_on_its_way() {
         look(&world, &paid.arbitrum).await;
         hold_up_receipt(&world, &paid.orders, creator, paid.id).await;
 
-        // Another payment of the seller is in a file.
+        // The server reads the index there. The file that it names is missing.
         let history = begin_history(&world, &keeper.feeds, &paid.seller).await;
         for (trouble, reads) in [(Some(Trouble::Away), [0, 0]), (None, [1, 1])] {
             keeper.homeservers.set(&paid.seller, trouble);
