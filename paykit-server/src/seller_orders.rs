@@ -377,14 +377,17 @@ impl SellerOrders {
                     // While the files aren't read, Paykit can't tell whether they say that it is
                     // credited. And it also refuses if one shows a receipt for another payment of the
                     // order, which counts once the app keeps that file.
-                    if let Ok(Given::Refused) = given
-                        && (look_up == LookUp::CutOff
-                            || !has_read
-                                && seller_app::is_in_a_file(paykit, &sale.record)
-                                    .await
-                                    .unwrap_or(true))
-                    {
-                        given = Ok(Given::Later);
+                    if let Ok(Given::Refused) = given {
+                        if look_up == LookUp::CutOff {
+                            given = Ok(Given::Later);
+                        } else if !has_read
+                            && seller_app::is_in_a_file(paykit, &sale.record)
+                                .await
+                                .unwrap_or(true)
+                        {
+                            feeds.histories().needed(&seller);
+                            given = Ok(Given::Later);
+                        }
                     }
                     match given {
                         Ok(Given::Done) => {}

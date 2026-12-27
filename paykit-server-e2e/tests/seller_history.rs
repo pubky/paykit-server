@@ -1286,11 +1286,9 @@ fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
             let mut paid = Paid::new(&mut world, LONG).await;
             paid.be_paid_again_after_a_loss(&world, trouble).await;
             let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
-            keeper.homeservers.set(&paid.seller, None);
-            // The Homeserver answers again, and the next run there is still to come. After nine refusals,
-            // the seller would have to decide.
+            // After nine refusals, the seller would have to decide.
             for tries in 1..=10 {
-                paid.orders.give(creator).await.unwrap();
+                paid.give_and_keep().await;
                 let owed = owed(&world, paid.id).await;
                 assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}, try {tries}");
                 pass_pause(&world).await;
@@ -1300,9 +1298,8 @@ fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
             let canceled = ask(&world, creator, paid.id, "cancel").await.0;
             assert_eq!(canceled, StatusCode::CONFLICT);
 
-            world.dispatch.advance_ms(LONGEST_PAUSE_MS);
-            keeper.read_all_and_keep(&world).await;
-            keeper.feeds.read(creator).await.unwrap();
+            keeper.homeservers.set(&paid.seller, None);
+            paid.give_and_keep().await;
             paid.orders.give(creator).await.unwrap();
             assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
             assert_eq!(owed(&world, paid.id).await, None);
