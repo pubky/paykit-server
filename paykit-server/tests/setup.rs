@@ -1767,7 +1767,9 @@ async fn setup_shell_matches_the_bitkit_qr_and_touch_deep_link_shape() {
     assert!(
         shell.contains("main{width:100%;display:flex;align-items:center;justify-content:center}")
     );
-    assert!(shell.contains("@media (pointer:coarse){.qr-wrap{display:none}"));
+    assert!(shell.contains("@media (pointer:coarse){main{height:100%}.qr-wrap{display:none}"));
+    // The touch button is never higher than the frame that embeds it.
+    assert!(shell.contains("height:100%;max-height:60px;padding:0 12px;white-space:nowrap;"));
     assert!(!shell.contains("companion"));
     assert!(!shell.contains("authenticate-paykit"));
     assert!(!shell.contains("xpub"));
