@@ -337,9 +337,10 @@ impl HomeserverReader for NoRecords {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if path == IDENTITY_PATH {
-            return self.0.get(identity, path);
+            return self.0.get(identity, path, limit_ms);
         }
         Box::pin(async { Err(TransportError::Timeout) })
     }

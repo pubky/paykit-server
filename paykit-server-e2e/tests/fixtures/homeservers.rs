@@ -75,7 +75,8 @@ impl Homeservers {
         std::mem::take(&mut self.given_up.lock().unwrap())
     }
 
-    /// Everybody who waits has waited too long, unless the Homeserver answers again.
+    /// Everybody who waits has waited too long, unless the Homeserver answers again. No other limit
+    /// passes here.
     pub fn give_up(&self) {
         self.gave_up.notify_waiters();
     }
@@ -86,9 +87,10 @@ impl HomeserverReader for Homeservers {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if !self.silent.lock().unwrap().contains(&identity) {
-            return self.files.get(identity, path);
+            return self.files.get(identity, path, limit_ms);
         }
         Box::pin(async move {
             let gave_up = self.gave_up.notified();
@@ -99,7 +101,7 @@ impl HomeserverReader for Homeservers {
                 *self.given_up.lock().unwrap().entry(identity).or_default() += 1;
                 return Err(TransportError::Timeout);
             }
-            self.files.get(identity, path).await
+            self.files.get(identity, path, limit_ms).await
         })
     }
 }

@@ -1447,11 +1447,12 @@ impl HomeserverReader for Homeservers {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if *self.away.lock().unwrap() == Some(identity) {
             return Box::pin(async { Err(TransportError::Timeout) });
         }
-        self.files.get(identity, path)
+        self.files.get(identity, path, limit_ms)
     }
 }
 

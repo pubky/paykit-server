@@ -277,7 +277,7 @@ impl SellerAppHost {
         pubky: &impl Display,
     ) -> Result<Option<IdentityDoc>, SellerAppError> {
         let key = identity_key(pubky)?;
-        let file = self.env.homeserver.get(key, IDENTITY_PATH.into());
+        let file = self.env.homeserver.get(key, IDENTITY_PATH.into(), None);
         let Some(file) = file.await.map_err(AppError::from)? else {
             return Ok(None);
         };
@@ -307,7 +307,7 @@ impl SellerAppHost {
         let file = self
             .env
             .homeserver
-            .get(identity, app_record_path(&app.app_id));
+            .get(identity, app_record_path(&app.app_id), None);
         let Some(file) = file.await? else {
             return Ok(true);
         };

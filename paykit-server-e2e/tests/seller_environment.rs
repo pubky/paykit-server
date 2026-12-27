@@ -34,7 +34,9 @@ async fn public_files_are_read_up_to_a_limit() {
     let env = SellerAppEnv::new(PaykitNetwork::Testnet, &pubky, Arc::new(FakeRail::new())).unwrap();
     let read = async |name: &str| {
         let owner = seller.public_key().to_bytes();
-        env.homeserver.get(owner, format!("/pub/shop/{name}")).await
+        env.homeserver
+            .get(owner, format!("/pub/shop/{name}"), None)
+            .await
     };
     assert_eq!(read("small").await, Ok(Some(b"{}".to_vec())));
     assert_eq!(read("largest").await, Ok(Some(vec![b'a'; LARGEST])));
@@ -43,9 +45,16 @@ async fn public_files_are_read_up_to_a_limit() {
         Err(TransportError::TooLarge(LARGEST as u64))
     );
     assert_eq!(read("missing").await, Ok(None));
+    // The caller gives no time for this one.
+    let owner = seller.public_key().to_bytes();
+    let in_no_time = env.homeserver.get(owner, "/pub/shop/small".into(), Some(0));
+    assert_eq!(in_no_time.await, Err(TransportError::Timeout));
 
     // An identity without a Homeserver doesn't count as one without the file.
     let stranger = Keypair::random().public_key().to_bytes();
-    let unknown = env.homeserver.get(stranger, "/pub/shop/small".into()).await;
+    let unknown = env
+        .homeserver
+        .get(stranger, "/pub/shop/small".into(), None)
+        .await;
     assert!(matches!(unknown, Err(TransportError::Other(_))));
 }

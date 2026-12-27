@@ -72,9 +72,23 @@ impl HomeserverReader for PublicFiles {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        Box::pin(self.read(format!("pubky{}{path}", pubky_id(&identity))))
+        let file = self.read(format!("pubky{}{path}", pubky_id(&identity)));
+        Box::pin(within(limit_ms, file))
     }
+}
+
+/// Gives `answer` up after `limit_ms`, if there is a limit.
+async fn within<T>(
+    limit_ms: Option<u64>,
+    answer: impl Future<Output = Result<T, TransportError>>,
+) -> Result<T, TransportError> {
+    let Some(limit_ms) = limit_ms else {
+        return answer.await;
+    };
+    let answer = tokio::time::timeout(Duration::from_millis(limit_ms), answer).await;
+    answer.unwrap_or(Err(TransportError::Timeout))
 }
 
 struct TokioTimer;

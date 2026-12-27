@@ -606,6 +606,7 @@ impl HomeserverReader for SlowHomeserver {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             let waits = |buyer: &mut _| *buyer == identity;
@@ -614,7 +615,7 @@ impl HomeserverReader for SlowHomeserver {
                 self.asked.notify_one();
                 self.answers.notified().await;
             }
-            self.files.get(identity, path).await
+            self.files.get(identity, path, limit_ms).await
         })
     }
 }

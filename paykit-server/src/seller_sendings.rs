@@ -3,7 +3,7 @@
 //!
 //! That takes up to half a minute if such a server can't be reached. So each of these people has a task
 //! of their own, which uses the app only between two requests. Everybody else can use it meanwhile.
-//! There is no limit to the tasks, or enough people who can't be reached would hold up all others.
+//! The app asks only so many people at once, and whoever takes long gives way while others wait.
 //!
 //! What an app has kept because the seller's own Dispatch didn't answer has such a task as well.
 

@@ -1717,7 +1717,7 @@ impl LockFetcher for PublicLocks {
         let path = address
             .strip_prefix(&creator.to_string())
             .ok_or(LockFetchError::Invalid)?;
-        let file = tokio::time::timeout(self.timeout, self.files.get(key, path.to_owned()))
+        let file = tokio::time::timeout(self.timeout, self.files.get(key, path.to_owned(), None))
             .await
             .map_err(|_| failure("lock_fetch", "timeout", LockFetchError::Unavailable))?;
         let too_large = || {
