@@ -302,7 +302,7 @@ impl SellerOrders {
         let (due, work) = moved.into_iter().unzip();
         let look_up = match self.feeds.read_moved(creator, work).await {
             Ok(End::Done | End::Refused) => LookUp::Over,
-            Ok(End::CutOff | End::Failed) | Err(_) => LookUp::CutOff,
+            Ok(End::Unfinished | End::Failed) | Err(_) => LookUp::CutOff,
         };
         self.give_known(creator, due, read, look_up).await?;
         Ok(())
@@ -416,7 +416,7 @@ enum LookUp {
     Due,
     /// Also if the seller doesn't let the server read them.
     Over,
-    /// The Homeserver gave no answer, or not in time.
+    /// The Homeserver gave no answer, or not in time, or the seller has left it.
     CutOff,
 }
 

@@ -82,8 +82,9 @@ struct Seller {
 pub(crate) enum End {
     /// Nothing is left to do for now.
     Done,
-    /// It had no more time. The next one goes on from there.
-    CutOff,
+    /// It had no more time, or the seller has moved to another Homeserver. The next one goes on from
+    /// there.
+    Unfinished,
     /// The seller doesn't let the server into the folder. They have declined it or taken the grant back,
     /// so this is no trouble that anybody has to know of.
     Refused,
@@ -235,7 +236,7 @@ impl Run {
         match timeout(RUN, finished).await {
             Ok(Err(_)) => End::Failed,
             Ok(Ok(())) => homeserver.end(),
-            Err(_) => homeserver.end().max(End::CutOff),
+            Err(_) => homeserver.end().max(End::Unfinished),
         }
     }
 }
@@ -323,10 +324,10 @@ impl Seller {
         }
         self.has_read = match end {
             End::Done | End::Refused => Some(app),
-            End::CutOff | End::Failed => None,
+            End::Unfinished | End::Failed => None,
         };
         self.failed_runs = match end {
-            End::Done | End::CutOff => 0,
+            End::Done | End::Unfinished => 0,
             End::Refused | End::Failed => self.failed_runs.saturating_add(1),
         };
         let pause = PAUSE_MS.saturating_mul(1 << self.failed_runs.min(16));
@@ -381,9 +382,13 @@ impl Patience {
             Err(TransportError::Refused(_)) => End::Refused,
             Err(_) => End::Failed,
         };
+        self.note(end);
+        answer
+    }
+
+    fn note(&self, end: End) {
         let mut worst = lock(&self.end);
         *worst = end.max(*worst);
-        answer
     }
 
     fn end(&self) -> End {
@@ -431,7 +436,13 @@ impl HistoryHomeserver for Patience {
     }
 
     fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
-        Box::pin(self.ask(self.homeserver.is_current(identity)))
+        Box::pin(async move {
+            let current = self.ask(self.homeserver.is_current(identity)).await;
+            if let Ok(false) = current {
+                self.note(End::Unfinished);
+            }
+            current
+        })
     }
 }
 
@@ -460,7 +471,7 @@ mod tests {
 
     #[test]
     fn the_pause_grows_with_each_failed_run_and_the_log_says_once_that_they_fail() {
-        use End::{CutOff, Done, Failed, Refused};
+        use End::{Done, Failed, Refused, Unfinished};
         const DAY: u64 = 24 * 60;
         // Each run with the minutes of the pause after it, and what the log says about it.
         let runs: [(End, u64, &[Level]); 21] = [
@@ -476,7 +487,7 @@ mod tests {
             (Failed, 1_280, &[]),
             (Failed, DAY, &[]),
             (Refused, DAY, &[]),
-            (CutOff, 10, &[]),
+            (Unfinished, 10, &[]),
             (Done, 10, &[Level::INFO]),
             // A seller who has declined it, and later has other trouble.
             (Refused, 20, &[]),
@@ -508,7 +519,7 @@ mod tests {
 
     #[test]
     fn a_run_does_not_count_if_a_grant_has_come_since_it_began() {
-        for end in [End::Done, End::CutOff, End::Refused, End::Failed] {
+        for end in [End::Done, End::Unfinished, End::Refused, End::Failed] {
             let mut seller = Seller {
                 under_way: true,
                 ..Seller::default()

@@ -692,9 +692,10 @@ fn a_credit_waits_for_a_homeserver_however_long_that_gives_no_answer() {
             Trouble::Away,
             Trouble::NoSession,
             Trouble::NoFiles,
+            Trouble::Gone,
         ];
         // After nine refusals, the seller would have to decide.
-        for trouble in troubles.into_iter().cycle().take(12) {
+        for trouble in troubles.into_iter().cycle().take(15) {
             keeper.homeservers.set(&seller, Some(trouble));
             soon("the order", orders.give(creator)).await.unwrap();
             let owed = owed(&world, id).await;
@@ -761,6 +762,8 @@ fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
             Trouble::Away,
             Trouble::NoSession,
             Trouble::NoFiles,
+            Trouble::Left,
+            Trouble::Gone,
         ] {
             keeper.homeservers.set(seller, Some(trouble));
             for _ in 0..2 {
@@ -817,7 +820,9 @@ fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
 
 #[test]
 fn the_seller_decides_about_a_payment_in_a_file_that_nobody_may_read() {
-    for refused in [None, Some(Trouble::NoFolder)] {
+    // They have given no grant, or one that lets nobody into the folder, or they have moved without
+    // their files.
+    for refused in [None, Some(Trouble::NoFolder), Some(Trouble::Empty)] {
         run(async move |mut world| {
             let mut paid = Paid::new(&mut world, SHORT).await;
             paid.come_too_late(&world).await;

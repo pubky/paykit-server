@@ -486,7 +486,7 @@ impl SellerFeeds {
 
     /// Reads what the seller's own Homeserver says about payments that are about to be credited, if
     /// the seller has let the server into the folder. Everybody can use their app meanwhile.
-    /// [`End::CutOff`] while a grant that may still come would let it in.
+    /// [`End::Unfinished`] while a grant that may still come would let it in.
     pub(crate) async fn read_moved(
         self: &Arc<Self>,
         creator: &CreatorPubky,
@@ -503,7 +503,7 @@ impl SellerFeeds {
         };
         if end == End::Refused {
             if awaits_grant {
-                return Ok(End::CutOff);
+                return Ok(End::Unfinished);
             }
             self.histories.refused(creator, app);
         }
