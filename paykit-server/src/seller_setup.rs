@@ -172,10 +172,6 @@ impl SellerSetups {
         if setup.recorded != Some(newest.certified_at) {
             return Err(SellerSetupError::AlreadyUsed);
         }
-        if let Some(creator) = &setup.approved_by {
-            let until = self.feeds.host().now_ms() + LIFETIME.as_millis() as u64;
-            self.feeds.histories().await_grant(creator, until);
-        }
         let connected = self.feeds.connect(setup.app).await;
         connected.map_err(|error| match error {
             // The seller removed the app after approving it.
@@ -202,6 +198,7 @@ impl SellerSetups {
         let (feeds, relay) = (Arc::clone(&self.feeds), Arc::clone(&self.companion));
         let (app, link, client) = (setup.app, setup.account.clone(), setup.client.clone());
         let creator = creator.clone();
+        self.await_grant(&creator);
         let kept = async move {
             loop {
                 if let Ok(message) = relay.receive_grant(&link).await
@@ -229,6 +226,13 @@ impl SellerSetups {
         });
     }
 
+    /// Until the server has the seller's grant or no longer looks for it, nothing counts as read from
+    /// their files.
+    fn await_grant(&self, creator: &CreatorPubky) {
+        let until = self.feeds.host().now_ms() + LIFETIME.as_millis() as u64;
+        self.feeds.histories().await_grant(creator, until);
+    }
+
     /// Checks and records the seller's answers; `false` if one of them isn't there yet.
     async fn record(
         &self,
@@ -251,6 +255,9 @@ impl SellerSetups {
             return Err(SellerSetupError::Unavailable);
         }
         setup.approved_by = Some(received.approved.creator.clone());
+        // Once the approval is recorded, [`SellerFeeds::resume`] can connect the app too. After a failure
+        // it can also be recorded, so the wait goes on then.
+        self.await_grant(&received.approved.creator);
         self.feeds.host().apps().accept(&received.approved).await?;
         setup.recorded = Some(received.approved.certified_at);
         setup

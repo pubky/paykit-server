@@ -4,11 +4,12 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use async_trait::async_trait;
 use axum::http::StatusCode;
 use histories::{
     Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
@@ -20,19 +21,21 @@ use orders::{
 use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
 use paykit_server::{
+    bitkit_claim::AuthRequest,
     domain::{
         locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState,
         receiving::USDT_ENDPOINT,
     },
     seller_feeds::{SellerFeedError, SellerFeeds},
+    setup_orchestration::{CompanionRelay, CompanionRelayError},
     usdt::ProvenTransfer,
     usdt_proof::signed_by,
 };
 use pubky_dispatch_core::message::new_msg_id;
 use running::Running;
-use sellers::{Buyer, SellerWallet, World, occupy, read_all, run, soon, wait_for_grant};
+use sellers::{Buyer, SellerWallet, WAIT, World, occupy, read_all, run, soon, wait_for_grant};
 use serde_json::{Map, Value};
-use tokio::time::timeout;
+use tokio::{sync::Notify, time::timeout};
 use usdt::{
     Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, record_of,
     report_transfer, request_of, seen,
@@ -740,6 +743,38 @@ impl Paid {
     }
 }
 
+/// The relay, which hangs while the server confirms an approval, until it `goes_on`.
+struct HangingRelay {
+    relay: Arc<dyn CompanionRelay>,
+    hangs: AtomicBool,
+    goes_on: Notify,
+}
+
+#[async_trait]
+impl CompanionRelay for HangingRelay {
+    async fn receive(
+        &self,
+        request: &AuthRequest,
+        deadline: Duration,
+    ) -> Result<Option<Vec<u8>>, CompanionRelayError> {
+        self.relay.receive(request, deadline).await
+    }
+
+    async fn acknowledge(&self, request: &AuthRequest) -> Result<(), CompanionRelayError> {
+        self.hangs.store(true, Ordering::SeqCst);
+        self.goes_on.notified().await;
+        self.relay.acknowledge(request).await
+    }
+
+    async fn receive_grant(&self, request: &AuthRequest) -> Result<Vec<u8>, CompanionRelayError> {
+        self.relay.receive_grant(request).await
+    }
+
+    async fn acknowledge_grant(&self, request: &AuthRequest) -> Result<(), CompanionRelayError> {
+        self.relay.acknowledge_grant(request).await
+    }
+}
+
 /// An order whose payment was credited and moved, before the seller's Dispatch was lost.
 async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWallet, Orders, Uuid) {
     let mut paid = Paid::new(world, answer).await;
@@ -925,6 +960,39 @@ fn an_order_waits_for_the_grant_of_the_sellers_last_approval() {
         wait_for_grant(&world, &first).await;
         paid.assert_waits_for_the_grant(&world).await;
         paid.assert_paid_with_the_grant(&world, &last).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The server connects an app by itself if the setup hasn't come to that.
+#[test]
+fn an_order_waits_for_the_grant_as_soon_as_the_approval_is_recorded() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        paid.remove_the_app(&world).await;
+        let relay = Arc::new(HangingRelay {
+            relay: Arc::clone(&world.setups.companion),
+            hangs: AtomicBool::new(false),
+            goes_on: Notify::new(),
+        });
+        world.setups.companion = Arc::clone(&relay) as _;
+        let mut setup = world.begin(Some(&paid.seller.creator)).await;
+        world.answer(&mut paid.seller, &setup).await;
+        let link = setup.url().to_owned();
+        let connected = world.setups.complete(&mut setup, WAIT);
+        let meanwhile = async {
+            until("the approval is recorded", || {
+                relay.hangs.load(Ordering::SeqCst)
+            })
+            .await;
+            assert_eq!(paid.keeper.feeds.resume().await.unwrap(), 0);
+            paid.assert_waits_for_the_grant(&world).await;
+            relay.goes_on.notify_one();
+        };
+        let (connected, ()) = tokio::join!(connected, meanwhile);
+        assert_eq!(connected, Ok(Some(paid.seller.creator.clone())));
+        paid.assert_paid_with_the_grant(&world, &link).await;
         world.database.cleanup().await;
     });
 }

@@ -119,7 +119,7 @@ impl Histories {
         }
     }
 
-    /// The grant of a seller who is about to connect may come `until` then. It isn't there at once:
+    /// The grant of a seller who has approved a link may come `until` then. It isn't there at once:
     /// their app posts it last.
     pub(crate) fn await_grant(&self, creator: &CreatorPubky, until: u64) {
         let mut sellers = lock(&self.sellers);
