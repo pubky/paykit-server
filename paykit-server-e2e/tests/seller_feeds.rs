@@ -686,13 +686,13 @@ fn nobody_waits_for_a_read_of_a_dispatch_that_does_not_answer() {
         let mut seller = world.seller("seller", 0).await;
         world.connect(&mut seller).await;
         let (feeds, creator) = (&world.setups.feeds, &seller.creator);
-        for (held_back, (name, read)) in reads(feeds, creator).into_iter().enumerate() {
+        for (name, read) in reads(feeds, creator) {
             let_a_day_pass(&world).await;
             world.dispatch.unreachable("GET", "/feed");
             assert!(is_unanswered(&feeds.read(creator).await), "{name}");
             world.dispatch.hold_back("GET", "/feed");
             let used = async {
-                until_held_back(&world, held_back + 1).await;
+                until_held_back(&world).await;
                 feeds.with(creator, |_| Box::pin(async { Ok(()) })).await
             };
             tokio::select! {

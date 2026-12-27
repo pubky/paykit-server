@@ -868,7 +868,7 @@ pub async fn hold_up_receipt(world: &World, orders: &Orders, creator: &CreatorPu
     world.dispatch.hold_back("POST", "/inbox");
     let given = soon("a try", SellerOrders::give(orders, creator)).await;
     given.unwrap();
-    until_held_back(world, 1).await;
+    until_held_back(world).await;
     assert!(!is_due(world, id).await);
 }
 

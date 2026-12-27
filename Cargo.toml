@@ -31,13 +31,13 @@ locks-core = { git = "https://github.com/pubky/locks.git", tag = "v0.1.1-rc5" }
 paykit-lib = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9" }
 # Paykit v0.2. Of v0.1 only the library above is left, for the stored format of the orders. The
 # Dispatch crates are pinned to the commit that this Paykit release pins, so both use the same types.
-paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc11" }
-paykit-lib-v02 = { package = "paykit-lib", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc11" }
-pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "755109b15c714f5849c176344bd854bb411c18e7" }
-pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "755109b15c714f5849c176344bd854bb411c18e7", default-features = false, features = ["approval-inbox", "http", "tokio"] }
-pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "755109b15c714f5849c176344bd854bb411c18e7" }
-pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "755109b15c714f5849c176344bd854bb411c18e7" }
-pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "755109b15c714f5849c176344bd854bb411c18e7" }
+paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc12" }
+paykit-lib-v02 = { package = "paykit-lib", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc12" }
+pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922", default-features = false, features = ["approval-inbox", "http", "tokio"] }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "74d9c24ade015d239ad3ac4b9bd1e5b16b66f922" }
 pubky = "=0.16.2"
 pubky-testnet = "=0.16.2"
 prometheus-client = "0.25"

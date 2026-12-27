@@ -81,11 +81,9 @@ async fn until<F: Future<Output = bool>>(done: impl Fn() -> F) {
 /// A server that has made the request of an order, and whose first message about it is still on
 /// its way.
 async fn sending(world: &World, creator: &CreatorPubky, id: Uuid) -> Server {
-    // One that a stopped server left on its way still counts.
-    let held = world.dispatch.held_back_now();
     world.dispatch.hold_back_next("POST", "/ops");
     let server = Server::start(world, creator);
-    until(async || world.dispatch.held_back_now() > held).await;
+    until(async || world.dispatch.held_back_now() > 0).await;
     assert_order(world, id, "sending", None).await;
     server
 }
@@ -303,10 +301,9 @@ fn a_request_goes_out_once_after_a_crash_before_or_after_it_is_on_its_order() {
         assert_arrives_once(&world, creator, &mut buyer, before, &["before"]).await;
 
         let after = shop_order(&world, creator, &buyer, "after", HOUR).await;
-        let held = world.dispatch.held_back_now();
         world.dispatch.hold_back_next("POST", "/inbox");
         let server = Server::start(&world, creator);
-        until(async || world.dispatch.held_back_now() > held).await;
+        until(async || world.dispatch.held_back_now() > 0).await;
         server.stop();
         assert_order(&world, after, "sent", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["before"]);
@@ -591,9 +588,8 @@ fn a_read_in_which_the_store_closes_does_not_count() {
 
 /// The app has just made a cancellation, and loses its database when it notes that.
 async fn close_store_in_cancellation(world: &World) {
-    let held = world.dispatch.held_back_now();
     world.dispatch.hold_back_next("POST", "/ops");
-    until(async || world.dispatch.held_back_now() > held).await;
+    until(async || world.dispatch.held_back_now() > 0).await;
     sqlx::raw_sql(
         "CREATE SEQUENCE writes;
          CREATE FUNCTION lose_first_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$

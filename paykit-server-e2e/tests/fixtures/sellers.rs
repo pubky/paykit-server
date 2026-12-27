@@ -918,10 +918,10 @@ pub async fn soon<T>(what: &str, work: impl Future<Output = T>) -> T {
     work.unwrap_or_else(|_| panic!("{what} takes too long"))
 }
 
-/// Waits until so many requests were held back.
-pub async fn until_held_back(world: &World, requests: usize) {
+/// Waits until a request is held back.
+pub async fn until_held_back(world: &World) {
     let held_back = async {
-        while world.dispatch.held_back_now() < requests {
+        while world.dispatch.held_back_now() == 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     };
