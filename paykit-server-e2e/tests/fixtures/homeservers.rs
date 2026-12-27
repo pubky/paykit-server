@@ -3,7 +3,7 @@
 #![allow(dead_code)]
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -26,6 +26,7 @@ pub struct Homeservers {
     silent: Mutex<HashSet<[u8; 32]>>,
     gave_up: Notify,
     waiting: AtomicUsize,
+    given_up: Mutex<HashMap<[u8; 32], usize>>,
 }
 
 impl Homeservers {
@@ -35,6 +36,7 @@ impl Homeservers {
             silent: Mutex::default(),
             gave_up: Notify::new(),
             waiting: AtomicUsize::new(0),
+            given_up: Mutex::default(),
         })
     }
 
@@ -67,6 +69,12 @@ impl Homeservers {
         assert!(there.is_ok(), "somebody waits: {}", !waiting);
     }
 
+    /// How often somebody has waited too long for a file of each buyer since the last call. Whoever
+    /// stopped before that counts for nothing.
+    pub fn take_given_up(&self) -> HashMap<[u8; 32], usize> {
+        std::mem::take(&mut self.given_up.lock().unwrap())
+    }
+
     /// Everybody who waits has waited too long, unless the Homeserver answers again.
     pub fn give_up(&self) {
         self.gave_up.notify_waiters();
@@ -88,6 +96,7 @@ impl HomeserverReader for Homeservers {
             gave_up.await;
             drop(waiting);
             if self.silent.lock().unwrap().contains(&identity) {
+                *self.given_up.lock().unwrap().entry(identity).or_default() += 1;
                 return Err(TransportError::Timeout);
             }
             self.files.get(identity, path).await
