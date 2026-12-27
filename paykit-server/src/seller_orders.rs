@@ -31,7 +31,7 @@ use crate::{
     seller_app::{self, PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_history::End,
-    seller_payments::is_refused,
+    seller_payments::{is_refused, usdt_transfer},
     usdt_proof::is_usdt,
 };
 
@@ -367,7 +367,7 @@ impl SellerOrders {
                             continue;
                         }
                     }
-                    match give(paykit, store, &requests, sale, &request).await {
+                    match give(paykit, &seller, store, &requests, sale, &request).await {
                         Ok(Given::Done) => {}
                         Ok(Given::Queued) => {
                             in_time(requests.being_given(store, &request).await?)?;
@@ -499,6 +499,7 @@ enum Given {
 /// goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
+    seller: &CreatorPubky,
     store: &SellerAppStore,
     requests: &SellerRequests,
     sale: &PayeeActivity,
@@ -529,7 +530,11 @@ async fn give(
                     // After a failure here, the next try gets the same receipt. In Bitcoin the
                     // payment itself made the order paid.
                     if request.uncredited {
-                        requests.credited(request).await?;
+                        // The files can show that it paid with another transfer than was known here.
+                        let record = activity(paykit, &sale.record).await?;
+                        if let Some(transfer) = usdt_transfer(&record) {
+                            requests.credited(seller, request, &transfer).await?;
+                        }
                     }
                     (message, known.is_some())
                 }

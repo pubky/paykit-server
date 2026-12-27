@@ -15,13 +15,15 @@ use histories::{
 use orders::{
     HOUR, Orders, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
 };
-use paykit_sdk_v02::Paykit;
+use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
 use paykit_server::{
-    domain::receiving::USDT_ENDPOINT,
+    domain::{payment_request_lifecycle::PaymentRequestLifecycleState, receiving::USDT_ENDPOINT},
     seller_feeds::{SellerFeedError, SellerFeeds},
+    usdt::ProvenTransfer,
+    usdt_proof::signed_by,
 };
 use running::Running;
-use sellers::{SellerWallet, World, occupy, run, soon};
+use sellers::{Buyer, SellerWallet, World, occupy, run, soon};
 use tokio::time::timeout;
 use usdt::{
     Account, Arbitrum, BitkitRail, PRICE, account_of, credit_in, look, record_of, report_transfer,
@@ -463,6 +465,7 @@ struct Paid {
     orders: Orders,
     id: Uuid,
     seller: SellerWallet,
+    buyer: Buyer,
     bitkit: Paykit,
     arbitrum: Arbitrum,
 }
@@ -492,9 +495,37 @@ impl Paid {
             orders,
             id,
             seller,
+            buyer,
             bitkit,
             arbitrum,
         }
+    }
+
+    /// The server has recorded another payment of the order, of twice its price.
+    async fn pay_twice(&mut self) {
+        let request = request_of(&mut self.buyer, "order").await;
+        let account = Account::new(2);
+        let to = account_of(&request);
+        let transfer = self.arbitrum.transfer(&account, to, 2 * PRICE, now());
+        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
+        let proof = account.proof(&payer, &payee, transfer);
+        let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+        let signed = signed_by(&endpoint, &proof, &payer, &payee).unwrap();
+        let requested_at = now();
+        let answer = PaymentRequestLifecycleState::ProofSubmitted;
+        let transfer = ProvenTransfer {
+            signed,
+            requested_at,
+            credited: false,
+        };
+        let request = request.request.request_hash;
+        let creator = &self.seller.creator;
+        let feeds = &self.keeper.feeds;
+        let requests = feeds.host().requests();
+        requests
+            .answered(creator, &[(request, answer)], &[(request, transfer)])
+            .await
+            .unwrap();
     }
 
     /// The server is about to have the payment credited, but the seller's Bitkit has done it already
@@ -521,6 +552,13 @@ impl Paid {
         let app = world.app_id(world.apps().await[0].0).await;
         self.seller.remove(app).await;
         world.connect_again(&mut self.seller).await;
+    }
+
+    /// The units that the Shop sees the order paid with.
+    async fn units(&self, world: &World) -> Option<String> {
+        look(world, &self.arbitrum).await;
+        let seen = seen(world, &self.seller.creator, self.id).await;
+        seen.usdt.filter(|_| seen.paid).map(|usdt| usdt.units)
     }
 
     /// The seller's Bitkit credits the payment, and moves it once it is old enough.
@@ -713,6 +751,38 @@ fn the_seller_decides_about_a_payment_in_a_file_that_nobody_may_read() {
             world.database.cleanup().await;
         });
     }
+}
+
+#[test]
+fn an_order_is_paid_by_the_transfer_that_has_the_receipt() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.pay_twice().await;
+        paid.move_it(&world).await;
+        paid.keeper.read_all_and_keep(&world).await;
+        let creator = &paid.seller.creator;
+        paid.keeper.feeds.read(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_credit_in_a_file_counts_for_the_transfer_that_it_names() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.pay_twice().await;
+        paid.come_too_late(&world).await;
+        paid.lose_the_dispatch(&world).await;
+        paid.keeper.homeservers.set(&paid.seller, None);
+        paid.orders.give(&paid.seller.creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
 }
 
 #[test]

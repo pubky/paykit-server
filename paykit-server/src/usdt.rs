@@ -107,9 +107,11 @@ pub struct SignedTransfer {
 /// What a buyer's proof says about a request.
 #[derive(Clone, Debug)]
 pub struct ProvenTransfer {
-    pub(crate) signed: SignedTransfer,
+    pub signed: SignedTransfer,
     /// When the seller's app made the request. Paykit goes by this time too.
-    pub(crate) requested_at: OffsetDateTime,
+    pub requested_at: OffsetDateTime,
+    /// Whether Paykit has credited it to the request.
+    pub credited: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

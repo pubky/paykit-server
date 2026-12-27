@@ -849,7 +849,8 @@ impl SellerRequests {
         Ok(all_recorded)
     }
 
-    /// A request takes only one proof. One that isn't the server's is passed over.
+    /// A request takes only one proof. If Paykit has credited another one than was recorded first, that
+    /// is the one that counts. A request that isn't the server's is passed over.
     async fn keep_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -874,11 +875,18 @@ impl SellerRequests {
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
         sqlx::query(
             "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3)
+             ON CONFLICT (outbox_id) DO UPDATE
+             SET transfer_lookup_hash = EXCLUDED.transfer_lookup_hash,
+                 proof_envelope = EXCLUDED.proof_envelope, pays = FALSE, crediting = FALSE,
+                 credited_elsewhere = FALSE, refusals = 0, next_check_at = NOW(), failure_count = 0
+             WHERE $4 AND NOT usdt_proofs.credited
+               AND usdt_proofs.transfer_lookup_hash <> EXCLUDED.transfer_lookup_hash",
         )
         .bind(id)
         .bind(named.as_bytes().as_slice())
         .bind(envelope.as_bytes())
+        .bind(transfer.credited)
         .execute(&mut **tx)
         .await
         .map(|_| ())
@@ -1225,9 +1233,18 @@ impl SellerRequests {
         Ok(waits)
     }
 
-    /// Records that Paykit has credited a USDT transfer to its order, which makes the order paid,
+    /// Records that Paykit has credited this USDT transfer to its order, which makes the order paid,
     /// unless the transfer has already paid another seller with the same address.
-    pub async fn credited(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
+    pub async fn credited(
+        &self,
+        creator: &CreatorPubky,
+        request: &OwedRequest,
+        transfer: &ProvenTransfer,
+    ) -> Result<(), PersistenceError> {
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        self.keep_transfer(&mut tx, creator, &request.request_hash, transfer)
+            .await?;
+        tx.commit().await.map_err(unavailable)?;
         self.set_credit(request.id, true, false).await.map(|_| ())
     }
 
