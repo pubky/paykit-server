@@ -119,8 +119,7 @@ asset names are rejected. The Creator is derived from `lock_resource`, and
 
 Denomination and settlement rail are distinct. BTC-denominated requests offer
 the approved derived Bitcoin endpoint. USDT-denominated requests require the
-Creator's approved direct USDT0/Arbitrum One address and may also offer the
-approved Bitcoin endpoint with the existing fixed conversion quote. Partial
+Creator's approved direct USDT0/Arbitrum One address and offer only that. Partial
 payments on separate rails never combine. Direct USDT qualifies only once Paykit has
 credited the transfer that the Reader's signed proof names, see
 [Direct USDT0 invoices](#direct-usdt0-invoices); a transaction hash alone is not proof.
@@ -148,7 +147,8 @@ keeps this provider-v2 tombstone while preserving the existing v1 generation bou
 BTC keeps the bounded latest factual sample plus immutable first
 threshold-satisfying evidence. USDT adds independent `bitcoin` and
 `usdt_arbitrum` rail evidence from the canonical payment-status projection, both `null`
-while the request is `proposed`.
+while the request is `proposed`. Both fields are always there; `bitcoin` stays `null` for a
+request that offers only USDT.
 Threshold zero still requires a detected amount-matched output. Later replacement, disappearance,
 reorg, or confirmation decrease may change `current_sample` but never rewrites first evidence.
 A Bitcoin payment counts if it came by the deadline, however long it takes until the server knows
@@ -1117,8 +1117,7 @@ the open ones to finish. How long one can still be paid depends on the call that
   converts to or from BTC, else at most `paykit.payment_window`.
 - `POST /marketplace/payment-requests/prepare`: as long, but counted from the activation,
   which can come up to `paykit.marketplace_prepare_ttl` later.
-- `POST /v2/invoices`: until the `deadline` in the call. If the seller has no Bitcoin
-  account, nothing limits how late that is.
+- `POST /v2/invoices`: until the `deadline` in the call. Nothing limits how late that is.
 
 So restart with `new_invoices = false` and keep `[usdt]` for at least `paykit.payment_window`
 plus `paykit.marketplace_prepare_ttl`. Also keep it until the latest `POST /v2/invoices`
@@ -1140,7 +1139,8 @@ questions and return the same `{status}` response:
   address on a deployment with `[usdt]`), because Locks can convert the
   denomination to whatever rail the Creator approved. `asset: "USDT"` additionally
   requires `[usdt]` to be configured. Locks should check the selected asset
-  before publishing a priced lock.
+  before publishing a priced lock. `POST /v2/invoices` doesn't convert: for a price in
+  `USDT` there, `accepted_asset: "USDT"` shows whether the Creator can be paid.
 - `accepted_asset: "BTC"` or `"USDT"` is the payment asset. It is `ready` only when
   the Creator has approved receiving details for that asset: `BTC` needs the
   Bitcoin account and `USDT` needs the `usdt-address-v1` address, on a deployment
@@ -1162,7 +1162,8 @@ millionths for `USDT`. For example, `asset: "USD", amount: "500"` requests $5.
 Each request includes every enabled receiving option approved by the creator: a
 unique Bitcoin address and/or the shared Arbitrum address, chain 42161, and token
 `0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9`. A payer with both options can choose
-either; this changes the payment asset, not the requested value.
+either; this changes the payment asset, not the requested value. A request from
+`POST /v2/invoices` includes only the option for the asset of its price.
 
 BTC conversions use Bitkit's feed, `https://rates.bitkit.to/api/fx/rates/btc`,
 unless `[exchange_rate]` names another source. Its `url` must be `https` without

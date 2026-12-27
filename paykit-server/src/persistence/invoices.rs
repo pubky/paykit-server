@@ -370,11 +370,6 @@ pub trait InvoicePayloadFactory: Send + Sync {
         None
     }
 
-    /// Maximum lifetime for a fixed cross-asset quote, when one is used.
-    fn maximum_payment_seconds(&self) -> Option<u64> {
-        None
-    }
-
     fn for_child_index(
         &self,
         child_index: i64,

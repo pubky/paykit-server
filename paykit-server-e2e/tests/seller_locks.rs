@@ -10,11 +10,11 @@ use axum::http::StatusCode;
 use homeservers::Homeservers;
 use locks::{BUNDLE, PRICE, invoice, publish_lock, publish_lock_for, requested};
 use orders::{
-    end_payment_at, invoices, market, now, pay_request, pay_with, prove_payment_of, receipted,
-    references, waiting,
+    BITCOIN, end_payment_at, invoices, market, now, pay_request, pay_with, prove_payment_of,
+    receipted, references, waiting,
 };
 use paykit_lib_v02::bodies::PaymentDeadline;
-use paykit_sdk_v02::RequestStatus;
+use paykit_sdk_v02::{RequestDestination, RequestStatus};
 use paykit_server::{
     application::create_invoice::{ReaderWalletError, ReaderWallets},
     bitcoin::{ObservationTarget, ObservedOutput},
@@ -239,6 +239,17 @@ fn a_reader_pays_for_locks_in_usdt() {
                 .crypto
                 .locks_payment_reference(&creator.creator, &bundle);
             let request = request_of(&mut reader, &reference).await;
+            let RequestDestination::Endpoints(endpoints) = &request.destination else {
+                panic!("a request without endpoints");
+            };
+            let offered: Vec<_> = endpoints.keys().map(|endpoint| endpoint.as_str()).collect();
+            // With a deadline that Locks sets, only the asset of the price is offered.
+            let expected: &[_] = if path == INVOICES_V2 {
+                &[USDT_ENDPOINT]
+            } else {
+                &[BITCOIN, USDT_ENDPOINT]
+            };
+            assert_eq!(offered, expected);
             let (account, address) = (Account::new(1), account_of(&request));
             assert_eq!(address, Address::repeat_byte(0x22));
             let transfer = arbitrum.transfer(&account, address, units, now());
