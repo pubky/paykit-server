@@ -12,6 +12,7 @@ use std::{
 use async_trait::async_trait;
 use paykit_lib_v02::{
     Label, PaykitScope,
+    collections::Collection,
     records::{ActivityRecord, ActivitySide},
     scopes::holds,
 };
@@ -490,17 +491,26 @@ pub(crate) async fn sales(paykit: &Paykit) -> Result<ActivityList<PayeeActivity>
     }
 }
 
-/// What the app has in its record `key` of a request.
+/// What the app shows of its record `key` of a request. As in its lists, a payment that was moved to
+/// the seller's Homeserver is as the files there have it, whatever the Dispatch still has of it.
 pub(crate) async fn activity(
     paykit: &Paykit,
     key: &[u8; 32],
 ) -> Result<ActivityRecord, SellerAppError> {
-    let held = paykit.app().shared_record(key).await?;
+    let (app, seller) = (paykit.app(), paykit.identity());
+    let read = |value: &[u8]| ActivityRecord::read(value, &seller, ActivitySide::Payee);
+    let moved = app
+        .filed_record(Collection::PayeeActivity.name(), key)
+        .await?;
+    let mut moved = moved.iter().filter_map(|copy| read(&copy.value).ok());
+    if let Some(credited) = moved.find(|record| record.receipt.is_some()) {
+        return Ok(credited);
+    }
+    let held = app.shared_record(key).await?;
     let Some(RecordContent::Value(content)) = held.map(|held| held.content) else {
         return Err(PersistenceError::CorruptOrMissing.into());
     };
-    let record = ActivityRecord::read(&content, &paykit.identity(), ActivitySide::Payee);
-    Ok(record.map_err(PaykitError::Lib)?)
+    Ok(read(&content).map_err(PaykitError::Lib)?)
 }
 
 /// A later opening has taken the app over.

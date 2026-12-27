@@ -15,6 +15,7 @@ use histories::{
 use orders::{
     HOUR, Orders, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
 };
+use paykit_sdk_v02::Paykit;
 use paykit_server::{domain::receiving::USDT_ENDPOINT, seller_feeds::SellerFeeds};
 use running::Running;
 use sellers::{SellerWallet, World, occupy, run, soon};
@@ -452,30 +453,72 @@ fn the_server_is_at_a_few_homeservers_at_once_and_every_seller_gets_a_turn() {
     });
 }
 
+/// An order in USDT whose buyer has paid. The server hasn't read of it yet.
+struct Paid {
+    keeper: Keeper,
+    orders: Orders,
+    id: Uuid,
+    seller: SellerWallet,
+    bitkit: Paykit,
+    arbitrum: Arbitrum,
+}
+
+impl Paid {
+    async fn new(world: &mut World, answer: Duration) -> Self {
+        let keeper = Keeper::begin(world, ALL, answer);
+        // The deadline of a request is by the clock of the database, and Paykit waits for it too.
+        let clock = u64::try_from(now().unix_timestamp()).unwrap() * 1_000;
+        let behind = clock.saturating_sub(world.dispatch.now_ms());
+        world.dispatch.advance_ms(behind);
+        let (mut seller, mut buyer, orders) = market(world).await;
+        pay_with(world, USDT_ENDPOINT);
+        grant(keeper.feeds.host(), &seller).await;
+        let arbitrum = Arbitrum::start().await;
+        let rail = BitkitRail::new(world, &arbitrum);
+        let bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
+
+        let id = usdt_order(world, &seller.creator, &buyer, "order").await;
+        orders.send(&seller.creator).await.unwrap();
+        let account = Account::new(1);
+        let address = account_of(&request_of(&mut buyer, "order").await);
+        let transfer = arbitrum.transfer(&account, address, PRICE, now());
+        report_transfer(world, &mut buyer, &seller, "order", &account, transfer).await;
+        Self {
+            keeper,
+            orders,
+            id,
+            seller,
+            bitkit,
+            arbitrum,
+        }
+    }
+
+    /// The seller's Bitkit credits the payment, and moves it once it is old enough.
+    async fn move_it(&mut self, world: &World) {
+        let bitkit = &mut self.bitkit;
+        credit_in(bitkit, "order").await;
+        world.dispatch.advance_ms(MOVED_AFTER_MS);
+        let record = record_of(bitkit, "order").await;
+        move_payment(world, &self.keeper.feeds, &self.seller, bitkit, &record).await;
+    }
+}
+
 /// An order that the server is about to have credited. The seller's Bitkit has done it already and
 /// moved the payment, and after that their Dispatch was lost. What the server's app knows is older, and
 /// its last run at the Homeserver got no file.
 async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWallet, Orders, Uuid) {
-    let keeper = Keeper::begin(world, ALL, answer);
-    let (mut seller, mut buyer, orders) = market(world).await;
-    pay_with(world, USDT_ENDPOINT);
-    grant(keeper.feeds.host(), &seller).await;
-    let arbitrum = Arbitrum::start().await;
-    let rail = BitkitRail::new(world, &arbitrum);
-    let mut bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
-
-    let id = usdt_order(world, &seller.creator, &buyer, "order").await;
-    orders.send(&seller.creator).await.unwrap();
-    let account = Account::new(1);
-    let address = account_of(&request_of(&mut buyer, "order").await);
-    let transfer = arbitrum.transfer(&account, address, PRICE, now());
-    report_transfer(world, &mut buyer, &seller, "order", &account, transfer).await;
-    keeper.feeds.read(&seller.creator).await.unwrap();
-    look(world, &arbitrum).await;
-    credit_in(&mut bitkit, "order").await;
-    world.dispatch.advance_ms(MOVED_AFTER_MS);
-    let record = record_of(&mut bitkit, "order").await;
-    move_payment(world, &keeper.feeds, &seller, &mut bitkit, &record).await;
+    let mut paid = Paid::new(world, answer).await;
+    let creator = paid.seller.creator.clone();
+    paid.keeper.feeds.read(&creator).await.unwrap();
+    look(world, &paid.arbitrum).await;
+    paid.move_it(world).await;
+    let Paid {
+        keeper,
+        orders,
+        id,
+        mut seller,
+        ..
+    } = paid;
     world.go_on_elsewhere(&mut seller).await;
     let homeservers = &keeper.homeservers;
     homeservers.set(&seller, Some(Trouble::NoFiles));
@@ -521,6 +564,24 @@ fn an_order_does_not_wait_for_a_homeserver_that_is_silent() {
         pass_pause(&world).await;
         orders.give(creator).await.unwrap();
         assert!(seen(&world, creator, id).await.paid);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_counts_that_was_moved_before_the_server_read_of_it() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        // Meanwhile the server is off.
+        paid.move_it(&world).await;
+        let (keeper, seller) = (&paid.keeper, &paid.seller);
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(seller), 1);
+        keeper.feeds.read(&seller.creator).await.unwrap();
+        look(&world, &paid.arbitrum).await;
+        paid.orders.give(&seller.creator).await.unwrap();
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
         world.database.cleanup().await;
     });
 }

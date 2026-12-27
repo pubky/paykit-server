@@ -8,7 +8,7 @@ use std::{
 };
 
 use paykit_lib_v02::{Label, collections::Collection, derive::natural_key};
-use paykit_sdk_v02::Paykit;
+use paykit_sdk_v02::{HistoryWork, Paykit};
 use paykit_server::{
     persistence::{HomeserverGrant, identity_key},
     seller_app::SellerAppHost,
@@ -30,7 +30,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::json;
 
-use crate::sellers::{SellerWallet, World};
+use crate::sellers::{SellerWallet, World, read_all};
 
 /// What is wrong with a seller's Homeserver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,8 +285,9 @@ pub async fn begin_history(
     work.await.unwrap()
 }
 
-/// This app of the seller moves the `record` of a finished payment that it sees in their feed. A real
-/// move waits for many of them, and then deletes them at the Dispatch.
+/// This app of the seller moves the `record` of a finished payment that it sees in their feed, once it
+/// is old enough. A file has room for many, and Paykit waits until one is full, so this one is made
+/// here. Paykit first reads it, and then deletes the record at the Dispatch.
 pub async fn move_payment(
     world: &World,
     feeds: &Arc<SellerFeeds>,
@@ -296,7 +297,18 @@ pub async fn move_payment(
 ) {
     let label = label_of(feeds, seller).await;
     let held = app.app().shared_record(record).await.unwrap().unwrap();
-    keep_history(world.dispatch.files(), app, &label, Some(&held)).await;
+    let files = world.dispatch.files();
+    keep_history(files, app, &label, Some(&held)).await;
+    read_all(app).await;
+    for mut work in [HistoryWork::idle(), HistoryWork::idle()] {
+        while let Some(step) = app.next_history_step(&mut work).await.unwrap() {
+            let answer = step.run(files.as_ref()).await;
+            app.finish_history_step(&mut work, answer).await.unwrap();
+        }
+    }
+    let held = app.app().shared_record(record).await.unwrap();
+    let is_there = held.is_some_and(|held| held.content.value().is_some());
+    assert!(!is_there, "the record has moved");
 }
 
 /// The label under which the server sells for them.
