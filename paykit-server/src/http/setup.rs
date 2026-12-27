@@ -287,8 +287,9 @@ main{width:100%;display:flex;align-items:center;justify-content:center}
 /* Touch devices cannot scan their own screen, so they get the same URL as a deep link. Keyed on the
    pointer type, not viewport width: this page renders inside a small parent iframe, which would
    always read as narrow. pubky.app makes its frame low on the same condition. The button fills a
-   low frame, so an embedder can give it the height of its own buttons and nothing is cut off. */
-@media (pointer:coarse){.qr-wrap{display:none}.bitkit-btn{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;height:min(60px,100vh);padding:0 32px;border-radius:9999px;background:#303034;color:#d4d4db;text-decoration:none}}
+   low frame, so an embedder can give it the height of its own buttons and nothing is cut off. A larger
+   text has room at the sides and stays on one line. */
+@media (pointer:coarse){main{height:100%}.qr-wrap{display:none}.bitkit-btn{display:flex;align-items:center;justify-content:center;box-sizing:border-box;width:100%;height:100%;max-height:60px;padding:0 12px;white-space:nowrap;border-radius:9999px;background:#303034;color:#d4d4db;text-decoration:none}}
 "#;
 
 /// The QR a creator scans with Bitkit. A link that carries a signed approval request is long: the
