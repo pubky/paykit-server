@@ -16,8 +16,8 @@ use paykit_lib_v02::{
     scopes::holds,
 };
 use paykit_sdk_v02::{
-    AppEnv, AppScopes, Paykit, PaykitConfig, PaykitError, ReconcileFinish,
-    Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
+    ActivityList, AppEnv, AppScopes, PayeeActivity, Paykit, PaykitConfig, PaykitError,
+    ReconcileFinish, Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
     ClientError,
@@ -470,6 +470,17 @@ pub fn can_sell(paykit: &Paykit, label: &str) -> bool {
 fn config(app: &SellerApp) -> Result<PaykitConfig, SellerAppError> {
     let label = Label::parse(&app.label).map_err(PaykitError::Lib)?;
     Ok(PaykitConfig::default().with_selling_label(label))
+}
+
+/// The requests and payments that the app has a record of. [`SellerAppError::Unfinished`] while some can
+/// be missing, or behind, as before a restored app has listed them: nothing can be decided by them.
+pub(crate) async fn sales(paykit: &Paykit) -> Result<ActivityList<PayeeActivity>, SellerAppError> {
+    let sales = paykit.payee_activity().await?;
+    if sales.complete {
+        Ok(sales)
+    } else {
+        Err(SellerAppError::Unfinished)
+    }
 }
 
 /// What the app has in its record `key` of a request.

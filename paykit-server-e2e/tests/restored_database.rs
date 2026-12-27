@@ -852,6 +852,39 @@ fn a_payment_counts_although_the_restored_app_cannot_tell_of_its_request() {
     });
 }
 
+/// What the app knew when the copy was made can be behind, and some of it can be missing.
+#[test]
+fn a_restored_app_decides_nothing_until_it_has_listed_its_requests() {
+    run(async |mut world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        let id = shop_order(&world, creator, &buyer, "order", HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        // The app of the copy has the payment, but the server hasn't recorded it.
+        let read = orders.feeds().with(creator, |paykit| {
+            Box::pin(async move { Ok(Box::pin(paykit.receive(None)).await?) })
+        });
+        read.await.unwrap();
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        world.dispatch.unreachable("GET", "/records?collection");
+        assert!(orders.feeds().read(creator).await.is_err());
+        assert_eq!(world.dispatch.faults_left(), 0);
+        assert_order(&world, id, "delivered", Some("proposed")).await;
+        assert_eq!(restores_due(&world).await, 1);
+        assert_eq!(world.next_address().await, 1);
+
+        assert!(orders.feeds().read(creator).await.unwrap().0);
+        assert_order(&world, id, "delivered", Some("proof_submitted")).await;
+        assert_eq!(restores_due(&world).await, 0);
+        assert_eq!(world.next_address().await, 1 + 20);
+        world.database.cleanup().await;
+    });
+}
+
 /// Until then the server doesn't know what became of some orders of the copy.
 #[test]
 fn an_app_is_restored_only_once_all_it_tells_is_recorded() {

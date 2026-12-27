@@ -308,7 +308,7 @@ impl SellerOrders {
                             _ => read == Some(true) || !request.uncredited,
                         }
                 });
-                let sales = paykit.payee_activity().await?;
+                let sales = seller_app::sales(paykit).await?;
                 for mut request in owed {
                     // One try without an answer is enough. The other orders haven't failed.
                     if feeds.check_answers(&seller).is_err() {
@@ -539,7 +539,7 @@ pub(crate) async fn owed_next(
     if owed.is_empty() {
         return Ok(Vec::new());
     }
-    let sales = paykit.payee_activity().await?;
+    let sales = seller_app::sales(paykit).await?;
     let mut next = Vec::new();
     for request in owed {
         let Some(sale) = sale(&sales, &request.request_hash) else {
@@ -699,7 +699,7 @@ pub(crate) async fn cancel_ended(
     if ended.is_empty() {
         return Ok(false);
     }
-    let sales = paykit.payee_activity().await?;
+    let sales = seller_app::sales(paykit).await?;
     let mut all_canceled = true;
     for (_, request) in ended {
         match cancel_request(paykit, store, requests, &sales, request).await {

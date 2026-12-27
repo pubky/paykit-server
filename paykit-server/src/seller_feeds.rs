@@ -10,8 +10,7 @@ use std::{
 };
 
 use paykit_sdk_v02::{
-    PayeeActivity, PayeeStatus, Paykit, PaykitError, PeerWork, Refusal, RequestDestination,
-    StepAnswer, StepAsk,
+    PayeeActivity, PayeeStatus, Paykit, PeerWork, RequestDestination, StepAnswer, StepAsk,
 };
 use pubky_dispatch_client::{
     app::{AppError, FeedWait, ParkReason, WaitPace, Woken},
@@ -485,7 +484,7 @@ impl SellerFeeds {
         let unclear = requests.unclear(creator).await?;
         let recorded = record_news(&mut open, requests, creator, unclear, complete).await?;
         let complete = complete && recorded;
-        let activity = open.paykit.payee_activity().await?;
+        let activity = seller_app::sales(&open.paykit).await?;
         let proven = Some(PaymentRequestLifecycleState::ProofSubmitted);
         let unpaid = activity.iter().filter(|sale| answer(sale) != proven);
         let unpaid: Vec<_> = unpaid.filter_map(|sale| sale.request_hash).collect();
@@ -705,7 +704,7 @@ impl SellerFeeds {
         creator: &CreatorPubky,
         app: &mut OpenApp,
     ) -> Result<(), SellerAppError> {
-        let sales = app.paykit.payee_activity().await?.entries;
+        let sales = seller_app::sales(&app.paykit).await?.entries;
         let requests: Vec<_> = sales.iter().filter_map(|sale| sale.request_hash).collect();
         let without_order = self.host.requests().without_order(&requests).await?;
         let (chain, network) = self.chain.as_ref().ok_or(SellerAppError::Unfinished)?;
@@ -1310,11 +1309,10 @@ async fn record_news(
     unclear: Vec<UnclearRequest>,
     complete: bool,
 ) -> Result<bool, SellerAppError> {
-    let mut activity = match app.paykit.payee_activity().await {
-        Ok(activity) => activity,
+    let mut activity = match seller_app::sales(&app.paykit).await {
         // The app doesn't list all of the seller's requests yet.
-        Err(PaykitError::Refused(Refusal::NotNow(_))) => return Ok(false),
-        Err(error) => return Err(error.into()),
+        Err(SellerAppError::Unfinished) => return Ok(false),
+        activity => activity?,
     };
     // The request of an order can still wait. Another one could look like it until then.
     let decided = if complete && !unclear.is_empty() {
