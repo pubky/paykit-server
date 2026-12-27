@@ -189,7 +189,12 @@ fn the_server_comes_only_after_it_has_read_the_whole_feed() {
 fn a_homeserver_that_fails_is_tried_less_and_less_often() {
     run(async |mut world| {
         let keeper = Keeper::begin(&mut world, ALL, SHORT);
-        let troubles = [Trouble::Away, Trouble::Silent, Trouble::NoSession];
+        let troubles = [
+            Trouble::Away,
+            Trouble::Silent,
+            Trouble::NoSession,
+            Trouble::NoGrant,
+        ];
         for (account, trouble) in (0..).zip(troubles) {
             let name = format!("seller-{account}");
             let (seller, history) = keeper.seller(&world, &name, account).await;
@@ -843,9 +848,10 @@ fn a_credit_waits_for_a_homeserver_however_long_that_gives_no_answer() {
             Trouble::NoSession,
             Trouble::NoFiles,
             Trouble::Gone,
+            Trouble::Shut,
         ];
         // After nine refusals, the seller would have to decide.
-        for trouble in troubles.into_iter().cycle().take(15) {
+        for trouble in troubles.into_iter().cycle().take(18) {
             keeper.homeservers.set(&seller, Some(trouble));
             soon("the order", orders.give(creator)).await.unwrap();
             let owed = owed(&world, id).await;
@@ -914,6 +920,7 @@ fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
             Trouble::NoFiles,
             Trouble::Left,
             Trouble::Gone,
+            Trouble::Shut,
         ] {
             keeper.homeservers.set(seller, Some(trouble));
             for _ in 0..2 {

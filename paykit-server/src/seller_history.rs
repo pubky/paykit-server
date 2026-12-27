@@ -77,17 +77,17 @@ struct Seller {
     has_read: Option<Uuid>,
 }
 
-/// What a run came to, the worst last.
+/// What a run came to, or a part of it. Of several, the last one here counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum End {
     /// Nothing is left to do for now.
     Done,
-    /// It had no more time, or the seller has moved to another Homeserver. The next one goes on from
-    /// there.
-    Unfinished,
     /// The seller doesn't let the server into the folder. They have declined it or taken the grant back,
     /// so this is no trouble that anybody has to know of.
     Refused,
+    /// It had no more time, or the seller has moved to another Homeserver, whatever this one refuses.
+    /// The next one goes on from there.
+    Unfinished,
     Failed,
 }
 

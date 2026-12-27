@@ -52,6 +52,8 @@ pub enum Trouble {
     Left,
     /// The seller has moved to another one, and their files are gone from here.
     Gone,
+    /// The seller has moved to another one, and nobody gets into the folder here any more.
+    Shut,
     /// The seller has moved here, without their files.
     Empty,
 }
@@ -149,6 +151,7 @@ impl OwnHomeservers {
                 | Trouble::NoGrant
                 | Trouble::Left
                 | Trouble::Gone
+                | Trouble::Shut
                 | Trouble::Empty,
             )
             | None => Ok(()),
@@ -213,6 +216,7 @@ impl HomeserverReader for Visit {
                     Err(TransportError::Other("503".into()))
                 }
                 Some(Trouble::Gone | Trouble::Empty) => Ok(None),
+                Some(Trouble::Shut) => Err(TransportError::Refused("403".into())),
                 _ => self.0.files.get(identity, path, limit_ms).await,
             }
         })
@@ -254,6 +258,7 @@ impl HistoryHomeserver for Visit {
             self.0.answer(&identity).await?;
             match self.0.trouble(&identity) {
                 Some(Trouble::Gone | Trouble::Empty) => Ok(Vec::new()),
+                Some(Trouble::Shut) => Err(TransportError::Refused("403".into())),
                 _ => self.0.files.list(identity, folder).await,
             }
         })
@@ -263,7 +268,10 @@ impl HistoryHomeserver for Visit {
         Box::pin(async move {
             self.0.answer(&identity).await?;
             let trouble = self.0.trouble(&identity);
-            Ok(!matches!(trouble, Some(Trouble::Left | Trouble::Gone)))
+            Ok(!matches!(
+                trouble,
+                Some(Trouble::Left | Trouble::Gone | Trouble::Shut)
+            ))
         })
     }
 }
