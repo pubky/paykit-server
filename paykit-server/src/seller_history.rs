@@ -173,9 +173,7 @@ impl Run {
             let Ok(_turn) = feeds.histories().turns.acquire().await else {
                 return;
             };
-            // Whatever it hasn't done by then, it did something.
-            let end = timeout(RUN, run.run(work, step)).await;
-            run.end = end.unwrap_or(End::Done);
+            run.end = run.run(work, step).await;
         });
         histories.tasks.attach(id, task.abort_handle());
     }
@@ -188,9 +186,11 @@ impl Run {
             Ok(homeserver) => homeserver,
             Err(end) => return end,
         };
-        match finish(feeds, creator, &homeserver, work, step).await {
-            Ok(()) => homeserver.end(),
-            Err(_) => End::Failed,
+        let finished = finish(feeds, creator, &homeserver, work, step);
+        match timeout(RUN, finished).await {
+            Ok(Err(_)) => End::Failed,
+            // Whatever it hasn't done by the end of its time, the next one does.
+            Ok(Ok(())) | Err(_) => homeserver.end(),
         }
     }
 }
