@@ -1527,8 +1527,9 @@ impl SellerRequests {
         store.commit_changes(tx).await
     }
 
-    /// Ends the pauses of all orders of the seller whose buyer couldn't be given what they are owed. After
-    /// another failure they go on as before.
+    /// Ends the pauses of the seller's orders whose buyer couldn't be given what they are owed. After
+    /// another failure they go on as before. An order keeps its pause if Paykit has refused to credit
+    /// its payment: that is asked nine times at most, and the pauses give the trouble time to pass.
     pub(crate) async fn try_now(&self, creator: &CreatorPubky) -> Result<(), PersistenceError> {
         sqlx::query(
             "UPDATE outbox SET next_attempt_at = NOW(), updated_at = NOW()
@@ -1536,6 +1537,10 @@ impl SellerRequests {
                  SELECT outbox.id FROM outbox JOIN creators ON creators.id = outbox.creator_id
                  WHERE creators.creator_lookup_hash = $1
                    AND outbox.owed IS NOT NULL AND outbox.failure_count > 0
+                   AND NOT EXISTS (
+                       SELECT 1 FROM usdt_proofs
+                       WHERE outbox_id = outbox.id AND NOT credited AND refusals > 0
+                   )
                  ORDER BY outbox.id FOR UPDATE OF outbox
              )",
         )

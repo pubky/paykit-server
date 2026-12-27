@@ -799,6 +799,14 @@ async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWal
     (paid.keeper, paid.seller, paid.orders, paid.id)
 }
 
+/// The order has failed so often that the pause after another failure is an hour.
+async fn fail_often(world: &World) {
+    sqlx::query("UPDATE outbox SET failure_count = 20")
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+}
+
 /// How often Paykit has refused to credit the payment of the order.
 async fn refusals(world: &World) -> i32 {
     sqlx::query_scalar("SELECT refusals FROM usdt_proofs")
@@ -1027,6 +1035,49 @@ fn an_order_is_tried_at_once_after_the_seller_has_connected_again() {
         let before = homeservers.visits(&paid.seller);
         paid.give_and_keep().await;
         assert_eq!(homeservers.visits(&paid.seller), before + 1);
+        world.database.cleanup().await;
+    });
+}
+
+/// Paykit is asked nine times whether it credits a payment, and has some time to find out.
+#[test]
+fn an_order_that_paykit_has_refused_keeps_its_pause() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        let creator = &paid.seller.creator.clone();
+        paid.keeper.feeds.read(creator).await.unwrap();
+        look(&world, &paid.arbitrum).await;
+        // The seller's app can't open the record of another order, so it can't tell whether that has
+        // the same transfer.
+        usdt_order(&world, creator, &paid.buyer, "other").await;
+        paid.orders.send(creator).await.unwrap();
+        let damaged = paid.keeper.feeds.with(creator, |paykit| {
+            Box::pin(async move {
+                let record = record_of(paykit, "other").await;
+                write_record(paykit, &record, br#"{"v":99}"#).await
+            })
+        });
+        damaged.await.unwrap();
+        for tries in 1..=3 {
+            pass_pause(&world).await;
+            fail_often(&world).await;
+            paid.orders.give(creator).await.unwrap();
+            assert_eq!(refusals(&world).await, tries);
+        }
+
+        let link = world.connect_again(&mut paid.seller).await;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(refusals(&world).await, 3);
+        paid.seller.grant(&link).await;
+        wait_for_grant(&world, &link).await;
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        paid.keeper.read_all_and_keep(&world).await;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(refusals(&world).await, 3);
+
+        pass_pause(&world).await;
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(refusals(&world).await, 4);
         world.database.cleanup().await;
     });
 }
