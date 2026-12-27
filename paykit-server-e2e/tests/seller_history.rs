@@ -608,7 +608,7 @@ impl Paid {
     /// The seller's Bitkit has credited the payment and moved it, and then their Dispatch is lost.
     /// The record at the next one names another payment, of twice the price, and the server knows only
     /// of that one.
-    async fn be_paid_again_after_a_loss(&mut self, world: &World) {
+    async fn be_paid_again_after_a_loss(&mut self, world: &World, trouble: Trouble) {
         read_all(&mut self.bitkit).await;
         let record = record_of(&mut self.bitkit, "order").await;
         let held = self.bitkit.app().shared_record(&record).await.unwrap();
@@ -630,7 +630,7 @@ impl Paid {
         let again = again.to_json().unwrap();
 
         self.move_it(world).await;
-        self.lose_the_dispatch(world).await;
+        self.lose_the_dispatch(world, trouble).await;
         let (feeds, creator) = (&self.keeper.feeds, &self.seller.creator);
         let written = feeds.with(creator, move |paykit| {
             Box::pin(async move { write_record(paykit, &record, &again).await })
@@ -654,11 +654,11 @@ impl Paid {
     }
 
     /// The seller's Dispatch is lost. What the server's app knows is older, and its last run at the
-    /// Homeserver got no file.
-    async fn lose_the_dispatch(&mut self, world: &World) {
+    /// Homeserver ended with this `trouble`.
+    async fn lose_the_dispatch(&mut self, world: &World, trouble: Trouble) {
         world.go_on_elsewhere(&mut self.seller).await;
         let homeservers = &self.keeper.homeservers;
-        homeservers.set(&self.seller, Some(Trouble::NoFiles));
+        homeservers.set(&self.seller, Some(trouble));
         self.keeper.read_all_and_keep(world).await;
         assert_eq!(homeservers.visits(&self.seller), 1);
     }
@@ -786,7 +786,7 @@ impl CompanionRelay for HangingRelay {
 async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWallet, Orders, Uuid) {
     let mut paid = Paid::new(world, answer).await;
     paid.come_too_late(world).await;
-    paid.lose_the_dispatch(world).await;
+    paid.lose_the_dispatch(world, Trouble::NoFiles).await;
     (paid.keeper, paid.seller, paid.orders, paid.id)
 }
 
@@ -1057,7 +1057,7 @@ fn a_credit_in_a_file_counts_for_the_transfer_that_it_names() {
         let other = paid.other_order(&world).await;
         paid.pay_twice().await;
         paid.come_too_late(&world).await;
-        paid.lose_the_dispatch(&world).await;
+        paid.lose_the_dispatch(&world, Trouble::NoFiles).await;
         // The server is about to have the same transfer credited to both.
         for id in [paid.id, other] {
             assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
@@ -1074,7 +1074,8 @@ fn a_credit_in_a_file_counts_for_the_transfer_that_it_names() {
 fn a_credit_in_a_file_counts_although_the_record_names_another_payment() {
     run(async |mut world| {
         let mut paid = Paid::new(&mut world, LONG).await;
-        paid.be_paid_again_after_a_loss(&world).await;
+        paid.be_paid_again_after_a_loss(&world, Trouble::NoFiles)
+            .await;
         let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
         keeper.homeservers.set(&paid.seller, None);
         world.dispatch.advance_ms(LONGEST_PAUSE_MS);
@@ -1090,32 +1091,35 @@ fn a_credit_in_a_file_counts_although_the_record_names_another_payment() {
 
 #[test]
 fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
-    run(async |mut world| {
-        let mut paid = Paid::new(&mut world, LONG).await;
-        paid.be_paid_again_after_a_loss(&world).await;
-        let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
-        keeper.homeservers.set(&paid.seller, None);
-        // The Homeserver answers again, and the next run there is still to come. After nine refusals,
-        // the seller would have to decide.
-        for tries in 1..=10 {
-            paid.orders.give(creator).await.unwrap();
-            let owed = owed(&world, paid.id).await;
-            assert_eq!(owed.as_deref(), Some("receipt"), "try {tries}");
-            pass_pause(&world).await;
-        }
-        assert_eq!(refusals(&world).await, 0);
-        assert_eq!(paid.units(&world).await, None);
-        let canceled = ask(&world, creator, paid.id, "cancel").await.0;
-        assert_eq!(canceled, StatusCode::CONFLICT);
+    // The server has read which files there are, but none of them, or not even that.
+    for trouble in [Trouble::NoFiles, Trouble::Away] {
+        run(async move |mut world| {
+            let mut paid = Paid::new(&mut world, LONG).await;
+            paid.be_paid_again_after_a_loss(&world, trouble).await;
+            let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+            keeper.homeservers.set(&paid.seller, None);
+            // The Homeserver answers again, and the next run there is still to come. After nine refusals,
+            // the seller would have to decide.
+            for tries in 1..=10 {
+                paid.orders.give(creator).await.unwrap();
+                let owed = owed(&world, paid.id).await;
+                assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}, try {tries}");
+                pass_pause(&world).await;
+            }
+            assert_eq!(refusals(&world).await, 0);
+            assert_eq!(paid.units(&world).await, None);
+            let canceled = ask(&world, creator, paid.id, "cancel").await.0;
+            assert_eq!(canceled, StatusCode::CONFLICT);
 
-        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
-        keeper.read_all_and_keep(&world).await;
-        keeper.feeds.read(creator).await.unwrap();
-        paid.orders.give(creator).await.unwrap();
-        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
-        assert_eq!(owed(&world, paid.id).await, None);
-        world.database.cleanup().await;
-    });
+            world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+            keeper.read_all_and_keep(&world).await;
+            keeper.feeds.read(creator).await.unwrap();
+            paid.orders.give(creator).await.unwrap();
+            assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+            assert_eq!(owed(&world, paid.id).await, None);
+            world.database.cleanup().await;
+        });
+    }
 }
 
 #[test]
@@ -1144,7 +1148,7 @@ fn the_shop_cancels_no_order_while_a_file_shows_that_another_payment_has_paid_it
         let mut paid = Paid::new(&mut world, LONG).await;
         paid.pay_twice().await;
         paid.come_too_late(&world).await;
-        paid.lose_the_dispatch(&world).await;
+        paid.lose_the_dispatch(&world, Trouble::NoFiles).await;
         paid.keeper.homeservers.set(&paid.seller, None);
         // Paykit gives the receipt before the server records the payment.
         world.dispatch.hold_back_next("POST", "/ops");
