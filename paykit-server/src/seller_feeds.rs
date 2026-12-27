@@ -457,6 +457,18 @@ impl SellerFeeds {
                     // They can have another Dispatch now. The next order finds out whether it has room.
                     feeds.note_room(creator);
                 }
+                // What the read left to send goes out now. An app that keeps something could send a
+                // request that the server doesn't know of, so it goes on with its next read.
+                if let Ok(true) = connected {
+                    let send = feeds.use_app(creator, seat, |app| {
+                        Box::pin(async move { Ok(Box::pin(app.paykit.flush()).await?) })
+                    });
+                    // What fails goes out with the next request that is tried again.
+                    let _ = send.await;
+                    if seat.as_ref().is_some_and(OpenApp::is_done) {
+                        *seat = None;
+                    }
+                }
                 if let Err(error) = &connected
                     && error.needs_reconnect()
                     && !error.is_unreadable()
@@ -470,7 +482,7 @@ impl SellerFeeds {
                         return Err(error);
                     }
                 }
-                connected.map_err(SellerFeedError::App)
+                connected.map(drop).map_err(SellerFeedError::App)
             })
         })
         .await
@@ -478,8 +490,8 @@ impl SellerFeeds {
 
     /// Lets an approved or renewed app go on with the seller's orders. If the seller has changed
     /// something, some of the orders end now, so what the buyers have answered and what became of
-    /// the unclear requests is recorded first.
-    async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<(), SellerAppError> {
+    /// the unclear requests is recorded first. Returns whether all of that is known.
+    async fn take_over(&self, creator: &CreatorPubky, id: Uuid) -> Result<bool, SellerAppError> {
         let (app, paykit, store, complete) = Box::pin(self.host.connect(id)).await?;
         let mut open = OpenApp::new(&app, paykit, store);
         let requests = self.host.requests();
@@ -514,7 +526,7 @@ impl SellerFeeds {
         if !connected.await? {
             return Err(seller_app::in_use());
         }
-        Ok(())
+        Ok(complete)
     }
 
     /// Goes on with every app that still has to join, after a restart or a failure, and

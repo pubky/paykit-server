@@ -196,12 +196,25 @@ fn a_seller_who_connects_again_while_a_buyer_is_looked_up_sends_the_request_once
         world.connect_again(&mut seller).await;
         assert!(homeservers.keep_waiting());
         answer(&orders, &buyer, &homeservers).await;
-        // The app has been opened again for that, so its request goes out with the next try.
-        let requests = orders.feeds().host().requests();
-        let waiting = requests.undelivered(&creator).await.unwrap();
-        orders.send_again(&creator, waiting).await.unwrap();
         assert_order(&world, id, "delivered", Some("proposed")).await;
         assert_eq!(references(&buyer.requests().await), ["order"]);
+        world.database.cleanup().await;
+    });
+}
+
+/// Its buyer asks for their request again, and the app reads that when the seller connects.
+#[test]
+fn what_an_app_finds_to_send_as_its_seller_connects_goes_out() {
+    run(async |world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        shop_order(&world, &seller.creator, &buyer, "order", HOUR).await;
+        orders.send(&seller.creator).await.unwrap();
+        ask_again_for(&mut buyer, &seller, 0).await;
+
+        world.dispatch.lose_answer("POST", "/inbox");
+        world.connect_again(&mut seller).await;
+        orders.feeds().wait_until_sent().await;
+        assert_eq!(world.dispatch.faults_left(), 0);
         world.database.cleanup().await;
     });
 }

@@ -239,7 +239,7 @@ impl SellerAppHost {
         let (mut paykit, store) = Box::pin(self.join(&app)).await?;
         // The certificate of a renewal comes with the feed, and a new app knows the seller's
         // earlier requests only after its first read. What waits for a buyer who has written goes out
-        // at its usual time.
+        // once the app is connected.
         let read = read(&mut paykit, &app.label, &mut HashSet::new(), true).await;
         // To an app that is out of date, what a later opening did can look like trouble that only
         // the seller can end.
