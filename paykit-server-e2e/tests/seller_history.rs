@@ -530,6 +530,14 @@ async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWal
     (keeper, seller, orders, id)
 }
 
+/// How often Paykit has refused to credit the payment of the order.
+async fn refusals(world: &World) -> i32 {
+    sqlx::query_scalar("SELECT refusals FROM usdt_proofs")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
+}
+
 #[test]
 fn a_credit_that_was_moved_counts_after_the_dispatch_was_lost() {
     run(async |mut world| {
@@ -588,6 +596,7 @@ fn a_credit_waits_for_a_homeserver_however_long_that_gives_no_answer() {
             soon("the order", orders.give(creator)).await.unwrap();
             let owed = owed(&world, id).await;
             assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}");
+            assert_eq!(refusals(&world).await, 0, "{trouble:?}");
             pass_pause(&world).await;
         }
 
