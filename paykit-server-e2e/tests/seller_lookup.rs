@@ -8,6 +8,7 @@ use orders::{
     AMOUNT, BITCOIN, HOUR, Orders, Payment, address, ask, assert_order, damage_record, invoices,
     is_let_in, lock, locks_order, market, now, owed, pass_pause, pass_payment_deadlines, pay,
     receipted, references, repair_record, repeated_order, restarted, shop, shop_order, shop_status,
+    usdt_order,
 };
 use paykit_sdk_v02::{
     Asset, Decimal, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
@@ -29,7 +30,7 @@ use paykit_server::{
     seller_setup::SellerSetupError,
 };
 use pubky_dispatch_client::app::KEPT_BATCH_ANSWER_MS;
-use sellers::{Buyer, SellerWallet, WAIT, World, account, run};
+use sellers::{Buyer, SellerWallet, WAIT, World, account, read_all, run};
 use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{runtime::Runtime, task::JoinSet};
@@ -673,6 +674,126 @@ fn a_new_app_finds_out_what_the_removed_one_sent() {
         assert_arrives_once(&world, &creator, &mut buyer, unsent, &expected).await;
         // The new app can't tell whether that one has arrived.
         assert_order(&world, sent, "sent", Some("proposed")).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// A new app that doesn't list the request of an order can't tell for sure whether it went out. A
+/// payment in Bitcoin counts whichever request the buyer pays, so that order goes out again.
+#[test]
+fn an_order_in_usdt_is_asked_for_once() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let creator = seller.creator.clone();
+        let bitcoin = shop_order(&world, &creator, &buyer, "bitcoin", HOUR).await;
+        crash_before_saving(&world, &creator, bitcoin).await;
+        let usdt = usdt_order(&world, &creator, &buyer, "usdt").await;
+        crash_before_saving(&world, &creator, usdt).await;
+        assert_order(&world, bitcoin, "sending", None).await;
+        assert_eq!(references(&buyer.requests().await), ["bitcoin", "usdt"]);
+
+        let orders = restarted(&world);
+        let records = orders.feeds().with(&creator, |paykit| {
+            Box::pin(async move {
+                Box::pin(paykit.receive(None)).await?;
+                let sales = paykit.payee_activity().await?;
+                Ok(sales.iter().map(|sale| sale.record).collect::<Vec<_>>())
+            })
+        });
+        let records = records.await.unwrap();
+        assert_eq!(records.len(), 2);
+        seller.remove(seller.app()).await;
+        for record in &records {
+            let dropped = world
+                .dispatch
+                .drop_record(&seller.origin, &seller.identity, record);
+            dropped.await.unwrap();
+        }
+        world.connect_again(&mut seller).await;
+        for _ in 0..2 {
+            let orders = restarted(&world);
+            orders.feeds().read(&creator).await.unwrap();
+            orders.send(&creator).await.unwrap();
+            assert_order(&world, bitcoin, "delivered", Some("proposed")).await;
+            assert_order(&world, usdt, "sending", None).await;
+        }
+        let expected = ["bitcoin", "bitcoin", "usdt"];
+        assert_eq!(references(&buyer.requests().await), expected);
+
+        // It ends as any other order that nobody has paid.
+        let seen = async || {
+            let (status, answer) = ask(&world, &creator, usdt, "status").await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            let facts = ["proposal_delivery_state", "request_state", "payment_state"];
+            facts.map(|fact| answer[fact].clone())
+        };
+        let waits = ["pending".into(), Value::Null, "undetected".into()];
+        assert_eq!(seen().await, waits);
+        sqlx::query(
+            "UPDATE marketplace_payment_preparations SET payment_deadline = CLOCK_TIMESTAMP()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let requests = world.setups.feeds.host().requests();
+        requests.expire().await.unwrap();
+        let over = ["pending".into(), Value::Null, "expired".into()];
+        assert_eq!(seen().await, over);
+        assert!(!requests.has_work(&creator).await.unwrap());
+        world.database.cleanup().await;
+    });
+}
+
+/// Before that its buyer may have it and can't be told of a cancellation, so there is none, also while
+/// the new app hasn't looked for it yet.
+#[test]
+fn an_order_in_usdt_goes_on_once_its_request_turns_up() {
+    run(async |world| {
+        let (mut seller, mut buyer, _) = market(&world).await;
+        let mut bitkit = world.sellers_bitkit(&mut seller).await;
+        let creator = seller.creator.clone();
+        let id = usdt_order(&world, &creator, &buyer, "order").await;
+        crash_before_saving(&world, &creator, id).await;
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        read_all(&mut bitkit).await;
+        let record = bitkit.payee_activity().await.unwrap().entries[0].record;
+
+        let (app, _) = world.apps().await[0].clone();
+        seller.remove(world.app_id(app).await).await;
+        let dropped = world
+            .dispatch
+            .drop_record(&seller.origin, &seller.identity, &record);
+        dropped.await.unwrap();
+        let mut setup = world.begin(Some(&creator)).await;
+        world.answer(&mut seller, &setup).await;
+        world.dispatch.unreachable("GET", "/feed");
+        let connected = world.setups.complete(&mut setup, WAIT).await;
+        assert_eq!(connected, Err(SellerSetupError::Unavailable));
+        assert_eq!(world.dispatch.faults_left(), 0);
+        let refused = async || {
+            let (status, answer) = ask(&world, &creator, id, "cancel").await;
+            assert_eq!(status, StatusCode::CONFLICT, "{answer}");
+            assert_eq!(answer["error"]["code"], "invoice_active");
+        };
+        refused().await;
+        let orders = restarted(&world);
+        assert_eq!(orders.feeds().resume().await.unwrap(), 0);
+        assert_order(&world, id, "sending", None).await;
+        refused().await;
+
+        // The seller goes on at another Dispatch, and their Bitkit brings its records along.
+        read_all(&mut bitkit).await;
+        world.go_on_elsewhere(&mut seller).await;
+        Box::pin(bitkit.app_mut().refresh_identity()).await.unwrap();
+        read_all(&mut bitkit).await;
+        orders.feeds().read(&creator).await.unwrap();
+        assert_order(&world, id, "sent", Some("proposed")).await;
+        cancel(&world, &creator, id).await;
+        orders.give(&creator).await.unwrap();
+        let [request] = &buyer.requests().await[..] else {
+            panic!("one request");
+        };
+        assert_eq!(request.status, RequestStatus::Cancelled);
         world.database.cleanup().await;
     });
 }
