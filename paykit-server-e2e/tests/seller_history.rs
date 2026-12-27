@@ -569,6 +569,53 @@ fn an_order_does_not_wait_for_a_homeserver_that_is_silent() {
 }
 
 #[test]
+fn a_credit_waits_for_a_homeserver_however_long_that_gives_no_answer() {
+    run(async |mut world| {
+        let (keeper, seller, orders, id) = moved_credit(&mut world, SHORT).await;
+        let creator = &seller.creator;
+        let troubles = [
+            Trouble::Silent,
+            Trouble::Away,
+            Trouble::NoSession,
+            Trouble::NoFiles,
+        ];
+        // After nine refusals, the seller would have to decide.
+        for trouble in troubles.into_iter().cycle().take(12) {
+            keeper.homeservers.set(&seller, Some(trouble));
+            soon("the order", orders.give(creator)).await.unwrap();
+            let owed = owed(&world, id).await;
+            assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}");
+            pass_pause(&world).await;
+        }
+
+        keeper.homeservers.set(&seller, None);
+        orders.give(creator).await.unwrap();
+        assert!(seen(&world, creator, id).await.paid);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_seller_decides_about_a_credit_if_they_let_nobody_into_the_folder() {
+    run(async |mut world| {
+        let (keeper, seller, orders, id) = moved_credit(&mut world, SHORT).await;
+        let creator = &seller.creator;
+        for tries in 1..=9 {
+            assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+            let troubles = [Trouble::NoGrant, Trouble::NoFolder];
+            let trouble = troubles[tries % troubles.len()];
+            keeper.homeservers.set(&seller, Some(trouble));
+            orders.give(creator).await.unwrap();
+            pass_pause(&world).await;
+        }
+        assert_eq!(owed(&world, id).await, None);
+        let not_credited = seen(&world, creator, id).await.usdt.unwrap().not_credited;
+        assert_eq!(not_credited.as_deref(), Some("seller_disconnected"));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn a_payment_counts_that_was_moved_before_the_server_read_of_it() {
     run(async |mut world| {
         let mut paid = Paid::new(&mut world, LONG).await;

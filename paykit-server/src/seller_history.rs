@@ -180,27 +180,28 @@ impl Run {
 
 /// Reads what the files on the seller's own Homeserver say about payments that are about to be
 /// credited, each `work` from its first step on. It waits for no turn, and takes no longer than one
-/// answer may. What wasn't read by then, Paykit can't tell of, and it judges so.
+/// answer may. [`End::Failed`] if something wasn't read by then: Paykit can't tell of that yet.
 pub(crate) async fn read_moved(
     feeds: &Arc<SellerFeeds>,
     creator: &CreatorPubky,
     grant: HomeserverGrant,
     work: Vec<(HistoryWork, HistoryStep)>,
-) {
+) -> End {
     let read = async {
-        let Ok(homeserver) = open(feeds, creator, grant).await else {
-            return;
+        let homeserver = match open(feeds, creator, grant).await {
+            Ok(homeserver) => homeserver,
+            Err(end) => return end,
         };
         for (work, step) in work {
-            if finish(feeds, creator, &homeserver, work, step)
-                .await
-                .is_err()
-            {
-                return;
+            let read = finish(feeds, creator, &homeserver, work, step).await;
+            if read.is_err() {
+                return End::Failed;
             }
         }
+        homeserver.end()
     };
-    let _ = timeout(feeds.histories().answer, read).await;
+    let read = timeout(feeds.histories().answer, read).await;
+    read.unwrap_or(End::Failed)
 }
 
 async fn open(

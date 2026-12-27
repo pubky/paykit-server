@@ -73,7 +73,8 @@ pub enum SellerFeedError {
     ReconnectRequired,
     #[error(transparent)]
     App(SellerAppError),
-    /// The work on the app panicked, or the server is shutting down or has lost its database.
+    /// The work on the app panicked, or the app was closed in the middle of it, or the server is
+    /// shutting down or has lost its database.
     #[error("the work on the seller's app was stopped")]
     Stopped,
 }
@@ -488,14 +489,15 @@ impl SellerFeeds {
         self: &Arc<Self>,
         creator: &CreatorPubky,
         work: Vec<(HistoryWork, HistoryStep)>,
-    ) {
+    ) -> Result<End, SellerFeedError> {
         let apps = self.host.apps();
-        let Ok(Some((app, _))) = apps.app_of(creator).await else {
-            return;
+        let Some((app, _)) = apps.app_of(creator).await? else {
+            return Ok(End::Refused);
         };
-        if let Ok(Some(grant)) = apps.homeserver_grant(app, creator).await {
-            read_moved(self, creator, grant, work).await;
-        }
+        let Some(grant) = apps.homeserver_grant(app, creator).await? else {
+            return Ok(End::Refused);
+        };
+        Ok(read_moved(self, creator, grant, work).await)
     }
 
     /// Goes on with `work` after an `answer`, once nobody else needs the app. Returns the next step.
@@ -510,7 +512,7 @@ impl SellerFeeds {
             Box::pin(async move {
                 // An app that has been closed knows nothing of it. The next run begins again.
                 if seat.is_none() {
-                    return Ok(None);
+                    return Err(SellerFeedError::Stopped);
                 }
                 let step = feeds.step_history(creator, seat, work, Some(answer));
                 step.await

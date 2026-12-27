@@ -295,9 +295,10 @@ small, and otherwise one of:
 - `request_ended`: the order was canceled or declined before the credit.
 - `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
-  A try counts only if the seller's Dispatch answered, so an outage of it only delays the credit. An
-  order that isn't paid otherwise can still be canceled then. It is the same if another seller here
-  with the same address tried to credit the transfer, and nobody knows how that ended, or if one
+  A try counts only if the seller's Dispatch answered, and for an old payment also their Homeserver,
+  so an outage only delays the credit. An order that isn't paid otherwise can still be canceled then.
+  It is the same if another seller here with the same address tried to credit the transfer, and nobody
+  knows how that ended, or if one
   [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
