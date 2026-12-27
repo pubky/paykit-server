@@ -302,7 +302,7 @@ impl SellerOrders {
         let (due, work) = moved.into_iter().unzip();
         let look_up = match self.feeds.read_moved(creator, work).await {
             Ok(End::Done | End::Refused) => LookUp::Over,
-            Ok(End::Failed) | Err(_) => LookUp::CutOff,
+            Ok(End::CutOff | End::Failed) | Err(_) => LookUp::CutOff,
         };
         self.give_known(creator, due, read, look_up).await?;
         Ok(())
@@ -340,6 +340,12 @@ impl SellerOrders {
                         break;
                     }
                     let Some(sale) = sale(&sales, &request.request_hash) else {
+                        // It can be in a file that the app reads later.
+                        let histories = feeds.histories();
+                        if sales.not_loaded > 0 && !histories.has_read(&seller, store.app()) {
+                            in_time(requests.give_later(store, &request).await?)?;
+                            continue;
+                        }
                         // Nobody can tell the buyer any more if the app that sent it is gone, unless
                         // it is in a record that the present one can't open yet.
                         let lists_all = read == Some(true) && sales.left_out == 0;

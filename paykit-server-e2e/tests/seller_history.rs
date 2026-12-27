@@ -44,6 +44,7 @@ mod usdt;
 const MINUTE_MS: u64 = 60_000;
 /// The pause after a run that has done everything. It doubles with each one that fails.
 const PAUSE_MS: u64 = 10 * MINUTE_MS;
+const LONGEST_PAUSE_MS: u64 = 24 * 60 * MINUTE_MS;
 /// How old a payment is before Paykit moves it, and more.
 const MOVED_AFTER_MS: u64 = 31 * 24 * 60 * MINUTE_MS;
 /// More sellers than a test has.
@@ -496,6 +497,32 @@ impl Paid {
         }
     }
 
+    /// The server is about to have the payment credited, but the seller's Bitkit has done it already
+    /// and moved it.
+    async fn come_too_late(&mut self, world: &World) {
+        let feeds = &self.keeper.feeds;
+        feeds.read(&self.seller.creator).await.unwrap();
+        look(world, &self.arbitrum).await;
+        self.move_it(world).await;
+    }
+
+    /// The seller's Dispatch is lost. What the server's app knows is older, and its last run at the
+    /// Homeserver got no file.
+    async fn lose_the_dispatch(&mut self, world: &World) {
+        world.go_on_elsewhere(&mut self.seller).await;
+        let homeservers = &self.keeper.homeservers;
+        homeservers.set(&self.seller, Some(Trouble::NoFiles));
+        self.keeper.read_all_and_keep(world).await;
+        assert_eq!(homeservers.visits(&self.seller), 1);
+    }
+
+    /// The seller has removed the app that sent the request. The next one hasn't seen it.
+    async fn replace_the_app(&mut self, world: &World) {
+        let app = world.app_id(world.apps().await[0].0).await;
+        self.seller.remove(app).await;
+        world.connect_again(&mut self.seller).await;
+    }
+
     /// The seller's Bitkit credits the payment, and moves it once it is old enough.
     async fn move_it(&mut self, world: &World) {
         let bitkit = &mut self.bitkit;
@@ -506,28 +533,12 @@ impl Paid {
     }
 }
 
-/// An order that the server is about to have credited. The seller's Bitkit has done it already and
-/// moved the payment, and after that their Dispatch was lost. What the server's app knows is older, and
-/// its last run at the Homeserver got no file.
+/// An order whose payment was credited and moved, before the seller's Dispatch was lost.
 async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWallet, Orders, Uuid) {
     let mut paid = Paid::new(world, answer).await;
-    let creator = paid.seller.creator.clone();
-    paid.keeper.feeds.read(&creator).await.unwrap();
-    look(world, &paid.arbitrum).await;
-    paid.move_it(world).await;
-    let Paid {
-        keeper,
-        orders,
-        id,
-        mut seller,
-        ..
-    } = paid;
-    world.go_on_elsewhere(&mut seller).await;
-    let homeservers = &keeper.homeservers;
-    homeservers.set(&seller, Some(Trouble::NoFiles));
-    keeper.read_all_and_keep(world).await;
-    assert_eq!(homeservers.visits(&seller), 1);
-    (keeper, seller, orders, id)
+    paid.come_too_late(world).await;
+    paid.lose_the_dispatch(world).await;
+    (paid.keeper, paid.seller, paid.orders, paid.id)
 }
 
 /// How often Paykit has refused to credit the payment of the order.
@@ -643,6 +654,65 @@ fn a_payment_counts_that_was_moved_before_the_server_read_of_it() {
         assert_eq!(owed(&world, paid.id).await, None);
         world.database.cleanup().await;
     });
+}
+
+#[test]
+fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        paid.replace_the_app(&world).await;
+        let (keeper, seller, orders) = (&paid.keeper, &paid.seller, &paid.orders);
+        grant(keeper.feeds.host(), seller).await;
+        for trouble in [
+            Trouble::Silent,
+            Trouble::Away,
+            Trouble::NoSession,
+            Trouble::NoFiles,
+        ] {
+            keeper.homeservers.set(seller, Some(trouble));
+            for _ in 0..2 {
+                orders.give(&seller.creator).await.unwrap();
+                let owed = owed(&world, paid.id).await;
+                assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}");
+                assert_eq!(refusals(&world).await, 0, "{trouble:?}");
+                pass_pause(&world).await;
+                world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+                keeper.read_all_and_keep(&world).await;
+            }
+        }
+
+        keeper.homeservers.set(seller, None);
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        orders.give(&seller.creator).await.unwrap();
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_seller_decides_about_a_payment_in_a_file_that_nobody_may_read() {
+    for refused in [None, Some(Trouble::NoFolder)] {
+        run(async move |mut world| {
+            let mut paid = Paid::new(&mut world, SHORT).await;
+            paid.come_too_late(&world).await;
+            paid.replace_the_app(&world).await;
+            let (keeper, seller) = (&paid.keeper, &paid.seller);
+            if refused.is_some() {
+                grant(keeper.feeds.host(), seller).await;
+                keeper.homeservers.set(seller, refused);
+            }
+            keeper.read_all_and_keep(&world).await;
+            paid.orders.give(&seller.creator).await.unwrap();
+            assert_eq!(owed(&world, paid.id).await, None, "{refused:?}");
+            let seen = seen(&world, &seller.creator, paid.id).await;
+            let not_credited = seen.usdt.unwrap().not_credited;
+            assert_eq!(not_credited.as_deref(), Some("seller_disconnected"));
+            world.database.cleanup().await;
+        });
+    }
 }
 
 #[test]

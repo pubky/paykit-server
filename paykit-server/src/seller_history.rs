@@ -67,6 +67,9 @@ struct Seller {
     failed_runs: u32,
     /// The log says that they fail.
     logged: bool,
+    /// The app with which the last run read every file that it can read. `None` while the next run may
+    /// read more.
+    has_read: Option<Uuid>,
 }
 
 /// What a run came to, the worst last.
@@ -74,6 +77,8 @@ struct Seller {
 pub(crate) enum End {
     /// Nothing is left to do for now.
     Done,
+    /// It had no more time. The next one goes on from there.
+    CutOff,
     /// The seller doesn't let the server into the folder. They have declined it or taken the grant back,
     /// so this is no trouble that anybody has to know of.
     Refused,
@@ -106,7 +111,16 @@ impl Histories {
         if let Some(seller) = lock(&self.sellers).get_mut(creator) {
             seller.next_at = 0;
             seller.failed_runs = 0;
+            seller.has_read = None;
         }
+    }
+
+    /// Whether this `app` of the seller knows all that it can learn from their files. What it lacks
+    /// then is in none, or the seller doesn't let the server read it.
+    pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid) -> bool {
+        let sellers = lock(&self.sellers);
+        let read = sellers.get(creator).and_then(|seller| seller.has_read);
+        read == Some(app)
     }
 
     /// Begins to stop all runs, for good. A step under way on an app still goes on to its end.
@@ -189,8 +203,8 @@ impl Run {
         let finished = finish(feeds, creator, &homeserver, work, step);
         match timeout(RUN, finished).await {
             Ok(Err(_)) => End::Failed,
-            // Whatever it hasn't done by the end of its time, the next one does.
-            Ok(Ok(())) | Err(_) => homeserver.end(),
+            Ok(Ok(())) => homeserver.end(),
+            Err(_) => homeserver.end().max(End::CutOff),
         }
     }
 }
@@ -256,10 +270,12 @@ impl Drop for Run {
     fn drop(&mut self) {
         let now = self.feeds.host().now_ms();
         let mut sellers = lock(&self.feeds.histories().sellers);
-        sellers
-            .entry(self.creator.clone())
-            .or_default()
-            .end(self.end, now);
+        let seller = sellers.entry(self.creator.clone()).or_default();
+        seller.end(self.end, now);
+        seller.has_read = match self.end {
+            End::Done | End::Refused => Some(self.app),
+            End::CutOff | End::Failed => None,
+        };
     }
 }
 
@@ -268,7 +284,7 @@ impl Seller {
     fn end(&mut self, end: End, now: u64) {
         self.under_way = false;
         self.failed_runs = match end {
-            End::Done => 0,
+            End::Done | End::CutOff => 0,
             End::Refused | End::Failed => self.failed_runs.saturating_add(1),
         };
         let pause = PAUSE_MS.saturating_mul(1 << self.failed_runs.min(16));
@@ -400,10 +416,10 @@ mod tests {
 
     #[test]
     fn the_pause_grows_with_each_failed_run_and_the_log_says_once_that_they_fail() {
-        use End::{Done, Failed, Refused};
+        use End::{CutOff, Done, Failed, Refused};
         const DAY: u64 = 24 * 60;
         // Each run with the minutes of the pause after it, and what the log says about it.
-        let runs: [(End, u64, &[Level]); 20] = [
+        let runs: [(End, u64, &[Level]); 21] = [
             (Done, 10, &[]),
             (Failed, 20, &[]),
             (Done, 10, &[]),
@@ -416,6 +432,7 @@ mod tests {
             (Failed, 1_280, &[]),
             (Failed, DAY, &[]),
             (Refused, DAY, &[]),
+            (CutOff, 10, &[]),
             (Done, 10, &[Level::INFO]),
             // A seller who has declined it, and later has other trouble.
             (Refused, 20, &[]),
