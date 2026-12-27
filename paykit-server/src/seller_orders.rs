@@ -31,7 +31,7 @@ use crate::{
     seller_app::{self, PAYKIT, SellerAppError, activity},
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_history::End,
-    seller_payments::is_refused,
+    seller_payments::{is_refused, usdt_transfer},
     usdt_proof::is_usdt,
 };
 
@@ -302,7 +302,7 @@ impl SellerOrders {
         let (due, work) = moved.into_iter().unzip();
         let look_up = match self.feeds.read_moved(creator, work).await {
             Ok(End::Done | End::Refused) => LookUp::Over,
-            Ok(End::Failed) | Err(_) => LookUp::CutOff,
+            Ok(End::Unfinished | End::Failed) | Err(_) => LookUp::CutOff,
         };
         self.give_known(creator, due, read, look_up).await?;
         Ok(())
@@ -339,7 +339,14 @@ impl SellerOrders {
                     if feeds.check_answers(&seller).is_err() {
                         break;
                     }
+                    let now = feeds.host().now_ms();
+                    let has_read = feeds.histories().has_read(&seller, store.app(), now);
                     let Some(sale) = sale(&sales, &request.request_hash) else {
+                        // It can be in a file that the app reads later.
+                        if sales.not_loaded > 0 && !has_read {
+                            in_time(requests.give_later(store, &request).await?)?;
+                            continue;
+                        }
                         // Nobody can tell the buyer any more if the app that sent it is gone, unless
                         // it is in a record that the present one can't open yet.
                         let lists_all = read == Some(true) && sales.left_out == 0;
@@ -361,18 +368,30 @@ impl SellerOrders {
                             continue;
                         }
                     }
-                    match give(paykit, store, &requests, sale, &request).await {
+                    let mut given = give(paykit, &seller, store, &requests, sale, &request).await;
+                    // While the files aren't read, Paykit can't tell whether they say that it is
+                    // credited. And it also refuses if one shows a receipt for another payment of the
+                    // order, which counts once the app keeps that file.
+                    if let Ok(Given::Refused) = given
+                        && (look_up == LookUp::CutOff
+                            || !has_read
+                                && seller_app::is_in_a_file(paykit, &sale.record)
+                                    .await
+                                    .unwrap_or(true))
+                    {
+                        given = Ok(Given::Later);
+                    }
+                    match given {
                         Ok(Given::Done) => {}
                         Ok(Given::Queued) => {
                             in_time(requests.being_given(store, &request).await?)?;
                         }
-                        Ok(Given::Refused) if look_up != LookUp::CutOff => {
+                        Ok(Given::Refused) => {
                             in_time(requests.refused(store, &request, false).await?)?;
                         }
                         Err(error) if error.ends_use() => return Err(error),
-                        // Trouble with one order doesn't hold up the others. And while the files
-                        // aren't read, Paykit can't tell whether they say that it is credited.
-                        later @ (Ok(Given::Later | Given::Refused) | Err(_)) => {
+                        // Trouble with one order doesn't hold up the others.
+                        later @ (Ok(Given::Later) | Err(_)) => {
                             if later.is_err_and(|error| error.is_full()) {
                                 feeds.note_full(&seller);
                             }
@@ -397,7 +416,7 @@ enum LookUp {
     Due,
     /// Also if the seller doesn't let the server read them.
     Over,
-    /// The Homeserver gave no answer, or not in time.
+    /// The Homeserver gave no answer, or not in time, or the seller has left it.
     CutOff,
 }
 
@@ -493,6 +512,7 @@ enum Given {
 /// goes out, so a repeat gives nothing twice.
 async fn give(
     paykit: &mut Paykit,
+    seller: &CreatorPubky,
     store: &SellerAppStore,
     requests: &SellerRequests,
     sale: &PayeeActivity,
@@ -523,7 +543,12 @@ async fn give(
                     // After a failure here, the next try gets the same receipt. In Bitcoin the
                     // payment itself made the order paid.
                     if request.uncredited {
-                        requests.credited(request).await?;
+                        // The files can show that it paid with another transfer than was known here.
+                        let record = activity(paykit, &sale.record).await?;
+                        if let Some(transfer) = usdt_transfer(&record) {
+                            let credited = [(request.request_hash, transfer)];
+                            requests.credited(seller, &credited).await?;
+                        }
                     }
                     (message, known.is_some())
                 }

@@ -542,17 +542,17 @@ impl SellerApps {
     }
 
     /// Keeps the grant that came with the approval of `certified_at`, in the place of an earlier one.
-    /// Nothing is kept if the app has ended or the seller has approved again since.
+    /// `false`, and nothing kept, if the app has ended or the seller has approved again since.
     pub async fn keep_grant(
         &self,
         id: Uuid,
         creator: &CreatorPubky,
         certified_at: u64,
         grant: &HomeserverGrant,
-    ) -> Result<(), PersistenceError> {
+    ) -> Result<bool, PersistenceError> {
         let hash = self.crypto.lookup_hash(creator.to_string().as_bytes());
         let envelope = self.seal(&EnvelopeContext::homeserver_grant(hash, id), grant)?;
-        sqlx::query(
+        let kept = sqlx::query(
             "UPDATE seller_apps SET homeserver_grant_envelope = $3
              WHERE id = $1 AND stage = 'ready' AND certified_at = $2",
         )
@@ -561,8 +561,8 @@ impl SellerApps {
         .bind(envelope)
         .execute(&self.pool)
         .await
-        .map(|_| ())
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        Ok(kept.rows_affected() == 1)
     }
 
     /// The grant that is kept with an app. An app that the seller has replaced has none any more.

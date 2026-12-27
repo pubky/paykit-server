@@ -1,6 +1,6 @@
 //! The Paykit v0.2 request of each order: whether it went out, and what the buyer answered.
 
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use sqlx::{PgExecutor, PgPool, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -828,8 +828,9 @@ impl SellerRequests {
     /// canceled any more, also not by the server's own [`Owed::Closing`]: an answer and a payment
     /// that come at once are recorded one after the other, by the lock on the order's row.
     ///
-    /// `transfers` are the USDT transfers that new proofs name. The chain is asked about them next,
-    /// also for an order that has ended, so that the seller learns of the money.
+    /// `transfers` are the USDT transfers that new proofs name, without those that Paykit has
+    /// [credited](Self::credited). The chain is asked about them next, also for an order that has ended,
+    /// so that the seller learns of the money.
     ///
     /// `false`: the payment of one that was declined or canceled can still be undone, and then that
     /// has to be recorded after all.
@@ -849,7 +850,13 @@ impl SellerRequests {
         Ok(all_recorded)
     }
 
-    /// A request takes only one proof. One that isn't the server's is passed over.
+    /// A request takes only one proof. If Paykit has credited another one than was recorded first, that
+    /// is the one that counts. The order is paid with it at once, and the caller has locked that:
+    /// otherwise it would be without a payment for a moment, and could be canceled or expire. A request
+    /// that isn't the server's is passed over.
+    ///
+    /// Paykit may have credited the one recorded first to something else. That still counts, unless
+    /// another order of the seller waits for that credit.
     async fn keep_transfer(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -872,17 +879,55 @@ impl SellerRequests {
         };
         let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
+        if transfer.credited {
+            // Only a caller that has locked the order changes these.
+            let replaced: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
+                "SELECT transfer_lookup_hash, creator_id
+                 FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
+                 WHERE outbox_id = $1 AND credited_elsewhere AND NOT credited
+                   AND transfer_lookup_hash <> $2",
+            )
+            .bind(id)
+            .bind(named.as_bytes().as_slice())
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+            let mut transfers = vec![named.as_bytes().as_slice()];
+            transfers.extend(replaced.iter().map(|(replaced, _)| replaced.as_slice()));
+            // Always in this order, so that no two wait for each other.
+            transfers.sort_unstable();
+            for transfer in transfers {
+                StoredProof::lock_transfer(tx, transfer).await?;
+            }
+            // Only the proof said that Paykit has credited it to something else. If another order of the
+            // seller waits for that credit, it keeps the transfer from other sellers, and shows it.
+            if let Some((replaced, creator_id)) = &replaced
+                && !StoredProof::waits_for_another_order(tx, replaced, *creator_id, id).await?
+            {
+                StoredProof::take_transfer(tx, replaced, *creator_id, None).await?;
+            }
+        }
         sqlx::query(
             "INSERT INTO usdt_proofs (outbox_id, transfer_lookup_hash, proof_envelope)
-             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+             VALUES ($1, $2, $3)
+             ON CONFLICT (outbox_id) DO UPDATE
+             SET transfer_lookup_hash = EXCLUDED.transfer_lookup_hash,
+                 proof_envelope = EXCLUDED.proof_envelope, pays = FALSE, crediting = FALSE,
+                 credited_elsewhere = FALSE, refusals = 0, next_check_at = NOW(), failure_count = 0
+             WHERE $4 AND NOT usdt_proofs.credited
+               AND usdt_proofs.transfer_lookup_hash <> EXCLUDED.transfer_lookup_hash",
         )
         .bind(id)
         .bind(named.as_bytes().as_slice())
         .bind(envelope.as_bytes())
+        .bind(transfer.credited)
         .execute(&mut **tx)
         .await
-        .map(|_| ())
-        .map_err(unavailable)
+        .map_err(unavailable)?;
+        if transfer.credited {
+            Self::set_credit(tx, id, true, false).await?;
+        }
+        Ok(())
     }
 
     /// Records the transfers that Paykit has credited to these requests of the seller, if there is no
@@ -1189,7 +1234,10 @@ impl SellerRequests {
         if self.awaits_restore(request).await? {
             return Ok(false);
         }
-        self.set_credit(request.id, false, true).await
+        let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        let starts = Self::set_credit(&mut tx, request.id, false, true).await?;
+        tx.commit().await.map_err(unavailable)?;
+        Ok(starts)
     }
 
     /// Whether another seller still has to be restored who takes USDT at the address of this order:
@@ -1225,10 +1273,44 @@ impl SellerRequests {
         Ok(waits)
     }
 
-    /// Records that Paykit has credited a USDT transfer to its order, which makes the order paid,
-    /// unless the transfer has already paid another seller with the same address.
-    pub async fn credited(&self, request: &OwedRequest) -> Result<(), PersistenceError> {
-        self.set_credit(request.id, true, false).await.map(|_| ())
+    /// Records that Paykit has credited these USDT transfers to the orders of the requests, which makes
+    /// the orders paid, unless a transfer has already paid another seller with the same address.
+    pub async fn credited(
+        &self,
+        creator: &CreatorPubky,
+        transfers: &[([u8; 32], ProvenTransfer)],
+    ) -> Result<(), PersistenceError> {
+        if transfers.is_empty() {
+            return Ok(());
+        }
+        let requests: Vec<_> = transfers.iter().map(|(request, _)| &request[..]).collect();
+        // The seller's app tells of all of them each time.
+        let unpaid: Vec<(Vec<u8>, Uuid)> = sqlx::query_as(
+            "SELECT outbox.request_hash, outbox.id
+             FROM outbox JOIN creators ON creators.id = outbox.creator_id
+             WHERE creators.creator_lookup_hash = $1 AND outbox.request_hash = ANY($2)
+               AND NOT EXISTS (
+                   SELECT 1 FROM usdt_proofs WHERE outbox_id = outbox.id AND credited
+               )",
+        )
+        .bind(self.hash(creator).as_bytes().as_slice())
+        .bind(requests)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(unavailable)?;
+        let unpaid: HashMap<_, _> = unpaid.into_iter().collect();
+        for (request, transfer) in transfers {
+            let Some(id) = unpaid.get(request.as_slice()) else {
+                continue;
+            };
+            let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            // A cancellation or a drain holds this lock too, so one of the two sees the other.
+            lock_order_of(&mut tx, *id).await?;
+            self.keep_transfer(&mut tx, creator, request, transfer)
+                .await?;
+            tx.commit().await.map_err(unavailable)?;
+        }
+        Ok(())
     }
 
     /// Records for the requests with a USDT proof whether the seller's app has a receipt for them:
@@ -1271,7 +1353,9 @@ impl SellerRequests {
         .await
         .map_err(unavailable)?;
         for (id, credited) in settled {
-            self.set_credit(id, credited, false).await?;
+            let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            Self::set_credit(&mut tx, id, credited, false).await?;
+            tx.commit().await.map_err(unavailable)?;
         }
         Ok(())
     }
@@ -1279,26 +1363,24 @@ impl SellerRequests {
     /// `false` if that isn't recorded: the order is canceled or has its credit, the credit can't start
     /// now, or the transfer has already paid another seller.
     async fn set_credit(
-        &self,
+        tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
         credited: bool,
         starts: bool,
     ) -> Result<bool, PersistenceError> {
-        let mut tx = self.pool.begin().await.map_err(unavailable)?;
         // A cancellation or a drain holds this lock too, so one of the two sees the other.
-        lock_order_of(&mut tx, id).await?;
-        let (transfer, creator_id) = lock_transfer_of(&mut tx, id).await?;
+        lock_order_of(tx, id).await?;
+        let (transfer, creator_id) = lock_transfer_of(tx, id).await?;
         // Neither does the order count with that, nor does a canceled one show it. Its own credit no
         // longer matters, so nothing waits for that.
-        if credited && StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await? {
+        if credited && StoredProof::paid_another_seller(tx, &transfer, creator_id).await? {
             sqlx::query(
                 "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE WHERE outbox_id = $1",
             )
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(unavailable)?;
-            tx.commit().await.map_err(unavailable)?;
             return Ok(false);
         }
         let changed = sqlx::query(
@@ -1315,7 +1397,7 @@ impl SellerRequests {
         .bind(id)
         .bind(credited)
         .bind(starts)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
         .map_err(unavailable)?;
         let changed = changed.rows_affected() == 1;
@@ -1330,7 +1412,7 @@ impl SellerRequests {
                  FROM outbox WHERE outbox.id = $1 AND invoices.id = outbox.invoice_id",
             )
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(unavailable)?;
             // The seller's Bitkit doesn't ask whether an order of another seller with the same
@@ -1344,21 +1426,20 @@ impl SellerRequests {
                    AND theirs.creator_id <> ours.creator_id",
             )
             .bind(id)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await
             .map_err(unavailable)?;
         } else if credited {
             let canceled: bool =
                 sqlx::query_scalar("SELECT canceled_at IS NOT NULL FROM outbox WHERE id = $1")
                     .bind(id)
-                    .fetch_one(&mut *tx)
+                    .fetch_one(&mut **tx)
                     .await
                     .map_err(unavailable)?;
             if canceled {
-                StoredProof::take_transfer(&mut tx, &transfer, creator_id, Some(id)).await?;
+                StoredProof::take_transfer(tx, &transfer, creator_id, Some(id)).await?;
             }
         }
-        tx.commit().await.map_err(unavailable)?;
         Ok(changed)
     }
 

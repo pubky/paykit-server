@@ -38,6 +38,7 @@ use paykit_server_e2e::{
     },
     postgres::TestDatabase,
 };
+use pubky::{EncryptedHttpRelayInboxChannel, Keypair, PubkyHttpClient, PubkySigner};
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::{
     app::{HistoryHomeserver, HomeserverReader, Protocol as _},
@@ -68,6 +69,24 @@ pub const WAIT: Duration = Duration::from_secs(5);
 
 /// The key that the Shop's server signs its requests with.
 pub const SHOP_KEY: [u8; 32] = [11; 32];
+
+/// Where the grant for this link is posted. Whoever knows the link can do that.
+pub fn grant_channel(world: &World, link: &str) -> EncryptedHttpRelayInboxChannel {
+    let secret = ApprovalLink::parse(link).unwrap().auth().secret;
+    EncryptedHttpRelayInboxChannel::new(world.setups.relay.clone(), secret).unwrap()
+}
+
+/// Waits until the server has dealt with the grant for this link.
+pub async fn wait_for_grant(world: &World, link: &str) {
+    let relay = grant_channel(world, link);
+    let http = PubkyHttpClient::new().unwrap();
+    let taken = async {
+        while relay.check_ack(&http).await.unwrap() != Some(true) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(WAIT, taken).await.unwrap();
+}
 
 pub struct World {
     pub database: TestDatabase,
@@ -479,11 +498,12 @@ signed_burst = 5000
         assert_eq!(connected.as_ref(), Some(&seller.creator));
     }
 
-    /// The seller connects again with a link of their own.
-    pub async fn connect_again(&self, seller: &mut SellerWallet) {
+    /// The seller connects again with a link of their own, which this returns.
+    pub async fn connect_again(&self, seller: &mut SellerWallet) -> String {
         let mut setup = self.begin(Some(&seller.creator)).await;
         let connected = self.approve(seller, &mut setup).await.unwrap();
         assert_eq!(connected.as_ref(), Some(&seller.creator));
+        setup.url().to_owned()
     }
 
     /// The server's record of a seller, as a restarted server reads it.
@@ -619,6 +639,17 @@ pub struct SellerWallet {
 }
 
 impl SellerWallet {
+    pub fn keypair(&self) -> Keypair {
+        Keypair::from_secret(&self.identity.key().secret_bytes())
+    }
+
+    /// The seller lets the server use their Homeserver, as Bitkit does once it has posted the approval
+    /// of this link.
+    pub async fn grant(&self, link: &str) {
+        let bitkit = PubkySigner::new(self.keypair()).unwrap();
+        bitkit.approve_auth(link).await.unwrap();
+    }
+
     /// The only app that the seller has approved and not removed.
     pub fn app(&self) -> [u8; 16] {
         let mut apps = self.signer.apps().unwrap();

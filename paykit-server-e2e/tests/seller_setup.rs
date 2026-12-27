@@ -14,17 +14,16 @@ use paykit_server::{
 use paykit_server_e2e::bitkit::{
     approve_setup_link, post_account, post_approval, post_message, signed_account,
 };
-use pubky::{
-    ClientId, EncryptedHttpRelayInboxChannel, GRANT_JWS_TYP, GrantClaims, GrantId, Keypair,
-    PubkyHttpClient, PubkySigner, PublicKey,
-};
+use pubky::{ClientId, GRANT_JWS_TYP, GrantClaims, GrantId, Keypair, PubkyHttpClient, PublicKey};
 use pubky_dispatch_client::approval::ApprovalLink;
 use pubky_dispatch_core::{
     enc::pubky_id,
     keys::AppKeys,
     records::{AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH, app_record_path},
 };
-use sellers::{SellerWallet, WAIT, World, account, run, soon, stored_account};
+use sellers::{
+    SellerWallet, WAIT, World, account, grant_channel, run, soon, stored_account, wait_for_grant,
+};
 use tokio::time::Instant;
 use url::Url;
 use uuid::Uuid;
@@ -300,21 +299,11 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     });
 }
 
-fn keypair(seller: &SellerWallet) -> Keypair {
-    Keypair::from_secret(&seller.identity.key().secret_bytes())
-}
-
-/// The seller lets the server use their Homeserver, as Bitkit does once it has posted the approval.
-async fn grant(seller: &SellerWallet, link: &str) {
-    let bitkit = PubkySigner::new(keypair(seller)).unwrap();
-    bitkit.approve_auth(link).await.unwrap();
-}
-
 /// A grant that names the seller and the key of the link, but that `by` has signed.
 fn signed_grant(seller: &SellerWallet, link: &str, by: &SellerWallet) -> String {
     let link = ApprovalLink::parse(link).unwrap();
     let claims = GrantClaims {
-        iss: keypair(seller).public_key(),
+        iss: seller.keypair().public_key(),
         client_id: ClientId::new("paykit.server").unwrap(),
         caps: Vec::new(),
         cnf: PublicKey::try_from_z32(&pubky_id(&link.auth().client_key)).unwrap(),
@@ -322,25 +311,7 @@ fn signed_grant(seller: &SellerWallet, link: &str, by: &SellerWallet) -> String 
         iat: 1,
         exp: u64::MAX,
     };
-    claims.sign(&keypair(by), GRANT_JWS_TYP)
-}
-
-/// Where the grant for this link is posted. Whoever knows the link can do that.
-fn grant_channel(world: &World, link: &str) -> EncryptedHttpRelayInboxChannel {
-    let secret = ApprovalLink::parse(link).unwrap().auth().secret;
-    EncryptedHttpRelayInboxChannel::new(world.setups.relay.clone(), secret).unwrap()
-}
-
-/// Waits until the server has dealt with the grant for this link.
-async fn wait_for_grant(world: &World, link: &str) {
-    let relay = grant_channel(world, link);
-    let http = PubkyHttpClient::new().unwrap();
-    let taken = async {
-        while relay.check_ack(&http).await.unwrap() != Some(true) {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    };
-    tokio::time::timeout(WAIT, taken).await.unwrap();
+    claims.sign(&by.keypair(), GRANT_JWS_TYP)
 }
 
 /// The grant that the server keeps with the seller's app.
@@ -365,7 +336,7 @@ fn the_grant_for_a_sellers_homeserver_is_kept_until_they_remove_the_app() {
             let connected = world.approve(&mut seller, &mut setup).await;
             assert_eq!(connected, Ok(Some(seller.creator.clone())));
             assert_eq!(kept_grant(&world, &seller).await, kept);
-            grant(&seller, setup.url()).await;
+            seller.grant(setup.url()).await;
             wait_for_grant(&world, setup.url()).await;
             let (grant, key) = kept_grant(&world, &seller).await.unwrap();
             let claims = GrantClaims::decode(&grant).unwrap();
@@ -452,12 +423,12 @@ fn only_the_sellers_own_grant_for_their_last_approval_is_kept() {
         let connected = world.approve(&mut seller, &mut last).await;
         assert_eq!(connected, Ok(Some(seller.creator.clone())));
 
-        grant(&seller, first.url()).await;
+        seller.grant(first.url()).await;
         wait_for_grant(&world, first.url()).await;
         assert_eq!(kept_grant(&world, &seller).await, None);
 
         // The seller's own can still follow one that somebody else made.
-        grant(&other, last.url()).await;
+        other.grant(last.url()).await;
         tokio::time::sleep(SHORT).await;
         assert_eq!(kept_grant(&world, &seller).await, None);
         let (relay, http) = (
@@ -480,7 +451,7 @@ fn only_the_sellers_own_grant_for_their_last_approval_is_kept() {
             assert_eq!(relay.check_ack(&http).await.unwrap(), Some(false));
             assert_eq!(kept_grant(&world, &seller).await, None);
         }
-        grant(&seller, last.url()).await;
+        seller.grant(last.url()).await;
         wait_for_grant(&world, last.url()).await;
         let (grant, _) = kept_grant(&world, &seller).await.unwrap();
         let claims = GrantClaims::decode(&grant).unwrap();

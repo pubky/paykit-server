@@ -94,6 +94,7 @@ pub(crate) fn usdt_transfer(record: &ActivityRecord) -> Option<ProvenTransfer> {
     Some(ProvenTransfer {
         signed,
         requested_at: time(request.message().created_at_ms)?,
+        credited: record.receipt.is_some(),
     })
 }
 

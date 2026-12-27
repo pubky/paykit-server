@@ -4,28 +4,41 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
+use async_trait::async_trait;
+use axum::http::StatusCode;
 use histories::{
     Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
 };
 use orders::{
-    HOUR, Orders, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
+    HOUR, Orders, ask, end_payment_at, invoices, lock, locks_usdt_order, market, now, owed,
+    pass_pause, pay_with, receipted, references, shop_order, usdt_order, waiting, write_record,
 };
-use paykit_sdk_v02::Paykit;
+use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
+use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
 use paykit_server::{
-    domain::receiving::USDT_ENDPOINT,
+    bitkit_claim::AuthRequest,
+    domain::{
+        locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState,
+        receiving::USDT_ENDPOINT,
+    },
     seller_feeds::{SellerFeedError, SellerFeeds},
+    setup_orchestration::{CompanionRelay, CompanionRelayError},
+    usdt::ProvenTransfer,
+    usdt_proof::signed_by,
 };
+use pubky_dispatch_core::message::new_msg_id;
 use running::Running;
-use sellers::{SellerWallet, World, occupy, run, soon};
-use tokio::time::timeout;
+use sellers::{Buyer, SellerWallet, WAIT, World, occupy, read_all, run, soon, wait_for_grant};
+use serde_json::{Map, Value};
+use tokio::{sync::Notify, time::timeout};
 use usdt::{
-    Account, Arbitrum, BitkitRail, PRICE, account_of, credit_in, look, record_of, report_transfer,
-    request_of, seen,
+    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, record_of, report,
+    report_transfer, request_of, seen,
 };
 use uuid::Uuid;
 
@@ -44,8 +57,11 @@ mod usdt;
 const MINUTE_MS: u64 = 60_000;
 /// The pause after a run that has done everything. It doubles with each one that fails.
 const PAUSE_MS: u64 = 10 * MINUTE_MS;
+const LONGEST_PAUSE_MS: u64 = 24 * 60 * MINUTE_MS;
 /// How old a payment is before Paykit moves it, and more.
 const MOVED_AFTER_MS: u64 = 31 * 24 * 60 * MINUTE_MS;
+/// How long the server waits for the grant of a seller who has connected.
+const GRANT_MS: u64 = 5 * MINUTE_MS;
 /// More sellers than a test has.
 const ALL: usize = 100;
 /// Longer than any test waits for a Homeserver.
@@ -173,7 +189,12 @@ fn the_server_comes_only_after_it_has_read_the_whole_feed() {
 fn a_homeserver_that_fails_is_tried_less_and_less_often() {
     run(async |mut world| {
         let keeper = Keeper::begin(&mut world, ALL, SHORT);
-        let troubles = [Trouble::Away, Trouble::Silent, Trouble::NoSession];
+        let troubles = [
+            Trouble::Away,
+            Trouble::Silent,
+            Trouble::NoSession,
+            Trouble::NoGrant,
+        ];
         for (account, trouble) in (0..).zip(troubles) {
             let name = format!("seller-{account}");
             let (seller, history) = keeper.seller(&world, &name, account).await;
@@ -462,12 +483,33 @@ struct Paid {
     orders: Orders,
     id: Uuid,
     seller: SellerWallet,
+    buyer: Buyer,
     bitkit: Paykit,
     arbitrum: Arbitrum,
+    transfer: Transfer,
 }
 
 impl Paid {
     async fn new(world: &mut World, answer: Duration) -> Self {
+        let order = async |world: &World, creator: &CreatorPubky, buyer: &Buyer| {
+            usdt_order(world, creator, buyer, "order").await
+        };
+        Self::with(world, answer, order).await
+    }
+
+    /// The same with an invoice of Locks.
+    async fn invoice(world: &mut World, answer: Duration) -> Self {
+        let order = async |world: &World, creator: &CreatorPubky, buyer: &Buyer| {
+            locks_usdt_order(world, creator, buyer, &lock(creator, 'G'), "order").await
+        };
+        Self::with(world, answer, order).await
+    }
+
+    async fn with(
+        world: &mut World,
+        answer: Duration,
+        order: impl AsyncFnOnce(&World, &CreatorPubky, &Buyer) -> Uuid,
+    ) -> Self {
         let keeper = Keeper::begin(world, ALL, answer);
         // The deadline of a request is by the clock of the database, and Paykit waits for it too.
         let clock = u64::try_from(now().unix_timestamp()).unwrap() * 1_000;
@@ -480,7 +522,7 @@ impl Paid {
         let rail = BitkitRail::new(world, &arbitrum);
         let bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
 
-        let id = usdt_order(world, &seller.creator, &buyer, "order").await;
+        let id = order(world, &seller.creator, &buyer).await;
         orders.send(&seller.creator).await.unwrap();
         let account = Account::new(1);
         let address = account_of(&request_of(&mut buyer, "order").await);
@@ -491,9 +533,211 @@ impl Paid {
             orders,
             id,
             seller,
+            buyer,
             bitkit,
             arbitrum,
+            transfer,
         }
+    }
+
+    /// The buyer's proof of another payment of the order, of twice its price.
+    async fn second_proof(&mut self) -> Map<String, Value> {
+        let request = request_of(&mut self.buyer, "order").await;
+        let account = Account::new(2);
+        let to = account_of(&request);
+        let transfer = self.arbitrum.transfer(&account, to, 2 * PRICE, now());
+        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
+        account.proof(&payer, &payee, transfer)
+    }
+
+    /// The server has recorded another payment of the order, of twice its price.
+    async fn pay_twice(&mut self) {
+        let proof = self.second_proof().await;
+        let request = request_of(&mut self.buyer, "order").await;
+        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
+        let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+        let signed = signed_by(&endpoint, &proof, &payer, &payee).unwrap();
+        let requested_at = now() - HOUR;
+        let answer = PaymentRequestLifecycleState::ProofSubmitted;
+        let transfer = ProvenTransfer {
+            signed,
+            requested_at,
+            credited: false,
+        };
+        let request = request.request.request_hash;
+        let creator = &self.seller.creator;
+        let feeds = &self.keeper.feeds;
+        let requests = feeds.host().requests();
+        requests
+            .answered(creator, &[(request, answer)], &[(request, transfer)])
+            .await
+            .unwrap();
+    }
+
+    /// Another order of the buyer, who names the first transfer for that too.
+    async fn other_order(&mut self, world: &World) -> Uuid {
+        let creator = &self.seller.creator;
+        let id = usdt_order(world, creator, &self.buyer, "other").await;
+        self.orders.send(creator).await.unwrap();
+        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
+        let proof = Account::new(1).proof(&payer, &payee, self.transfer);
+        report(world, &mut self.buyer, "other", proof).await;
+        id
+    }
+
+    /// The order is paid by the first transfer, and that pays no `other` one, however often the server
+    /// tries.
+    async fn assert_paid_by_the_first(&mut self, world: &World, other: Uuid) {
+        assert_eq!(self.units(world).await, Some(PRICE.to_string()));
+        let (creator, account) = (&self.seller.creator, Account::new(1));
+        let status = ask(world, creator, self.id, "status").await.1;
+        let sender = &status["usdt_arbitrum"]["payment_address"];
+        assert_eq!(*sender, format!("{:#x}", account.address()));
+
+        for _ in 0..3 {
+            pass_pause(world).await;
+            self.keeper.feeds.read(creator).await.unwrap();
+            look(world, &self.arbitrum).await;
+            self.orders.give(creator).await.unwrap();
+        }
+        let other = seen(world, creator, other).await;
+        assert_eq!((other.paid, other.usdt), (false, None));
+        assert_eq!(receipted(&mut self.buyer).await, ["order"]);
+    }
+
+    /// The seller's Bitkit has credited the payment and moved it, and then their Dispatch is lost.
+    /// The record at the next one names another payment, of twice the price, and the server knows only
+    /// of that one.
+    async fn be_paid_again_after_a_loss(&mut self, world: &World, trouble: Trouble) {
+        read_all(&mut self.bitkit).await;
+        let record = record_of(&mut self.bitkit, "order").await;
+        let held = self.bitkit.app().shared_record(&record).await.unwrap();
+        let held = held.unwrap().content;
+        let seller = self.seller.identity.public();
+        let read = ActivityRecord::read(held.value().unwrap(), &seller, ActivitySide::Payee);
+        let mut again = read.unwrap();
+        let first = again.proof.take().unwrap();
+        let mut message = first.message().clone();
+        message.msg_id = new_msg_id().unwrap();
+        let proof = self.second_proof().await;
+        message.body.insert("proof".into(), proof.into());
+        let buyer = world.dispatch.identity("buyer").unwrap();
+        let keys = world.dispatch.app_keys(&buyer, "bitkit").unwrap();
+        let (cert, at) = (first.cert().signed(), first.accepted_at());
+        let signed = message.sign(&keys).unwrap();
+        let proof = StoredMessage::new(buyer.public(), cert, signed, at, &seller);
+        again.proof = Some(proof.unwrap());
+        let again = again.to_json().unwrap();
+
+        self.move_it(world).await;
+        self.lose_the_dispatch(world, trouble).await;
+        let (feeds, creator) = (&self.keeper.feeds, &self.seller.creator);
+        let written = feeds.with(creator, move |paykit| {
+            Box::pin(async move { write_record(paykit, &record, &again).await })
+        });
+        written.await.unwrap();
+        feeds.read(creator).await.unwrap();
+        look(world, &self.arbitrum).await;
+        let seen = seen(world, creator, self.id).await;
+        assert!(!seen.paid);
+        assert_eq!(seen.usdt.unwrap().units, (2 * PRICE).to_string());
+        assert_eq!(owed(world, self.id).await.as_deref(), Some("receipt"));
+    }
+
+    /// The server is about to have the payment credited, but the seller's Bitkit has done it already
+    /// and moved it.
+    async fn come_too_late(&mut self, world: &World) {
+        let feeds = &self.keeper.feeds;
+        feeds.read(&self.seller.creator).await.unwrap();
+        look(world, &self.arbitrum).await;
+        self.move_it(world).await;
+    }
+
+    /// The seller's Dispatch is lost. What the server's app knows is older, and its last run at the
+    /// Homeserver ended with this `trouble`.
+    async fn lose_the_dispatch(&mut self, world: &World, trouble: Trouble) {
+        world.go_on_elsewhere(&mut self.seller).await;
+        let homeservers = &self.keeper.homeservers;
+        homeservers.set(&self.seller, Some(trouble));
+        self.keeper.read_all_and_keep(world).await;
+        assert_eq!(homeservers.visits(&self.seller), 1);
+    }
+
+    /// The seller has removed the app that sent the request. The next one hasn't seen it. Returns its
+    /// link.
+    async fn replace_the_app(&mut self, world: &World) -> String {
+        self.remove_the_app(world).await;
+        world.connect_again(&mut self.seller).await
+    }
+
+    async fn remove_the_app(&mut self, world: &World) {
+        let app = world.app_id(world.apps().await[0].0).await;
+        self.seller.remove(app).await;
+    }
+
+    /// The server has no grant yet, and the order waits for it.
+    async fn assert_waits_for_the_grant(&self, world: &World) {
+        self.keeper.read_all_and_keep(world).await;
+        assert_eq!(self.keeper.homeservers.visits(&self.seller), 0);
+        for _ in 0..2 {
+            self.orders.give(&self.seller.creator).await.unwrap();
+            assert_eq!(owed(world, self.id).await.as_deref(), Some("receipt"));
+            pass_pause(world).await;
+        }
+        assert_eq!(refusals(world).await, 0);
+    }
+
+    /// The order is paid once the seller's Bitkit has posted the grant for this link, which it does
+    /// last.
+    async fn assert_paid_with_the_grant(&self, world: &World, link: &str) {
+        self.seller.grant(link).await;
+        until("the server comes to the Homeserver", || {
+            self.keeper.homeservers.visits(&self.seller) == 1
+        })
+        .await;
+        let kept = timeout(SOON, self.keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeserver");
+        self.orders.give(&self.seller.creator).await.unwrap();
+        assert!(seen(world, &self.seller.creator, self.id).await.paid);
+        assert_eq!(owed(world, self.id).await, None);
+    }
+
+    /// The Shop asks to cancel the order. Nothing of the order changes until the server is about to
+    /// `record` something of it, and then the Shop comes first.
+    async fn cancel_before(&self, world: &World, record: impl Future<Output = ()>) -> StatusCode {
+        let hold = "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE";
+        let canceled = ask(world, &self.seller.creator, self.id, "cancel");
+        self.hold_up(world, hold, canceled, record).await.0
+    }
+
+    /// Does the `first` thing and then the `next` one, both of which wait for the row that `hold`
+    /// locks until the other one waits too.
+    async fn hold_up<T>(
+        &self,
+        world: &World,
+        hold: &str,
+        first: impl Future<Output = T>,
+        next: impl Future<Output = ()>,
+    ) -> T {
+        let mut held = world.database.pool().begin().await.unwrap();
+        let hold = sqlx::query(hold).bind(self.id).execute(&mut *held);
+        assert_eq!(hold.await.unwrap().rows_affected(), 1);
+        let next = async {
+            waiting(world, 1).await;
+            next.await;
+        };
+        let let_go = async {
+            waiting(world, 2).await;
+            held.rollback().await.unwrap();
+        };
+        tokio::join!(first, next, let_go).0
+    }
+
+    /// The units that the Shop sees the order paid with.
+    async fn units(&self, world: &World) -> Option<String> {
+        look(world, &self.arbitrum).await;
+        let seen = seen(world, &self.seller.creator, self.id).await;
+        seen.usdt.filter(|_| seen.paid).map(|usdt| usdt.units)
     }
 
     /// The seller's Bitkit credits the payment, and moves it once it is old enough.
@@ -506,28 +750,52 @@ impl Paid {
     }
 }
 
-/// An order that the server is about to have credited. The seller's Bitkit has done it already and
-/// moved the payment, and after that their Dispatch was lost. What the server's app knows is older, and
-/// its last run at the Homeserver got no file.
+/// The relay, which hangs while the server confirms an approval, until it `goes_on`.
+struct HangingRelay {
+    relay: Arc<dyn CompanionRelay>,
+    hangs: AtomicBool,
+    goes_on: Notify,
+}
+
+#[async_trait]
+impl CompanionRelay for HangingRelay {
+    async fn receive(
+        &self,
+        request: &AuthRequest,
+        deadline: Duration,
+    ) -> Result<Option<Vec<u8>>, CompanionRelayError> {
+        self.relay.receive(request, deadline).await
+    }
+
+    async fn acknowledge(&self, request: &AuthRequest) -> Result<(), CompanionRelayError> {
+        self.hangs.store(true, Ordering::SeqCst);
+        self.goes_on.notified().await;
+        self.relay.acknowledge(request).await
+    }
+
+    async fn receive_grant(&self, request: &AuthRequest) -> Result<Vec<u8>, CompanionRelayError> {
+        self.relay.receive_grant(request).await
+    }
+
+    async fn acknowledge_grant(&self, request: &AuthRequest) -> Result<(), CompanionRelayError> {
+        self.relay.acknowledge_grant(request).await
+    }
+}
+
+/// An order whose payment was credited and moved, before the seller's Dispatch was lost.
 async fn moved_credit(world: &mut World, answer: Duration) -> (Keeper, SellerWallet, Orders, Uuid) {
     let mut paid = Paid::new(world, answer).await;
-    let creator = paid.seller.creator.clone();
-    paid.keeper.feeds.read(&creator).await.unwrap();
-    look(world, &paid.arbitrum).await;
-    paid.move_it(world).await;
-    let Paid {
-        keeper,
-        orders,
-        id,
-        mut seller,
-        ..
-    } = paid;
-    world.go_on_elsewhere(&mut seller).await;
-    let homeservers = &keeper.homeservers;
-    homeservers.set(&seller, Some(Trouble::NoFiles));
-    keeper.read_all_and_keep(world).await;
-    assert_eq!(homeservers.visits(&seller), 1);
-    (keeper, seller, orders, id)
+    paid.come_too_late(world).await;
+    paid.lose_the_dispatch(world, Trouble::NoFiles).await;
+    (paid.keeper, paid.seller, paid.orders, paid.id)
+}
+
+/// How often Paykit has refused to credit the payment of the order.
+async fn refusals(world: &World) -> i32 {
+    sqlx::query_scalar("SELECT refusals FROM usdt_proofs")
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap()
 }
 
 #[test]
@@ -581,13 +849,16 @@ fn a_credit_waits_for_a_homeserver_however_long_that_gives_no_answer() {
             Trouble::Away,
             Trouble::NoSession,
             Trouble::NoFiles,
+            Trouble::Gone,
+            Trouble::Shut,
         ];
         // After nine refusals, the seller would have to decide.
-        for trouble in troubles.into_iter().cycle().take(12) {
+        for trouble in troubles.into_iter().cycle().take(18) {
             keeper.homeservers.set(&seller, Some(trouble));
             soon("the order", orders.give(creator)).await.unwrap();
             let owed = owed(&world, id).await;
             assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}");
+            assert_eq!(refusals(&world).await, 0, "{trouble:?}");
             pass_pause(&world).await;
         }
 
@@ -632,6 +903,320 @@ fn a_payment_counts_that_was_moved_before_the_server_read_of_it() {
         paid.orders.give(&seller.creator).await.unwrap();
         assert!(seen(&world, &seller.creator, paid.id).await.paid);
         assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        paid.replace_the_app(&world).await;
+        let (keeper, seller, orders) = (&paid.keeper, &paid.seller, &paid.orders);
+        grant(keeper.feeds.host(), seller).await;
+        for trouble in [
+            Trouble::Silent,
+            Trouble::Away,
+            Trouble::NoSession,
+            Trouble::NoFiles,
+            Trouble::Left,
+            Trouble::Gone,
+            Trouble::Shut,
+        ] {
+            keeper.homeservers.set(seller, Some(trouble));
+            for _ in 0..2 {
+                orders.give(&seller.creator).await.unwrap();
+                let owed = owed(&world, paid.id).await;
+                assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}");
+                assert_eq!(refusals(&world).await, 0, "{trouble:?}");
+                pass_pause(&world).await;
+                world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+                keeper.read_all_and_keep(&world).await;
+            }
+        }
+
+        keeper.homeservers.set(seller, None);
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        orders.give(&seller.creator).await.unwrap();
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let link = paid.replace_the_app(&world).await;
+        paid.assert_waits_for_the_grant(&world).await;
+        paid.assert_paid_with_the_grant(&world, &link).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_waits_for_the_grant_of_the_sellers_last_approval() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let first = paid.replace_the_app(&world).await;
+        let last = world.connect_again(&mut paid.seller).await;
+        paid.seller.grant(&first).await;
+        wait_for_grant(&world, &first).await;
+        paid.assert_waits_for_the_grant(&world).await;
+        paid.assert_paid_with_the_grant(&world, &last).await;
+        world.database.cleanup().await;
+    });
+}
+
+/// The server connects an app by itself if the setup hasn't come to that.
+#[test]
+fn an_order_waits_for_the_grant_as_soon_as_the_approval_is_recorded() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        paid.remove_the_app(&world).await;
+        let relay = Arc::new(HangingRelay {
+            relay: Arc::clone(&world.setups.companion),
+            hangs: AtomicBool::new(false),
+            goes_on: Notify::new(),
+        });
+        world.setups.companion = Arc::clone(&relay) as _;
+        let mut setup = world.begin(Some(&paid.seller.creator)).await;
+        world.answer(&mut paid.seller, &setup).await;
+        let link = setup.url().to_owned();
+        let connected = world.setups.complete(&mut setup, WAIT);
+        let meanwhile = async {
+            until("the approval is recorded", || {
+                relay.hangs.load(Ordering::SeqCst)
+            })
+            .await;
+            assert_eq!(paid.keeper.feeds.resume().await.unwrap(), 0);
+            paid.assert_waits_for_the_grant(&world).await;
+            relay.goes_on.notify_one();
+        };
+        let (connected, ()) = tokio::join!(connected, meanwhile);
+        assert_eq!(connected, Ok(Some(paid.seller.creator.clone())));
+        paid.assert_paid_with_the_grant(&world, &link).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_seller_decides_about_a_payment_in_a_file_that_nobody_may_read() {
+    // They have given no grant, or one that lets nobody into the folder, or they have moved without
+    // their files.
+    for refused in [None, Some(Trouble::NoFolder), Some(Trouble::Empty)] {
+        run(async move |mut world| {
+            let mut paid = Paid::new(&mut world, SHORT).await;
+            paid.come_too_late(&world).await;
+            paid.replace_the_app(&world).await;
+            let (keeper, seller) = (&paid.keeper, &paid.seller);
+            if refused.is_some() {
+                grant(keeper.feeds.host(), seller).await;
+                keeper.homeservers.set(seller, refused);
+            }
+            keeper.read_all_and_keep(&world).await;
+            world.dispatch.advance_ms(GRANT_MS);
+            paid.orders.give(&seller.creator).await.unwrap();
+            assert_eq!(owed(&world, paid.id).await, None, "{refused:?}");
+            let seen = seen(&world, &seller.creator, paid.id).await;
+            let not_credited = seen.usdt.unwrap().not_credited;
+            assert_eq!(not_credited.as_deref(), Some("seller_disconnected"));
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn an_order_is_paid_by_the_transfer_that_has_the_receipt() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        let other = paid.other_order(&world).await;
+        paid.pay_twice().await;
+        paid.move_it(&world).await;
+        paid.keeper.read_all_and_keep(&world).await;
+        let creator = &paid.seller.creator;
+        paid.keeper.feeds.read(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(owed(&world, paid.id).await, None);
+        paid.assert_paid_by_the_first(&world, other).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_credit_in_a_file_counts_for_the_transfer_that_it_names() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        let other = paid.other_order(&world).await;
+        paid.pay_twice().await;
+        paid.come_too_late(&world).await;
+        paid.lose_the_dispatch(&world, Trouble::NoFiles).await;
+        // The server is about to have the same transfer credited to both.
+        for id in [paid.id, other] {
+            assert_eq!(owed(&world, id).await.as_deref(), Some("receipt"));
+        }
+        paid.keeper.homeservers.set(&paid.seller, None);
+        paid.orders.give(&paid.seller.creator).await.unwrap();
+        assert_eq!(owed(&world, paid.id).await, None);
+        paid.assert_paid_by_the_first(&world, other).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_credit_in_a_file_counts_although_the_record_names_another_payment() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.be_paid_again_after_a_loss(&world, Trouble::NoFiles)
+            .await;
+        let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+        keeper.homeservers.set(&paid.seller, None);
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        keeper.feeds.read(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
+    // The server has read which files there are, but none of them, or not even that.
+    for trouble in [Trouble::NoFiles, Trouble::Away] {
+        run(async move |mut world| {
+            let mut paid = Paid::new(&mut world, LONG).await;
+            paid.be_paid_again_after_a_loss(&world, trouble).await;
+            let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+            keeper.homeservers.set(&paid.seller, None);
+            // The Homeserver answers again, and the next run there is still to come. After nine refusals,
+            // the seller would have to decide.
+            for tries in 1..=10 {
+                paid.orders.give(creator).await.unwrap();
+                let owed = owed(&world, paid.id).await;
+                assert_eq!(owed.as_deref(), Some("receipt"), "{trouble:?}, try {tries}");
+                pass_pause(&world).await;
+            }
+            assert_eq!(refusals(&world).await, 0);
+            assert_eq!(paid.units(&world).await, None);
+            let canceled = ask(&world, creator, paid.id, "cancel").await.0;
+            assert_eq!(canceled, StatusCode::CONFLICT);
+
+            world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+            keeper.read_all_and_keep(&world).await;
+            keeper.feeds.read(creator).await.unwrap();
+            paid.orders.give(creator).await.unwrap();
+            assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+            assert_eq!(owed(&world, paid.id).await, None);
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn the_shop_cancels_no_order_while_the_feed_shows_that_another_payment_has_paid_it() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.pay_twice().await;
+        look(&world, &paid.arbitrum).await;
+        paid.move_it(&world).await;
+        paid.keeper.read_all_and_keep(&world).await;
+        assert_eq!(paid.units(&world).await, None);
+        let read = async {
+            let creator = &paid.seller.creator;
+            paid.keeper.feeds.read(creator).await.unwrap();
+        };
+        let canceled = paid.cancel_before(&world, read).await;
+        assert_eq!(canceled, StatusCode::CONFLICT);
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_shop_cancels_no_order_while_a_file_shows_that_another_payment_has_paid_it() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.pay_twice().await;
+        paid.come_too_late(&world).await;
+        paid.lose_the_dispatch(&world, Trouble::NoFiles).await;
+        paid.keeper.homeservers.set(&paid.seller, None);
+        // Paykit gives the receipt before the server records the payment.
+        world.dispatch.hold_back_next("POST", "/ops");
+        let let_go = async { world.dispatch.let_go() };
+        let canceled = async {
+            until("the receipt is on its way", || {
+                world.dispatch.held_back_now() > 0
+            })
+            .await;
+            paid.cancel_before(&world, let_go).await
+        };
+        let (given, canceled) = tokio::join!(paid.orders.give(&paid.seller.creator), canceled);
+        given.unwrap();
+        assert_eq!(canceled, StatusCode::CONFLICT);
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+/// Locks ends a purchase for good as soon as it hears that its payment has expired.
+#[test]
+fn an_invoice_does_not_expire_while_another_payment_is_credited() {
+    run(async |mut world| {
+        let mut paid = Paid::invoice(&mut world, LONG).await;
+        paid.pay_twice().await;
+        look(&world, &paid.arbitrum).await;
+        paid.move_it(&world).await;
+        paid.keeper.read_all_and_keep(&world).await;
+        // The window has closed, and the server waits for no new proof any more.
+        end_payment_at(&world, now() - 3 * time::Duration::MINUTE).await;
+        sqlx::raw_sql(
+            "UPDATE outbox SET usdt_proof_until = NOW();
+             CREATE TABLE expiries (invoice UUID);
+             CREATE FUNCTION note_expiry() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO expiries VALUES (NEW.id);
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER note_expiry AFTER UPDATE ON invoices FOR EACH ROW
+                 WHEN (NEW.payment_expired_at IS NOT NULL) EXECUTE FUNCTION note_expiry()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let invoices = invoices(&world);
+        let is_credited = async || -> bool {
+            sqlx::query_scalar("SELECT credited FROM usdt_proofs")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap()
+        };
+        assert!(!is_credited().await);
+
+        let read = async {
+            let creator = &paid.seller.creator;
+            paid.keeper.feeds.read(creator).await.unwrap();
+        };
+        let hold = "SELECT 1 FROM invoices WHERE id = $1 FOR UPDATE";
+        let expired = invoices.observation_targets();
+        paid.hold_up(&world, hold, expired, read).await.unwrap();
+        invoices.observation_targets().await.unwrap();
+        assert!(is_credited().await);
+        let expiries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM expiries")
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(expiries, 0);
         world.database.cleanup().await;
     });
 }

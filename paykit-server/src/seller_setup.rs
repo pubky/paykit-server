@@ -192,12 +192,13 @@ impl SellerSetups {
     /// Keeps the grant for the seller's Homeserver with the key that it names. With both, the server
     /// keeps their finished payments there.
     ///
-    /// Bitkit posts the grant last, and may fail to. So nobody waits for it, and the seller is
-    /// connected without it.
+    /// Bitkit posts the grant last, and may fail to. So the seller is connected without it, and only an
+    /// order whose payment may be in their files waits for it.
     fn keep_grant(&self, setup: &SellerSetup, creator: &CreatorPubky, certified_at: u64) {
         let (feeds, relay) = (Arc::clone(&self.feeds), Arc::clone(&self.companion));
         let (app, link, client) = (setup.app, setup.account.clone(), setup.client.clone());
         let creator = creator.clone();
+        self.await_grant(&creator);
         let kept = async move {
             loop {
                 if let Ok(message) = relay.receive_grant(&link).await
@@ -205,8 +206,15 @@ impl SellerSetups {
                 {
                     let apps = feeds.host().apps();
                     let kept = apps.keep_grant(app, &creator, certified_at, &grant).await;
-                    if kept.is_ok() {
+                    if let Ok(kept) = kept {
+                        if kept {
+                            feeds.histories().granted(&creator);
+                        }
                         let _ = relay.acknowledge_grant(&link).await;
+                        if kept {
+                            // Otherwise a quiet seller's files are read a day later.
+                            feeds.read_in_turn(&creator).await;
+                        }
                         return;
                     }
                 }
@@ -216,6 +224,13 @@ impl SellerSetups {
         self.feeds.run_apart(async move {
             let _ = tokio::time::timeout(LIFETIME, kept).await;
         });
+    }
+
+    /// Until the server has the seller's grant or no longer looks for it, nothing counts as read from
+    /// their files.
+    fn await_grant(&self, creator: &CreatorPubky) {
+        let until = self.feeds.host().now_ms() + LIFETIME.as_millis() as u64;
+        self.feeds.histories().await_grant(creator, until);
     }
 
     /// Checks and records the seller's answers; `false` if one of them isn't there yet.
@@ -240,6 +255,9 @@ impl SellerSetups {
             return Err(SellerSetupError::Unavailable);
         }
         setup.approved_by = Some(received.approved.creator.clone());
+        // Once the approval is recorded, [`SellerFeeds::resume`] can connect the app too. After a failure
+        // it can also be recorded, so the wait goes on then.
+        self.await_grant(&received.approved.creator);
         self.feeds.host().apps().accept(&received.approved).await?;
         setup.recorded = Some(received.approved.certified_at);
         setup

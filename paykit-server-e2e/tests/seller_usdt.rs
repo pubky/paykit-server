@@ -20,7 +20,7 @@ use paykit_server::{
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
     persistence::{OwedRequest, PaymentDrainStore, SellerRequests, identity_key},
-    usdt::{Fit, OrderTerms, VerificationError},
+    usdt::{Fit, OrderTerms, ProvenTransfer, VerificationError},
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
 use pubky_dispatch_client::app::OpBatch;
@@ -304,6 +304,26 @@ async fn start_credit(world: &World, creator: &CreatorPubky, id: Uuid) -> OwedRe
     let owed = owed.into_iter().find(|owed| owed.id == request).unwrap();
     assert!(requests.start_credit(&owed).await.unwrap());
     owed
+}
+
+/// The server hears that Paykit has credited this transfer from the account to the buyer's request.
+async fn credited_with(
+    requests: &SellerRequests,
+    seller: &SellerWallet,
+    buyer: &Buyer,
+    request: &OwedRequest,
+    (account, sent): (&Account, Transfer),
+) {
+    let (payer, payee) = (buyer.app.identity(), seller.identity.public());
+    let proof = account.proof(&payer, &payee, sent);
+    let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+    let transfer = ProvenTransfer {
+        signed: signed_by(&endpoint, &proof, &payer, &payee).unwrap(),
+        requested_at: now() - HOUR,
+        credited: true,
+    };
+    let credits = [(request.request_hash, transfer)];
+    requests.credited(&seller.creator, &credits).await.unwrap();
 }
 
 /// Paykit credits the payment of the order with this reference, without a look at what became of it
@@ -2066,6 +2086,96 @@ fn a_transfer_that_paid_a_seller_for_something_else_pays_no_other_seller() {
             states.push((after, seen(&world, &second.creator, other_id).await));
         }
         assert_eq!(states, [("cancellation", nothing()), ("reorg", nothing())]);
+        world.database.cleanup().await;
+    });
+}
+
+/// It was credited for something else than the order whose buyer named it. That order is paid with
+/// another one then.
+#[test]
+fn a_replaced_transfer_that_was_credited_elsewhere_pays_no_other_seller() {
+    run(async |world| {
+        let (first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        let accounts = [1, 2].map(Account::new);
+        let mut states = Vec::new();
+        for elsewhere in [true, false] {
+            let references = ["order", "other"].map(|name| format!("{name}, {elsewhere}"));
+            let [order, other] = &references;
+            let order_id = offer(&world, &orders, &first, &buyer, order).await;
+            let other_id = offer(&world, &orders, &second, &buyer, other).await;
+            let [named, credited] = &accounts;
+            let sent = transfer(&arbitrum, &mut buyer, order, named, PRICE, now()).await;
+            report_transfer(&world, &mut buyer, &first, order, named, sent).await;
+            world.setups.feeds.read(&first.creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            let owed = start_credit(&world, &first.creator, order_id).await;
+            if elsewhere {
+                requests.given(&owed, true).await.unwrap();
+            }
+
+            let paid = transfer(&arbitrum, &mut buyer, order, credited, PRICE, now()).await;
+            credited_with(&requests, &first, &buyer, &owed, (credited, paid)).await;
+            assert_eq!(proof_of(&world, order_id).await, (false, true));
+
+            report_transfer(&world, &mut buyer, &second, other, named, sent).await;
+            settle(&world, &orders, &arbitrum, &second.creator).await;
+            states.push((elsewhere, seen(&world, &second.creator, other_id).await));
+        }
+        assert_eq!(states, [(true, nothing()), (false, paid(PRICE, false))]);
+        world.database.cleanup().await;
+    });
+}
+
+/// The buyer named the same transfer for both orders. Paykit has said that it doesn't belong to the
+/// first one, but the server doesn't know yet that it has paid the other.
+#[test]
+fn an_order_keeps_its_transfer_when_another_order_is_paid_with_a_different_one() {
+    run(async |world| {
+        let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let rail = BitkitRail::new(&world, &arbitrum);
+        let mut bitkit = world.sellers_bitkit_on(&mut first, rail).await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        let [named, credited] = [1, 2].map(Account::new);
+        let replaced = offer(&world, &orders, &first, &buyer, "replaced").await;
+        let keeps = offer(&world, &orders, &first, &buyer, "keeps").await;
+        let other = offer(&world, &orders, &second, &buyer, "other").await;
+        let sent = transfer(&arbitrum, &mut buyer, "keeps", &named, PRICE, now()).await;
+        for reference in ["replaced", "keeps"] {
+            report_transfer(&world, &mut buyer, &first, reference, &named, sent).await;
+        }
+        world.setups.feeds.read(&first.creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        let owed = start_credit(&world, &first.creator, replaced).await;
+        credit_in(&mut bitkit, "keeps").await;
+        requests.given(&owed, true).await.unwrap();
+        let paid_with = transfer(&arbitrum, &mut buyer, "replaced", &credited, PRICE, now()).await;
+        credited_with(&requests, &first, &buyer, &owed, (&credited, paid_with)).await;
+        assert_eq!(proof_of(&world, replaced).await, (false, true));
+
+        report_transfer(&world, &mut buyer, &second, "other", &named, sent).await;
+        world.setups.feeds.read(&second.creator).await.unwrap();
+        for _ in 0..2 {
+            assert_eq!(seen(&world, &first.creator, keeps).await, detected());
+            let canceled = cancel(&world, &first.creator, keeps).await;
+            assert_eq!(canceled, StatusCode::CONFLICT);
+            // The chain is asked about both.
+            look(&world, &arbitrum).await;
+            assert_eq!(seen(&world, &second.creator, other).await, nothing());
+        }
+        settle(&world, &orders, &arbitrum, &first.creator).await;
+        assert_eq!(
+            seen(&world, &first.creator, keeps).await,
+            paid(PRICE, false)
+        );
+        orders.give(&second.creator).await.unwrap();
+        assert_eq!(seen(&world, &second.creator, other).await, nothing());
         world.database.cleanup().await;
     });
 }

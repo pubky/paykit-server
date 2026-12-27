@@ -486,19 +486,28 @@ impl SellerFeeds {
 
     /// Reads what the seller's own Homeserver says about payments that are about to be credited, if
     /// the seller has let the server into the folder. Everybody can use their app meanwhile.
+    /// [`End::Unfinished`] while a grant that may still come would let it in.
     pub(crate) async fn read_moved(
         self: &Arc<Self>,
         creator: &CreatorPubky,
         work: Vec<(HistoryWork, HistoryStep)>,
     ) -> Result<End, SellerFeedError> {
+        let awaits_grant = self.histories.awaits_grant(creator, self.host.now_ms());
         let apps = self.host.apps();
         let Some((app, _)) = apps.app_of(creator).await? else {
             return Ok(End::Refused);
         };
-        let Some(grant) = apps.homeserver_grant(app, creator).await? else {
-            return Ok(End::Refused);
+        let end = match apps.homeserver_grant(app, creator).await? {
+            Some(grant) => read_moved(self, creator, grant, work).await,
+            None => End::Refused,
         };
-        Ok(read_moved(self, creator, grant, work).await)
+        if end == End::Refused {
+            if awaits_grant {
+                return Ok(End::Unfinished);
+            }
+            self.histories.refused(creator, app);
+        }
+        Ok(end)
     }
 
     /// Goes on with `work` after an `answer`, once nobody else needs the app. Returns the next step.
@@ -1042,7 +1051,7 @@ impl SellerFeeds {
 
     /// A seller whose app or Dispatch fails or takes too long is due again at the next call, and
     /// holds up nobody else.
-    async fn read_in_turn(self: &Arc<Self>, creator: &CreatorPubky) {
+    pub(crate) async fn read_in_turn(self: &Arc<Self>, creator: &CreatorPubky) {
         let _ = tokio::time::timeout(TURN, self.read_quiet(creator)).await;
     }
 
@@ -1528,6 +1537,9 @@ async fn record_news(
         transfers,
         credited,
     } = usdt_proofs(app, &activity).await;
+    // Before the answers: with those alone, an order that another payment has paid would be without
+    // one until its credit is recorded too.
+    requests.credited(creator, &credited).await?;
     // The transfer that a proof names is recorded together with the answer.
     let answers: Vec<_> = activity
         .iter()
@@ -1560,9 +1572,9 @@ struct UsdtProofs {
     unread: HashSet<[u8; 32]>,
     /// Whether one of these can be read another time, without anybody doing something.
     come_later: bool,
-    /// The transfers that the new proofs name.
+    /// The transfers that the new proofs name, without those that Paykit has credited.
     transfers: Vec<([u8; 32], ProvenTransfer)>,
-    /// Those of them that Paykit has credited to their request.
+    /// Those that Paykit has credited to their request.
     credited: Vec<([u8; 32], ProvenTransfer)>,
 }
 
@@ -1591,11 +1603,13 @@ async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
                     continue;
                 }
             };
-            if let Some(transfer) = usdt_transfer(&record) {
+            if let Some(mut transfer) = usdt_transfer(&record) {
+                transfer.credited = receipted;
                 if receipted {
-                    found.credited.push((request, transfer.clone()));
+                    found.credited.push((request, transfer));
+                } else {
+                    found.transfers.push((request, transfer));
                 }
-                found.transfers.push((request, transfer));
             }
         }
         found.proven.insert(request, receipted);

@@ -22,7 +22,7 @@ use paykit_sdk_v02::{
 };
 use pubky_dispatch_client::{
     ClientError,
-    app::{AppError, AppEvent, EventId, HomeserverReader, RecordContent, Refusal},
+    app::{AppError, AppEvent, EventId, HomeserverReader, Moved, RecordContent, Refusal},
     clock::Clock,
     store::{StoreError, StoreHandle, client_namespace},
     transport::{Transport, TransportError},
@@ -511,6 +511,20 @@ pub(crate) async fn activity(
         return Err(PersistenceError::CorruptOrMissing.into());
     };
     Ok(read(&content).map_err(PaykitError::Lib)?)
+}
+
+/// Whether a file on the seller's Homeserver may show more of the app's record `key` of a request:
+/// their history lists it, or the app hasn't been able to read that yet.
+pub(crate) async fn is_in_a_file(paykit: &Paykit, key: &[u8; 32]) -> Result<bool, SellerAppError> {
+    let app = paykit.app();
+    let Some(held) = app.shared_record(key).await? else {
+        return Ok(false);
+    };
+    let moved = app.moved(&held.collection, &held.policy, key, 0).await?;
+    Ok(matches!(
+        moved,
+        Moved::Listed(_) | Moved::CantTell { later: true }
+    ))
 }
 
 /// A later opening has taken the app over.

@@ -62,14 +62,22 @@ pub(crate) struct Histories {
 #[derive(Default)]
 struct Seller {
     under_way: bool,
+    /// The seller has connected again or given a new grant since the run under way began. So what that
+    /// comes to says nothing about the next one.
+    outdated: bool,
+    /// Until when the grant of a seller who has connected may still come.
+    grant_until: u64,
     /// When the next run may begin, in Unix milliseconds.
     next_at: u64,
     failed_runs: u32,
     /// The log says that they fail.
     logged: bool,
+    /// The app with which the last run read every file that it can read. `None` while the next run may
+    /// read more.
+    has_read: Option<Uuid>,
 }
 
-/// What a run came to, the worst last.
+/// What a run came to, or a part of it. Of several, the last one here counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum End {
     /// Nothing is left to do for now.
@@ -77,6 +85,9 @@ pub(crate) enum End {
     /// The seller doesn't let the server into the folder. They have declined it or taken the grant back,
     /// so this is no trouble that anybody has to know of.
     Refused,
+    /// It had no more time, or the seller has moved to another Homeserver, whatever this one refuses.
+    /// The next one goes on from there.
+    Unfinished,
     Failed,
 }
 
@@ -104,9 +115,44 @@ impl Histories {
     /// Lets the seller's next run begin without a pause, because they have connected again.
     pub(crate) fn connected(&self, creator: &CreatorPubky) {
         if let Some(seller) = lock(&self.sellers).get_mut(creator) {
-            seller.next_at = 0;
-            seller.failed_runs = 0;
+            seller.begin_anew();
         }
+    }
+
+    /// The grant of a seller who has approved a link may come `until` then. It isn't there at once:
+    /// their app posts it last.
+    pub(crate) fn await_grant(&self, creator: &CreatorPubky, until: u64) {
+        let mut sellers = lock(&self.sellers);
+        sellers.entry(creator.clone()).or_default().grant_until = until;
+    }
+
+    /// Whether the seller may still let the server read their files.
+    pub(crate) fn awaits_grant(&self, creator: &CreatorPubky, now: u64) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers.get(creator).is_some_and(|it| now < it.grant_until)
+    }
+
+    /// Lets the seller's next run begin without a pause, because their grant has come.
+    pub(crate) fn granted(&self, creator: &CreatorPubky) {
+        let mut sellers = lock(&self.sellers);
+        let seller = sellers.entry(creator.clone()).or_default();
+        seller.grant_until = 0;
+        seller.begin_anew();
+    }
+
+    /// Whether this `app` of the seller knows all that it can learn from their files. What it lacks
+    /// then is in none, or the seller doesn't let the server read it.
+    pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid, now: u64) -> bool {
+        let sellers = lock(&self.sellers);
+        let seller = sellers.get(creator);
+        seller.is_some_and(|it| it.has_read == Some(app) && now >= it.grant_until)
+    }
+
+    /// The seller doesn't let the server read what this `app` would need now. The next run would only
+    /// find the same.
+    pub(crate) fn refused(&self, creator: &CreatorPubky, app: Uuid) {
+        let mut sellers = lock(&self.sellers);
+        sellers.entry(creator.clone()).or_default().has_read = Some(app);
     }
 
     /// Begins to stop all runs, for good. A step under way on an app still goes on to its end.
@@ -189,8 +235,8 @@ impl Run {
         let finished = finish(feeds, creator, &homeserver, work, step);
         match timeout(RUN, finished).await {
             Ok(Err(_)) => End::Failed,
-            // Whatever it hasn't done by the end of its time, the next one does.
-            Ok(Ok(())) | Err(_) => homeserver.end(),
+            Ok(Ok(())) => homeserver.end(),
+            Err(_) => homeserver.end().max(End::Unfinished),
         }
     }
 }
@@ -256,19 +302,32 @@ impl Drop for Run {
     fn drop(&mut self) {
         let now = self.feeds.host().now_ms();
         let mut sellers = lock(&self.feeds.histories().sellers);
-        sellers
-            .entry(self.creator.clone())
-            .or_default()
-            .end(self.end, now);
+        let seller = sellers.entry(self.creator.clone()).or_default();
+        seller.end(self.app, self.end, now);
     }
 }
 
 impl Seller {
-    /// Tells the operators once that a seller's runs fail, and once that they don't any more.
-    fn end(&mut self, end: End, now: u64) {
+    fn begin_anew(&mut self) {
+        self.outdated = self.under_way;
+        self.next_at = 0;
+        self.failed_runs = 0;
+        self.has_read = None;
+    }
+
+    /// What a run with this `app` came to. Tells the operators once that a seller's runs fail, and once
+    /// that they don't any more.
+    fn end(&mut self, app: Uuid, end: End, now: u64) {
         self.under_way = false;
+        if std::mem::take(&mut self.outdated) {
+            return;
+        }
+        self.has_read = match end {
+            End::Done | End::Refused => Some(app),
+            End::Unfinished | End::Failed => None,
+        };
         self.failed_runs = match end {
-            End::Done => 0,
+            End::Done | End::Unfinished => 0,
             End::Refused | End::Failed => self.failed_runs.saturating_add(1),
         };
         let pause = PAUSE_MS.saturating_mul(1 << self.failed_runs.min(16));
@@ -323,9 +382,13 @@ impl Patience {
             Err(TransportError::Refused(_)) => End::Refused,
             Err(_) => End::Failed,
         };
+        self.note(end);
+        answer
+    }
+
+    fn note(&self, end: End) {
         let mut worst = lock(&self.end);
         *worst = end.max(*worst);
-        answer
     }
 
     fn end(&self) -> End {
@@ -373,7 +436,13 @@ impl HistoryHomeserver for Patience {
     }
 
     fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
-        Box::pin(self.ask(self.homeserver.is_current(identity)))
+        Box::pin(async move {
+            let current = self.ask(self.homeserver.is_current(identity)).await;
+            if let Ok(false) = current {
+                self.note(End::Unfinished);
+            }
+            current
+        })
     }
 }
 
@@ -389,6 +458,8 @@ mod tests {
 
     use super::*;
 
+    const APP: Uuid = Uuid::from_u128(1);
+
     #[derive(Clone, Default)]
     struct Levels(Arc<StdMutex<Vec<Level>>>);
 
@@ -400,10 +471,10 @@ mod tests {
 
     #[test]
     fn the_pause_grows_with_each_failed_run_and_the_log_says_once_that_they_fail() {
-        use End::{Done, Failed, Refused};
+        use End::{Done, Failed, Refused, Unfinished};
         const DAY: u64 = 24 * 60;
         // Each run with the minutes of the pause after it, and what the log says about it.
-        let runs: [(End, u64, &[Level]); 20] = [
+        let runs: [(End, u64, &[Level]); 21] = [
             (Done, 10, &[]),
             (Failed, 20, &[]),
             (Done, 10, &[]),
@@ -416,6 +487,7 @@ mod tests {
             (Failed, 1_280, &[]),
             (Failed, DAY, &[]),
             (Refused, DAY, &[]),
+            (Unfinished, 10, &[]),
             (Done, 10, &[Level::INFO]),
             // A seller who has declined it, and later has other trouble.
             (Refused, 20, &[]),
@@ -433,15 +505,32 @@ mod tests {
             let now = 1_000;
             for (at, (end, minutes, logged)) in runs.into_iter().enumerate() {
                 seller.under_way = true;
-                seller.end(end, now);
+                seller.end(APP, end, now);
                 assert!(!seller.under_way);
                 assert_eq!(seller.next_at - now, minutes * 60_000, "run {at}");
                 assert_eq!(std::mem::take(&mut *lock(&levels.0)), logged, "run {at}");
             }
             for _ in 0..100 {
-                seller.end(Failed, now);
+                seller.end(APP, Failed, now);
             }
             assert_eq!(seller.next_at - now, DAY * 60_000);
         });
+    }
+
+    #[test]
+    fn a_run_does_not_count_if_a_grant_has_come_since_it_began() {
+        for end in [End::Done, End::Unfinished, End::Refused, End::Failed] {
+            let mut seller = Seller {
+                under_way: true,
+                ..Seller::default()
+            };
+            seller.begin_anew();
+            seller.end(APP, end, 1_000);
+            let next = (seller.under_way, seller.next_at, seller.has_read);
+            assert_eq!(next, (false, 0, None), "{end:?}");
+            // The next one does.
+            seller.end(APP, End::Done, 1_000);
+            assert_eq!(seller.has_read, Some(APP));
+        }
     }
 }

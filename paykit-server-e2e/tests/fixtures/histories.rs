@@ -15,6 +15,7 @@ use paykit_server::{
     seller_feeds::SellerFeeds,
     seller_history::SellerHomeservers,
 };
+use pubky::GrantClaims;
 use pubky_dispatch_client::{
     app::{
         Collection as DispatchCollection, HistoryHomeserver, HomeserverReader, HomeserverWriter,
@@ -49,6 +50,12 @@ pub enum Trouble {
     NoFiles,
     /// The seller has moved to another one.
     Left,
+    /// The seller has moved to another one, and their files are gone from here.
+    Gone,
+    /// The seller has moved to another one, and nobody gets into the folder here any more.
+    Shut,
+    /// The seller has moved here, without their files.
+    Empty,
 }
 
 /// The Homeservers of all sellers, with the files of the world.
@@ -138,9 +145,16 @@ impl OwnHomeservers {
             Some(Trouble::Away) => Err(TransportError::Connect("away".into())),
             Some(Trouble::NoSession) => Err(TransportError::Other("401".into())),
             Some(Trouble::NoFolder) => Err(TransportError::Refused("403".into())),
-            Some(Trouble::Silent | Trouble::NoFiles | Trouble::NoGrant | Trouble::Left) | None => {
-                Ok(())
-            }
+            Some(
+                Trouble::Silent
+                | Trouble::NoFiles
+                | Trouble::NoGrant
+                | Trouble::Left
+                | Trouble::Gone
+                | Trouble::Shut
+                | Trouble::Empty,
+            )
+            | None => Ok(()),
         }
     }
 }
@@ -154,7 +168,9 @@ impl SellerHomeservers for Door {
         seller: [u8; 32],
         grant: HomeserverGrant,
     ) -> BoxFuture<'_, Result<Box<dyn HistoryHomeserver>, TransportError>> {
-        assert_eq!(grant.grant.as_str(), GRANT);
+        // The seller's own comes through the relay.
+        let is_own = GrantClaims::decode(&grant.grant).is_ok_and(|it| it.iss.to_bytes() == seller);
+        assert!(is_own || grant.grant.as_str() == GRANT);
         let visit = Visit::begin(&self.0, seller);
         Box::pin(async move {
             match self.0.trouble(&seller) {
@@ -195,11 +211,14 @@ impl HomeserverReader for Visit {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             self.0.answer(&identity).await?;
-            let no_files = self.0.trouble(&identity) == Some(Trouble::NoFiles);
-            if no_files && path.contains("/history/file/") {
-                return Err(TransportError::Other("503".into()));
+            match self.0.trouble(&identity) {
+                Some(Trouble::NoFiles) if path.contains("/history/file/") => {
+                    Err(TransportError::Other("503".into()))
+                }
+                Some(Trouble::Gone | Trouble::Empty) => Ok(None),
+                Some(Trouble::Shut) => Err(TransportError::Refused("403".into())),
+                _ => self.0.files.get(identity, path, limit_ms).await,
             }
-            self.0.files.get(identity, path, limit_ms).await
         })
     }
 }
@@ -237,14 +256,22 @@ impl HistoryHomeserver for Visit {
     ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
         Box::pin(async move {
             self.0.answer(&identity).await?;
-            self.0.files.list(identity, folder).await
+            match self.0.trouble(&identity) {
+                Some(Trouble::Gone | Trouble::Empty) => Ok(Vec::new()),
+                Some(Trouble::Shut) => Err(TransportError::Refused("403".into())),
+                _ => self.0.files.list(identity, folder).await,
+            }
         })
     }
 
     fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
         Box::pin(async move {
             self.0.answer(&identity).await?;
-            Ok(self.0.trouble(&identity) != Some(Trouble::Left))
+            let trouble = self.0.trouble(&identity);
+            Ok(!matches!(
+                trouble,
+                Some(Trouble::Left | Trouble::Gone | Trouble::Shut)
+            ))
         })
     }
 }
