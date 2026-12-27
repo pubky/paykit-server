@@ -284,6 +284,10 @@ impl SellerOrders {
             let due = due.iter().map(|request| request.id).collect();
             self.give_some(creator, due, read).await?;
         }
+        if self.feeds.histories().is_awaited(creator) {
+            // The run begins after a read. Without orders under way, the next one comes a day later.
+            self.feeds.read_in_turn(creator).await;
+        }
         Ok(())
     }
 
@@ -344,6 +348,7 @@ impl SellerOrders {
                     let Some(sale) = sale(&sales, &request.request_hash) else {
                         // It can be in a file that the app reads later.
                         if sales.not_loaded > 0 && !has_read {
+                            feeds.histories().needed(&seller);
                             in_time(requests.give_later(store, &request).await?)?;
                             continue;
                         }

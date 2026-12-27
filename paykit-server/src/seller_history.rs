@@ -36,7 +36,7 @@ const RUN: Duration = Duration::from_secs(5 * 60);
 const PAUSE_MS: u64 = 10 * 60 * 1_000;
 const LONGEST_PAUSE_MS: u64 = 24 * 60 * 60 * 1_000;
 /// How many runs have to fail in a row before the log says so. The pauses between so many take five
-/// hours.
+/// hours, or some minutes if an order waits for the files.
 const FAILED_RUNS: u32 = 5;
 
 /// Opens the sellers' own Homeservers with the grants that the sellers have given.
@@ -69,6 +69,8 @@ struct Seller {
     grant_until: u64,
     /// When the next run may begin, in Unix milliseconds.
     next_at: u64,
+    /// An order waits for what the next run reads, so that needs no pause.
+    awaited: bool,
     failed_runs: u32,
     /// The log says that they fail.
     logged: bool,
@@ -140,6 +142,21 @@ impl Histories {
         seller.begin_anew();
     }
 
+    /// Lets the seller's next run begin without a pause, because an order waits for what is in their
+    /// files. The order's own pauses get longer with each try.
+    pub(crate) fn needed(&self, creator: &CreatorPubky) {
+        let mut sellers = lock(&self.sellers);
+        sellers.entry(creator.clone()).or_default().awaited = true;
+    }
+
+    /// Whether an order waits for a run of the seller that hasn't begun.
+    pub(crate) fn is_awaited(&self, creator: &CreatorPubky) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers
+            .get(creator)
+            .is_some_and(|seller| seller.awaited && !seller.under_way)
+    }
+
     /// Whether this `app` of the seller knows all that it can learn from their files. What it lacks
     /// then is in none, or the seller doesn't let the server read it.
     pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid, now: u64) -> bool {
@@ -183,10 +200,12 @@ impl Run {
     ) -> Option<Self> {
         let mut sellers = lock(&feeds.histories().sellers);
         let seller = sellers.entry(creator.clone()).or_default();
-        if seller.under_way || feeds.host().now_ms() < seller.next_at {
+        let pauses = feeds.host().now_ms() < seller.next_at && !seller.awaited;
+        if seller.under_way || pauses {
             return None;
         }
         seller.under_way = true;
+        seller.awaited = false;
         Some(Self {
             feeds: Arc::clone(feeds),
             creator: creator.clone(),
@@ -326,6 +345,7 @@ impl Seller {
             End::Done | End::Refused => Some(app),
             End::Unfinished | End::Failed => None,
         };
+        self.awaited &= self.has_read.is_none();
         self.failed_runs = match end {
             End::Done | End::Unfinished => 0,
             End::Refused | End::Failed => self.failed_runs.saturating_add(1),

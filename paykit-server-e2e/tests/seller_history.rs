@@ -675,6 +675,14 @@ impl Paid {
         self.seller.remove(app).await;
     }
 
+    /// The server tries to give the buyer what they are owed, and then does what it can at the
+    /// Homeserver.
+    async fn give_and_keep(&self) {
+        self.orders.give(&self.seller.creator).await.unwrap();
+        let kept = timeout(SOON, self.keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeserver");
+    }
+
     /// The server has no grant yet, and the order waits for it.
     async fn assert_waits_for_the_grant(&self, world: &World) {
         self.keeper.read_all_and_keep(world).await;
@@ -940,6 +948,33 @@ fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
         world.dispatch.advance_ms(LONGEST_PAUSE_MS);
         keeper.read_all_and_keep(&world).await;
         orders.give(&seller.creator).await.unwrap();
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_that_waits_for_a_file_brings_the_server_back_to_the_homeserver() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        paid.replace_the_app(&world).await;
+        let (keeper, seller) = (&paid.keeper, &paid.seller);
+        grant(keeper.feeds.host(), seller).await;
+        keeper.homeservers.set(seller, Some(Trouble::Away));
+        for tries in 1..=6 {
+            paid.give_and_keep().await;
+            assert_eq!(keeper.homeservers.visits(seller), tries);
+            assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+            pass_pause(&world).await;
+        }
+
+        keeper.homeservers.set(seller, None);
+        paid.give_and_keep().await;
+        assert_eq!(keeper.homeservers.visits(seller), 7);
+        pass_pause(&world).await;
+        paid.give_and_keep().await;
         assert!(seen(&world, &seller.creator, paid.id).await.paid);
         assert_eq!(owed(&world, paid.id).await, None);
         world.database.cleanup().await;
