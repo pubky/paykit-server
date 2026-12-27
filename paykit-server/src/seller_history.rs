@@ -62,6 +62,11 @@ pub(crate) struct Histories {
 #[derive(Default)]
 struct Seller {
     under_way: bool,
+    /// The seller has connected again or given a new grant since the run under way began. So what that
+    /// comes to says nothing about the next one.
+    outdated: bool,
+    /// Until when the grant of a seller who has connected may still come.
+    grant_until: u64,
     /// When the next run may begin, in Unix milliseconds.
     next_at: u64,
     failed_runs: u32,
@@ -109,18 +114,37 @@ impl Histories {
     /// Lets the seller's next run begin without a pause, because they have connected again.
     pub(crate) fn connected(&self, creator: &CreatorPubky) {
         if let Some(seller) = lock(&self.sellers).get_mut(creator) {
-            seller.next_at = 0;
-            seller.failed_runs = 0;
-            seller.has_read = None;
+            seller.begin_anew();
         }
+    }
+
+    /// The grant of a seller who is about to connect may come `until` then. It isn't there at once:
+    /// their app posts it last.
+    pub(crate) fn await_grant(&self, creator: &CreatorPubky, until: u64) {
+        let mut sellers = lock(&self.sellers);
+        sellers.entry(creator.clone()).or_default().grant_until = until;
+    }
+
+    /// Whether the seller may still let the server read their files.
+    pub(crate) fn awaits_grant(&self, creator: &CreatorPubky, now: u64) -> bool {
+        let sellers = lock(&self.sellers);
+        sellers.get(creator).is_some_and(|it| now < it.grant_until)
+    }
+
+    /// Lets the seller's next run begin without a pause, because their grant has come.
+    pub(crate) fn granted(&self, creator: &CreatorPubky) {
+        let mut sellers = lock(&self.sellers);
+        let seller = sellers.entry(creator.clone()).or_default();
+        seller.grant_until = 0;
+        seller.begin_anew();
     }
 
     /// Whether this `app` of the seller knows all that it can learn from their files. What it lacks
     /// then is in none, or the seller doesn't let the server read it.
-    pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid) -> bool {
+    pub(crate) fn has_read(&self, creator: &CreatorPubky, app: Uuid, now: u64) -> bool {
         let sellers = lock(&self.sellers);
-        let read = sellers.get(creator).and_then(|seller| seller.has_read);
-        read == Some(app)
+        let seller = sellers.get(creator);
+        seller.is_some_and(|it| it.has_read == Some(app) && now >= it.grant_until)
     }
 
     /// The seller doesn't let the server read what this `app` would need now. The next run would only
@@ -278,18 +302,29 @@ impl Drop for Run {
         let now = self.feeds.host().now_ms();
         let mut sellers = lock(&self.feeds.histories().sellers);
         let seller = sellers.entry(self.creator.clone()).or_default();
-        seller.end(self.end, now);
-        seller.has_read = match self.end {
-            End::Done | End::Refused => Some(self.app),
-            End::CutOff | End::Failed => None,
-        };
+        seller.end(self.app, self.end, now);
     }
 }
 
 impl Seller {
-    /// Tells the operators once that a seller's runs fail, and once that they don't any more.
-    fn end(&mut self, end: End, now: u64) {
+    fn begin_anew(&mut self) {
+        self.outdated = self.under_way;
+        self.next_at = 0;
+        self.failed_runs = 0;
+        self.has_read = None;
+    }
+
+    /// What a run with this `app` came to. Tells the operators once that a seller's runs fail, and once
+    /// that they don't any more.
+    fn end(&mut self, app: Uuid, end: End, now: u64) {
         self.under_way = false;
+        if std::mem::take(&mut self.outdated) {
+            return;
+        }
+        self.has_read = match end {
+            End::Done | End::Refused => Some(app),
+            End::CutOff | End::Failed => None,
+        };
         self.failed_runs = match end {
             End::Done | End::CutOff => 0,
             End::Refused | End::Failed => self.failed_runs.saturating_add(1),
@@ -412,6 +447,8 @@ mod tests {
 
     use super::*;
 
+    const APP: Uuid = Uuid::from_u128(1);
+
     #[derive(Clone, Default)]
     struct Levels(Arc<StdMutex<Vec<Level>>>);
 
@@ -457,15 +494,32 @@ mod tests {
             let now = 1_000;
             for (at, (end, minutes, logged)) in runs.into_iter().enumerate() {
                 seller.under_way = true;
-                seller.end(end, now);
+                seller.end(APP, end, now);
                 assert!(!seller.under_way);
                 assert_eq!(seller.next_at - now, minutes * 60_000, "run {at}");
                 assert_eq!(std::mem::take(&mut *lock(&levels.0)), logged, "run {at}");
             }
             for _ in 0..100 {
-                seller.end(Failed, now);
+                seller.end(APP, Failed, now);
             }
             assert_eq!(seller.next_at - now, DAY * 60_000);
         });
+    }
+
+    #[test]
+    fn a_run_does_not_count_if_a_grant_has_come_since_it_began() {
+        for end in [End::Done, End::CutOff, End::Refused, End::Failed] {
+            let mut seller = Seller {
+                under_way: true,
+                ..Seller::default()
+            };
+            seller.begin_anew();
+            seller.end(APP, end, 1_000);
+            let next = (seller.under_way, seller.next_at, seller.has_read);
+            assert_eq!(next, (false, 0, None), "{end:?}");
+            // The next one does.
+            seller.end(APP, End::Done, 1_000);
+            assert_eq!(seller.has_read, Some(APP));
+        }
     }
 }

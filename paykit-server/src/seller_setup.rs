@@ -172,6 +172,10 @@ impl SellerSetups {
         if setup.recorded != Some(newest.certified_at) {
             return Err(SellerSetupError::AlreadyUsed);
         }
+        if let Some(creator) = &setup.approved_by {
+            let until = self.feeds.host().now_ms() + LIFETIME.as_millis() as u64;
+            self.feeds.histories().await_grant(creator, until);
+        }
         let connected = self.feeds.connect(setup.app).await;
         connected.map_err(|error| match error {
             // The seller removed the app after approving it.
@@ -192,8 +196,8 @@ impl SellerSetups {
     /// Keeps the grant for the seller's Homeserver with the key that it names. With both, the server
     /// keeps their finished payments there.
     ///
-    /// Bitkit posts the grant last, and may fail to. So nobody waits for it, and the seller is
-    /// connected without it.
+    /// Bitkit posts the grant last, and may fail to. So the seller is connected without it, and only an
+    /// order whose payment may be in their files waits for it.
     fn keep_grant(&self, setup: &SellerSetup, creator: &CreatorPubky, certified_at: u64) {
         let (feeds, relay) = (Arc::clone(&self.feeds), Arc::clone(&self.companion));
         let (app, link, client) = (setup.app, setup.account.clone(), setup.client.clone());
@@ -206,7 +210,10 @@ impl SellerSetups {
                     let apps = feeds.host().apps();
                     let kept = apps.keep_grant(app, &creator, certified_at, &grant).await;
                     if kept.is_ok() {
+                        feeds.histories().granted(&creator);
                         let _ = relay.acknowledge_grant(&link).await;
+                        // Otherwise a quiet seller's files are read a day later.
+                        feeds.read_in_turn(&creator).await;
                         return;
                     }
                 }

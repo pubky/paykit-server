@@ -16,7 +16,7 @@ use paykit_server_e2e::bitkit::{
 };
 use pubky::{
     ClientId, EncryptedHttpRelayInboxChannel, GRANT_JWS_TYP, GrantClaims, GrantId, Keypair,
-    PubkyHttpClient, PubkySigner, PublicKey,
+    PubkyHttpClient, PublicKey,
 };
 use pubky_dispatch_client::approval::ApprovalLink;
 use pubky_dispatch_core::{
@@ -300,21 +300,11 @@ fn a_link_waits_while_the_app_can_not_use_its_newest_certificate() {
     });
 }
 
-fn keypair(seller: &SellerWallet) -> Keypair {
-    Keypair::from_secret(&seller.identity.key().secret_bytes())
-}
-
-/// The seller lets the server use their Homeserver, as Bitkit does once it has posted the approval.
-async fn grant(seller: &SellerWallet, link: &str) {
-    let bitkit = PubkySigner::new(keypair(seller)).unwrap();
-    bitkit.approve_auth(link).await.unwrap();
-}
-
 /// A grant that names the seller and the key of the link, but that `by` has signed.
 fn signed_grant(seller: &SellerWallet, link: &str, by: &SellerWallet) -> String {
     let link = ApprovalLink::parse(link).unwrap();
     let claims = GrantClaims {
-        iss: keypair(seller).public_key(),
+        iss: seller.keypair().public_key(),
         client_id: ClientId::new("paykit.server").unwrap(),
         caps: Vec::new(),
         cnf: PublicKey::try_from_z32(&pubky_id(&link.auth().client_key)).unwrap(),
@@ -322,7 +312,7 @@ fn signed_grant(seller: &SellerWallet, link: &str, by: &SellerWallet) -> String 
         iat: 1,
         exp: u64::MAX,
     };
-    claims.sign(&keypair(by), GRANT_JWS_TYP)
+    claims.sign(&by.keypair(), GRANT_JWS_TYP)
 }
 
 /// Where the grant for this link is posted. Whoever knows the link can do that.
@@ -365,7 +355,7 @@ fn the_grant_for_a_sellers_homeserver_is_kept_until_they_remove_the_app() {
             let connected = world.approve(&mut seller, &mut setup).await;
             assert_eq!(connected, Ok(Some(seller.creator.clone())));
             assert_eq!(kept_grant(&world, &seller).await, kept);
-            grant(&seller, setup.url()).await;
+            seller.grant(setup.url()).await;
             wait_for_grant(&world, setup.url()).await;
             let (grant, key) = kept_grant(&world, &seller).await.unwrap();
             let claims = GrantClaims::decode(&grant).unwrap();
@@ -452,12 +442,12 @@ fn only_the_sellers_own_grant_for_their_last_approval_is_kept() {
         let connected = world.approve(&mut seller, &mut last).await;
         assert_eq!(connected, Ok(Some(seller.creator.clone())));
 
-        grant(&seller, first.url()).await;
+        seller.grant(first.url()).await;
         wait_for_grant(&world, first.url()).await;
         assert_eq!(kept_grant(&world, &seller).await, None);
 
         // The seller's own can still follow one that somebody else made.
-        grant(&other, last.url()).await;
+        other.grant(last.url()).await;
         tokio::time::sleep(SHORT).await;
         assert_eq!(kept_grant(&world, &seller).await, None);
         let (relay, http) = (
@@ -480,7 +470,7 @@ fn only_the_sellers_own_grant_for_their_last_approval_is_kept() {
             assert_eq!(relay.check_ack(&http).await.unwrap(), Some(false));
             assert_eq!(kept_grant(&world, &seller).await, None);
         }
-        grant(&seller, last.url()).await;
+        seller.grant(last.url()).await;
         wait_for_grant(&world, last.url()).await;
         let (grant, _) = kept_grant(&world, &seller).await.unwrap();
         let claims = GrantClaims::decode(&grant).unwrap();

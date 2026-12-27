@@ -486,11 +486,13 @@ impl SellerFeeds {
 
     /// Reads what the seller's own Homeserver says about payments that are about to be credited, if
     /// the seller has let the server into the folder. Everybody can use their app meanwhile.
+    /// [`End::CutOff`] while a grant that may still come would let it in.
     pub(crate) async fn read_moved(
         self: &Arc<Self>,
         creator: &CreatorPubky,
         work: Vec<(HistoryWork, HistoryStep)>,
     ) -> Result<End, SellerFeedError> {
+        let awaits_grant = self.histories.awaits_grant(creator, self.host.now_ms());
         let apps = self.host.apps();
         let Some((app, _)) = apps.app_of(creator).await? else {
             return Ok(End::Refused);
@@ -500,6 +502,9 @@ impl SellerFeeds {
             None => End::Refused,
         };
         if end == End::Refused {
+            if awaits_grant {
+                return Ok(End::CutOff);
+            }
             self.histories.refused(creator, app);
         }
         Ok(end)
@@ -1046,7 +1051,7 @@ impl SellerFeeds {
 
     /// A seller whose app or Dispatch fails or takes too long is due again at the next call, and
     /// holds up nobody else.
-    async fn read_in_turn(self: &Arc<Self>, creator: &CreatorPubky) {
+    pub(crate) async fn read_in_turn(self: &Arc<Self>, creator: &CreatorPubky) {
         let _ = tokio::time::timeout(TURN, self.read_quiet(creator)).await;
     }
 

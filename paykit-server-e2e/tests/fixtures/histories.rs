@@ -15,6 +15,7 @@ use paykit_server::{
     seller_feeds::SellerFeeds,
     seller_history::SellerHomeservers,
 };
+use pubky::GrantClaims;
 use pubky_dispatch_client::{
     app::{
         Collection as DispatchCollection, HistoryHomeserver, HomeserverReader, HomeserverWriter,
@@ -154,7 +155,9 @@ impl SellerHomeservers for Door {
         seller: [u8; 32],
         grant: HomeserverGrant,
     ) -> BoxFuture<'_, Result<Box<dyn HistoryHomeserver>, TransportError>> {
-        assert_eq!(grant.grant.as_str(), GRANT);
+        // The seller's own comes through the relay.
+        let is_own = GrantClaims::decode(&grant.grant).is_ok_and(|it| it.iss.to_bytes() == seller);
+        assert!(is_own || grant.grant.as_str() == GRANT);
         let visit = Visit::begin(&self.0, seller);
         Box::pin(async move {
             match self.0.trouble(&seller) {

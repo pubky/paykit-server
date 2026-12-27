@@ -54,6 +54,8 @@ const PAUSE_MS: u64 = 10 * MINUTE_MS;
 const LONGEST_PAUSE_MS: u64 = 24 * 60 * MINUTE_MS;
 /// How old a payment is before Paykit moves it, and more.
 const MOVED_AFTER_MS: u64 = 31 * 24 * 60 * MINUTE_MS;
+/// How long the server waits for the grant of a seller who has connected.
+const GRANT_MS: u64 = 5 * MINUTE_MS;
 /// More sellers than a test has.
 const ALL: usize = 100;
 /// Longer than any test waits for a Homeserver.
@@ -598,11 +600,12 @@ impl Paid {
         assert_eq!(homeservers.visits(&self.seller), 1);
     }
 
-    /// The seller has removed the app that sent the request. The next one hasn't seen it.
-    async fn replace_the_app(&mut self, world: &World) {
+    /// The seller has removed the app that sent the request. The next one hasn't seen it. Returns its
+    /// link.
+    async fn replace_the_app(&mut self, world: &World) -> String {
         let app = world.app_id(world.apps().await[0].0).await;
         self.seller.remove(app).await;
-        world.connect_again(&mut self.seller).await;
+        world.connect_again(&mut self.seller).await
     }
 
     /// The units that the Shop sees the order paid with.
@@ -782,6 +785,37 @@ fn a_payment_that_only_a_file_shows_waits_for_the_homeserver() {
 }
 
 #[test]
+fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let link = paid.replace_the_app(&world).await;
+        let (keeper, seller, orders) = (&paid.keeper, &paid.seller, &paid.orders);
+        keeper.read_all_and_keep(&world).await;
+        assert_eq!(keeper.homeservers.visits(seller), 0);
+        for _ in 0..2 {
+            orders.give(&seller.creator).await.unwrap();
+            assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+            pass_pause(&world).await;
+        }
+        assert_eq!(refusals(&world).await, 0);
+
+        // The seller's Bitkit posts it last.
+        seller.grant(&link).await;
+        until("the server comes to the Homeserver", || {
+            keeper.homeservers.visits(seller) == 1
+        })
+        .await;
+        let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
+        assert!(kept.is_ok(), "the server is done at the Homeserver");
+        orders.give(&seller.creator).await.unwrap();
+        assert!(seen(&world, &seller.creator, paid.id).await.paid);
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn the_seller_decides_about_a_payment_in_a_file_that_nobody_may_read() {
     for refused in [None, Some(Trouble::NoFolder)] {
         run(async move |mut world| {
@@ -794,6 +828,7 @@ fn the_seller_decides_about_a_payment_in_a_file_that_nobody_may_read() {
                 keeper.homeservers.set(seller, refused);
             }
             keeper.read_all_and_keep(&world).await;
+            world.dispatch.advance_ms(GRANT_MS);
             paid.orders.give(&seller.creator).await.unwrap();
             assert_eq!(owed(&world, paid.id).await, None, "{refused:?}");
             let seen = seen(&world, &seller.creator, paid.id).await;

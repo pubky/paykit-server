@@ -339,7 +339,8 @@ impl SellerOrders {
                     if feeds.check_answers(&seller).is_err() {
                         break;
                     }
-                    let has_read = feeds.histories().has_read(&seller, store.app());
+                    let now = feeds.host().now_ms();
+                    let has_read = feeds.histories().has_read(&seller, store.app(), now);
                     let Some(sale) = sale(&sales, &request.request_hash) else {
                         // It can be in a file that the app reads later.
                         if sales.not_loaded > 0 && !has_read {
