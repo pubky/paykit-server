@@ -9,12 +9,15 @@ use std::{
     time::Duration,
 };
 
+use axum::http::StatusCode;
 use histories::{
     Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
 };
 use orders::{
-    HOUR, Orders, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
+    HOUR, Orders, ask, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
+    write_record,
 };
+use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
 use paykit_server::{
     domain::{payment_request_lifecycle::PaymentRequestLifecycleState, receiving::USDT_ENDPOINT},
@@ -22,8 +25,10 @@ use paykit_server::{
     usdt::ProvenTransfer,
     usdt_proof::signed_by,
 };
+use pubky_dispatch_core::message::new_msg_id;
 use running::Running;
-use sellers::{Buyer, SellerWallet, World, occupy, run, soon};
+use sellers::{Buyer, SellerWallet, World, occupy, read_all, run, soon};
+use serde_json::{Map, Value};
 use tokio::time::timeout;
 use usdt::{
     Account, Arbitrum, BitkitRail, PRICE, account_of, credit_in, look, record_of, report_transfer,
@@ -501,14 +506,21 @@ impl Paid {
         }
     }
 
-    /// The server has recorded another payment of the order, of twice its price.
-    async fn pay_twice(&mut self) {
+    /// The buyer's proof of another payment of the order, of twice its price.
+    async fn second_proof(&mut self) -> Map<String, Value> {
         let request = request_of(&mut self.buyer, "order").await;
         let account = Account::new(2);
         let to = account_of(&request);
         let transfer = self.arbitrum.transfer(&account, to, 2 * PRICE, now());
         let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
-        let proof = account.proof(&payer, &payee, transfer);
+        account.proof(&payer, &payee, transfer)
+    }
+
+    /// The server has recorded another payment of the order, of twice its price.
+    async fn pay_twice(&mut self) {
+        let proof = self.second_proof().await;
+        let request = request_of(&mut self.buyer, "order").await;
+        let (payer, payee) = (self.buyer.app.identity(), self.seller.identity.public());
         let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
         let signed = signed_by(&endpoint, &proof, &payer, &payee).unwrap();
         let requested_at = now();
@@ -526,6 +538,45 @@ impl Paid {
             .answered(creator, &[(request, answer)], &[(request, transfer)])
             .await
             .unwrap();
+    }
+
+    /// The seller's Bitkit has credited the payment and moved it, and then their Dispatch is lost.
+    /// The record at the next one names another payment, of twice the price, and the server knows only
+    /// of that one.
+    async fn be_paid_again_after_a_loss(&mut self, world: &World) {
+        read_all(&mut self.bitkit).await;
+        let record = record_of(&mut self.bitkit, "order").await;
+        let held = self.bitkit.app().shared_record(&record).await.unwrap();
+        let held = held.unwrap().content;
+        let seller = self.seller.identity.public();
+        let read = ActivityRecord::read(held.value().unwrap(), &seller, ActivitySide::Payee);
+        let mut again = read.unwrap();
+        let first = again.proof.take().unwrap();
+        let mut message = first.message().clone();
+        message.msg_id = new_msg_id().unwrap();
+        let proof = self.second_proof().await;
+        message.body.insert("proof".into(), proof.into());
+        let buyer = world.dispatch.identity("buyer").unwrap();
+        let keys = world.dispatch.app_keys(&buyer, "bitkit").unwrap();
+        let (cert, at) = (first.cert().signed(), first.accepted_at());
+        let signed = message.sign(&keys).unwrap();
+        let proof = StoredMessage::new(buyer.public(), cert, signed, at, &seller);
+        again.proof = Some(proof.unwrap());
+        let again = again.to_json().unwrap();
+
+        self.move_it(world).await;
+        self.lose_the_dispatch(world).await;
+        let (feeds, creator) = (&self.keeper.feeds, &self.seller.creator);
+        let written = feeds.with(creator, move |paykit| {
+            Box::pin(async move { write_record(paykit, &record, &again).await })
+        });
+        written.await.unwrap();
+        feeds.read(creator).await.unwrap();
+        look(world, &self.arbitrum).await;
+        let seen = seen(world, creator, self.id).await;
+        assert!(!seen.paid);
+        assert_eq!(seen.usdt.unwrap().units, (2 * PRICE).to_string());
+        assert_eq!(owed(world, self.id).await.as_deref(), Some("receipt"));
     }
 
     /// The server is about to have the payment credited, but the seller's Bitkit has done it already
@@ -779,6 +830,54 @@ fn a_credit_in_a_file_counts_for_the_transfer_that_it_names() {
         paid.lose_the_dispatch(&world).await;
         paid.keeper.homeservers.set(&paid.seller, None);
         paid.orders.give(&paid.seller.creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn a_credit_in_a_file_counts_although_the_record_names_another_payment() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.be_paid_again_after_a_loss(&world).await;
+        let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+        keeper.homeservers.set(&paid.seller, None);
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        keeper.feeds.read(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        paid.orders.give(creator).await.unwrap();
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.be_paid_again_after_a_loss(&world).await;
+        let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+        keeper.homeservers.set(&paid.seller, None);
+        // The Homeserver answers again, and the next run there is still to come. After nine refusals,
+        // the seller would have to decide.
+        for tries in 1..=10 {
+            paid.orders.give(creator).await.unwrap();
+            let owed = owed(&world, paid.id).await;
+            assert_eq!(owed.as_deref(), Some("receipt"), "try {tries}");
+            pass_pause(&world).await;
+        }
+        assert_eq!(refusals(&world).await, 0);
+        assert_eq!(paid.units(&world).await, None);
+        let canceled = ask(&world, creator, paid.id, "cancel").await.0;
+        assert_eq!(canceled, StatusCode::CONFLICT);
+
+        world.dispatch.advance_ms(LONGEST_PAUSE_MS);
+        keeper.read_all_and_keep(&world).await;
+        keeper.feeds.read(creator).await.unwrap();
+        paid.orders.give(creator).await.unwrap();
         assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
         assert_eq!(owed(&world, paid.id).await, None);
         world.database.cleanup().await;

@@ -897,7 +897,8 @@ pub async fn repair_record(world: &World, creator: &CreatorPubky, damaged: ([u8;
     repaired.await.unwrap();
 }
 
-async fn write_record(
+/// Writes this value into a record that the app holds, as another app of the seller could.
+pub async fn write_record(
     paykit: &mut Paykit,
     record: &[u8; 32],
     value: &[u8],

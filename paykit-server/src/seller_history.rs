@@ -123,6 +123,13 @@ impl Histories {
         read == Some(app)
     }
 
+    /// The seller doesn't let the server read what this `app` would need now. The next run would only
+    /// find the same.
+    pub(crate) fn refused(&self, creator: &CreatorPubky, app: Uuid) {
+        let mut sellers = lock(&self.sellers);
+        sellers.entry(creator.clone()).or_default().has_read = Some(app);
+    }
+
     /// Begins to stop all runs, for good. A step under way on an app still goes on to its end.
     pub(crate) fn stop(&self) {
         self.tasks.abort_all();

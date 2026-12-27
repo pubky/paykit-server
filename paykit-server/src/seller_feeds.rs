@@ -495,10 +495,14 @@ impl SellerFeeds {
         let Some((app, _)) = apps.app_of(creator).await? else {
             return Ok(End::Refused);
         };
-        let Some(grant) = apps.homeserver_grant(app, creator).await? else {
-            return Ok(End::Refused);
+        let end = match apps.homeserver_grant(app, creator).await? {
+            Some(grant) => read_moved(self, creator, grant, work).await,
+            None => End::Refused,
         };
-        Ok(read_moved(self, creator, grant, work).await)
+        if end == End::Refused {
+            self.histories.refused(creator, app);
+        }
+        Ok(end)
     }
 
     /// Goes on with `work` after an `answer`, once nobody else needs the app. Returns the next step.

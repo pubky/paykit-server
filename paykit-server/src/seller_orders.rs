@@ -339,10 +339,10 @@ impl SellerOrders {
                     if feeds.check_answers(&seller).is_err() {
                         break;
                     }
+                    let has_read = feeds.histories().has_read(&seller, store.app());
                     let Some(sale) = sale(&sales, &request.request_hash) else {
                         // It can be in a file that the app reads later.
-                        let histories = feeds.histories();
-                        if sales.not_loaded > 0 && !histories.has_read(&seller, store.app()) {
+                        if sales.not_loaded > 0 && !has_read {
                             in_time(requests.give_later(store, &request).await?)?;
                             continue;
                         }
@@ -367,18 +367,30 @@ impl SellerOrders {
                             continue;
                         }
                     }
-                    match give(paykit, &seller, store, &requests, sale, &request).await {
+                    let mut given = give(paykit, &seller, store, &requests, sale, &request).await;
+                    // While the files aren't read, Paykit can't tell whether they say that it is
+                    // credited. And it also refuses if one shows a receipt for another payment of the
+                    // order, which counts once the app keeps that file.
+                    if let Ok(Given::Refused) = given
+                        && (look_up == LookUp::CutOff
+                            || !has_read
+                                && seller_app::is_in_a_file(paykit, &sale.record)
+                                    .await
+                                    .unwrap_or(true))
+                    {
+                        given = Ok(Given::Later);
+                    }
+                    match given {
                         Ok(Given::Done) => {}
                         Ok(Given::Queued) => {
                             in_time(requests.being_given(store, &request).await?)?;
                         }
-                        Ok(Given::Refused) if look_up != LookUp::CutOff => {
+                        Ok(Given::Refused) => {
                             in_time(requests.refused(store, &request, false).await?)?;
                         }
                         Err(error) if error.ends_use() => return Err(error),
-                        // Trouble with one order doesn't hold up the others. And while the files
-                        // aren't read, Paykit can't tell whether they say that it is credited.
-                        later @ (Ok(Given::Later | Given::Refused) | Err(_)) => {
+                        // Trouble with one order doesn't hold up the others.
+                        later @ (Ok(Given::Later) | Err(_)) => {
                             if later.is_err_and(|error| error.is_full()) {
                                 feeds.note_full(&seller);
                             }
