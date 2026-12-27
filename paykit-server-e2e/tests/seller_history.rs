@@ -14,13 +14,16 @@ use histories::{
     Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
 };
 use orders::{
-    HOUR, Orders, ask, market, now, owed, pass_pause, pay_with, references, shop_order, usdt_order,
-    write_record,
+    HOUR, Orders, ask, end_payment_at, invoices, lock, locks_usdt_order, market, now, owed,
+    pass_pause, pay_with, references, shop_order, usdt_order, waiting, write_record,
 };
 use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
 use paykit_server::{
-    domain::{payment_request_lifecycle::PaymentRequestLifecycleState, receiving::USDT_ENDPOINT},
+    domain::{
+        locks::CreatorPubky, payment_request_lifecycle::PaymentRequestLifecycleState,
+        receiving::USDT_ENDPOINT,
+    },
     seller_feeds::{SellerFeedError, SellerFeeds},
     usdt::ProvenTransfer,
     usdt_proof::signed_by,
@@ -479,6 +482,25 @@ struct Paid {
 
 impl Paid {
     async fn new(world: &mut World, answer: Duration) -> Self {
+        let order = async |world: &World, creator: &CreatorPubky, buyer: &Buyer| {
+            usdt_order(world, creator, buyer, "order").await
+        };
+        Self::with(world, answer, order).await
+    }
+
+    /// The same with an invoice of Locks.
+    async fn invoice(world: &mut World, answer: Duration) -> Self {
+        let order = async |world: &World, creator: &CreatorPubky, buyer: &Buyer| {
+            locks_usdt_order(world, creator, buyer, &lock(creator, 'G'), "order").await
+        };
+        Self::with(world, answer, order).await
+    }
+
+    async fn with(
+        world: &mut World,
+        answer: Duration,
+        order: impl AsyncFnOnce(&World, &CreatorPubky, &Buyer) -> Uuid,
+    ) -> Self {
         let keeper = Keeper::begin(world, ALL, answer);
         // The deadline of a request is by the clock of the database, and Paykit waits for it too.
         let clock = u64::try_from(now().unix_timestamp()).unwrap() * 1_000;
@@ -491,7 +513,7 @@ impl Paid {
         let rail = BitkitRail::new(world, &arbitrum);
         let bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
 
-        let id = usdt_order(world, &seller.creator, &buyer, "order").await;
+        let id = order(world, &seller.creator, &buyer).await;
         orders.send(&seller.creator).await.unwrap();
         let account = Account::new(1);
         let address = account_of(&request_of(&mut buyer, "order").await);
@@ -606,6 +628,37 @@ impl Paid {
         let app = world.app_id(world.apps().await[0].0).await;
         self.seller.remove(app).await;
         world.connect_again(&mut self.seller).await
+    }
+
+    /// The Shop asks to cancel the order. Nothing of the order changes until the server is about to
+    /// `record` something of it, and then the Shop comes first.
+    async fn cancel_before(&self, world: &World, record: impl Future<Output = ()>) -> StatusCode {
+        let hold = "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE";
+        let canceled = ask(world, &self.seller.creator, self.id, "cancel");
+        self.hold_up(world, hold, canceled, record).await.0
+    }
+
+    /// Does the `first` thing and then the `next` one, both of which wait for the row that `hold`
+    /// locks until the other one waits too.
+    async fn hold_up<T>(
+        &self,
+        world: &World,
+        hold: &str,
+        first: impl Future<Output = T>,
+        next: impl Future<Output = ()>,
+    ) -> T {
+        let mut held = world.database.pool().begin().await.unwrap();
+        let hold = sqlx::query(hold).bind(self.id).execute(&mut *held);
+        assert_eq!(hold.await.unwrap().rows_affected(), 1);
+        let next = async {
+            waiting(world, 1).await;
+            next.await;
+        };
+        let let_go = async {
+            waiting(world, 2).await;
+            held.rollback().await.unwrap();
+        };
+        tokio::join!(first, next, let_go).0
     }
 
     /// The units that the Shop sees the order paid with.
@@ -920,6 +973,105 @@ fn an_order_waits_for_the_file_that_shows_another_payment_credited() {
         paid.orders.give(creator).await.unwrap();
         assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
         assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_shop_cancels_no_order_while_the_feed_shows_that_another_payment_has_paid_it() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.pay_twice().await;
+        look(&world, &paid.arbitrum).await;
+        paid.move_it(&world).await;
+        paid.keeper.read_all_and_keep(&world).await;
+        assert_eq!(paid.units(&world).await, None);
+        let read = async {
+            let creator = &paid.seller.creator;
+            paid.keeper.feeds.read(creator).await.unwrap();
+        };
+        let canceled = paid.cancel_before(&world, read).await;
+        assert_eq!(canceled, StatusCode::CONFLICT);
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn the_shop_cancels_no_order_while_a_file_shows_that_another_payment_has_paid_it() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.pay_twice().await;
+        paid.come_too_late(&world).await;
+        paid.lose_the_dispatch(&world).await;
+        paid.keeper.homeservers.set(&paid.seller, None);
+        // Paykit gives the receipt before the server records the payment.
+        world.dispatch.hold_back_next("POST", "/ops");
+        let let_go = async { world.dispatch.let_go() };
+        let canceled = async {
+            until("the receipt is on its way", || {
+                world.dispatch.held_back_now() > 0
+            })
+            .await;
+            paid.cancel_before(&world, let_go).await
+        };
+        let (given, canceled) = tokio::join!(paid.orders.give(&paid.seller.creator), canceled);
+        given.unwrap();
+        assert_eq!(canceled, StatusCode::CONFLICT);
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
+        assert_eq!(owed(&world, paid.id).await, None);
+        world.database.cleanup().await;
+    });
+}
+
+/// Locks ends a purchase for good as soon as it hears that its payment has expired.
+#[test]
+fn an_invoice_does_not_expire_while_another_payment_is_credited() {
+    run(async |mut world| {
+        let mut paid = Paid::invoice(&mut world, LONG).await;
+        paid.pay_twice().await;
+        look(&world, &paid.arbitrum).await;
+        paid.move_it(&world).await;
+        paid.keeper.read_all_and_keep(&world).await;
+        // The window has closed, and the server waits for no new proof any more.
+        end_payment_at(&world, now() - 3 * time::Duration::MINUTE).await;
+        sqlx::raw_sql(
+            "UPDATE outbox SET usdt_proof_until = NOW();
+             CREATE TABLE expiries (invoice UUID);
+             CREATE FUNCTION note_expiry() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+                 INSERT INTO expiries VALUES (NEW.id);
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER note_expiry AFTER UPDATE ON invoices FOR EACH ROW
+                 WHEN (NEW.payment_expired_at IS NOT NULL) EXECUTE FUNCTION note_expiry()",
+        )
+        .execute(world.database.pool())
+        .await
+        .unwrap();
+        let invoices = invoices(&world);
+        let is_credited = async || -> bool {
+            sqlx::query_scalar("SELECT credited FROM usdt_proofs")
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap()
+        };
+        assert!(!is_credited().await);
+
+        let read = async {
+            let creator = &paid.seller.creator;
+            paid.keeper.feeds.read(creator).await.unwrap();
+        };
+        let hold = "SELECT 1 FROM invoices WHERE id = $1 FOR UPDATE";
+        let expired = invoices.observation_targets();
+        paid.hold_up(&world, hold, expired, read).await.unwrap();
+        invoices.observation_targets().await.unwrap();
+        assert!(is_credited().await);
+        let expiries: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM expiries")
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+        assert_eq!(expiries, 0);
         world.database.cleanup().await;
     });
 }

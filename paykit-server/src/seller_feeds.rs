@@ -1537,6 +1537,9 @@ async fn record_news(
         transfers,
         credited,
     } = usdt_proofs(app, &activity).await;
+    // Before the answers: with those alone, an order that another payment has paid would be without
+    // one until its credit is recorded too.
+    requests.credited(creator, &credited).await?;
     // The transfer that a proof names is recorded together with the answer.
     let answers: Vec<_> = activity
         .iter()
@@ -1569,9 +1572,9 @@ struct UsdtProofs {
     unread: HashSet<[u8; 32]>,
     /// Whether one of these can be read another time, without anybody doing something.
     come_later: bool,
-    /// The transfers that the new proofs name.
+    /// The transfers that the new proofs name, without those that Paykit has credited.
     transfers: Vec<([u8; 32], ProvenTransfer)>,
-    /// Those of them that Paykit has credited to their request.
+    /// Those that Paykit has credited to their request.
     credited: Vec<([u8; 32], ProvenTransfer)>,
 }
 
@@ -1600,11 +1603,13 @@ async fn usdt_proofs(app: &OpenApp, activity: &[PayeeActivity]) -> UsdtProofs {
                     continue;
                 }
             };
-            if let Some(transfer) = usdt_transfer(&record) {
+            if let Some(mut transfer) = usdt_transfer(&record) {
+                transfer.credited = receipted;
                 if receipted {
-                    found.credited.push((request, transfer.clone()));
+                    found.credited.push((request, transfer));
+                } else {
+                    found.transfers.push((request, transfer));
                 }
-                found.transfers.push((request, transfer));
             }
         }
         found.proven.insert(request, receipted);

@@ -546,7 +546,8 @@ async fn give(
                         // The files can show that it paid with another transfer than was known here.
                         let record = activity(paykit, &sale.record).await?;
                         if let Some(transfer) = usdt_transfer(&record) {
-                            requests.credited(seller, request, &transfer).await?;
+                            let credited = [(request.request_hash, transfer)];
+                            requests.credited(seller, &credited).await?;
                         }
                     }
                     (message, known.is_some())
