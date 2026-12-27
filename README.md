@@ -364,7 +364,7 @@ requires a new preparation attempt; `lifecycle_terminal` means activation lost t
 void or prepared-state resolution and must stop; `invoice_active` means void lost to
 activation, so the caller must keep observing the live invoice, or that the request to
 cancel can't be withdrawn: it may have gone out through Paykit v0.1, or the Creator's app can't
-find it in its records although it may have gone out; `invoice_not_activated`
+tell whether it went out; `invoice_not_activated`
 means cancellation came before activation, so the caller voids instead; `payment_detected`
 means cancellation lost to a timely payment of the full amount, also after a reorg once the
 buyer's Receipt was issued, or as long as they may have one for a USDT transfer; `total_mismatch` means the caller amount or asset differs from Paykit Server's authoritative prepared
@@ -905,7 +905,7 @@ A successful new invoice transaction atomically allocates an address and persist
 A request goes out at most once. The server saves that it is sending it before it hands it to the
 Creator's app, and after a crash it looks in the app for a request with the same payment reference
 before it sends one. If a new app of the Creator can't tell whether the request of an order that can
-be paid in USDT went out, it isn't sent again, and without a payment the order ends at its deadline.
+be paid in USDT went out, it isn't sent again. Without a payment the order then ends like any other.
 A Reader who hasn't allowed the Creator yet keeps the request waiting. The Creator's Bitkit adds the
 Readers of their locks to the contacts, this server can't.
 

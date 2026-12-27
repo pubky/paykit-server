@@ -54,8 +54,8 @@ use serde_json::Value;
 use time::format_description::well_known::Rfc3339;
 use tokio::sync::Notify;
 use usdt::{
-    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, report_transfer,
-    request_of, seen,
+    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, record_of,
+    report_transfer, request_of, seen,
 };
 use uuid::Uuid;
 
@@ -841,6 +841,46 @@ fn an_order_that_waits_for_the_restored_app_ends_with_its_payment_deadline() {
         assert_eq!(states().await, ("expired".into(), "proposal_expired"));
         assert!(requests.apps_with_work().await.unwrap().is_empty());
         assert!(buyer.requests().await.is_empty());
+        world.database.cleanup().await;
+    });
+}
+
+/// Nobody can tell whether the request of this order went out, and the copy knows that already.
+#[test]
+fn an_unclear_order_in_usdt_stays_so_after_a_restore() {
+    run(async |mut world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        let id = usdt_order(&world, &creator, &buyer, "order").await;
+        orders.send(&creator).await.unwrap();
+        assert_eq!(references(&buyer.requests().await), ["order"]);
+        for forget in [
+            "DELETE FROM payment_request_lifecycles",
+            "UPDATE outbox SET status = 'sending', message_id = NULL, request_hash = NULL",
+        ] {
+            let forget = sqlx::query(forget).execute(world.database.pool());
+            assert_eq!(forget.await.unwrap().rows_affected(), 1);
+        }
+        let record = orders.feeds().with(&creator, |paykit| {
+            Box::pin(async move { Ok(record_of(paykit, "order").await) })
+        });
+        let record = record.await.unwrap();
+        seller.remove(seller.app()).await;
+        let dropped = world
+            .dispatch
+            .drop_record(&seller.origin, &seller.identity, &record);
+        dropped.await.unwrap();
+        world.connect_again(&mut seller).await;
+        assert_order(&world, id, "sending", None).await;
+        world.back_up().await;
+
+        let (orders, _) = start_restored(&mut world).await;
+        assert!(orders.feeds().read(&creator).await.unwrap().0);
+        orders.send(&creator).await.unwrap();
+        assert_order(&world, id, "sending", None).await;
+        let (canceled, _) = ask(&world, &creator, id, "cancel").await;
+        assert_eq!(canceled, StatusCode::CONFLICT);
+        assert_eq!(references(&buyer.requests().await), ["order"]);
         world.database.cleanup().await;
     });
 }

@@ -32,7 +32,7 @@ use crate::{
     persistence::{
         BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
         bitcoin_orders::PAID_ORDERS,
-        seller_requests::{CREDIT_REFUSALS, WITHDRAWAL},
+        seller_requests::{ASKED_ONCE, CREDIT_REFUSALS, WITHDRAWAL},
     },
 };
 
@@ -1528,10 +1528,11 @@ impl MarketplacePreparationStore {
             Option<OffsetDateTime>,
             bool,
             bool,
-        ) = sqlx::query_as(
+        ) = sqlx::query_as(&format!(
             "SELECT outbox.status, outbox.request_hash IS NOT NULL,
                     outbox.sdk_payment_request_id IS NOT NULL
-                        OR outbox.status = 'sending' AND outbox.error_class IS NOT NULL,
+                        OR outbox.status = 'sending'
+                            AND (outbox.error_class IS NOT NULL OR {ASKED_ONCE}),
                     outbox.canceled_at,
                     EXISTS (
                         SELECT 1 FROM bitcoin_observations observation
@@ -1550,8 +1551,8 @@ impl MarketplacePreparationStore {
                     )
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
-             FOR UPDATE",
-        )
+             FOR UPDATE"
+        ))
         .bind(row.id)
         .fetch_optional(&mut *tx)
         .await
@@ -1581,8 +1582,8 @@ impl MarketplacePreparationStore {
         }
         let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
         if !requested && (untold || !unsent) {
-            // Its buyer may have it and can't be told: it may have gone out through Paykit v0.1, or
-            // the seller's app can't find it.
+            // Its buyer may have it and can't be told: it may have gone out through Paykit v0.1, the
+            // seller's app can't find it, or their new app may not.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
         // From now on its transfer can pay an order of another seller with the same address, unless

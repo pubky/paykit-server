@@ -56,6 +56,13 @@ const UNKNOWN: &str = "request_unknown";
 const UNDECIDED: &str = "outbox.intent_kind = 'payment_request_proposal'
     AND outbox.status = 'sending' AND outbox.error_class IS NULL";
 
+/// Which [`UNCLEAR`] rows of `outbox` stay so if the seller's app doesn't list the request: the order
+/// can be paid in USDT, and the seller has removed the app that was sending it. One that was
+/// [`WITHHELD`], so that its next attempt isn't finite, never goes out anyway, and ends then.
+pub(super) const ASKED_ONCE: &str = "(outbox.usdt_proof_until IS NOT NULL
+    AND ISFINITE(outbox.next_attempt_at)
+    AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE id = outbox.seller_app_id))";
+
 /// How a row of `outbox` changes when its request is withdrawn. One that hasn't gone out never
 /// does, and the buyer is told of one that has.
 pub(super) const WITHDRAWAL: &str = "canceled_at = CLOCK_TIMESTAMP(),
@@ -207,9 +214,7 @@ pub struct UnclearRequest {
     /// now has a reference of its own.
     pub others: Vec<Vec<u8>>,
     pub proposal_expires_at: Option<OffsetDateTime>,
-    /// Whether it stays unclear if the seller's app doesn't list the request. The order can be paid in
-    /// USDT, and the seller has removed the app that was sending it. One that was [`WITHHELD`] never
-    /// goes out anyway, so it ends then.
+    /// Whether it stays unclear if the seller's app doesn't list the request, see [`ASKED_ONCE`].
     pub asked_once: bool,
 }
 
@@ -326,6 +331,7 @@ impl SellerRequests {
     }
 
     /// Keeps back the requests of the sellers whose app was last read before `at`, see [`WITHHELD`].
+    /// Those that are [`ASKED_ONCE`] don't go out again as they are.
     pub(super) async fn withhold(
         tx: &mut Transaction<'_, Postgres>,
         at: OffsetDateTime,
@@ -334,7 +340,8 @@ impl SellerRequests {
             "UPDATE outbox
              SET status = 'sending', next_attempt_at = '{WITHHELD}',
                  claim_token = GEN_RANDOM_UUID(), seller_app_id = {PRESENT_APP}, updated_at = NOW()
-             WHERE (({UNSENT}) OR ({UNCLEAR})) AND creator_id IN ({READ_BEFORE})"
+             WHERE (({UNSENT}) OR ({UNCLEAR}) AND NOT {ASKED_ONCE})
+               AND creator_id IN ({READ_BEFORE})"
         ))
         .bind(at)
         .execute(&mut **tx)
@@ -462,9 +469,7 @@ impl SellerRequests {
                  WHERE other.creator_id = outbox.creator_id
                    AND other.proposal_lookup_hash = outbox.proposal_lookup_hash
                    AND other.request_hash IS NOT NULL
-             ),
-             outbox.usdt_proof_until IS NOT NULL AND outbox.next_attempt_at < '{WITHHELD}'
-                 AND NOT EXISTS (SELECT 1 FROM seller_apps WHERE id = outbox.seller_app_id)
+             ), {ASKED_ONCE}
              FROM outbox JOIN creators ON creators.id = outbox.creator_id
              WHERE creators.creator_lookup_hash = $1 AND {UNCLEAR}"
         ))
