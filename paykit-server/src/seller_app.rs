@@ -49,6 +49,7 @@ use crate::{
     persistence::{
         PersistenceError, SellerApp, SellerAppStore, SellerApps, SellerRequests, identity_key,
     },
+    seller_history::SellerHomeservers,
 };
 
 /// The name of Paykit among an app's protocols.
@@ -169,6 +170,8 @@ impl From<AppError> for SellerAppError {
 pub struct SellerAppEnv {
     pub transport: Arc<dyn Transport>,
     pub homeserver: Arc<dyn HomeserverReader>,
+    /// The sellers' own folders.
+    pub homeservers: Arc<dyn SellerHomeservers>,
     pub clock: Arc<dyn Clock>,
     pub rail: Arc<dyn Rail>,
     pub timer: Arc<dyn Timer>,

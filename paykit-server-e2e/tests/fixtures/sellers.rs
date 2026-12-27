@@ -23,9 +23,10 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
         receiving::{BitcoinAccount, UsdtAddress},
     },
-    persistence::{Seller, SellerApps, run_migrations},
+    persistence::{HomeserverGrant, Seller, SellerApps, run_migrations},
     seller_app::{SellerAppEnv, SellerAppHost, can_sell},
     seller_feeds::SellerFeeds,
+    seller_history::SellerHomeservers,
     seller_payments::SellerPayments,
     seller_setup::{SellerSetup, SellerSetupError, SellerSetups},
     setup_orchestration::PubkyCompanionRelay,
@@ -39,12 +40,12 @@ use paykit_server_e2e::{
 };
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::{
-    app::{HomeserverReader, Protocol as _},
+    app::{HistoryHomeserver, HomeserverReader, Protocol as _},
     approval::ApprovalLink,
     clock::{Clock, TestClock},
     store::{MemoryStore, StoreHandle, WriteBatch, client_namespace},
     testing::TestIdentity,
-    transport::{BoxFuture, Transport},
+    transport::{BoxFuture, Transport, TransportError},
 };
 use pubky_dispatch_core::{
     records::{
@@ -102,6 +103,7 @@ impl World {
                 &dispatch,
                 dispatch.transport(),
                 Arc::clone(dispatch.files()) as _,
+                Arc::new(ClosedHomeservers),
             ))),
             client_id: pubky::ClientId::new("app.paykit.server").unwrap(),
             relay: Url::parse(&auth_relay_inbox(&relay.local_url())).unwrap(),
@@ -130,33 +132,49 @@ impl World {
 
     /// The server's side with database connections of its own.
     pub fn host_on(&self, pool: &PgPool) -> SellerAppHost {
-        let files = Arc::clone(self.dispatch.files()) as _;
-        let transport = self.dispatch.transport();
-        host(pool, &self.crypto, &self.dispatch, transport, files)
+        let (transport, files) = (self.dispatch.transport(), self.files());
+        let closed = Arc::new(ClosedHomeservers);
+        host(pool, &self.crypto, &self.dispatch, transport, files, closed)
     }
 
     /// The server's side that reads everybody's public files from here.
     pub fn host_reading(&self, files: Arc<dyn HomeserverReader>) -> SellerAppHost {
-        let transport = self.dispatch.transport();
-        host(
-            self.database.pool(),
-            &self.crypto,
-            &self.dispatch,
-            transport,
+        self.host_with(
+            self.dispatch.transport(),
             files,
+            Arc::new(ClosedHomeservers),
         )
+    }
+
+    /// The server's side that is let into the sellers' own Homeservers.
+    pub fn host_keeping(&self, homeservers: Arc<dyn SellerHomeservers>) -> SellerAppHost {
+        self.host_with(self.dispatch.transport(), self.files(), homeservers)
     }
 
     /// The server's side that asks every Dispatch on this way.
     pub fn host_asking(&self, transport: Arc<dyn Transport>) -> SellerAppHost {
-        let files = Arc::clone(self.dispatch.files()) as _;
+        self.host_with(transport, self.files(), Arc::new(ClosedHomeservers))
+    }
+
+    fn host_with(
+        &self,
+        transport: Arc<dyn Transport>,
+        files: Arc<dyn HomeserverReader>,
+        homeservers: Arc<dyn SellerHomeservers>,
+    ) -> SellerAppHost {
         host(
             self.database.pool(),
             &self.crypto,
             &self.dispatch,
             transport,
             files,
+            homeservers,
         )
+    }
+
+    /// Everybody's public files.
+    fn files(&self) -> Arc<dyn HomeserverReader> {
+        Arc::clone(self.dispatch.files()) as _
     }
 
     /// The configuration of a whole server that trusts [`SHOP_KEY`].
@@ -766,6 +784,7 @@ fn host(
     dispatch: &DispatchWorld,
     transport: Arc<dyn Transport>,
     homeserver: Arc<dyn HomeserverReader>,
+    homeservers: Arc<dyn SellerHomeservers>,
 ) -> SellerAppHost {
     let clock = Arc::clone(dispatch.clock());
     SellerAppHost::new(
@@ -774,11 +793,25 @@ fn host(
         SellerAppEnv {
             transport,
             homeserver,
+            homeservers,
             rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
             timer: Arc::new(TestTimer(Arc::clone(&clock))),
             clock,
         },
     )
+}
+
+/// Sellers' Homeservers that let nobody in.
+struct ClosedHomeservers;
+
+impl SellerHomeservers for ClosedHomeservers {
+    fn open(
+        &self,
+        _: [u8; 32],
+        _: HomeserverGrant,
+    ) -> BoxFuture<'_, Result<Box<dyn HistoryHomeserver>, TransportError>> {
+        Box::pin(async { Err(TransportError::Refused("closed".into())) })
+    }
 }
 
 pub struct TestTimer(Arc<TestClock>);
