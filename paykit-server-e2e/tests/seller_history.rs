@@ -1009,6 +1009,28 @@ fn an_order_is_tried_as_soon_as_the_files_are_read() {
 }
 
 #[test]
+fn an_order_is_tried_at_once_after_the_seller_has_connected_again() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        paid.come_too_late(&world).await;
+        let homeservers = Arc::clone(&paid.keeper.homeservers);
+        homeservers.set(&paid.seller, Some(Trouble::Away));
+        for _ in 0..5 {
+            pass_pause(&world).await;
+            paid.give_and_keep().await;
+        }
+        assert_eq!(owed(&world, paid.id).await.as_deref(), Some("receipt"));
+
+        paid.replace_the_app(&world).await;
+        grant(paid.keeper.feeds.host(), &paid.seller).await;
+        let before = homeservers.visits(&paid.seller);
+        paid.give_and_keep().await;
+        assert_eq!(homeservers.visits(&paid.seller), before + 1);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_order_waits_for_the_grant_of_a_seller_who_has_just_connected_again() {
     run(async |mut world| {
         let mut paid = Paid::new(&mut world, LONG).await;
