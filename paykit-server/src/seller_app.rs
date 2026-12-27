@@ -16,7 +16,7 @@ use paykit_lib_v02::{
     scopes::holds,
 };
 use paykit_sdk_v02::{
-    ActivityList, AppEnv, AppScopes, PayeeActivity, Paykit, PaykitConfig, PaykitError,
+    ActivityList, AppEnv, AppScopes, PayeeActivity, Paykit, PaykitConfig, PaykitError, PeerWork,
     ReconcileFinish, Refusal as PaykitRefusal, RequestedScopes, Timer, rail::Rail,
 };
 use pubky_dispatch_client::{
@@ -604,10 +604,8 @@ async fn look_up_senders(paykit: &mut Paykit, longest: Duration) -> Result<(), S
     let started = Instant::now();
     let mut asked = JoinSet::new();
     loop {
-        for work in paykit.work_due() {
-            if work.looks_up()
-                && let Some(ask) = Box::pin(paykit.peer_step(&work, None)).await?
-            {
+        for work in look_ups_due(paykit) {
+            if let Some(ask) = Box::pin(paykit.peer_step(&work, None)).await? {
                 asked.spawn(async move { (work, ask.ask().await) });
             }
         }
@@ -617,6 +615,22 @@ async fn look_up_senders(paykit: &mut Paykit, longest: Duration) -> Result<(), S
         };
         if let Ok((work, answer)) = answered {
             Box::pin(paykit.peer_step(&work, Some(answer))).await?;
+        }
+    }
+}
+
+/// Whom the app has to look up now, for a caller who sends nothing. What it has to send is put off until
+/// its next flush: a message that is due and doesn't go out can take the place of somebody who has to be
+/// looked up.
+pub(crate) fn look_ups_due(paykit: &mut Paykit) -> Vec<PeerWork> {
+    loop {
+        let due = paykit.work_due();
+        if due.iter().all(PeerWork::looks_up) {
+            return due;
+        }
+        // Nothing gets due meanwhile, so each round leaves fewer messages.
+        for message in due.iter().filter(|work| !work.looks_up()) {
+            paykit.app_mut().put_off(message);
         }
     }
 }

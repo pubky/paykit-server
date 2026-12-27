@@ -2,7 +2,7 @@
 //! PostgreSQL and a scripted Dispatch.
 #![allow(dead_code)]
 
-use std::{future::Future, sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, thread, time::Duration};
 
 use bitcoin::{
     Network,
@@ -866,4 +866,29 @@ pub fn run_in<W, C: Future<Output = W>, F: Future<Output = ()>>(
         .unwrap()
         .join()
         .unwrap();
+}
+
+/// Does `work` for all of them at the same time, because it takes seconds for each.
+pub fn at_once<T: Send, R: Send>(
+    all: impl Iterator<Item = T>,
+    work: impl AsyncFn(T) -> R + Sync,
+) -> Vec<R> {
+    let work = |one| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        runtime.unwrap().block_on(work(one))
+    };
+    let in_threads = || {
+        thread::scope(|scope| {
+            let threads = all.map(|one| {
+                let thread = thread::Builder::new().stack_size(16 << 20);
+                let work = &work;
+                thread.spawn_scoped(scope, move || work(one)).unwrap()
+            });
+            let threads: Vec<_> = threads.collect();
+            threads.into_iter().map(|it| it.join().unwrap()).collect()
+        })
+    };
+    tokio::task::block_in_place(in_threads)
 }

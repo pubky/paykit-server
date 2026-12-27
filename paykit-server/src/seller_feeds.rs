@@ -350,11 +350,13 @@ impl SellerFeeds {
             app.sends_kept = true;
             self.sendings.send_kept(self, creator);
         }
-        for work in app.paykit.work_due() {
+        let due = if app.restoring {
             // Until it has caught up it could send something twice.
-            if app.restoring && !work.looks_up() {
-                continue;
-            }
+            seller_app::look_ups_due(&mut app.paykit)
+        } else {
+            app.paykit.work_due()
+        };
+        for work in due {
             match peer_step(app, self.host.requests(), creator, &work, None).await {
                 Ok(Some(ask)) => self.sendings.go_on(self, creator, work, ask),
                 Err(error) if error.ends_use() => return Err(error),
@@ -664,7 +666,7 @@ impl SellerFeeds {
             Some(app) if app.restoring && !complete => false,
             Some(app) if app.restoring => {
                 self.end_restore(creator, app).await?;
-                // What it has queued until now can go out.
+                // What it couldn't send until now goes out.
                 let send = self.use_app(creator, seat, |_| Box::pin(async { Ok(()) }));
                 send.await?;
                 true
@@ -704,6 +706,8 @@ impl SellerFeeds {
         creator: &CreatorPubky,
         app: &mut OpenApp,
     ) -> Result<(), SellerAppError> {
+        // What was put off meanwhile is due again.
+        Box::pin(app.paykit.flush()).await?;
         let sales = seller_app::sales(&app.paykit).await?.entries;
         let requests: Vec<_> = sales.iter().filter_map(|sale| sale.request_hash).collect();
         let without_order = self.host.requests().without_order(&requests).await?;

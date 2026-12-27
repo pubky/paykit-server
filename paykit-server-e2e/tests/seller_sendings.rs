@@ -26,7 +26,7 @@ use paykit_server::{
     seller_orders::SellerOrders,
 };
 use pubky_dispatch_client::app::Delivery;
-use sellers::{Buyer, SellerWallet, World, run, soon};
+use sellers::{Buyer, SellerWallet, World, at_once, run, soon};
 use silent_dispatch::SilentDispatch;
 use uuid::Uuid;
 
@@ -348,19 +348,23 @@ fn a_payment_gets_its_receipt_although_sending_what_is_queued_fails() {
     });
 }
 
-/// They can be out of reach for days, as when their Homeserver is away.
+/// Many can be out of reach at the same time and for days, as when the Homeserver of all of them is away.
 #[test]
 fn everything_is_tried_once_an_hour_for_each_buyer_and_holds_up_no_order() {
     run(async |mut world| {
         let (seller, _, orders, homeservers) = silent_market(&mut world).await;
         let creator = &seller.creator;
         let key = seller.identity.public();
-        let away = ["away1", "away2", "away3"];
-        for name in away {
-            let mut buyer = world.buyer(name).await;
+        let create = async |index| {
+            let mut buyer = world.buyer(&format!("away{index}")).await;
             buyer.app.keep_peer(&key).await.unwrap();
-            homeservers.silence(&buyer);
-            shop_order(&world, creator, &buyer, name, 24 * HOUR).await;
+            buyer
+        };
+        let away = at_once(0..70, create);
+        for (index, buyer) in away.iter().enumerate() {
+            homeservers.silence(buyer);
+            let reference = format!("away{index}");
+            shop_order(&world, creator, buyer, &reference, 24 * HOUR).await;
         }
         SellerOrders::send(&orders, creator).await.unwrap();
         give_up_on_all(&orders, &homeservers).await;
@@ -375,11 +379,14 @@ fn everything_is_tried_once_an_hour_for_each_buyer_and_holds_up_no_order() {
             buyer.app.keep_peer(&key).await.unwrap();
             let id = shop_order(&world, creator, &buyer, round, HOUR).await;
             SellerOrders::send(&orders, creator).await.unwrap();
+            // At worst it waits until one of those who are being looked up has taken too long.
+            homeservers.give_up();
             wait_for(&world, id, "delivered", Some("proposed")).await;
             give_up_on_all(&orders, &homeservers).await;
             let given_up = homeservers.take_given_up();
             assert_eq!(given_up.len(), away.len());
-            assert!(given_up.values().all(|&times| times == 1), "{given_up:?}");
+            // When many are looked up at once, some get only a short time at first, and one more look.
+            assert!(given_up.values().all(|&times| times <= 2), "{given_up:?}");
 
             orders.feeds().read(creator).await.unwrap();
             let nobody_asked = orders.feeds().wait_until_sent();
