@@ -1148,6 +1148,26 @@ fn an_order_is_paid_soon_after_a_run_that_began_with_an_earlier_app() {
 }
 
 #[test]
+fn an_order_is_paid_soon_after_a_run_that_began_with_an_earlier_grant() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, LONG).await;
+        paid.come_too_late(&world).await;
+        let link = paid.replace_the_app(&world).await;
+        grant(paid.keeper.feeds.host(), &paid.seller).await;
+        let homeservers = Arc::clone(&paid.keeper.homeservers);
+        homeservers.set(&paid.seller, Some(Trouble::Silent));
+        // The order needs what is in the files, so the server goes there.
+        fail_often(&world).await;
+        paid.orders.give(&paid.seller.creator).await.unwrap();
+        homeservers.until(1).await;
+
+        paid.grant_and_read(&world, &link).await;
+        paid.assert_paid_after_the_run(&world).await;
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
 fn an_order_gets_one_receipt_when_the_files_are_read_while_it_is_on_its_way() {
     run(async |mut world| {
         let mut paid = Paid::new(&mut world, SHORT).await;
@@ -1481,13 +1501,11 @@ fn the_server_goes_on_with_no_step_for_an_app_that_the_seller_has_replaced() {
         world.connect_again(&mut seller).await;
         grant(keeper.feeds.host(), &seller).await;
 
+        // The run for the earlier app ends with the file that it was waiting for, and the next one
+        // reads all with the new app.
         homeservers.set(&seller, None);
         let kept = timeout(SOON, keeper.feeds.wait_until_kept()).await;
         assert!(kept.is_ok(), "the server is done at the Homeserver");
-        assert_eq!(homeservers.reads(&seller, &history), [1, 0]);
-
-        world.dispatch.advance_ms(2 * PAUSE_MS);
-        keeper.read_all_and_keep(&world).await;
         assert_eq!(homeservers.visits(&seller), 2);
         assert_eq!(homeservers.reads(&seller, &history), [2, 1]);
         world.database.cleanup().await;

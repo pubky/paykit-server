@@ -69,7 +69,8 @@ struct Seller {
     grant_until: u64,
     /// When the next run may begin, in Unix milliseconds.
     next_at: u64,
-    /// An order waits for what the next run reads, so that needs no pause.
+    /// An order waits for what the next run reads, or the one under way is `outdated`. So the next one
+    /// needs no pause.
     awaited: bool,
     failed_runs: u32,
     /// The log says that they fail.
@@ -149,7 +150,7 @@ impl Histories {
         sellers.entry(creator.clone()).or_default().awaited = true;
     }
 
-    /// Whether an order waits for a run of the seller that hasn't begun.
+    /// Whether the seller needs a run without a pause, and it hasn't begun.
     pub(crate) fn is_awaited(&self, creator: &CreatorPubky) -> bool {
         let sellers = lock(&self.sellers);
         sellers
@@ -157,8 +158,8 @@ impl Histories {
             .is_some_and(|seller| seller.awaited && !seller.under_way)
     }
 
-    /// Whether an order waits for a run of the seller that nothing holds up: the last one began before
-    /// they connected again, or gave a new grant.
+    /// Whether the seller needs a run that nothing holds up: the last one began before they connected
+    /// again, or gave a new grant.
     fn is_overdue(&self, creator: &CreatorPubky) -> bool {
         let sellers = lock(&self.sellers);
         sellers
@@ -362,6 +363,8 @@ impl Drop for Run {
 impl Seller {
     fn begin_anew(&mut self) {
         self.outdated = self.under_way;
+        // It may have begun for an order, which still waits then.
+        self.awaited |= self.under_way;
         self.next_at = 0;
         self.failed_runs = 0;
         self.has_read = None;
