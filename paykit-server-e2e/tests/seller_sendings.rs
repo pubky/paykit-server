@@ -25,6 +25,7 @@ use paykit_server::{
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_orders::SellerOrders,
 };
+use pubky_dispatch_client::app::Delivery;
 use sellers::{Buyer, SellerWallet, World, run, soon};
 use silent_dispatch::SilentDispatch;
 use uuid::Uuid;
@@ -39,8 +40,35 @@ mod sellers;
 #[path = "fixtures/silent_dispatch.rs"]
 mod silent_dispatch;
 
+/// The name under which Paykit keeps its state in an app.
+const PAYKIT: &str = "paykit";
 /// By then a feed that couldn't be read is read again.
 const READ_AGAIN: Duration = Duration::from_secs(3);
+
+/// The buyer asks for all that the seller's app has sent them since then. It queues that again with its
+/// next read.
+async fn ask_again_for(buyer: &mut Buyer, seller: &SellerWallet, since_ms: u64) {
+    let since = ResendSelection::default().with_accepted_from_ms(since_ms);
+    let asked = buyer.app.request_resend(seller.identity.public(), since);
+    asked.await.unwrap();
+}
+
+/// The IDs of the messages that the seller's app still has to send.
+async fn queued(orders: &Orders, creator: &CreatorPubky) -> Vec<String> {
+    let queued = orders.feeds().with(creator, |paykit| {
+        Box::pin(async { Ok(paykit.app().queued_messages(PAYKIT).await?) })
+    });
+    let queued = queued.await.unwrap();
+    queued.into_iter().map(|message| message.msg_id).collect()
+}
+
+/// Whether the buyer's Dispatch has taken this message from the seller's app.
+async fn has_arrived(orders: &Orders, creator: &CreatorPubky, message: String) -> bool {
+    let delivery = orders.feeds().with(creator, move |paykit| {
+        Box::pin(async move { Ok(paykit.app().delivery(&message).await?) })
+    });
+    matches!(delivery.await.unwrap(), Some(Delivery::Accepted { .. }))
+}
 
 /// A connected seller and a buyer who has allowed them, whose Homeserver doesn't answer from now on.
 async fn silent_market(world: &mut World) -> (SellerWallet, Buyer, Orders, Arc<Homeservers>) {
@@ -188,11 +216,7 @@ fn what_stays_in_the_app_goes_out_with_a_later_read() {
         orders.send(creator).await.unwrap();
         let feeds = orders.feeds();
         feeds.wait_until_sent().await;
-        let everything = ResendSelection::default().with_accepted_from_ms(0);
-        let asked = buyer
-            .app
-            .request_resend(seller.identity.public(), everything);
-        asked.await.unwrap();
+        ask_again_for(&mut buyer, &seller, 0).await;
         world.dispatch.unreachable("POST", "/inbox");
         feeds.read(creator).await.unwrap();
         feeds.wait_until_sent().await;
@@ -216,6 +240,13 @@ fn what_stays_in_the_app_goes_out_with_a_later_read() {
         feeds.read_quiet_sellers().await.unwrap();
         feeds.wait_until_sent().await;
         assert_eq!(world.dispatch.faults_left(), 0);
+
+        let left = queued(&orders, creator).await;
+        assert_eq!(left.len(), 1);
+        world.dispatch.advance_ms(60 * 60 * 1000);
+        orders.read(creator).await;
+        assert!(queued(&orders, creator).await.is_empty());
+        assert!(has_arrived(&orders, creator, left[0].clone()).await);
         world.database.cleanup().await;
     });
 }
@@ -255,20 +286,64 @@ fn what_goes_out_again_changes_no_order() {
         };
         let before = states(&mut buyer).await;
         assert_eq!(receipted(&mut buyer).await, ["paid"]);
-        let everything = ResendSelection::default().with_accepted_from_ms(0);
-        let asked = buyer
-            .app
-            .request_resend(seller.identity.public(), everything);
-        asked.await.unwrap();
+        ask_again_for(&mut buyer, &seller, 0).await;
         world.dispatch.unreachable("POST", "/inbox");
         orders.read(creator).await;
         assert_eq!(world.dispatch.faults_left(), 0);
-        world.dispatch.advance_ms(60 * 60 * 1000);
+        let left = queued(&orders, creator).await;
+        assert!(!left.is_empty());
         for _ in 0..2 {
+            world.dispatch.advance_ms(60 * 60 * 1000);
             orders.read(creator).await;
-            orders.feeds().wait_until_sent().await;
+            assert!(queued(&orders, creator).await.is_empty());
             assert_eq!(states(&mut buyer).await, before);
         }
+        for message in left {
+            assert!(has_arrived(&orders, creator, message).await);
+        }
+        world.database.cleanup().await;
+    });
+}
+
+/// The Dispatch can lose the seller's account when their app has just read all of its feed. What it has
+/// read counts all the same.
+#[test]
+fn a_payment_gets_its_receipt_although_sending_what_is_queued_fails() {
+    run(async |world| {
+        let (seller, mut buyer, orders) = market(&world).await;
+        let creator = &seller.creator;
+        shop_order(&world, creator, &buyer, "order", 24 * HOUR).await;
+        orders.send(creator).await.unwrap();
+        pay(&world, &mut buyer, "order").await;
+        orders.read(creator).await;
+        let payment = Payment(1, &[("order", AMOUNT)]);
+        payment.seen(&world, Some(1), now()).await;
+
+        // The app is opened again, and reads something that it needs to do nothing about. So all that its
+        // Dispatch has to take is how far it has read.
+        orders.feeds().close_idle(Duration::ZERO);
+        ask_again_for(&mut buyer, &seller, world.dispatch.now_ms() + 1).await;
+        world.dispatch.hold_back_next("POST", "/ops");
+        let lose_account = async {
+            while world.dispatch.held_back_now() == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            world.lose_account(&seller, true).await;
+            world.dispatch.let_go();
+        };
+        let read = orders.feeds().read(creator);
+        let lost = soon("the end of a read", lose_account);
+        let (read, ()) = tokio::join!(read, lost);
+        assert!(read.unwrap().0);
+        world.lose_account(&seller, false).await;
+
+        // This was the try of this hour.
+        world.dispatch.hold_back_next("POST", "/ops");
+        let read = soon("a read that sends nothing", orders.read(creator));
+        assert!(read.await);
+        world.dispatch.let_go();
+        orders.give(creator).await.unwrap();
+        assert_eq!(receipted(&mut buyer).await, ["order"]);
         world.database.cleanup().await;
     });
 }
