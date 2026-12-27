@@ -15,8 +15,9 @@ use histories::{
     Door, History, OwnHomeservers, Trouble, begin_history, grant, move_payment, until,
 };
 use orders::{
-    HOUR, Orders, ask, end_payment_at, invoices, lock, locks_usdt_order, market, now, owed,
-    pass_pause, pay_with, receipted, references, shop_order, usdt_order, waiting, write_record,
+    HOUR, Orders, ask, assert_one_receipt, end_payment_at, hold_up_receipt, invoices, lock,
+    locks_usdt_order, market, now, owed, pass_pause, pay_with, receipted, references, shop_order,
+    usdt_order, waiting, write_record,
 };
 use paykit_lib_v02::records::{ActivityRecord, ActivitySide, StoredMessage};
 use paykit_sdk_v02::{Paykit, PaymentEndpointIdentifier};
@@ -1026,6 +1027,26 @@ fn an_order_is_tried_at_once_after_the_seller_has_connected_again() {
         let before = homeservers.visits(&paid.seller);
         paid.give_and_keep().await;
         assert_eq!(homeservers.visits(&paid.seller), before + 1);
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn an_order_gets_one_receipt_when_the_files_are_read_while_it_is_on_its_way() {
+    run(async |mut world| {
+        let mut paid = Paid::new(&mut world, SHORT).await;
+        let (keeper, creator) = (&paid.keeper, &paid.seller.creator);
+        keeper.feeds.read(creator).await.unwrap();
+        look(&world, &paid.arbitrum).await;
+        hold_up_receipt(&world, &paid.orders, creator, paid.id).await;
+
+        for trouble in [Some(Trouble::Away), None] {
+            keeper.homeservers.set(&paid.seller, trouble);
+            world.dispatch.advance_ms(2 * PAUSE_MS);
+            soon("a read", keeper.read_all_and_keep(&world)).await;
+        }
+        assert_one_receipt(&world, &paid.orders, creator, &mut paid.buyer, paid.id).await;
+        assert_eq!(paid.units(&world).await, Some(PRICE.to_string()));
         world.database.cleanup().await;
     });
 }

@@ -50,7 +50,7 @@ use crate::{
         self,
         marketplace_rig::{Batch, USDT_ADDRESS, post, signed_auth},
     },
-    sellers::{Buyer, SellerWallet, World},
+    sellers::{Buyer, SellerWallet, World, soon, until_held_back},
 };
 
 pub const BITCOIN: &str = "btc-regtest-p2wpkh";
@@ -851,6 +851,72 @@ pub async fn receipted(buyer: &mut Buyer) -> Vec<String> {
 pub async fn owed(world: &World, id: Uuid) -> Option<String> {
     sqlx::query_scalar(
         "SELECT owed FROM outbox WHERE COALESCE(marketplace_preparation_id, invoice_id) = $1",
+    )
+    .bind(id)
+    .fetch_one(world.database.pool())
+    .await
+    .unwrap()
+}
+
+/// The order's receipt didn't get through at first. Now it is on its way again, and the buyer's Dispatch
+/// hasn't answered yet.
+pub async fn hold_up_receipt(world: &World, orders: &Orders, creator: &CreatorPubky, id: Uuid) {
+    world.dispatch.unreachable("POST", "/inbox");
+    orders.give(creator).await.unwrap();
+    assert_eq!(world.dispatch.faults_left(), 0);
+    pass_pause(world).await;
+    world.dispatch.hold_back("POST", "/inbox");
+    let given = soon("a try", SellerOrders::give(orders, creator)).await;
+    given.unwrap();
+    until_held_back(world, 1).await;
+    assert!(!is_due(world, id).await);
+}
+
+/// The server tries the order again before the buyer's Dispatch answers, and they get one receipt.
+pub async fn assert_one_receipt(
+    world: &World,
+    orders: &Orders,
+    creator: &CreatorPubky,
+    buyer: &mut Buyer,
+    id: Uuid,
+) {
+    assert!(is_due(world, id).await);
+    let given = soon("another try", SellerOrders::give(orders, creator)).await;
+    given.unwrap();
+    assert_eq!(owed(world, id).await.as_deref(), Some("receipt"));
+    assert!(!is_due(world, id).await);
+    assert!(arrivals(buyer).await.is_empty());
+
+    world.dispatch.let_go();
+    soon("sending", orders.feeds().wait_until_sent()).await;
+    let mut arrived = arrivals(buyer).await;
+    pass_pause(world).await;
+    orders.give(creator).await.unwrap();
+    assert_eq!(owed(world, id).await, None);
+    arrived.extend(arrivals(buyer).await);
+    let receipts = receipts(buyer).await;
+    let receipts: Vec<_> = receipts.into_iter().map(|(_, message)| message).collect();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts, arrived);
+}
+
+/// The message IDs of what the buyer's app hasn't read before.
+async fn arrivals(buyer: &mut Buyer) -> Vec<String> {
+    let mut arrived = Vec::new();
+    loop {
+        let read = Box::pin(buyer.app.receive(None)).await.unwrap();
+        arrived.extend(read.applied);
+        if !read.report.more {
+            return arrived;
+        }
+    }
+}
+
+/// Whether the server tries now to give the buyer what they are owed.
+async fn is_due(world: &World, id: Uuid) -> bool {
+    sqlx::query_scalar(
+        "SELECT next_attempt_at <= NOW() FROM outbox
+         WHERE COALESCE(marketplace_preparation_id, invoice_id) = $1",
     )
     .bind(id)
     .fetch_one(world.database.pool())
