@@ -319,8 +319,7 @@ impl Server {
                 &config.paykit,
                 network.clone(),
             )
-            .with_usdt(offers_usdt)
-            .with_exchange_rates(exchange_rates.clone()),
+            .with_usdt(offers_usdt),
         );
         let marketplace_preparation_service = Arc::new(
             seller_preparation(

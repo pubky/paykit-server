@@ -235,7 +235,6 @@ pub fn seller_invoices_v2(
         paykit.app_id.clone(),
         network,
     )
-    .with_conversion_payment_window(paykit.conversion_payment_window)
     .with_orders(orders)
 }
 

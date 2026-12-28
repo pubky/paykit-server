@@ -10,17 +10,17 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::hashes::{Hash, sha256};
 use ed25519_dalek::{Signer, SigningKey};
 use paykit_lib::{
-    PaykitAppId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
-    PaymentReference, PaymentRequestTerms,
+    ConversionRate, PaykitAppId, PaymentAmount, PaymentConversion, PaymentEndpointIdentifier,
+    PaymentEndpointPayload, PaymentReference, PaymentRequestTerms,
 };
 use paykit_server::{
     application::{
         connection_status::RequestDelivery,
         create_invoice::{
-            CreateInvoiceError, CreatorReceivingProvider, ReaderWallet, ReaderWalletError,
-            ReaderWallets, ReceivingDetails, SessionValidationError, SessionValidator,
+            CreatorReceivingProvider, ReaderWallet, ReaderWalletError, ReaderWallets,
+            ReceivingDetails, SessionValidationError, SessionValidator,
+            derive_bip84_p2wpkh_address,
         },
-        invoice_pricing::ExchangeRates,
         provider_v2::{
             ProviderV2CreateRequest, ProviderV2Error, ProviderV2Service, provider_v2_request_hash,
         },
@@ -74,6 +74,8 @@ struct UsdtPayloads {
     reader: ReaderPubky,
     amount: &'static str,
     reference: String,
+    /// Offered next to USDT, at 1,000 sats a dollar.
+    bitcoin: Option<&'static str>,
 }
 impl InvoicePayloadFactory for UsdtPayloads {
     fn for_child_index(
@@ -81,24 +83,41 @@ impl InvoicePayloadFactory for UsdtPayloads {
         _child_index: i64,
         _: &str,
     ) -> Result<InvoicePayloads, PersistenceError> {
-        let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+        let usdt = serde_json::json!({
+            "value": common::arbitrum::RECIPIENT,
+            "chain_id": paykit_server::domain::receiving::USDT_CHAIN_ID,
+            "token": paykit_server::domain::receiving::USDT_TOKEN
+        });
+        let bitcoin = self.bitcoin.map(|address| {
+            let payload = serde_json::json!({"value": address});
+            ("btc-regtest-p2wpkh", payload)
+        });
+        let endpoints: Vec<_> = bitcoin
+            .into_iter()
+            .chain([(USDT_ENDPOINT, usdt)])
+            .map(|(endpoint, payload)| {
+                (
+                    PaymentEndpointIdentifier::new(endpoint).unwrap(),
+                    PaymentEndpointPayload::new(payload.to_string()),
+                )
+            })
+            .collect();
         let terms = PaymentRequestTerms::builder(
             PaymentAmount::new(self.amount, "usdt").unwrap(),
             PaymentReference::new(self.reference.clone()).unwrap(),
-            vec![endpoint.clone()],
+            endpoints
+                .iter()
+                .map(|(endpoint, _)| endpoint.clone())
+                .collect(),
         )
         .required_app_id(Some(common::app_id()))
-        .payment_endpoints(Some(std::collections::HashMap::from([(
-            endpoint,
-            PaymentEndpointPayload::new(
-                serde_json::json!({
-                    "value": common::arbitrum::RECIPIENT,
-                    "chain_id": paykit_server::domain::receiving::USDT_CHAIN_ID,
-                    "token": paykit_server::domain::receiving::USDT_TOKEN
-                })
-                .to_string(),
-            ),
-        )])))
+        .payment_endpoints(Some(endpoints.into_iter().collect()))
+        .conversion(self.bitcoin.map(|_| PaymentConversion::Fixed {
+            rates: vec![ConversionRate {
+                asset: "btc".into(),
+                value: "0.00001".into(),
+            }],
+        }))
         .build()
         .unwrap();
         Ok(InvoicePayloads {
@@ -211,15 +230,6 @@ struct PanicAdapters;
 
 struct ReadyAdapters;
 
-struct FixedRates;
-
-#[async_trait]
-impl ExchangeRates for FixedRates {
-    async fn usd_per_btc(&self) -> Result<String, CreateInvoiceError> {
-        Ok("100000".to_owned())
-    }
-}
-
 #[async_trait]
 impl SessionValidator for ReadyAdapters {
     async fn validate(&self, _creator: &CreatorPubky) -> Result<(), SessionValidationError> {
@@ -265,6 +275,30 @@ fn provider_v2_service_with_panicking_adapters(store: InvoiceStore) -> ProviderV
         adapters.clone(),
         adapters,
         store,
+        PaykitAppId::new("paykit-server").unwrap(),
+        BitcoinNetwork::Regtest,
+    )
+}
+
+/// Creates invoices for a creator who has a Bitcoin account, and maybe this USDT address.
+async fn provider_v2_service(database: &TestDatabase, usdt: Option<&str>) -> ProviderV2Service {
+    run_migrations(database.pool()).await.unwrap();
+    let creators = SellerApps::new(database.pool(), crypto());
+    let bitcoin = paykit_server::domain::receiving::BitcoinAccount {
+        xpub: regtest_account_xpub().into(),
+        account_index: 0,
+    };
+    let usdt = usdt.map(|address| address.to_owned().try_into().unwrap());
+    creators
+        .add_seller(&creator(), Some(bitcoin), usdt)
+        .await
+        .unwrap();
+    let adapters = Arc::new(ReadyAdapters);
+    ProviderV2Service::new(
+        adapters.clone(),
+        adapters,
+        Arc::new(creators),
+        InvoiceStore::new(database.pool(), crypto()),
         PaykitAppId::new("paykit-server").unwrap(),
         BitcoinNetwork::Regtest,
     )
@@ -369,6 +403,14 @@ fn provider_request(
         reader,
         deadline,
     }
+}
+
+/// As [`provider_request`], for a price of five cents in USDT.
+fn usdt_request(deadline: OffsetDateTime) -> ProviderV2CreateRequest {
+    let deadline = deadline.replace_nanosecond(0).unwrap();
+    let request = provider_request(reader(), "1", deadline);
+    let payment = ProviderV2Payment::parse(CREATOR, "50000", "USDT", 1, &creator()).unwrap();
+    ProviderV2CreateRequest { payment, ..request }
 }
 
 fn provider_request_hash(request: &ProviderV2CreateRequest) -> [u8; 32] {
@@ -610,37 +652,13 @@ async fn signed_provider_v2_routes_emit_exact_create_replay_and_status_vectors()
 #[tokio::test]
 async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms() {
     let database = TestDatabase::create().await;
-    run_migrations(database.pool()).await.unwrap();
-    let crypto = crypto();
-    let creators = SellerApps::new(database.pool(), crypto.clone());
-    creators
-        .add_seller(
-            &creator(),
-            Some(paykit_server::domain::receiving::BitcoinAccount {
-                xpub: regtest_account_xpub().into(),
-                account_index: 0,
-            }),
-            Some(common::arbitrum::RECIPIENT.to_owned().try_into().unwrap()),
-        )
-        .await
-        .unwrap();
-    let store = InvoiceStore::new(database.pool(), crypto.clone());
-    let adapters = Arc::new(ReadyAdapters);
-    let service = ProviderV2Service::new(
-        adapters.clone(),
-        adapters,
-        Arc::new(creators),
-        store,
-        PaykitAppId::new("paykit-server").unwrap(),
-        BitcoinNetwork::Regtest,
-    )
-    .with_usdt(true)
-    .with_exchange_rates(Arc::new(FixedRates));
+    let service = provider_v2_service(&database, Some(common::arbitrum::RECIPIENT)).await;
+    let service = service.with_usdt(true);
     let key = SigningKey::from_bytes(&[32; 32]);
     let router =
         provider_v2_router(Arc::new(service)).layer(Extension(provider_v2_signed_auth(&key)));
     let deadline: OffsetDateTime = sqlx::query_scalar(
-        "SELECT date_trunc('milliseconds', clock_timestamp() + INTERVAL '30 minutes')",
+        "SELECT date_trunc('milliseconds', clock_timestamp() + INTERVAL '7 days')",
     )
     .fetch_one(database.pool())
     .await
@@ -729,35 +747,24 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
     assert_eq!(status["asset"], "USDT");
     assert_eq!(status["request_state"], "proposed");
     assert_eq!(status["payment_state"], "undetected");
-    assert!(status["bitcoin"].is_null());
-    assert!(status["usdt_arbitrum"].is_null());
+    for rail in ["bitcoin", "usdt_arbitrum"] {
+        assert_eq!(status.get(rail), Some(&serde_json::Value::Null));
+    }
 
-    let [intent] = common::queued_requests(database.pool(), &crypto, &creator())
+    let [intent] = common::queued_requests(database.pool(), &crypto(), &creator())
         .await
         .try_into()
         .unwrap();
     let terms = intent.terms().unwrap();
     assert_eq!(
         terms.payment_reference,
-        crypto.locks_payment_reference(&creator(), PROVIDER_V2_BUNDLE)
+        crypto().locks_payment_reference(&creator(), PROVIDER_V2_BUNDLE)
     );
     assert_eq!(terms.amount, "5.000001");
     assert_eq!(terms.asset, "usdt");
-    assert_eq!(
-        terms.accepted_endpoint_identifiers,
-        vec!["btc-regtest-p2wpkh".to_owned(), USDT_ENDPOINT.to_owned()]
-    );
-    assert_eq!(terms.rates.len(), 1);
-    assert_eq!(terms.rates[0].asset, "btc");
-    assert!(!terms.rates[0].value.is_empty());
-    let bitcoin_endpoint: serde_json::Value =
-        serde_json::from_str(&terms.payment_endpoints["btc-regtest-p2wpkh"]).unwrap();
-    assert!(
-        bitcoin_endpoint["value"]
-            .as_str()
-            .unwrap()
-            .starts_with("bcrt1")
-    );
+    assert_eq!(terms.accepted_endpoint_identifiers, [USDT_ENDPOINT]);
+    assert_eq!(terms.payment_endpoints.len(), 1);
+    assert!(terms.rates.is_empty());
     let endpoint: serde_json::Value =
         serde_json::from_str(&terms.payment_endpoints[USDT_ENDPOINT]).unwrap();
     assert_eq!(endpoint["value"], common::arbitrum::RECIPIENT);
@@ -769,7 +776,166 @@ async fn signed_provider_v2_usdt_create_replay_and_status_use_production_terms()
         endpoint["token"],
         paykit_server::domain::receiving::USDT_TOKEN
     );
+    // No Bitcoin address belongs to it that the server would look at.
+    let address: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT bitcoin_address_lookup_hash FROM invoices")
+            .fetch_one(database.pool())
+            .await
+            .unwrap();
+    assert_eq!(address, None);
+    let store = InvoiceStore::new(database.pool(), crypto());
+    assert!(store.observation_targets().await.unwrap().is_empty());
 
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_usdt_price_needs_a_usdt_address_and_usdt_turned_on() {
+    for (address, enabled, refusal) in [
+        (None, true, ProviderV2Error::Unavailable),
+        (
+            Some(common::arbitrum::RECIPIENT),
+            false,
+            ProviderV2Error::InvalidRequest,
+        ),
+    ] {
+        let database = TestDatabase::create().await;
+        let service = provider_v2_service(&database, address).await;
+        let request = usdt_request(OffsetDateTime::now_utc() + Duration::from_secs(60 * 60));
+        let refused = service.with_usdt(enabled).create(request).await;
+        assert_eq!(refused.unwrap_err(), refusal);
+        let stored: (i64, i64) = sqlx::query_as(
+            "SELECT next_child_index, (SELECT COUNT(*) FROM invoices) FROM creators",
+        )
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(stored, (0, 0));
+        database.cleanup().await;
+    }
+}
+
+#[tokio::test]
+async fn a_price_in_usdt_uses_up_no_bitcoin_address() {
+    let database = TestDatabase::create().await;
+    let service = provider_v2_service(&database, Some(common::arbitrum::RECIPIENT)).await;
+    let service = service.with_usdt(true);
+    let in_usdt = usdt_request(OffsetDateTime::now_utc() + Duration::from_secs(60 * 60));
+    let in_bitcoin = ProviderV2CreateRequest {
+        bundle_id: parse_bundle_id("000G40R40M30E209185GR38E2W").unwrap(),
+        ..provider_request(reader(), "21000", in_usdt.deadline)
+    };
+    service.create(in_usdt).await.unwrap();
+    assert_eq!(next_address(&database).await, 0);
+    service.create(in_bitcoin).await.unwrap();
+    assert_eq!(next_address(&database).await, 1);
+    let network = &BitcoinNetwork::Regtest;
+    let first = derive_bip84_p2wpkh_address(&regtest_account_xpub(), 0, network, 0).unwrap();
+    assert_eq!(bitcoin_addresses(&database).await, [first]);
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_invoice_in_usdt_alone_uses_up_no_bitcoin_address() {
+    let database = TestDatabase::create().await;
+    let store = invoice_store(&database).await;
+    let (creator, reader) = (creator(), reader());
+    let payloads = UsdtPayloads {
+        reader: reader.clone(),
+        amount: "0.05",
+        reference: "usdt".to_owned(),
+        bitcoin: None,
+    };
+    let in_usdt = AtomicInvoiceInput {
+        invoice_payloads: &payloads,
+        ..input(&creator, &reader, b"usdt", b"usdt")
+    };
+    store.create_atomic(in_usdt).await.unwrap();
+    assert_eq!(next_address(&database).await, 0);
+    let in_bitcoin = input(&creator, &reader, b"bitcoin", b"bitcoin");
+    store.create_atomic(in_bitcoin).await.unwrap();
+    assert_eq!(next_address(&database).await, 1);
+    assert_eq!(bitcoin_addresses(&database).await, ["test-address-0"]);
+    database.cleanup().await;
+}
+
+async fn next_address(database: &TestDatabase) -> i64 {
+    sqlx::query_scalar("SELECT next_child_index FROM creators")
+        .fetch_one(database.pool())
+        .await
+        .unwrap()
+}
+
+/// The Bitcoin addresses that the requests of the creator name.
+async fn bitcoin_addresses(database: &TestDatabase) -> Vec<String> {
+    let requests = common::queued_requests(database.pool(), &crypto(), &creator()).await;
+    let endpoints = requests
+        .iter()
+        .flat_map(|request| request.terms().unwrap().payment_endpoints.clone());
+    endpoints
+        .filter(|(endpoint, _)| endpoint.starts_with("btc-"))
+        .map(|(_, payload)| {
+            let payload: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            payload["value"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+/// An invoice from before offers what it was stored with.
+#[tokio::test]
+async fn a_stored_usdt_invoice_that_offers_bitcoin_too_replays_unchanged() {
+    let database = TestDatabase::create().await;
+    let store = invoice_store(&database).await;
+    let request = usdt_request(OffsetDateTime::now_utc() + Duration::from_secs(60 * 60));
+    let payloads = UsdtPayloads {
+        reader: request.reader.clone(),
+        amount: "0.05",
+        reference: "stored".to_owned(),
+        bitcoin: Some("stored-address"),
+    };
+    let stored = store
+        .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
+            invoice_payloads: &payloads,
+            ..provider_v2_input(
+                &creator(),
+                &request.reader,
+                PROVIDER_V2_BUNDLE.as_bytes(),
+                provider_request_hash(&request),
+                request.deadline,
+            )
+        })
+        .await
+        .unwrap();
+
+    let service = provider_v2_service_with_panicking_adapters(store.clone());
+    let replay = service.create(request.clone()).await.unwrap();
+    assert!(replay.replayed());
+    assert_eq!(replay.invoice_id(), stored.invoice_id());
+    assert_eq!(replay.proposal_expires_at(), stored.proposal_expires_at());
+    let [intent] = common::queued_requests(database.pool(), &crypto(), &creator())
+        .await
+        .try_into()
+        .unwrap();
+    let terms = intent.terms().unwrap();
+    assert_eq!(
+        terms.accepted_endpoint_identifiers,
+        ["btc-regtest-p2wpkh", USDT_ENDPOINT]
+    );
+    assert_eq!(terms.rates.len(), 1);
+
+    let txid = sha256::Hash::hash(b"stored").to_string();
+    let outpoint = BitcoinOutpoint::new(&txid, 0).unwrap();
+    let now = stored.invoice_created_at();
+    store
+        .apply_bitcoin_observation_at("stored-address", &outpoint, 50, 1, true, now)
+        .await
+        .unwrap();
+    let status = service.status(&creator(), &request.bundle_id).await;
+    let status = status.unwrap().unwrap();
+    assert_eq!(status.payment_state, "confirmed");
+    let bitcoin = status.bitcoin.unwrap();
+    assert!(bitcoin.amount_matched && bitcoin.paid_on_time);
+    assert!(status.usdt_arbitrum.is_none());
     database.cleanup().await;
 }
 
@@ -804,6 +970,7 @@ async fn provider_v2_usdt_create_replay_conflict_and_restart_status_use_canonica
             .as_str()
             .unwrap()
             .to_owned(),
+        bitcoin: None,
     };
     let input = || ProviderV2AtomicInvoiceInput {
         creator: &creator,

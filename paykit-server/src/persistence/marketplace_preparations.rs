@@ -32,6 +32,7 @@ use crate::{
     persistence::{
         BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
         bitcoin_orders::PAID_ORDERS,
+        invoices::use_up_address,
         seller_requests::{ASKED_ONCE, CREDIT_REFUSALS, WITHDRAWAL},
     },
 };
@@ -1159,14 +1160,7 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(classify_preparation_insert_error)?;
-        sqlx::query(
-            "UPDATE creators SET next_child_index = next_child_index + 1, updated_at = NOW()
-             WHERE id = $1",
-        )
-        .bind(creator.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
+        use_up_address(&mut tx, creator.id, envelope.has_bitcoin()).await?;
         tx.commit()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;

@@ -205,10 +205,7 @@ impl InvoiceStore {
         &self,
         input: ProviderV2AtomicInvoiceInput<'_>,
     ) -> Result<ProviderV2CreateResult, PersistenceError> {
-        if input.minimum_confirmations > 6
-            || input.invoice_payloads.maximum_payment_seconds() == Some(0)
-            || !input.deadline.nanosecond().is_multiple_of(1_000)
-        {
+        if input.minimum_confirmations > 6 || !input.deadline.nanosecond().is_multiple_of(1_000) {
             return Err(PersistenceError::InvalidInput);
         }
         let creator_hash = self
@@ -276,17 +273,6 @@ impl InvoiceStore {
         let proposal_expires_at = input.deadline - Duration::microseconds(1);
         if now >= proposal_expires_at {
             return Err(PersistenceError::DeadlineElapsed);
-        }
-        if let Some(maximum_payment_seconds) = input.invoice_payloads.maximum_payment_seconds() {
-            let maximum_payment_seconds = i64::try_from(maximum_payment_seconds)
-                .map_err(|_| PersistenceError::InvalidInput)?;
-            if input.deadline
-                > now
-                    .checked_add(Duration::seconds(maximum_payment_seconds))
-                    .ok_or(PersistenceError::InvalidInput)?
-            {
-                return Err(PersistenceError::InvalidInput);
-            }
         }
         if input
             .invoice_payloads
@@ -390,8 +376,7 @@ impl InvoiceStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;
-        sqlx::query("UPDATE creators SET next_child_index = next_child_index + 1, updated_at = NOW() WHERE id = $1")
-            .bind(creator.id).execute(&mut *tx).await.map_err(|_| PersistenceError::Unavailable)?;
+        use_up_address(&mut tx, creator.id, payment_record.has_bitcoin()).await?;
 
         let intent_plaintext = postcard::to_allocvec(&payloads.payment_request_intent)
             .map_err(|_| PersistenceError::CorruptOrMissing)?;

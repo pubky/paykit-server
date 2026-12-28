@@ -370,11 +370,6 @@ pub trait InvoicePayloadFactory: Send + Sync {
         None
     }
 
-    /// Maximum lifetime for a fixed cross-asset quote, when one is used.
-    fn maximum_payment_seconds(&self) -> Option<u64> {
-        None
-    }
-
     fn for_child_index(
         &self,
         child_index: i64,
@@ -1662,7 +1657,7 @@ impl InvoiceStore {
                     )
                     .map_err(|_| PersistenceError::CorruptOrMissing)?;
                 validate_intent(&payloads.payment_request_intent, input.reader)?;
-                InvoicePaymentRecordV1::from_intent(
+                let record = InvoicePaymentRecordV1::from_intent(
                     creator.next_child_index,
                     &payloads.payment_request_intent,
                 )?;
@@ -1686,14 +1681,7 @@ impl InvoiceStore {
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| PersistenceError::Conflict)?;
-                sqlx::query(
-                    "UPDATE creators SET next_child_index = next_child_index + 1, updated_at = NOW() \
-                     WHERE id = $1",
-                )
-                .bind(creator.id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| PersistenceError::Unavailable)?;
+                use_up_address(&mut tx, creator.id, record.has_bitcoin()).await?;
 
                 (
                     Assignment {
@@ -1921,6 +1909,27 @@ struct OutboxInsert<'a> {
     intent_kind: &'static str,
     proposal_lookup_hash: Option<&'a [u8; 32]>,
     usdt_proof_until: Option<OffsetDateTime>,
+}
+
+/// Moves on to the creator's next address, if a new request names this one. A request without a
+/// Bitcoin address leaves it for the next: after a restore, the server looks for used addresses only
+/// up to a gap of a certain length, see [`crate::seller_addresses`].
+pub(super) async fn use_up_address(
+    tx: &mut Transaction<'_, Postgres>,
+    creator_id: Uuid,
+    has_bitcoin: bool,
+) -> Result<(), PersistenceError> {
+    if has_bitcoin {
+        sqlx::query(
+            "UPDATE creators SET next_child_index = next_child_index + 1, updated_at = NOW()
+             WHERE id = $1",
+        )
+        .bind(creator_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+    }
+    Ok(())
 }
 
 async fn insert_outbox(
