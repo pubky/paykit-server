@@ -2,10 +2,22 @@
 #![recursion_limit = "256"]
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
+use alloy_primitives::Address;
+use async_trait::async_trait;
+use axum::{
+    Extension,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ed25519_dalek::{Signer, SigningKey};
 use orders::{
     AMOUNT, HOUR, Orders, Payment, ask, assert_order, damage_record, lock, locks_order,
     locks_order_v2, locks_usdt_order, locks_usdt_order_v2, market, now, order, owed, pay_with,
@@ -14,12 +26,26 @@ use orders::{
 };
 use paykit_sdk_v02::{Paykit, RequestStatus};
 use paykit_server::{
-    application::payment_request_status::PaymentRequestStatusOperations,
+    application::{
+        create_invoice::{
+            CreatorReceivingProvider, ReceivingDetails, SessionValidationError, SessionValidator,
+        },
+        payment_request_status::PaymentRequestStatusOperations,
+        provider_v2::ProviderV2Service,
+    },
+    config::BitcoinNetwork,
     domain::{
         locks::{CreatorPubky, parse_bundle_id},
         receiving::{USDT_ENDPOINT, UsdtAddress},
     },
-    persistence::{BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore, identity_key},
+    http::{
+        auth::{SignedServiceAuth, signature_preimage},
+        provider_v2::provider_v2_router,
+    },
+    persistence::{
+        BitcoinOrder, BitcoinOrders, InvoiceStore, PaymentDrainStore, PersistenceError, SellerApps,
+        identity_key,
+    },
     seller_feeds::{SellerFeedError, SellerFeeds},
     seller_setup::SellerSetupError,
 };
@@ -28,8 +54,11 @@ use pubky_dispatch_client::{
     app::HomeserverReader,
     transport::{BoxFuture, TransportError},
 };
-use sellers::{Buyer, SellerWallet, WAIT, World, account, read_all, run, stored_account};
-use time::OffsetDateTime;
+use sellers::{Buyer, SHOP_KEY, SellerWallet, WAIT, World, account, read_all, run, stored_account};
+use serde_json::{Value, json};
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
+use tokio::sync::Notify;
+use tower::ServiceExt;
 use usdt::{
     Account, Arbitrum, PRICE, Seen, SeenTransfer, account_of, look, report_transfer, request_of,
     seen,
@@ -1403,6 +1432,117 @@ fn an_invoice_of_locks_in_usdt_follows_the_same_rule() {
             world.database.cleanup().await;
         });
     }
+}
+
+/// Lets every creator through: what is under test comes after.
+struct AnySession;
+
+#[async_trait]
+impl SessionValidator for AnySession {
+    async fn validate(&self, _: &CreatorPubky) -> Result<(), SessionValidationError> {
+        Ok(())
+    }
+}
+
+/// Reads where the money goes, and holds the first request there until the test lets it go on.
+struct HeldReceiving {
+    sellers: SellerApps,
+    held: AtomicBool,
+    read: Notify,
+    go_on: Notify,
+}
+
+#[async_trait]
+impl CreatorReceivingProvider for HeldReceiving {
+    async fn receiving(
+        &self,
+        creator: &CreatorPubky,
+    ) -> Result<ReceivingDetails, PersistenceError> {
+        let receiving = CreatorReceivingProvider::receiving(&self.sellers, creator).await;
+        if !self.held.swap(true, Ordering::SeqCst) {
+            self.read.notify_one();
+            self.go_on.notified().await;
+        }
+        receiving
+    }
+}
+
+/// Locks ends a purchase for good when it hears of a conflict, so it has to ask again instead.
+#[test]
+fn an_invoice_for_a_lock_never_names_the_usdt_address_that_the_creator_is_leaving() {
+    run(async |mut world| {
+        let (mut seller, mut buyer, orders) = market(&world).await;
+        let creator = seller.creator.clone();
+        pay_with(&world, USDT_ENDPOINT);
+        world.setups.usdt = true;
+        let bitkit = world.sellers_bitkit(&mut seller).await;
+        connect_in(&world, &bitkit, &mut seller, Some([0x22; 20])).await;
+
+        let receiving = Arc::new(HeldReceiving {
+            sellers: world.setups.feeds.host().apps().clone(),
+            held: AtomicBool::new(false),
+            read: Notify::new(),
+            go_on: Notify::new(),
+        });
+        let config = world.config();
+        let service = ProviderV2Service::new(
+            Arc::new(AnySession),
+            Arc::new(world.setups.feeds.host().clone()),
+            Arc::clone(&receiving) as _,
+            orders::invoices(&world),
+            config.paykit.app_id.clone(),
+            BitcoinNetwork::Regtest,
+        )
+        .with_usdt(true);
+        let router = provider_v2_router(Arc::new(service))
+            .layer(Extension(Arc::new(SignedServiceAuth::from_config(&config))));
+        let deadline = (now() + HOUR).replace_nanosecond(0).unwrap();
+        let body = serde_json_canonicalizer::to_vec(&json!({
+            "bundle_id": UNSENT,
+            "lock_resource": lock(&creator, 'G').to_string(),
+            "reader": buyer.reader.to_string(),
+            "deadline": deadline.format(&Rfc3339).unwrap(),
+            "payment": {
+                "recipient_pubky": creator.to_string(),
+                "amount": "5000000",
+                "asset": "USDT",
+                "minimum_confirmations": 1,
+            },
+        }))
+        .unwrap();
+        let ask = async || {
+            let key = SigningKey::from_bytes(&SHOP_KEY);
+            let signature = key.sign(&signature_preimage("POST", "/v2/invoices", &body));
+            let request = Request::post("/v2/invoices")
+                .header(
+                    "X-Paykit-Signature",
+                    URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+                )
+                .body(Body::from(body.clone()))
+                .unwrap();
+            let response = router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let answer = to_bytes(response.into_body(), 32 * 1024).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&answer).unwrap())
+        };
+
+        let ((status, answer), ()) = tokio::join!(ask(), async {
+            let read = tokio::time::timeout(Duration::from_secs(60), receiving.read.notified());
+            read.await.expect("the request reads where the money goes");
+            connect_in(&world, &bitkit, &mut seller, Some([0x33; 20])).await;
+            receiving.go_on.notify_one();
+        });
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{answer}");
+        assert_eq!(answer["error"]["code"], "dependency_unavailable");
+
+        let (status, answer) = ask().await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        orders.send(&creator).await.unwrap();
+        let reference = world.crypto.locks_payment_reference(&creator, UNSENT);
+        let request = request_of(&mut buyer, &reference).await;
+        assert_eq!(account_of(&request), Address::repeat_byte(0x33));
+        world.database.cleanup().await;
+    });
 }
 
 /// The buyer hasn't heard of the switch yet. The Shop learns whom to pay back.

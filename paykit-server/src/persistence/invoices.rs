@@ -834,7 +834,8 @@ impl InvoiceStore {
         .map_err(|_| PersistenceError::Unavailable)?;
         Ok(status.map(|status| match status.as_deref() {
             Some("delivered") => RequestDelivery::Delivered,
-            Some("sent" | "waiting_for_buyer") => RequestDelivery::Sent,
+            // `handed_off` is a request from before Paykit v0.2 that counts as sent.
+            Some("sent" | "waiting_for_buyer" | "handed_off") => RequestDelivery::Sent,
             _ => RequestDelivery::Unsent,
         }))
     }
