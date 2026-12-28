@@ -2012,6 +2012,26 @@ async fn how_far_a_request_has_come_is_told_only_for_its_creator() {
     database.cleanup().await;
 }
 
+/// A request that may have gone out before the move to Paykit v0.2 is stored as handed off.
+#[tokio::test]
+async fn a_request_that_was_handed_off_is_told_as_sent() {
+    let database = TestDatabase::create().await;
+    let invoices = invoice_store(&database).await;
+    let bundle = "000G40R40M30E209185GR38E1W";
+    invoices
+        .create_atomic(input(&creator(), &reader(), bundle.as_bytes(), b"request"))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE outbox SET status = 'handed_off'")
+        .execute(database.pool())
+        .await
+        .unwrap();
+    let bundle = parse_bundle_id(bundle).unwrap();
+    let found = invoices.request_delivery(&creator(), &bundle).await;
+    assert_eq!(found, Ok(Some(RequestDelivery::Sent)));
+    database.cleanup().await;
+}
+
 #[tokio::test]
 async fn invoice_allocation_encrypts_bound_terms_and_replays() {
     let database = TestDatabase::create().await;
