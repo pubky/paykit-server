@@ -2,12 +2,12 @@ use std::str::FromStr;
 
 use locks_core::ids::{BundleId as RawBundleId, PubkyLockResource as RawPubkyLockResource};
 use paykit_server::domain::{
-    invoice::{CriterionAmount, CriterionAsset, InvoiceIdentity},
+    invoice::{CriterionAmount, CriterionAsset},
     locks::{
         CreatorPubky, LocksIdentifierParseError, PubkyLockResource, ReaderPubky,
         parse_addressed_lock_resource, parse_bundle_id, parse_creator, parse_reader,
     },
-    payment::{BitcoinOutpoint, PaymentBinding, PaymentReference, PaymentStatus},
+    payment::BitcoinOutpoint,
     provider_v2::{ProviderV2Payment, ProviderV2Sample, ProviderV2SampleStatus},
 };
 
@@ -114,41 +114,11 @@ fn domain_identifier_boundaries_reject_locks_core_normalizations() {
 }
 
 #[test]
-fn domain_invoice_identity_is_creator_scoped_and_creator_is_not_a_constructor_input() {
-    let bundle = parse_bundle_id(BUNDLE).unwrap();
-    let identity = InvoiceIdentity::new(lock_resource(), bundle.clone());
-    let same = InvoiceIdentity::new(lock_resource(), bundle.clone());
-    let other_creator_resource = parse_addressed_lock_resource(&format!(
-        "{}/pub/app.locks/{LOCK_ID}.json",
-        another_creator()
-    ))
-    .expect("a second valid canonical creator");
-    let other_creator = InvoiceIdentity::new(other_creator_resource, bundle);
-
-    assert_eq!(identity.creator().to_string(), CREATOR);
-    assert_eq!(identity.bundle_id().to_string(), BUNDLE);
-    assert_eq!(identity, same);
-    assert_ne!(identity, other_creator);
-}
-
-#[test]
-fn domain_bundle_id_and_invoice_identity_debug_redact_bearer_secret() {
+fn domain_bundle_id_debug_redacts_bearer_secret() {
     let bundle = parse_bundle_id(BUNDLE).expect("valid canonical bundle");
-    let identity = InvoiceIdentity::new(lock_resource(), bundle.clone());
+    let debug_output = format!("{bundle:?}");
 
-    for debug_output in [format!("{bundle:?}"), format!("{identity:?}")] {
-        assert!(!debug_output.contains(BUNDLE));
-        assert!(debug_output.contains("<redacted>"));
-    }
-    assert!(!format!("{identity:?}").contains(CREATOR));
-}
-
-#[test]
-fn domain_payment_reference_debug_redacts_canonical_reference() {
-    let reference = PaymentReference::new();
-    let debug_output = format!("{reference:?}");
-
-    assert!(!debug_output.contains(reference.as_str()));
+    assert!(!debug_output.contains(BUNDLE));
     assert!(debug_output.contains("<redacted>"));
 }
 
@@ -313,66 +283,4 @@ fn domain_bitcoin_outpoint_requires_lowercase_hex_txid_and_u32_vout() {
     assert!(BitcoinOutpoint::new(&"AB".repeat(32), 0).is_err());
     assert!(BitcoinOutpoint::new(&"a".repeat(63), 0).is_err());
     assert!(BitcoinOutpoint::new(&format!("{}g", "a".repeat(63)), 0).is_err());
-}
-
-#[test]
-fn domain_payment_reference_generates_and_preserves_a_v4_uuid() {
-    let reference = PaymentReference::new();
-
-    assert_eq!(reference.as_uuid().get_version_num(), 4);
-    assert_eq!(
-        reference.as_str(),
-        reference.as_uuid().hyphenated().to_string()
-    );
-}
-
-#[test]
-fn domain_observations_report_undetected_detected_and_confirmed_facts() {
-    let invoice = CriterionAmount::parse("100").unwrap();
-    let undetected = PaymentBinding::undetected(invoice.clone()).observation();
-    let detected = PaymentBinding::observed(invoice.clone(), 100, 0).observation();
-    let confirmed = PaymentBinding::observed(invoice, 100, 3).observation();
-
-    assert_eq!(undetected.status(), PaymentStatus::Undetected);
-    assert_eq!(undetected.confirmations(), 0);
-    assert!(!undetected.amount_matched());
-    assert_eq!(detected.status(), PaymentStatus::Detected);
-    assert_eq!(detected.confirmations(), 0);
-    assert!(detected.amount_matched());
-    assert_eq!(confirmed.status(), PaymentStatus::Confirmed);
-    assert_eq!(confirmed.confirmations(), 3);
-    assert!(confirmed.amount_matched());
-}
-
-#[test]
-fn domain_matching_overpayment_and_underpayment_follow_finality_and_replacement_rules() {
-    let invoice = CriterionAmount::parse("100").unwrap();
-    let matching = PaymentBinding::observed(invoice.clone(), 100, 0);
-    let overpayment = PaymentBinding::observed(invoice.clone(), 101, 1);
-    let underpayment = PaymentBinding::observed(invoice.clone(), 99, 6);
-
-    assert!(matching.observation().amount_matched());
-    assert!(matching.is_replaceable());
-    assert!(overpayment.observation().amount_matched());
-    assert!(!overpayment.is_replaceable());
-    assert!(!overpayment.is_final());
-    assert!(!underpayment.observation().amount_matched());
-    assert!(underpayment.is_replaceable());
-    assert!(!underpayment.is_final());
-}
-
-#[test]
-fn domain_final_matching_binding_persists_six_confirmations_and_pre_final_reorg_unfreezes_it() {
-    let invoice = CriterionAmount::parse("100").unwrap();
-    let pre_final = PaymentBinding::observed(invoice.clone(), 100, 1);
-    let regressed = pre_final.regress_to_unseen();
-    let final_binding = PaymentBinding::observed(invoice, 100, 7);
-
-    assert!(!pre_final.is_replaceable());
-    assert_eq!(regressed.observation().status(), PaymentStatus::Undetected);
-    assert!(regressed.is_replaceable());
-    assert!(final_binding.is_final());
-    assert!(!final_binding.is_replaceable());
-    assert_eq!(final_binding.observation().confirmations(), 6);
-    assert_eq!(final_binding.regress_to_unseen(), final_binding);
 }

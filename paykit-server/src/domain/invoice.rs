@@ -1,62 +1,12 @@
-//! Invoice identity and Locks payment-criterion values.
+//! Locks payment-criterion values.
 
 use std::fmt;
 
 use serde_json::Value;
 use thiserror::Error;
 
-use super::locks::{BundleId, CreatorPubky, PubkyLockResource};
-
 /// Compatibility payment window used by current Locks callers and locks.
 pub const DEFAULT_PAYMENT_WINDOW_HOURS: u64 = 24;
-
-/// A creator-scoped Locks invoice identity.
-///
-/// The creator is always derived from the addressed canonical lock resource.
-///
-/// Raw `locks-core` identifiers cannot construct an invoice identity, even when
-/// their parser normalizes the input. Callers must use the canonical domain
-/// boundary parsers instead.
-///
-/// ```compile_fail
-/// use std::str::FromStr;
-///
-/// use locks_core::ids::{BundleId, PubkyLockResource};
-/// use paykit_server::domain::invoice::InvoiceIdentity;
-///
-/// let bundle = BundleId::from_str("000g40r40m30e209185gr38e1w").unwrap();
-/// let resource = PubkyLockResource::from_str(
-///     "pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy/pub/app.locks/000g40r40m30e209185gr38e1w8124gk2gahc5rr34d1p70x3rfg.json",
-/// )
-/// .unwrap();
-///
-/// let _ = InvoiceIdentity::new(resource, bundle);
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct InvoiceIdentity {
-    creator: CreatorPubky,
-    bundle_id: BundleId,
-}
-
-impl InvoiceIdentity {
-    /// Creates an identity from an addressed lock resource and bundle identifier.
-    pub fn new(lock_resource: PubkyLockResource, bundle_id: BundleId) -> Self {
-        Self {
-            creator: lock_resource.creator().clone(),
-            bundle_id,
-        }
-    }
-
-    /// Returns the creator derived from the canonical lock resource.
-    pub fn creator(&self) -> &CreatorPubky {
-        &self.creator
-    }
-
-    /// Returns the canonical bundle identifier scoped by this identity.
-    pub fn bundle_id(&self) -> &BundleId {
-        &self.bundle_id
-    }
-}
 
 /// Denominations accepted in a Locks payment criterion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
