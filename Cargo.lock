@@ -4118,8 +4118,8 @@ dependencies = [
 
 [[package]]
 name = "paykit-lib"
-version = "0.2.0-rc14"
-source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc14#5a07a8ecf1d1d54ced6b3bb673ab906bbc4ebf2d"
+version = "0.2.0-rc15"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc15#3a9d1a0a30f1e2fe3fcc176f3e9c5159927ef003"
 dependencies = [
  "pubky-dispatch-core",
  "pubky-dispatch-signer",
@@ -4130,12 +4130,12 @@ dependencies = [
 
 [[package]]
 name = "paykit-sdk"
-version = "0.2.0-rc14"
-source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc14#5a07a8ecf1d1d54ced6b3bb673ab906bbc4ebf2d"
+version = "0.2.0-rc15"
+source = "git+https://github.com/pubky/paykit-rs.git?tag=v0.2.0-rc15#3a9d1a0a30f1e2fe3fcc176f3e9c5159927ef003"
 dependencies = [
  "futures-util",
  "miniz_oxide",
- "paykit-lib 0.2.0-rc14",
+ "paykit-lib 0.2.0-rc15",
  "pubky-dispatch-client",
  "pubky-dispatch-core",
  "serde",
@@ -4166,7 +4166,7 @@ dependencies = [
  "humantime-serde",
  "locks-core",
  "paykit-lib 0.1.1-rc9",
- "paykit-lib 0.2.0-rc14",
+ "paykit-lib 0.2.0-rc15",
  "paykit-sdk",
  "postcard",
  "prometheus-client",
@@ -4213,7 +4213,7 @@ dependencies = [
  "http-relay",
  "locks-core",
  "paykit-lib 0.1.1-rc9",
- "paykit-lib 0.2.0-rc14",
+ "paykit-lib 0.2.0-rc15",
  "paykit-sdk",
  "paykit-server",
  "postcard",
