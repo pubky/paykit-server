@@ -10,7 +10,7 @@ use pubky::{
 use pubky_dispatch_client::{
     app::HomeserverReader,
     clock::SystemClock,
-    transport::{BoxFuture, HttpConfig, HttpTransport, TransportError},
+    transport::{BoxFuture, HttpConfig, HttpTransport, Transport, TransportError},
 };
 use pubky_dispatch_core::{enc::pubky_id, ops::MAX_OP_BYTES};
 
@@ -28,15 +28,16 @@ impl SellerAppEnv {
         pubky: &Pubky,
         rail: Arc<dyn Rail>,
     ) -> Result<Self, TransportError> {
-        let transport = match network {
-            PaykitNetwork::Mainnet => HttpTransport::new(HttpConfig::default()),
+        let new_transport: fn() -> Result<HttpTransport, TransportError> = match network {
+            PaykitNetwork::Mainnet => || HttpTransport::new(HttpConfig::default()),
             // This network is a local one, where a Dispatch has no public address.
             PaykitNetwork::Testnet => {
-                HttpTransport::without_address_checks_for_loopback_tests(HttpConfig::default())
+                || HttpTransport::without_address_checks_for_loopback_tests(HttpConfig::default())
             }
         };
         Ok(Self {
-            transport: Arc::new(transport?),
+            own_transport: Arc::new(move || Ok(Arc::new(new_transport()?) as Arc<dyn Transport>)),
+            transport: Arc::new(new_transport()?),
             homeserver: Arc::new(PublicFiles(pubky.public_storage())),
             homeservers: Arc::new(Homeservers(pubky.clone())),
             clock: Arc::new(SystemClock),

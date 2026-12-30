@@ -42,10 +42,11 @@ impl Unanswered {
     }
 }
 
-/// The way of a seller's app to every Dispatch. It notes what comes of the requests to the seller's own
-/// account.
+/// The way of a seller's app to every Dispatch: one to the seller's own, and one to other
+/// people's. It notes what comes of the requests to the seller's own account.
 pub(crate) struct OwnDispatch {
-    transport: Arc<dyn Transport>,
+    own: Arc<dyn Transport>,
+    others: Arc<dyn Transport>,
     seller: CreatorPubky,
     /// How the path of each of these requests begins (Dispatch wire 7.4).
     account: String,
@@ -55,11 +56,13 @@ pub(crate) struct OwnDispatch {
 impl OwnDispatch {
     pub(crate) fn of(
         seller: &CreatorPubky,
-        transport: Arc<dyn Transport>,
+        own: Arc<dyn Transport>,
+        others: Arc<dyn Transport>,
         unanswered: Arc<Unanswered>,
     ) -> Result<Self, PersistenceError> {
         Ok(Self {
-            transport,
+            own,
+            others,
             seller: seller.clone(),
             account: format!("/v1/{}/", pubky_id(&identity_key(seller)?)),
             unanswered,
@@ -82,11 +85,11 @@ impl OwnDispatch {
 impl Transport for OwnDispatch {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let is_own = request.path_and_query.starts_with(&self.account);
-        Box::pin(self.noted(is_own, self.transport.send(request)))
+        Box::pin(self.noted(is_own, self.own.send(request)))
     }
 
     fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        self.transport.send_to_another(request)
+        self.others.send_to_another(request)
     }
 
     fn send_before<'a>(
@@ -95,15 +98,15 @@ impl Transport for OwnDispatch {
         first: &'a FirstSend,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
         let is_own = request.path_and_query.starts_with(&self.account);
-        Box::pin(self.noted(is_own, self.transport.send_before(request, first)))
+        Box::pin(self.noted(is_own, self.own.send_before(request, first)))
     }
 
     fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
-        self.transport.limit_ms(class)
+        self.own.limit_ms(class)
     }
 
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
-        self.transport.sleep(ms)
+        self.own.sleep(ms)
     }
 }
 
@@ -132,7 +135,7 @@ mod tests {
 
     impl Transport for OnlyOthers {
         fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-            Box::pin(async { Err(TransportError::Timeout) })
+            Box::pin(async { panic!("the own Dispatch has its own way") })
         }
 
         fn send_to_another(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
@@ -176,8 +179,9 @@ mod tests {
         let seller = seller();
         let unanswered = Arc::<Unanswered>::default();
         for (secret, answer) in [(SELLER, Err(TransportError::Timeout)), (secret, answer)] {
-            let transport = Arc::new(Always(answer.clone()));
-            let dispatch = OwnDispatch::of(&seller, transport, Arc::clone(&unanswered)).unwrap();
+            let way = Arc::new(Always(answer.clone()));
+            let noted = Arc::clone(&unanswered);
+            let dispatch = OwnDispatch::of(&seller, way.clone(), way, noted).unwrap();
             assert_eq!(dispatch.send(request(secret)).await, answer);
         }
         unanswered.of(&seller)
@@ -222,11 +226,13 @@ mod tests {
         }
     }
 
-    /// The way to the Dispatch keeps the servers of others apart from the seller's own.
+    /// The servers of others are kept apart from the seller's own, and each has its way.
     #[tokio::test]
     async fn a_request_to_somebody_else_still_says_so() {
         let (seller, unanswered) = (seller(), Arc::<Unanswered>::default());
-        let dispatch = OwnDispatch::of(&seller, Arc::new(OnlyOthers), Arc::clone(&unanswered));
+        let own = Arc::new(Always(Err(TransportError::Timeout)));
+        let others = Arc::new(OnlyOthers);
+        let dispatch = OwnDispatch::of(&seller, own, others, Arc::clone(&unanswered));
         let dispatch = dispatch.unwrap();
         let own = dispatch.send(request(SELLER)).await;
         assert_eq!(own, Err(TransportError::Timeout));

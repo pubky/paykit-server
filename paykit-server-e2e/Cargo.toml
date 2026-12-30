@@ -26,7 +26,7 @@ reqwest.workspace = true
 rustix.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
