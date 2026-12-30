@@ -166,9 +166,17 @@ impl From<AppError> for SellerAppError {
     }
 }
 
+/// Makes a way to Dispatches that shares no connection with the ones made before.
+pub type NewTransport = Arc<dyn Fn() -> Result<Arc<dyn Transport>, TransportError> + Send + Sync>;
+
 /// What every seller's app runs on.
 #[derive(Clone)]
 pub struct SellerAppEnv {
+    /// Makes the way of one open app to its seller's own Dispatch. Over HTTP/2 everything there
+    /// shares one connection, on which a server allows only so many requests at once, and each
+    /// seller's long poll is one of them.
+    pub own_transport: NewTransport,
+    /// The way to other people's Dispatches, which all sellers' apps share.
     pub transport: Arc<dyn Transport>,
     pub homeserver: Arc<dyn HomeserverReader>,
     /// The sellers' own folders.
@@ -391,8 +399,10 @@ impl SellerAppHost {
         )
         .await?;
         let store = Arc::new(store);
-        let transport = Arc::clone(&self.env.transport);
-        let transport = OwnDispatch::of(&app.creator, transport, Arc::clone(&self.unanswered))?;
+        let own = (self.env.own_transport)().map_err(AppError::from)?;
+        let others = Arc::clone(&self.env.transport);
+        let unanswered = Arc::clone(&self.unanswered);
+        let transport = OwnDispatch::of(&app.creator, own, others, unanswered)?;
         let env = AppEnv {
             store: StoreHandle::blocking(Arc::clone(&store) as _),
             transport: Arc::new(transport),

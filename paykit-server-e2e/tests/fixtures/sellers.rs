@@ -24,7 +24,7 @@ use paykit_server::{
         receiving::{BitcoinAccount, UsdtAddress},
     },
     persistence::{HomeserverGrant, Seller, SellerApps, run_migrations},
-    seller_app::{SellerAppEnv, SellerAppHost, can_sell},
+    seller_app::{NewTransport, SellerAppEnv, SellerAppHost, can_sell},
     seller_feeds::SellerFeeds,
     seller_history::SellerHomeservers,
     seller_payments::SellerPayments,
@@ -190,6 +190,16 @@ impl World {
             files,
             homeservers,
         )
+    }
+
+    /// The server's side that makes each app's way to its seller's own Dispatch like this.
+    pub fn host_opening(&self, own_transport: NewTransport) -> SellerAppHost {
+        let pool = self.database.pool();
+        let (transport, files) = (self.dispatch.transport(), self.files());
+        let closed = Arc::new(ClosedHomeservers);
+        let mut env = env(pool, &self.crypto, &self.dispatch, transport, files, closed);
+        env.own_transport = own_transport;
+        SellerAppHost::new(pool, Arc::clone(&self.crypto), env)
     }
 
     /// Everybody's public files.
@@ -835,19 +845,33 @@ fn host(
     homeserver: Arc<dyn HomeserverReader>,
     homeservers: Arc<dyn SellerHomeservers>,
 ) -> SellerAppHost {
+    let env = env(pool, crypto, dispatch, transport, homeserver, homeservers);
+    SellerAppHost::new(pool, Arc::clone(crypto), env)
+}
+
+fn env(
+    pool: &PgPool,
+    crypto: &Arc<Crypto>,
+    dispatch: &DispatchWorld,
+    transport: Arc<dyn Transport>,
+    homeserver: Arc<dyn HomeserverReader>,
+    homeservers: Arc<dyn SellerHomeservers>,
+) -> SellerAppEnv {
     let clock = Arc::clone(dispatch.clock());
-    SellerAppHost::new(
-        pool,
-        Arc::clone(crypto),
-        SellerAppEnv {
-            transport,
-            homeserver,
-            homeservers,
-            rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
-            timer: Arc::new(TestTimer(Arc::clone(&clock))),
-            clock,
-        },
-    )
+    SellerAppEnv {
+        own_transport: one_for_all(Arc::clone(&transport)),
+        transport,
+        homeserver,
+        homeservers,
+        rail: Arc::new(SellerPayments::new(pool, Arc::clone(crypto))),
+        timer: Arc::new(TestTimer(Arc::clone(&clock))),
+        clock,
+    }
+}
+
+/// Every app's own Dispatch is asked on this way as well.
+fn one_for_all(transport: Arc<dyn Transport>) -> NewTransport {
+    Arc::new(move || Ok(Arc::clone(&transport)))
 }
 
 /// Sellers' Homeservers that let nobody in.

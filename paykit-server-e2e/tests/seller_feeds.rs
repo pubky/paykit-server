@@ -3,7 +3,7 @@
 
 use std::{
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -26,7 +26,7 @@ use paykit_server::{
 use pubky_dispatch_client::{
     app::{Alarm, AppError},
     store::StoreError,
-    transport::{BoxFuture, TransportError},
+    transport::{BoxFuture, FirstSend, Request, Response, TimeoutClass, Transport, TransportError},
 };
 use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
 use sellers::{SellerWallet, WAIT, World, as_time_passes, occupy, run, soon, until_held_back};
@@ -93,6 +93,68 @@ fn an_app_stays_open_until_it_is_idle() {
         feeds.close_idle(Duration::ZERO);
         feeds.read(&seller.creator).await.unwrap();
         assert_ne!(opening(&world).await, first);
+        world.database.cleanup().await;
+    });
+}
+
+/// A way to a Dispatch that passes everything on.
+struct OneWay(Arc<dyn Transport>);
+
+impl Transport for OneWay {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.0.send(request)
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.0.send_before(request, first)
+    }
+
+    fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
+        self.0.limit_ms(class)
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.sleep(ms)
+    }
+}
+
+#[test]
+fn each_open_app_has_a_way_of_its_own_to_its_dispatch() {
+    run(async |world| {
+        let mut seller = world.seller("seller", 0).await;
+        world.connect(&mut seller).await;
+        let mut other = world.seller("other", 1).await;
+        world.connect(&mut other).await;
+        let (made, shared) = (
+            Arc::<StdMutex<Vec<Weak<OneWay>>>>::default(),
+            world.dispatch.transport(),
+        );
+        let new_way = Arc::clone(&made);
+        let feeds = Arc::new(SellerFeeds::new(world.host_opening(Arc::new(move || {
+            let way = Arc::new(OneWay(Arc::clone(&shared)));
+            new_way.lock().unwrap().push(Arc::downgrade(&way));
+            Ok(way)
+        }))));
+        let held = || -> Vec<bool> {
+            let made = made.lock().unwrap();
+            made.iter().map(|way| way.upgrade().is_some()).collect()
+        };
+
+        feeds.read(&seller.creator).await.unwrap();
+        feeds.read(&other.creator).await.unwrap();
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(held(), [true, true]);
+
+        // A closed app lets go of its way, and the next one gets a new one.
+        feeds.wait_until_sent().await;
+        feeds.close_idle(Duration::ZERO);
+        assert_eq!(held(), [false, false]);
+        feeds.read(&seller.creator).await.unwrap();
+        assert_eq!(held(), [false, false, true]);
         world.database.cleanup().await;
     });
 }
