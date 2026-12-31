@@ -3354,6 +3354,7 @@ fn resolved_uncredited_usdt_transfer_cannot_be_replayed_on_orders_or_other_selle
 #[test]
 fn abandoned_or_btc_only_resolution_does_not_take_usdt_transfer_and_preserves_existing() {
     run(async |world| {
+        let _event_guard = lock_event_capture().await;
         let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let creator = &seller.creator;
         let account = Account::new(1);
@@ -3630,6 +3631,7 @@ fn disconnected_seller_reconnect_delivers_receipt_after_paid_manually_but_not_re
 fn bitkit_credit_of_resolved_transfer_on_another_order_goes_to_seller_for_decision() {
     for outcome in ["paid_manually", "refunded"] {
         run(async move |world| {
+            let _event_guard = lock_event_capture().await;
             let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
             let rail = BitkitRail::new(&world, &arbitrum);
             let mut bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
@@ -4210,6 +4212,11 @@ fn event_capture() -> &'static EventCapture {
     })
 }
 
+async fn lock_event_capture() -> tokio::sync::MutexGuard<'static, ()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    LOCK.lock().await
+}
+
 fn assert_safe_event_fields(event: &[(String, String)]) {
     let mut names: Vec<&str> = event.iter().map(|(key, _)| key.as_str()).collect();
     names.sort_unstable();
@@ -4219,6 +4226,7 @@ fn assert_safe_event_fields(event: &[(String, String)]) {
 #[test]
 fn refunded_order_never_starts_or_records_credit_while_paid_manually_still_does() {
     run(async |world| {
+        let _event_guard = lock_event_capture().await;
         let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let server_app = seller.app();
         let rail = BitkitRail::new(&world, &arbitrum);
@@ -4526,6 +4534,7 @@ fn refunded_order_never_starts_or_records_credit_while_paid_manually_still_does(
 #[test]
 fn replaced_bitcoin_payment_surfaces_receipted_taken_usdt_transfer() {
     run(async |world| {
+        let _event_guard = lock_event_capture().await;
         let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
         let rail = BitkitRail::new(&world, &arbitrum);
         let mut bitkit = world.sellers_bitkit_on(&mut seller, rail).await;
@@ -4590,6 +4599,226 @@ fn replaced_bitcoin_payment_surfaces_receipted_taken_usdt_transfer() {
             cancel(&world, &creator, order_b).await,
             StatusCode::CONFLICT
         );
+        world.database.cleanup().await;
+    });
+}
+
+#[test]
+fn early_refund_credited_later_blocks_other_seller_sharing_address() {
+    run(async |world| {
+        let _event_guard = lock_event_capture().await;
+        let (mut first, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+        let first_server_app = first.app();
+        let mut first_bitkit = world
+            .sellers_bitkit_on(&mut first, BitkitRail::new(&world, &arbitrum))
+            .await;
+        let mut second = world.seller("second", 1).await;
+        world.connect(&mut second).await;
+        buyer.allow(&second).await;
+        let mut second_bitkit = world
+            .sellers_bitkit_on(&mut second, BitkitRail::new(&world, &arbitrum))
+            .await;
+        let account = Account::new(1);
+
+        // Seller 1's order A receives a buyer proof and is resolved `refunded` before chain
+        // verification runs, so `usdt_transfers_taken` has no row yet.
+        let order_a = offer(&world, &orders, &first, &buyer, "early-refund-a").await;
+        let sent = transfer(
+            &arbitrum,
+            &mut buyer,
+            "early-refund-a",
+            &account,
+            PRICE,
+            now(),
+        )
+        .await;
+        report_transfer(&world, &mut buyer, &first, "early-refund-a", &account, sent).await;
+        world.setups.feeds.read(&first.creator).await.unwrap();
+        let (status, answer) = resolve_with(&world, &first.creator, order_a, "refunded").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(taken(&world).await, 0);
+
+        // Later the transfer is verified on chain and Seller 1's app credits order A. Order A
+        // stays unpaid, records `receipted_at`, and records `(transfer, Seller 1, A)` in
+        // `usdt_transfers_taken`.
+        look(&world, &arbitrum).await;
+        credit_in(&mut first_bitkit, "early-refund-a").await;
+        settle(&world, &orders, &arbitrum, &first.creator).await;
+        assert!(!seen(&world, &first.creator, order_a).await.paid);
+        assert_eq!(proof_of(&world, order_a).await, (false, false));
+        let receipted_a: Option<OffsetDateTime> = sqlx::query_scalar(
+            "SELECT receipted_at FROM outbox WHERE marketplace_preparation_id = $1",
+        )
+        .bind(order_a)
+        .fetch_one(world.database.pool())
+        .await
+        .unwrap();
+        assert!(receipted_a.is_some());
+
+        // Seller 2 sharing the same address receives a proof for the same transfer and credits B2
+        // in their app: B2 must remain unpaid and show no USDT transfer.
+        let order_b2 = offer(&world, &orders, &second, &buyer, "other-seller-b2").await;
+        report_transfer(
+            &world,
+            &mut buyer,
+            &second,
+            "other-seller-b2",
+            &account,
+            sent,
+        )
+        .await;
+        credit_in(&mut second_bitkit, "other-seller-b2").await;
+        settle(&world, &orders, &arbitrum, &second.creator).await;
+        assert_eq!(seen(&world, &second.creator, order_b2).await, nothing());
+        assert_eq!(proof_of(&world, order_b2).await, (false, false));
+
+        let taken_owner: Option<Uuid> = sqlx::query_scalar(
+            "SELECT outbox.marketplace_preparation_id
+             FROM usdt_transfers_taken taken
+             JOIN outbox ON outbox.id = taken.outbox_id",
+        )
+        .fetch_optional(world.database.pool())
+        .await
+        .unwrap()
+        .flatten();
+        assert_eq!(taken_owner, Some(order_a));
+
+        // A `paid_manually` order's receipt after a reconnect is unchanged.
+        let manual_id = offer(&world, &orders, &first, &buyer, "manual-after-refund").await;
+        let manual_tx = transfer(
+            &arbitrum,
+            &mut buyer,
+            "manual-after-refund",
+            &account,
+            PRICE,
+            now(),
+        )
+        .await;
+        report_transfer(
+            &world,
+            &mut buyer,
+            &first,
+            "manual-after-refund",
+            &account,
+            manual_tx,
+        )
+        .await;
+        world.setups.feeds.read(&first.creator).await.unwrap();
+        look(&world, &arbitrum).await;
+        first.remove(first_server_app).await;
+        world.setups.feeds.follow(&first.creator).await;
+        let (status, answer) =
+            resolve_with(&world, &first.creator, manual_id, "paid_manually").await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        world.connect_again(&mut first).await;
+        settle(&world, &orders, &arbitrum, &first.creator).await;
+        assert_eq!(
+            seen(&world, &first.creator, manual_id).await,
+            paid(PRICE, false)
+        );
+        assert_eq!(proof_of(&world, manual_id).await, (true, true));
+        assert!(
+            receipted(&mut buyer)
+                .await
+                .iter()
+                .any(|reference| reference == "manual-after-refund")
+        );
+
+        // Canceled + refunded orders settle at most once and stop being selected on subsequent
+        // `settle_credits` reads, both when `usdt_transfers_taken` starts empty and when it
+        // already has a `NULL outbox_id` row (whose `NULL` owner stays intact).
+        let requests = SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+        for (reference, preload_null_owner) in [
+            ("canceled-refund-no-row", false),
+            ("canceled-refund-null-row", true),
+        ] {
+            let order_id = offer(&world, &orders, &first, &buyer, reference).await;
+            let tx = transfer(&arbitrum, &mut buyer, reference, &account, PRICE, now()).await;
+            report_transfer(&world, &mut buyer, &first, reference, &account, tx).await;
+            world.setups.feeds.read(&first.creator).await.unwrap();
+            if preload_null_owner {
+                sqlx::query(
+                    "INSERT INTO usdt_transfers_taken (transfer_lookup_hash, creator_id, outbox_id)
+                     SELECT proof.transfer_lookup_hash, outbox.creator_id, NULL
+                     FROM usdt_proofs proof
+                     JOIN outbox ON outbox.id = proof.outbox_id
+                     WHERE outbox.marketplace_preparation_id = $1",
+                )
+                .bind(order_id)
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+            }
+            assert_eq!(
+                cancel(&world, &first.creator, order_id).await,
+                StatusCode::OK,
+                "{reference}"
+            );
+            let (status, answer) = resolve_with(&world, &first.creator, order_id, "refunded").await;
+            assert_eq!(status, StatusCode::OK, "{reference}: {answer}");
+
+            let (outbox_id, req_hash, transfer_hash): (Uuid, Vec<u8>, Vec<u8>) = sqlx::query_as(
+                "SELECT outbox.id, outbox.request_hash, proof.transfer_lookup_hash
+                 FROM outbox
+                 JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
+                 WHERE outbox.marketplace_preparation_id = $1",
+            )
+            .bind(order_id)
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            let req_hash: [u8; 32] = req_hash.try_into().unwrap();
+
+            requests
+                .settle_credits(&first.creator, &[(req_hash, true)])
+                .await
+                .unwrap();
+
+            let receipted_at: Option<OffsetDateTime> =
+                sqlx::query_scalar("SELECT receipted_at FROM outbox WHERE id = $1")
+                    .bind(outbox_id)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+            assert!(receipted_at.is_some(), "{reference}");
+            assert_eq!(
+                proof_of(&world, order_id).await,
+                (false, false),
+                "{reference}"
+            );
+
+            let stored_owner: Option<Uuid> = sqlx::query_scalar(
+                "SELECT outbox_id FROM usdt_transfers_taken WHERE transfer_lookup_hash = $1",
+            )
+            .bind(&transfer_hash)
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            if preload_null_owner {
+                assert_eq!(stored_owner, None, "{reference}");
+            } else {
+                assert_eq!(stored_owner, Some(outbox_id), "{reference}");
+            }
+
+            // Hold the settlement row lock so a repeat `settle_credits` call blocks if it selects
+            // this order again.
+            let mut held = world.database.pool().begin().await.unwrap();
+            sqlx::query(
+                "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
+            )
+            .bind(order_id)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                requests.settle_credits(&first.creator, &[(req_hash, true)]),
+            )
+            .await
+            .expect("repeat settle_credits must skip canceled refunded order")
+            .unwrap();
+            held.rollback().await.unwrap();
+        }
         world.database.cleanup().await;
     });
 }

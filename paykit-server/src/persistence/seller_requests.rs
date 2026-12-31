@@ -1366,7 +1366,7 @@ impl SellerRequests {
                                   OR outbox.owed = 'receipt'
                                   OR NOT ({blocked}))
                         ELSE settled.credited AND NOT ({lost}) AND (
-                            NOT EXISTS (
+                            NOT ({blocked}) AND NOT EXISTS (
                                 SELECT 1 FROM usdt_transfers_taken taken
                                 WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
                                   AND taken.outbox_id IS NOT NULL
@@ -1437,6 +1437,10 @@ impl SellerRequests {
                 .map_err(unavailable)?
                 .rows_affected()
                     > 0;
+                if own_refunded {
+                    StoredProof::take_transfer_if_unused(tx, &transfer, creator_id, id, false)
+                        .await?;
+                }
                 let newly_receipted = sqlx::query(
                     "UPDATE outbox
                      SET receipted_at = NOW(),

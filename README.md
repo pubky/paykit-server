@@ -304,11 +304,7 @@ small, and otherwise one of:
   [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
-The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled,
-unless the seller's app still issued a receipt for this order with a transfer recorded for another
-resolved order of the same seller — then this order stays unpaid, cannot be canceled, and shows the
-transfer without `payment_address` so the seller can decide on it (unless an active timely Bitcoin
-payment covers it).
+The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
 That is so if:
 
 - Paykit has credited the transfer to something else, here or in another app of the seller;
@@ -321,6 +317,11 @@ That is so if:
 - the server saw it for an order or an invoice on Paykit v0.1;
 - the buyer reported it for several orders and it pays none of them: only the first one that the
   server found it for shows it.
+
+One exception: if the seller's app still issued a receipt for this order with a transfer recorded
+for another resolved order of the same seller, this order stays unpaid, cannot be canceled, and
+shows the transfer without `payment_address` so the seller can decide on it (unless an active
+timely Bitcoin payment covers it).
 
 Paykit doesn't say what it has credited a transfer to. So if only another order of the seller got that
 answer, every order that the transfer could have paid shows it, also after a cancellation: it can be
