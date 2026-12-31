@@ -103,6 +103,10 @@ impl StoredProof {
 
     /// Locks this transfer, named by its hash, and every proof that names it, also those of other
     /// sellers with the same address: it pays only one of them. An order is locked before its transfer.
+    ///
+    /// Uses `FOR NO KEY UPDATE` so transfer locking stays mutually exclusive with proof updates
+    /// while remaining compatible with `FOR KEY SHARE` foreign-key checks from `usdt_transfers_taken`
+    /// and `usdt_resolved_claims` when an order's proof has moved to a different transfer.
     pub(super) async fn lock_transfer(
         tx: &mut Transaction<'_, Postgres>,
         transfer: &[u8],
@@ -111,7 +115,7 @@ impl StoredProof {
             // One that no proof here names yet has no row to lock.
             "SELECT pg_advisory_xact_lock(HASHTEXTEXTENDED(ENCODE($1, 'hex'), 0))",
             "SELECT 1 FROM usdt_proofs WHERE transfer_lookup_hash = $1
-             ORDER BY outbox_id FOR UPDATE",
+             ORDER BY outbox_id FOR NO KEY UPDATE",
         ] {
             sqlx::query(lock)
                 .bind(transfer)
@@ -225,8 +229,8 @@ impl StoredProof {
             .bind(transfer)
             .execute(&mut **tx)
             .await
-            .map(|_| ())
-            .map_err(|_| PersistenceError::Unavailable)
+            .map_err(|_| PersistenceError::Unavailable)?;
+        Self::clear_resolved_claims(tx, transfer).await
     }
 
     /// Records that a resolved Marketplace order has consumed this verified uncredited transfer,
@@ -234,10 +238,11 @@ impl StoredProof {
     /// `outbox_id` recorded for another app or seller).
     ///
     /// When newly recorded, no other order `pays` with this transfer any more, including one whose
-    /// credit has not yet checked [`UsdtOrders::paid_at`]. When `keep_own_pays` is `false` (for
-    /// example on `refunded`), `order`'s own `pays` flag is cleared as well; when `true` (on
-    /// `paid_manually`), `order`'s own proof stays eligible to deliver the buyer's receipt once a
-    /// disconnected seller reconnects.
+    /// credit has not yet checked [`UsdtOrders::paid_at`], and all deferred resolved-order claims
+    /// for this transfer are cleared. When `keep_own_pays` is `false` (for example on `refunded`),
+    /// `order`'s own `pays` flag is cleared as well; when `true` (on `paid_manually`), `order`'s
+    /// own proof stays eligible to deliver the buyer's receipt once a disconnected seller
+    /// reconnects.
     ///
     /// The transfer is locked by [`Self::lock_transfer`].
     pub(super) async fn take_transfer_if_unused(
@@ -258,6 +263,7 @@ impl StoredProof {
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        Self::clear_resolved_claims(tx, transfer).await?;
         if inserted.rows_affected() == 0 {
             let own: Option<bool> = sqlx::query_scalar(
                 "SELECT (outbox_id = $2) IS TRUE FROM usdt_transfers_taken
@@ -276,8 +282,9 @@ impl StoredProof {
         }
         if keep_own_pays {
             sqlx::query(
-                "UPDATE usdt_proofs SET pays = FALSE
-                 WHERE transfer_lookup_hash = $1 AND outbox_id <> $2",
+                "UPDATE usdt_proofs
+                 SET pays = CASE WHEN outbox_id = $2 THEN pays ELSE FALSE END
+                 WHERE transfer_lookup_hash = $1",
             )
             .bind(transfer)
             .bind(order)
@@ -292,6 +299,148 @@ impl StoredProof {
                 .map_err(|_| PersistenceError::Unavailable)?;
         }
         Ok(TakeTransferOutcome::Inserted)
+    }
+
+    /// Clears any deferred resolved-order claims for `transfer` once another order or seller has
+    /// credited or taken it.
+    ///
+    /// The transfer is locked by [`Self::lock_transfer`].
+    pub(super) async fn clear_resolved_claims(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+    ) -> Result<(), PersistenceError> {
+        sqlx::query("DELETE FROM usdt_resolved_claims WHERE transfer_lookup_hash = $1")
+            .bind(transfer)
+            .execute(&mut **tx)
+            .await
+            .map(|_| ())
+            .map_err(|_| PersistenceError::Unavailable)
+    }
+
+    /// Whether another proof or taken-transfer record currently blocks recording a resolved order's
+    /// claim for `transfer`.
+    ///
+    /// Refusals block only other sellers sharing the address: a same-seller refusal may still
+    /// turn out to have been credited later, in which case `set_credit` surfaces it to the seller
+    /// to decide rather than marking the order paid automatically.
+    ///
+    /// The transfer is locked by [`Self::lock_transfer`].
+    pub(super) async fn claim_state_for_other(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+        outbox_id: Uuid,
+        creator_id: Uuid,
+    ) -> Result<TransferClaimState, PersistenceError> {
+        let (already_taken, blocked_elsewhere, same_seller_crediting): (bool, bool, bool) =
+            sqlx::query_as(
+                "SELECT EXISTS (
+                            SELECT 1 FROM usdt_transfers_taken taken
+                            WHERE taken.transfer_lookup_hash = $1
+                        ),
+                        COALESCE(BOOL_OR(
+                            other.credited OR other.credited_elsewhere
+                            OR (theirs.creator_id <> $3 AND (other.crediting OR other.refusals > 0))
+                        ), FALSE),
+                        COALESCE(BOOL_OR(
+                            theirs.creator_id = $3 AND other.crediting
+                        ), FALSE)
+                 FROM usdt_proofs other
+                 JOIN outbox theirs ON theirs.id = other.outbox_id
+                 WHERE other.transfer_lookup_hash = $1
+                   AND other.outbox_id <> $2",
+            )
+            .bind(transfer)
+            .bind(outbox_id)
+            .bind(creator_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        Ok(TransferClaimState {
+            already_taken,
+            blocked_elsewhere,
+            same_seller_crediting,
+        })
+    }
+
+    /// After an in-flight credit attempt ends without crediting the order, records `transfer` for
+    /// the earliest active Marketplace order of the same seller that recorded a deferred claim in
+    /// `usdt_resolved_claims` while that credit was under way.
+    ///
+    /// The caller holds `creators FOR KEY SHARE` (acquired before order/outbox/transfer locks) and
+    /// [`Self::lock_transfer`], and has already cleared `crediting = FALSE` on the ended attempt.
+    pub(super) async fn claim_transfer_for_resolved_order(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+        creator_id: Uuid,
+    ) -> Result<(), PersistenceError> {
+        let candidate: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT claim.outbox_id, preparation.business_outcome
+             FROM usdt_resolved_claims claim
+             JOIN outbox ON outbox.id = claim.outbox_id
+             JOIN usdt_proofs proof ON proof.outbox_id = claim.outbox_id
+             JOIN marketplace_payment_preparations preparation
+               ON preparation.id = outbox.marketplace_preparation_id
+             WHERE claim.transfer_lookup_hash = $1
+               AND claim.creator_id = $2
+               AND outbox.creator_id = $2
+               AND outbox.intent_kind = 'payment_request_proposal'
+               AND preparation.state = 'active'
+               AND preparation.business_outcome IN ('paid_manually', 'refunded')
+               AND NOT (
+                   proof.transfer_lookup_hash = $1
+                   AND (proof.credited OR proof.credited_elsewhere OR proof.crediting)
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM usdt_transfers_taken taken
+                   WHERE taken.transfer_lookup_hash = $1
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM usdt_proofs other
+                   JOIN outbox theirs ON theirs.id = other.outbox_id
+                   WHERE other.transfer_lookup_hash = $1
+                     AND other.outbox_id <> claim.outbox_id
+                     AND (
+                         other.credited
+                         OR other.credited_elsewhere
+                         OR other.crediting
+                         OR (theirs.creator_id <> $2 AND other.refusals > 0)
+                     )
+               )
+             ORDER BY claim.resolved_at, claim.outbox_id
+             LIMIT 1",
+        )
+        .bind(transfer)
+        .bind(creator_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        let Some((outbox_id, business_outcome)) = candidate else {
+            return Ok(());
+        };
+        Self::take_transfer_if_unused(
+            tx,
+            transfer,
+            creator_id,
+            outbox_id,
+            business_outcome == "paid_manually",
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+/// Whether another proof or taken-transfer record currently blocks recording a resolved order's
+/// claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TransferClaimState {
+    pub(super) already_taken: bool,
+    pub(super) blocked_elsewhere: bool,
+    pub(super) same_seller_crediting: bool,
+}
+
+impl TransferClaimState {
+    pub(super) const fn already_claimed(self) -> bool {
+        self.blocked_elsewhere || self.same_seller_crediting
     }
 }
 

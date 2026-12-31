@@ -6,8 +6,9 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, HOUR, Orders, Payment, ask, end_payment_at, invoices, lock, locks_usdt_order,
-    locks_usdt_order_v2, market, now, pass_pause, pay_with, receipted, resolve_with, usdt_order,
+    AMOUNT, HOUR, Orders, Payment, ask, damage_record, end_payment_at, invoices, lock,
+    locks_usdt_order, locks_usdt_order_v2, market, now, pass_pause, pay_with, receipted,
+    repair_record, resolve_with, usdt_order,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
@@ -18,7 +19,7 @@ use paykit_server::{
     },
     persistence::PaymentDrainStore,
 };
-use sellers::{Buyer, SellerWallet, World, run};
+use sellers::{Buyer, SellerWallet, World, as_time_passes, run, until_held_back};
 use serde_json::Value;
 use time::OffsetDateTime;
 use usdt::{
@@ -880,6 +881,122 @@ fn bitkit_credit_of_resolved_marketplace_transfer_does_not_pay_lock_invoice() {
                 "{outcome}"
             );
             assert_eq!(shop.drain(&world).await, (0, 1), "{outcome}");
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn resolved_order_blocks_lock_invoice_after_concurrent_credit_fails() {
+    for (failure, outcome) in [
+        ("cancel_crediting", "paid_manually"),
+        ("cancel_crediting", "refunded"),
+        ("refusal", "refunded"),
+    ] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            let creator = shop.creator.creator.clone();
+
+            let damaged = if failure == "refusal" {
+                usdt_order(&world, &creator, &shop.reader, "damaged").await;
+                shop.orders.send(&creator).await.unwrap();
+                Some(damage_record(&world, &creator).await)
+            } else {
+                None
+            };
+
+            let order_b = usdt_order(&world, &creator, &shop.reader, "concurrent-b").await;
+            let order_a = usdt_order(&world, &creator, &shop.reader, "concurrent-a").await;
+            shop.orders.send(&creator).await.unwrap();
+            let sent = shop.transfer("concurrent-b", PRICE, now()).await;
+            shop.report(&world, "concurrent-b", sent).await;
+            shop.look(&world).await;
+            shop.report(&world, "concurrent-a", sent).await;
+            shop.look(&world).await;
+
+            sqlx::query(
+                "UPDATE outbox SET next_attempt_at = NOW() + INTERVAL '1 hour'
+                 WHERE marketplace_preparation_id = $1",
+            )
+            .bind(order_a)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+
+            if failure == "refusal" {
+                world.dispatch.hold_back_next("GET", "/records/");
+                let resolve_mid_credit = async {
+                    until_held_back(&world).await;
+                    let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
+                    assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
+                    world.dispatch.let_go();
+                };
+                let (given, ()) = tokio::join!(shop.orders.give(&creator), resolve_mid_credit);
+                given.unwrap();
+                repair_record(&world, &creator, damaged.unwrap()).await;
+            } else {
+                world.dispatch.unreachable("GET", "/records/");
+                let _ = as_time_passes(&world, shop.orders.give(&creator)).await;
+                assert_eq!(world.dispatch.faults_left(), 0, "{failure}/{outcome}");
+                let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
+                assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
+
+                let app = shop.creator.app();
+                shop.creator.remove(app).await;
+                world.setups.feeds.follow(&creator).await;
+                assert_eq!(
+                    ask(&world, &creator, order_b, "cancel").await.0,
+                    StatusCode::OK,
+                    "{failure}/{outcome}"
+                );
+                let taken_owner: Option<uuid::Uuid> = sqlx::query_scalar(
+                    "SELECT outbox.marketplace_preparation_id
+                     FROM usdt_transfers_taken taken
+                     JOIN outbox ON outbox.id = taken.outbox_id",
+                )
+                .fetch_optional(world.database.pool())
+                .await
+                .unwrap()
+                .flatten();
+                assert_eq!(taken_owner, Some(order_a), "{failure}/{outcome}");
+                world.connect_again(&mut shop.creator).await;
+            }
+
+            shop.ask_v2(&world, FIRST).await;
+            shop.report(&world, FIRST, sent).await;
+            shop.look(&world).await;
+            pass_pause(&world).await;
+            shop.credit().await;
+
+            assert_eq!(
+                shop.told(&world, FIRST).await,
+                NOT_PAID,
+                "{failure}/{outcome}"
+            );
+            assert_eq!(shop.drain(&world).await, (1, 0), "{failure}/{outcome}");
+            assert!(
+                !seen(&world, &creator, order_b).await.paid,
+                "{failure}/{outcome}"
+            );
+            if outcome == "refunded" {
+                assert!(!seen(&world, &creator, order_a).await.paid, "{failure}");
+                assert!(receipted(&mut shop.reader).await.is_empty(), "{failure}");
+            } else {
+                assert!(seen(&world, &creator, order_a).await.paid, "{failure}");
+                assert_eq!(
+                    receipted(&mut shop.reader).await,
+                    ["concurrent-a"],
+                    "{failure}"
+                );
+            }
+
+            end_payment(&world).await;
+            assert_eq!(
+                shop.told(&world, FIRST).await,
+                expired(Some((true, true, false))),
+                "{failure}/{outcome}"
+            );
+            assert_eq!(shop.drain(&world).await, (0, 1), "{failure}/{outcome}");
             world.database.cleanup().await;
         });
     }

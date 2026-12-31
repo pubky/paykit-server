@@ -34,9 +34,6 @@ struct DueProof {
 
 #[derive(sqlx::FromRow)]
 struct ResolvedProofRow {
-    outbox_id: Uuid,
-    creator_id: Uuid,
-    transfer_lookup_hash: Vec<u8>,
     proof_envelope: Vec<u8>,
     credited: bool,
     credited_elsewhere: bool,
@@ -268,7 +265,7 @@ impl MarketplacePreparationStore {
     /// a Locks invoice, or another seller sharing the address.
     ///
     /// Follows canonical lock order: preparation (held by caller) -> `marketplace_settlements` ->
-    /// `outbox` -> `StoredProof::lock_transfer` -> `usdt_transfers_taken`.
+    /// `outbox` -> `StoredProof::lock_transfer` -> `usdt_transfers_taken` / `usdt_resolved_claims`.
     pub(super) async fn consume_resolved_usdt_proof(
         &self,
         tx: &mut Transaction<'_, Postgres>,
@@ -286,18 +283,31 @@ impl MarketplacePreparationStore {
         if settlement_present.is_none() {
             return Err(PersistenceError::CorruptOrMissing);
         }
-        let waits = proof_waits("proof", "outbox");
-        let proof_row: Option<ResolvedProofRow> = sqlx::query_as(&format!(
-            "SELECT proof.outbox_id, outbox.creator_id, proof.transfer_lookup_hash,
-                    proof.proof_envelope, proof.credited, proof.credited_elsewhere,
-                    {waits} AS waits
+        let locked_proof: Option<(Uuid, Uuid, Vec<u8>)> = sqlx::query_as(
+            "SELECT proof.outbox_id, outbox.creator_id, proof.transfer_lookup_hash
              FROM outbox
              JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
              WHERE outbox.marketplace_preparation_id = $1
                AND outbox.intent_kind = 'payment_request_proposal'
-             FOR UPDATE OF outbox"
-        ))
+             FOR UPDATE OF outbox",
+        )
         .bind(preparation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some((outbox_id, creator_id, transfer_lookup_hash)) = locked_proof else {
+            return Ok(());
+        };
+        StoredProof::lock_transfer(tx, &transfer_lookup_hash).await?;
+        let waits = proof_waits("proof", "outbox");
+        let proof_row: Option<ResolvedProofRow> = sqlx::query_as(&format!(
+            "SELECT proof.proof_envelope, proof.credited, proof.credited_elsewhere,
+                    {waits} AS waits
+             FROM usdt_proofs proof
+             JOIN outbox ON outbox.id = proof.outbox_id
+             WHERE proof.outbox_id = $1"
+        ))
+        .bind(outbox_id)
         .fetch_optional(&mut **tx)
         .await
         .map_err(unavailable)?;
@@ -307,10 +317,9 @@ impl MarketplacePreparationStore {
         if proof_row.credited || proof_row.credited_elsewhere {
             return Ok(());
         }
-        StoredProof::lock_transfer(tx, &proof_row.transfer_lookup_hash).await?;
         if outcome == MarketplaceResolutionOutcome::Refunded {
             sqlx::query("UPDATE usdt_proofs SET pays = FALSE WHERE outbox_id = $1")
-                .bind(proof_row.outbox_id)
+                .bind(outbox_id)
                 .execute(&mut **tx)
                 .await
                 .map_err(unavailable)?;
@@ -318,9 +327,9 @@ impl MarketplacePreparationStore {
         let proof = StoredProof::open(
             &self.crypto,
             creator_hash,
-            proof_row.outbox_id,
+            outbox_id,
             proof_row.proof_envelope,
-            &proof_row.transfer_lookup_hash,
+            &transfer_lookup_hash,
         )?;
         if proof.transfer.is_none() || !proof.found_first && !proof_row.waits {
             return Ok(());
@@ -328,23 +337,27 @@ impl MarketplacePreparationStore {
         if self.seen_on_v01(tx, &proof.signed).await? {
             return Ok(());
         }
-        let already_claimed: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                 SELECT 1 FROM usdt_proofs other
-                 JOIN outbox theirs ON theirs.id = other.outbox_id
-                 WHERE other.transfer_lookup_hash = $1
-                   AND other.outbox_id <> $2
-                   AND (other.credited OR other.credited_elsewhere OR other.crediting
-                        OR (theirs.creator_id <> $3 AND other.refusals > 0))
-             )",
-        )
-        .bind(&proof_row.transfer_lookup_hash)
-        .bind(proof_row.outbox_id)
-        .bind(proof_row.creator_id)
-        .fetch_one(&mut **tx)
-        .await
-        .map_err(unavailable)?;
-        if already_claimed {
+        let claim =
+            StoredProof::claim_state_for_other(tx, &transfer_lookup_hash, outbox_id, creator_id)
+                .await?;
+        if claim.already_claimed() {
+            if !claim.blocked_elsewhere && !claim.already_taken && claim.same_seller_crediting {
+                sqlx::query(
+                    "INSERT INTO usdt_resolved_claims
+                         (transfer_lookup_hash, outbox_id, creator_id, resolved_at)
+                     SELECT $1, $2, $3, preparation.resolved_at
+                     FROM marketplace_payment_preparations preparation
+                     WHERE preparation.id = $4
+                     ON CONFLICT (transfer_lookup_hash, outbox_id) DO NOTHING",
+                )
+                .bind(&transfer_lookup_hash)
+                .bind(outbox_id)
+                .bind(creator_id)
+                .bind(preparation_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+            }
             tracing::warn!(
                 event = "resolved_usdt_transfer_already_claimed",
                 "A resolved order's USDT transfer is already claimed by another order"
@@ -353,9 +366,9 @@ impl MarketplacePreparationStore {
         }
         if StoredProof::take_transfer_if_unused(
             tx,
-            &proof_row.transfer_lookup_hash,
-            proof_row.creator_id,
-            proof_row.outbox_id,
+            &transfer_lookup_hash,
+            creator_id,
+            outbox_id,
             outcome == MarketplaceResolutionOutcome::PaidManually,
         )
         .await?
