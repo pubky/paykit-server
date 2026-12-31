@@ -316,6 +316,10 @@ impl MarketplaceResolutionOutcome {
             Self::Abandoned => "abandoned",
         }
     }
+
+    pub(crate) fn consumes_usdt_transfer(self) -> bool {
+        matches!(self, Self::PaidManually | Self::Refunded)
+    }
 }
 
 /// Secret-free stored Marketplace resolution response.
@@ -1609,7 +1613,9 @@ impl MarketplacePreparationStore {
         Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)))
     }
 
-    /// Records one immutable business outcome without changing protocol or payment facts.
+    /// Records one immutable business outcome. For active orders resolved as `paid_manually` or
+    /// `refunded`, consumes any verified uncredited USDT transfer on the order so it cannot be
+    /// replayed elsewhere.
     pub async fn resolve(
         &self,
         creator: &CreatorPubky,
@@ -1672,6 +1678,10 @@ impl MarketplacePreparationStore {
         .map_err(|_| PersistenceError::Unavailable)?;
         if updated.rows_affected() != 1 {
             return Err(PersistenceError::CorruptOrMissing.into());
+        }
+        if row.state == "active" && outcome.consumes_usdt_transfer() {
+            self.consume_resolved_usdt_proof(&mut tx, creator_hash, row.id, outcome)
+                .await?;
         }
         tx.commit()
             .await
@@ -2924,5 +2934,12 @@ mod tests {
             PreparationEnvelope::decode(&[]).err(),
             Some(PersistenceError::CorruptOrMissing)
         );
+    }
+
+    #[test]
+    fn resolution_outcome_consumes_usdt_transfer_only_for_paid_manually_and_refunded() {
+        assert!(MarketplaceResolutionOutcome::PaidManually.consumes_usdt_transfer());
+        assert!(MarketplaceResolutionOutcome::Refunded.consumes_usdt_transfer());
+        assert!(!MarketplaceResolutionOutcome::Abandoned.consumes_usdt_transfer());
     }
 }

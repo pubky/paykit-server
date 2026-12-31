@@ -355,6 +355,31 @@ pub async fn ask(
     (status, serde_json::from_slice(&answer).unwrap())
 }
 
+/// Resolves a Marketplace order with an explicit business outcome.
+pub async fn resolve_with(
+    world: &World,
+    creator: &CreatorPubky,
+    id: Uuid,
+    outcome: &str,
+) -> (StatusCode, Value) {
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let store = Arc::new(shop(world));
+    let lifecycle = MarketplaceLifecycleService::new(Arc::clone(&store) as _);
+    let router = marketplace_lifecycle_router(Arc::new(lifecycle))
+        .merge(marketplace_status_router(Arc::new(
+            MarketplaceStatusService::new(store),
+        )))
+        .layer(Extension(signed_auth(&key)));
+    let path = "/marketplace/payment-requests/resolve";
+    let body = serde_json::json!({
+        "creator": creator.to_string(),
+        "invoice_id": id,
+        "outcome": outcome,
+    });
+    let (status, answer) = post(&router, &key, path, body).await;
+    (status, serde_json::from_slice(&answer).unwrap())
+}
+
 /// The states of an order's request and payment, as the Shop sees them.
 pub async fn shop_status(world: &World, creator: &CreatorPubky, id: Uuid) -> [Value; 2] {
     let (status, answer) = ask(world, creator, id, "status").await;

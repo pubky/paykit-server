@@ -196,6 +196,58 @@ impl StoredProof {
             .map(|_| ())
             .map_err(|_| PersistenceError::Unavailable)
     }
+
+    /// Records that a resolved Marketplace order has consumed this verified uncredited transfer,
+    /// without overwriting an existing `usdt_transfers_taken` row (including one with a `NULL`
+    /// `outbox_id` recorded for another app or seller).
+    ///
+    /// When newly recorded, no other order `pays` with this transfer any more, including one whose
+    /// credit has not yet checked [`UsdtOrders::paid_at`]. When `keep_own_pays` is `false` (for
+    /// example on `refunded`), `order`'s own `pays` flag is cleared as well; when `true` (on
+    /// `paid_manually`), `order`'s own proof stays eligible to deliver the buyer's receipt once a
+    /// disconnected seller reconnects.
+    ///
+    /// The transfer is locked by [`Self::lock_transfer`].
+    pub(super) async fn take_transfer_if_unused(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+        creator_id: Uuid,
+        order: Uuid,
+        keep_own_pays: bool,
+    ) -> Result<bool, PersistenceError> {
+        let inserted = sqlx::query(
+            "INSERT INTO usdt_transfers_taken (transfer_lookup_hash, creator_id, outbox_id)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (transfer_lookup_hash) DO NOTHING",
+        )
+        .bind(transfer)
+        .bind(creator_id)
+        .bind(order)
+        .execute(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if inserted.rows_affected() == 0 {
+            return Ok(false);
+        }
+        if keep_own_pays {
+            sqlx::query(
+                "UPDATE usdt_proofs SET pays = FALSE
+                 WHERE transfer_lookup_hash = $1 AND outbox_id <> $2",
+            )
+            .bind(transfer)
+            .bind(order)
+            .execute(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        } else {
+            sqlx::query("UPDATE usdt_proofs SET pays = FALSE WHERE transfer_lookup_hash = $1")
+                .bind(transfer)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+        }
+        Ok(true)
+    }
 }
 
 /// The condition of [`StoredProof::paid_another_seller`] in a query, for this `transfer` and `creator`.
