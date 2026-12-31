@@ -887,6 +887,147 @@ fn bitkit_credit_of_resolved_marketplace_transfer_does_not_pay_lock_invoice() {
 }
 
 #[test]
+fn resolved_order_claims_transfer_when_concurrent_lock_invoice_credit_fails() {
+    for (failure, outcome) in [
+        ("refusal", "refunded"),
+        ("outage", "refunded"),
+        ("outage", "paid_manually"),
+    ] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            let creator = shop.creator.creator.clone();
+
+            let damaged = if failure == "refusal" {
+                usdt_order(&world, &creator, &shop.reader, "damaged").await;
+                shop.orders.send(&creator).await.unwrap();
+                Some(damage_record(&world, &creator).await)
+            } else {
+                None
+            };
+
+            // Locks invoice FIRST reports the transfer first and starts crediting while waiting
+            // Marketplace order A names the same transfer.
+            shop.ask_v2(&world, FIRST).await;
+            let order_a = usdt_order(&world, &creator, &shop.reader, "concurrent-a").await;
+            shop.orders.send(&creator).await.unwrap();
+            let sent = shop.transfer(FIRST, PRICE, now()).await;
+            shop.report(&world, FIRST, sent).await;
+            shop.look(&world).await;
+            shop.report(&world, "concurrent-a", sent).await;
+            shop.look(&world).await;
+
+            sqlx::query(
+                "UPDATE outbox SET next_attempt_at = NOW() + INTERVAL '1 hour'
+                 WHERE marketplace_preparation_id = $1",
+            )
+            .bind(order_a)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+
+            let assert_claim_deferred = async {
+                let crediting: bool = sqlx::query_scalar(
+                    "SELECT proof.crediting
+                     FROM usdt_proofs proof
+                     JOIN outbox ON outbox.id = proof.outbox_id
+                     WHERE outbox.invoice_id IS NOT NULL",
+                )
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+                assert!(crediting, "{failure}/{outcome}");
+                let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
+                assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
+                let taken_count: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM usdt_transfers_taken")
+                        .fetch_one(world.database.pool())
+                        .await
+                        .unwrap();
+                assert_eq!(taken_count, 0, "{failure}/{outcome}");
+                let has_claim: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM usdt_resolved_claims claim
+                         JOIN outbox ON outbox.id = claim.outbox_id
+                         WHERE outbox.marketplace_preparation_id = $1
+                     )",
+                )
+                .bind(order_a)
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+                assert!(has_claim, "{failure}/{outcome}");
+            };
+
+            if failure == "refusal" {
+                world.dispatch.hold_back_next("GET", "/records/");
+                let resolve_mid_credit = async {
+                    until_held_back(&world).await;
+                    assert_claim_deferred.await;
+                    world.dispatch.let_go();
+                };
+                let (given, ()) = tokio::join!(shop.orders.give(&creator), resolve_mid_credit);
+                given.unwrap();
+                repair_record(&world, &creator, damaged.unwrap()).await;
+                pass_pause(&world).await;
+                shop.credit().await;
+            } else {
+                world.dispatch.unreachable("GET", "/records/");
+                let _ = as_time_passes(&world, shop.orders.give(&creator)).await;
+                assert_eq!(world.dispatch.faults_left(), 0, "{failure}/{outcome}");
+                assert_claim_deferred.await;
+                as_time_passes(&world, shop.orders.read(&creator)).await;
+                pass_pause(&world).await;
+                shop.credit().await;
+            }
+
+            let pending_claims: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM usdt_resolved_claims")
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(pending_claims, 0, "{failure}/{outcome}");
+            let taken_owner: Option<uuid::Uuid> = sqlx::query_scalar(
+                "SELECT outbox.marketplace_preparation_id
+                 FROM usdt_transfers_taken taken
+                 JOIN outbox ON outbox.id = taken.outbox_id",
+            )
+            .fetch_optional(world.database.pool())
+            .await
+            .unwrap()
+            .flatten();
+            assert_eq!(taken_owner, Some(order_a), "{failure}/{outcome}");
+
+            assert_eq!(
+                shop.told(&world, FIRST).await,
+                NOT_PAID,
+                "{failure}/{outcome}"
+            );
+            assert_eq!(shop.drain(&world).await, (1, 0), "{failure}/{outcome}");
+            if outcome == "refunded" {
+                assert!(!seen(&world, &creator, order_a).await.paid, "{failure}");
+                assert!(receipted(&mut shop.reader).await.is_empty(), "{failure}");
+            } else {
+                assert!(seen(&world, &creator, order_a).await.paid, "{failure}");
+                assert_eq!(
+                    receipted(&mut shop.reader).await,
+                    ["concurrent-a"],
+                    "{failure}"
+                );
+            }
+
+            end_payment(&world).await;
+            assert_eq!(
+                shop.told(&world, FIRST).await,
+                expired(Some((true, true, false))),
+                "{failure}/{outcome}"
+            );
+            assert_eq!(shop.drain(&world).await, (0, 1), "{failure}/{outcome}");
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
 fn resolved_order_blocks_lock_invoice_after_concurrent_credit_fails() {
     for (failure, outcome) in [
         ("cancel_crediting", "paid_manually"),
@@ -927,8 +1068,37 @@ fn resolved_order_blocks_lock_invoice_after_concurrent_credit_fails() {
                 world.dispatch.hold_back_next("GET", "/records/");
                 let resolve_mid_credit = async {
                     until_held_back(&world).await;
+                    let crediting: bool = sqlx::query_scalar(
+                        "SELECT proof.crediting
+                         FROM usdt_proofs proof
+                         JOIN outbox ON outbox.id = proof.outbox_id
+                         WHERE outbox.marketplace_preparation_id = $1",
+                    )
+                    .bind(order_b)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    assert!(crediting, "{failure}/{outcome}");
                     let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
                     assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
+                    let taken_count: i64 =
+                        sqlx::query_scalar("SELECT COUNT(*) FROM usdt_transfers_taken")
+                            .fetch_one(world.database.pool())
+                            .await
+                            .unwrap();
+                    assert_eq!(taken_count, 0, "{failure}/{outcome}");
+                    let has_claim: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM usdt_resolved_claims claim
+                             JOIN outbox ON outbox.id = claim.outbox_id
+                             WHERE outbox.marketplace_preparation_id = $1
+                         )",
+                    )
+                    .bind(order_a)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    assert!(has_claim, "{failure}/{outcome}");
                     world.dispatch.let_go();
                 };
                 let (given, ()) = tokio::join!(shop.orders.give(&creator), resolve_mid_credit);

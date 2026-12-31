@@ -4952,6 +4952,7 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
         ("outage", "refunded"),
         ("lost_answer", "refunded"),
         ("cancel_crediting", "refunded"),
+        ("app_removed_before_resolve", "refunded"),
         ("replaced_crediting", "refunded"),
         ("replaced_resolved_proof", "refunded"),
         ("permanent_non_credit", "refunded"),
@@ -4959,6 +4960,7 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
         ("outage", "paid_manually"),
         ("lost_answer", "paid_manually"),
         ("cancel_crediting", "paid_manually"),
+        ("app_removed_before_resolve", "paid_manually"),
         ("replaced_crediting", "paid_manually"),
         ("replaced_resolved_proof", "paid_manually"),
     ] {
@@ -5091,15 +5093,23 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
                     "{failure}/{outcome}"
                 );
 
+                if failure == "app_removed_before_resolve" {
+                    let app = seller.app();
+                    seller.remove(app).await;
+                    world.setups.feeds.follow(&creator).await;
+                }
+
                 let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
                 assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
                 assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
                 check_deferred_claim(order_a).await;
 
-                if failure == "cancel_crediting" {
-                    let app = seller.app();
-                    seller.remove(app).await;
-                    world.setups.feeds.follow(&creator).await;
+                if matches!(failure, "cancel_crediting" | "app_removed_before_resolve") {
+                    if failure == "cancel_crediting" {
+                        let app = seller.app();
+                        seller.remove(app).await;
+                        world.setups.feeds.follow(&creator).await;
+                    }
                     assert_eq!(
                         cancel(&world, &creator, order_b).await,
                         StatusCode::OK,
@@ -5162,8 +5172,10 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
                     pass_pause(&world).await;
                 } else if failure == "replaced_resolved_proof" {
                     // Another app reports a different credited transfer for resolved order A while
-                    // B is still crediting `sent`. Replacing A's own proof must preserve A's
-                    // deferred claim on `sent` so B's subsequent outage settlement still claims it.
+                    // B is still crediting `sent`. For `refunded`, A keeps its deferred claim on
+                    // `sent` so B's subsequent outage settlement still claims it; for
+                    // `paid_manually`, crediting A with the other transfer clears A's deferred
+                    // claim on `sent` so B can still be credited.
                     let other_tx = transfer(
                         &arbitrum,
                         &mut buyer,
@@ -5209,10 +5221,13 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
                     .fetch_one(world.database.pool())
                     .await
                     .unwrap();
-                    assert!(claim_preserved, "{failure}/{outcome}");
                     if outcome == "refunded" {
+                        assert!(claim_preserved, "{failure}/{outcome}");
                         assert_eq!(taken(&world).await, 1, "{failure}/{outcome}");
                     } else {
+                        // Once a `paid_manually` order is credited with a different transfer, its
+                        // deferred claim on `sent` is cleared so order B can still be credited.
+                        assert!(!claim_preserved, "{failure}/{outcome}");
                         assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
                     }
                     end_outage(&world, &orders, &creator).await;
@@ -5285,17 +5300,48 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
                     .unwrap();
             assert_eq!(pending_claims, 0, "{failure}/{outcome}");
 
-            if failure == "lost_answer" {
+            if failure == "lost_answer"
+                || (failure == "replaced_resolved_proof" && outcome == "paid_manually")
+            {
                 assert_eq!(
                     seen(&world, &creator, order_b).await,
                     paid(PRICE, false),
                     "{failure}/{outcome}"
                 );
-                assert_eq!(
-                    seen(&world, &creator, order_a).await,
-                    nothing(),
-                    "{failure}/{outcome}"
-                );
+                if failure == "lost_answer" {
+                    assert_eq!(
+                        seen(&world, &creator, order_a).await,
+                        nothing(),
+                        "{failure}/{outcome}"
+                    );
+                } else {
+                    assert_eq!(
+                        seen(&world, &creator, order_a).await,
+                        paid(PRICE, false),
+                        "{failure}/{outcome}"
+                    );
+                    let order_c = offer(&world, &orders, &seller, &buyer, "concurrent-c").await;
+                    report_transfer(&world, &mut buyer, &seller, "concurrent-c", &account, sent)
+                        .await;
+                    pass_pause(&world).await;
+                    settle(&world, &orders, &arbitrum, &creator).await;
+                    assert_eq!(
+                        seen(&world, &creator, order_c).await,
+                        nothing(),
+                        "{failure}/{outcome}"
+                    );
+                    let order_c_state: (bool, bool) = sqlx::query_as(
+                        "SELECT proof.credited, proof.credited_elsewhere
+                         FROM usdt_proofs proof
+                         JOIN outbox ON outbox.id = proof.outbox_id
+                         WHERE outbox.marketplace_preparation_id = $1",
+                    )
+                    .bind(order_c)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    assert_eq!(order_c_state, (false, true), "{failure}/{outcome}");
+                }
                 assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
                 assert_eq!(receipted(&mut buyer).await, ["concurrent-b"]);
                 world.database.cleanup().await;
@@ -5360,11 +5406,7 @@ fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
                     paid(PRICE, false),
                     "{failure}"
                 );
-                if failure == "replaced_resolved_proof" {
-                    assert!(receipted(&mut buyer).await.is_empty(), "{failure}");
-                } else {
-                    assert_eq!(receipted(&mut buyer).await, ["concurrent-a"], "{failure}");
-                }
+                assert_eq!(receipted(&mut buyer).await, ["concurrent-a"], "{failure}");
             }
             world.database.cleanup().await;
         });

@@ -282,9 +282,8 @@ impl StoredProof {
         }
         if keep_own_pays {
             sqlx::query(
-                "UPDATE usdt_proofs
-                 SET pays = CASE WHEN outbox_id = $2 THEN pays ELSE FALSE END
-                 WHERE transfer_lookup_hash = $1",
+                "UPDATE usdt_proofs SET pays = FALSE
+                 WHERE transfer_lookup_hash = $1 AND outbox_id <> $2",
             )
             .bind(transfer)
             .bind(order)
@@ -315,6 +314,30 @@ impl StoredProof {
             .await
             .map(|_| ())
             .map_err(|_| PersistenceError::Unavailable)
+    }
+
+    /// Clears deferred resolved-order claims for `transfer`, and any earlier deferred claim held
+    /// by `outbox_id` once `outbox_id` itself is credited (for example a `paid_manually` order
+    /// credited with a different transfer so the original transfer stays available to the other
+    /// order).
+    ///
+    /// The caller holds `outbox FOR UPDATE` on `outbox_id` and [`Self::lock_transfer`] on both
+    /// `transfer` and any deferred claims of `outbox_id` in sorted order.
+    pub(super) async fn clear_resolved_claims_for_credited(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+        outbox_id: Uuid,
+    ) -> Result<(), PersistenceError> {
+        sqlx::query(
+            "DELETE FROM usdt_resolved_claims
+             WHERE transfer_lookup_hash = $1 OR outbox_id = $2",
+        )
+        .bind(transfer)
+        .bind(outbox_id)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(|_| PersistenceError::Unavailable)
     }
 
     /// Whether another proof or taken-transfer record currently blocks recording a resolved order's
@@ -386,6 +409,7 @@ impl StoredProof {
                AND outbox.intent_kind = 'payment_request_proposal'
                AND preparation.state = 'active'
                AND preparation.business_outcome IN ('paid_manually', 'refunded')
+               AND NOT (preparation.business_outcome = 'paid_manually' AND proof.credited)
                AND NOT (
                    proof.transfer_lookup_hash = $1
                    AND (proof.credited OR proof.credited_elsewhere OR proof.crediting)

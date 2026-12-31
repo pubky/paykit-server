@@ -38,6 +38,7 @@ struct ResolvedProofRow {
     credited: bool,
     credited_elsewhere: bool,
     waits: bool,
+    payable: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -302,7 +303,9 @@ impl MarketplacePreparationStore {
         let waits = proof_waits("proof", "outbox");
         let proof_row: Option<ResolvedProofRow> = sqlx::query_as(&format!(
             "SELECT proof.proof_envelope, proof.credited, proof.credited_elsewhere,
-                    {waits} AS waits
+                    {waits} AS waits,
+                    (proof.pays OR proof.crediting) AND NOT proof.credited
+                        AND outbox.owed IS NOT DISTINCT FROM 'receipt' AS payable
              FROM usdt_proofs proof
              JOIN outbox ON outbox.id = proof.outbox_id
              WHERE proof.outbox_id = $1"
@@ -331,7 +334,8 @@ impl MarketplacePreparationStore {
             proof_row.proof_envelope,
             &transfer_lookup_hash,
         )?;
-        if proof.transfer.is_none() || !proof.found_first && !proof_row.waits {
+        let defer_only = !proof.found_first && !proof_row.waits;
+        if proof.transfer.is_none() || defer_only && !proof_row.payable {
             return Ok(());
         }
         if self.seen_on_v01(tx, &proof.signed).await? {
@@ -340,6 +344,9 @@ impl MarketplacePreparationStore {
         let claim =
             StoredProof::claim_state_for_other(tx, &transfer_lookup_hash, outbox_id, creator_id)
                 .await?;
+        if defer_only && !claim.same_seller_crediting {
+            return Ok(());
+        }
         if claim.already_claimed() {
             if !claim.blocked_elsewhere && !claim.already_taken && claim.same_seller_crediting {
                 sqlx::query(

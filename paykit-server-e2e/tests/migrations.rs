@@ -5,7 +5,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgConnectOptions};
 use uuid::Uuid;
 
-const REQUIRED_TABLES: [&str; 18] = [
+const REQUIRED_TABLES: [&str; 19] = [
     "deployment_metadata",
     "creators",
     "reader_assignments",
@@ -24,6 +24,7 @@ const REQUIRED_TABLES: [&str; 18] = [
     "process_ownership",
     "seller_apps",
     "seller_app_state",
+    "usdt_resolved_claims",
 ];
 
 const PRE_SETTLEMENT_MIGRATIONS: [&str; 13] = [
@@ -364,7 +365,7 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .await
             .unwrap();
     // Each new migration is named here, so that a forgotten or doubled number fails.
-    let expected: Vec<i64> = (1..=51).collect();
+    let expected: Vec<i64> = (1..=52).collect();
     assert_eq!(applied_versions, expected);
 
     // Deleted state is private, so vacuum must not wait for a share of the table.
@@ -541,7 +542,7 @@ async fn a_database_takes_a_migration_that_comes_after_later_ones() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(applied, (1..=51).collect::<Vec<i64>>());
+    assert_eq!(applied, (1..=52).collect::<Vec<i64>>());
     let grants: i64 =
         sqlx::query_scalar("SELECT count(homeserver_grant_envelope) FROM seller_apps")
             .fetch_one(pool)
