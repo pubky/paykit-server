@@ -159,6 +159,18 @@ impl StoredProof {
         .map_err(|_| PersistenceError::Unavailable)
     }
 
+    /// Whether `outbox_id` belongs to a Marketplace order resolved as `refunded`.
+    pub(super) async fn is_refunded_order(
+        tx: &mut Transaction<'_, Postgres>,
+        outbox_id: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(&format!("SELECT {}", own_order_refunded("$1")))
+            .bind(outbox_id)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)
+    }
+
     /// Whether another order of the seller `creator_id` than `order` waits for the credit of this
     /// transfer. The transfer is locked by [`Self::lock_transfer`].
     pub(super) async fn waits_for_another_order(
@@ -234,7 +246,7 @@ impl StoredProof {
         creator_id: Uuid,
         order: Uuid,
         keep_own_pays: bool,
-    ) -> Result<bool, PersistenceError> {
+    ) -> Result<TakeTransferOutcome, PersistenceError> {
         let inserted = sqlx::query(
             "INSERT INTO usdt_transfers_taken (transfer_lookup_hash, creator_id, outbox_id)
              VALUES ($1, $2, $3)
@@ -247,7 +259,20 @@ impl StoredProof {
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
         if inserted.rows_affected() == 0 {
-            return Ok(false);
+            let own: Option<bool> = sqlx::query_scalar(
+                "SELECT (outbox_id = $2) IS TRUE FROM usdt_transfers_taken
+                 WHERE transfer_lookup_hash = $1",
+            )
+            .bind(transfer)
+            .bind(order)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+            return Ok(if own == Some(true) {
+                TakeTransferOutcome::AlreadyOwn
+            } else {
+                TakeTransferOutcome::AlreadyOther
+            });
         }
         if keep_own_pays {
             sqlx::query(
@@ -266,8 +291,16 @@ impl StoredProof {
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
         }
-        Ok(true)
+        Ok(TakeTransferOutcome::Inserted)
     }
+}
+
+/// Outcome of [`StoredProof::take_transfer_if_unused`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TakeTransferOutcome {
+    Inserted,
+    AlreadyOwn,
+    AlreadyOther,
 }
 
 /// The condition of [`StoredProof::paid_another_seller`] in a query, for this `transfer` and `creator`.
@@ -298,6 +331,29 @@ pub(super) fn taken_by_other_resolved_order(transfer: &str, creator: &str, outbo
                AND taken.outbox_id <> {outbox}
                AND owner_prep.business_outcome IN ('paid_manually', 'refunded')
          )"
+    )
+}
+
+/// The condition of [`StoredProof::is_refunded_order`] in a query, for this `outbox`.
+pub(super) fn own_order_refunded(outbox: &str) -> String {
+    format!(
+        "EXISTS (
+             SELECT 1 FROM outbox own_outbox
+             JOIN marketplace_payment_preparations own_prep
+               ON own_prep.id = own_outbox.marketplace_preparation_id
+             WHERE own_outbox.id = {outbox}
+               AND own_prep.business_outcome = 'refunded'
+         )"
+    )
+}
+
+/// Whether a USDT credit for `outbox` is refused because the transfer belongs to another resolved
+/// Marketplace order of the same seller or because `outbox`'s own order is resolved as `refunded`.
+pub(super) fn credit_blocked_by_resolution(transfer: &str, creator: &str, outbox: &str) -> String {
+    format!(
+        "({} OR {})",
+        taken_by_other_resolved_order(transfer, creator, outbox),
+        own_order_refunded(outbox),
     )
 }
 

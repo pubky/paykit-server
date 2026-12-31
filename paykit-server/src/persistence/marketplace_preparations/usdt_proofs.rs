@@ -6,7 +6,9 @@ use alloy_primitives::Address;
 
 use crate::{
     application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
-    persistence::usdt_orders::{StoredProof, TransferFacts, taken_by_other_resolved_order},
+    persistence::usdt_orders::{
+        StoredProof, TakeTransferOutcome, TransferFacts, taken_by_other_resolved_order,
+    },
     usdt::{ArbitrumVerifier, Fit, OrderTerms, SignedTransfer, VerificationError},
 };
 
@@ -347,7 +349,7 @@ impl MarketplacePreparationStore {
             );
             return Ok(());
         }
-        if !StoredProof::take_transfer_if_unused(
+        if StoredProof::take_transfer_if_unused(
             tx,
             &proof_row.transfer_lookup_hash,
             proof_row.creator_id,
@@ -355,6 +357,7 @@ impl MarketplacePreparationStore {
             outcome == MarketplaceResolutionOutcome::PaidManually,
         )
         .await?
+            == TakeTransferOutcome::AlreadyOther
         {
             tracing::warn!(
                 event = "resolved_usdt_transfer_already_taken",
@@ -446,8 +449,12 @@ impl MarketplacePreparationStore {
                     (outbox.receipted_at IS NOT NULL
                         AND {taken_resolved}
                         AND NOT EXISTS (
-                            SELECT 1 FROM marketplace_timely_amount_matched_outpoints timely
-                            WHERE timely.preparation_id = outbox.marketplace_preparation_id
+                            SELECT 1 FROM bitcoin_observations observation
+                            JOIN marketplace_timely_amount_matched_outpoints timely
+                              ON timely.preparation_id = observation.marketplace_preparation_id
+                             AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
+                            WHERE observation.marketplace_preparation_id = outbox.marketplace_preparation_id
+                              AND observation.active AND observation.present
                         )) IS TRUE AS receipted_taken,
                     others.credited_elsewhere AS elsewhere_for_another,
                     EXISTS (

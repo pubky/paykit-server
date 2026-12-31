@@ -13,7 +13,7 @@ use super::{
     invoices::InvoicePaymentRecordV1,
     seller_app_state::SellerAppStore,
     seller_apps::{READ_BEFORE, SellerApps},
-    usdt_orders::{StoredProof, paid_another, taken_by_other_resolved_order},
+    usdt_orders::{StoredProof, credit_blocked_by_resolution, paid_another},
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -1348,7 +1348,7 @@ impl SellerRequests {
             .map(|(request, credited)| (request.as_slice(), *credited))
             .unzip();
         let lost = paid_another("proof.transfer_lookup_hash", "outbox.creator_id");
-        let taken_resolved = taken_by_other_resolved_order(
+        let blocked = credit_blocked_by_resolution(
             "proof.transfer_lookup_hash",
             "outbox.creator_id",
             "outbox.id",
@@ -1364,13 +1364,13 @@ impl SellerRequests {
                         THEN proof.crediting OR settled.credited AND NOT ({lost})
                              AND (outbox.receipted_at IS NULL
                                   OR outbox.owed = 'receipt'
-                                  OR NOT ({taken_resolved}))
+                                  OR NOT ({blocked}))
                         ELSE settled.credited AND NOT ({lost}) AND (
                             NOT EXISTS (
                                 SELECT 1 FROM usdt_transfers_taken taken
                                 WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
                                   AND taken.outbox_id IS NOT NULL
-                            ) OR outbox.receipted_at IS NULL AND ({taken_resolved})
+                            ) OR outbox.receipted_at IS NULL AND ({blocked})
                         )
                    END"
         ))
@@ -1419,42 +1419,88 @@ impl SellerRequests {
             .map_err(unavailable)?;
             return Ok(false);
         }
-        // Another resolved order of the same seller already owns this transfer: do not mark this
-        // order credited, but record that Paykit issued a receipt so the seller can decide on it
-        // and the order cannot be canceled.
-        if credited
-            && StoredProof::taken_by_other_resolved_order(tx, &transfer, creator_id, id).await?
-        {
-            sqlx::query(
-                "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE WHERE outbox_id = $1",
-            )
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(unavailable)?;
-            sqlx::query(
-                "UPDATE outbox
-                 SET receipted_at = COALESCE(receipted_at, NOW()),
-                     owed = CASE WHEN owed = 'receipt' THEN NULL ELSE owed END,
-                     updated_at = NOW()
-                 WHERE id = $1",
-            )
-            .bind(id)
-            .execute(&mut **tx)
-            .await
-            .map_err(unavailable)?;
+        // Another resolved order of the same seller already owns this transfer, or this order
+        // itself is resolved as `refunded`: do not mark it credited, but record that Paykit issued
+        // a receipt so the seller can decide on it and the order cannot be canceled.
+        if credited {
+            let taken_by_other =
+                StoredProof::taken_by_other_resolved_order(tx, &transfer, creator_id, id).await?;
+            let own_refunded = !taken_by_other && StoredProof::is_refunded_order(tx, id).await?;
+            if taken_by_other || own_refunded {
+                let proof_cleared = sqlx::query(
+                    "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE
+                     WHERE outbox_id = $1 AND (pays OR crediting)",
+                )
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?
+                .rows_affected()
+                    > 0;
+                let newly_receipted = sqlx::query(
+                    "UPDATE outbox
+                     SET receipted_at = NOW(),
+                         owed = CASE WHEN owed = 'receipt' THEN NULL ELSE owed END,
+                         updated_at = NOW()
+                     WHERE id = $1 AND receipted_at IS NULL",
+                )
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?
+                .rows_affected()
+                    > 0;
+                if !newly_receipted {
+                    sqlx::query(
+                        "UPDATE outbox
+                         SET owed = NULL, updated_at = NOW()
+                         WHERE id = $1 AND owed = 'receipt'",
+                    )
+                    .bind(id)
+                    .execute(&mut **tx)
+                    .await
+                    .map_err(unavailable)?;
+                }
+                if proof_cleared || newly_receipted {
+                    if taken_by_other {
+                        tracing::warn!(
+                            event = "usdt_credit_refused_resolved_transfer",
+                            "Refused USDT credit because the transfer belongs to another resolved order"
+                        );
+                    } else {
+                        tracing::warn!(
+                            event = "usdt_credit_refused_refunded_order",
+                            "Refused USDT credit because the order is resolved as refunded"
+                        );
+                    }
+                }
+                return Ok(false);
+            }
+        }
+        if starts && StoredProof::is_refunded_order(tx, id).await? {
+            sqlx::query("UPDATE usdt_proofs SET pays = FALSE WHERE outbox_id = $1 AND pays")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
             return Ok(false);
         }
         let changed = sqlx::query(
             "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
                AND canceled_at IS NULL AND NOT credited
-               AND (NOT $3 OR (pays AND NOT EXISTS (
-                   SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
-                   WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
-                     AND (other.crediting OR theirs.creator_id <> outbox.creator_id
-                          AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
-               )))",
+               AND (NOT $3 OR (pays
+                   AND NOT EXISTS (
+                       SELECT 1 FROM marketplace_payment_preparations preparation
+                       WHERE preparation.id = outbox.marketplace_preparation_id
+                         AND preparation.business_outcome = 'refunded'
+                   )
+                   AND NOT EXISTS (
+                       SELECT 1 FROM usdt_proofs other JOIN outbox theirs ON theirs.id = other.outbox_id
+                       WHERE other.transfer_lookup_hash = proof.transfer_lookup_hash
+                         AND (other.crediting OR theirs.creator_id <> outbox.creator_id
+                              AND (other.credited OR other.credited_elsewhere OR other.refusals > 0))
+                   )))",
         )
         .bind(id)
         .bind(credited)

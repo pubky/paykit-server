@@ -297,16 +297,24 @@ small, and otherwise one of:
 - `seller_disconnected`: the seller's app can't credit it. They removed the app, or Paykit couldn't
   rule out in nine tries, which take about 45 minutes, that the transfer has paid for something else.
   A try counts only if the seller's Dispatch answered, and for an old payment also their Homeserver,
-  so an outage only delays the credit. An order that isn't paid otherwise can still be canceled then.
-  It is the same if another seller here with the same address tried to credit the transfer, and nobody
+  so an outage only delays the credit. An order that isn't paid otherwise can still be canceled
+  then, unless Paykit has already issued a receipt for it. It is the same if another seller here
+  with the same address tried to credit the transfer, and nobody
   knows how that ended, or if one
   [couldn't be restored in time](#a-database-put-back-to-an-earlier-copy).
 
 A transfer that belongs to something else never pays the order, and nobody has to decide about it.
-The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled.
+The order is like one without a payment: `usdt_arbitrum` is `null`, and it can expire or be canceled,
+unless the seller's app still issued a receipt for this order with a transfer recorded for another
+resolved order of the same seller — then this order stays unpaid, cannot be canceled, and shows the
+transfer without `payment_address` so the seller can decide on it (unless an active timely Bitcoin
+payment covers it).
 That is so if:
 
 - Paykit has credited the transfer to something else, here or in another app of the seller;
+- the seller resolved another Marketplace order with that verified transfer as `paid_manually` or
+  `refunded` (so the transfer belongs to that resolved order and never pays another order or
+  invoice);
 - another seller here with the same address has it;
 - Paykit had credited it to an order when that was canceled, and the server didn't know yet: only the
   canceled order shows it, with `request_ended`;
@@ -335,9 +343,11 @@ with their Bitkit. So before a refund the seller checks in their wallet that it 
 Refund a transfer only once it is `finalized`, and each `tx_hash` at most once: a transfer that was
 too late for one order can still pay a later one, which then shows it instead.
 
-Paykit doesn't know about refunds, so a refunded transfer can still be credited to another order of
-the same buyer that it fits, also a later one. Record each `tx_hash` you refund, and don't deliver an
-order that shows one of them.
+Resolving an order with a verified transfer as `refunded` records the transfer here so it does not
+pay another order or invoice, and keeps the refunded order unpaid even if the seller's app credits
+it. Paykit itself doesn't know about refunds, so if a transfer was not verified here at resolution
+time or was refunded outside this record, it can still be credited to another order it fits. Record
+each `tx_hash` you refund, and don't deliver an order that shows one of them.
 
 A transfer from more than two hours before the buyer's request isn't shown, because it paid
 something else. The time of the block counts, not the time of the credit, so a payment in time stays
