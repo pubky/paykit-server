@@ -22,7 +22,8 @@ use sellers::{Buyer, SellerWallet, World, run};
 use serde_json::Value;
 use time::OffsetDateTime;
 use usdt::{
-    Account, Arbitrum, PRICE, Transfer, account_of, look, report_transfer, request_of, seen,
+    Account, Arbitrum, BitkitRail, PRICE, Transfer, account_of, credit_in, look, report_transfer,
+    request_of, seen,
 };
 
 mod common;
@@ -815,6 +816,61 @@ fn resolved_marketplace_usdt_transfer_does_not_pay_a_lock_invoice() {
             shop.credit().await;
             assert_eq!(shop.told(&world, FIRST).await, NOT_PAID, "{outcome}");
             assert!(receipted(&mut shop.reader).await.is_empty(), "{outcome}");
+            assert_eq!(shop.drain(&world).await, (1, 0), "{outcome}");
+
+            end_payment(&world).await;
+            assert_eq!(
+                shop.told(&world, FIRST).await,
+                expired(Some((true, true, false))),
+                "{outcome}"
+            );
+            assert_eq!(shop.drain(&world).await, (0, 1), "{outcome}");
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn bitkit_credit_of_resolved_marketplace_transfer_does_not_pay_lock_invoice() {
+    for outcome in ["paid_manually", "refunded"] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            let rail = BitkitRail::new(&world, &shop.arbitrum);
+            let mut bitkit = world.sellers_bitkit_on(&mut shop.creator, rail).await;
+            let creator = shop.creator.creator.clone();
+
+            let order = usdt_order(&world, &creator, &shop.reader, "shop-late").await;
+            shop.orders.send(&creator).await.unwrap();
+            sqlx::query(
+                "UPDATE marketplace_payment_preparations
+                 SET payment_deadline = GREATEST(
+                     clock_timestamp(),
+                     activated_at + INTERVAL '1 microsecond'
+                 )
+                 WHERE id = $1",
+            )
+            .bind(order)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+            let sent = shop
+                .transfer("shop-late", PRICE, now() + time::Duration::MINUTE)
+                .await;
+            shop.report(&world, "shop-late", sent).await;
+            shop.look(&world).await;
+            shop.credit().await;
+            assert!(!seen(&world, &creator, order).await.paid, "{outcome}");
+
+            let (status, answer) = resolve_with(&world, &creator, order, outcome).await;
+            assert_eq!(status, StatusCode::OK, "{outcome}: {answer}");
+
+            shop.ask_v2(&world, FIRST).await;
+            shop.report(&world, FIRST, sent).await;
+            credit_in(&mut bitkit, FIRST).await;
+            world.setups.feeds.read(&creator).await.unwrap();
+            shop.look(&world).await;
+            shop.credit().await;
+            assert_eq!(shop.told(&world, FIRST).await, NOT_PAID, "{outcome}");
             assert_eq!(shop.drain(&world).await, (1, 0), "{outcome}");
 
             end_payment(&world).await;
