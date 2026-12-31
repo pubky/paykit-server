@@ -4147,7 +4147,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-server"
-version = "0.1.1-rc4"
+version = "0.2.0-rc1"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
@@ -4199,7 +4199,7 @@ dependencies = [
 
 [[package]]
 name = "paykit-server-e2e"
-version = "0.1.1-rc4"
+version = "0.2.0-rc1"
 dependencies = [
  "alloy-primitives",
  "alloy-sol-types",
