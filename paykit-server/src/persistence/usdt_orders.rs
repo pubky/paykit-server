@@ -139,6 +139,26 @@ impl StoredProof {
             .map_err(|_| PersistenceError::Unavailable)
     }
 
+    /// Whether this transfer is already recorded for another resolved Marketplace order of the
+    /// seller `creator_id` than `outbox_id`. The transfer is locked by [`Self::lock_transfer`].
+    pub(super) async fn taken_by_other_resolved_order(
+        tx: &mut Transaction<'_, Postgres>,
+        transfer: &[u8],
+        creator_id: Uuid,
+        outbox_id: Uuid,
+    ) -> Result<bool, PersistenceError> {
+        sqlx::query_scalar(&format!(
+            "SELECT {}",
+            taken_by_other_resolved_order("$1", "$2", "$3")
+        ))
+        .bind(transfer)
+        .bind(creator_id)
+        .bind(outbox_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)
+    }
+
     /// Whether another order of the seller `creator_id` than `order` waits for the credit of this
     /// transfer. The transfer is locked by [`Self::lock_transfer`].
     pub(super) async fn waits_for_another_order(
@@ -260,6 +280,23 @@ pub(super) fn paid_another(transfer: &str, creator: &str) -> String {
          ) OR EXISTS (
              SELECT 1 FROM usdt_transfers_taken taken
              WHERE taken.transfer_lookup_hash = {transfer} AND taken.creator_id <> {creator}
+         )"
+    )
+}
+
+/// The condition of [`StoredProof::taken_by_other_resolved_order`] in a query, for this
+/// `transfer`, `creator`, and `outbox`.
+pub(super) fn taken_by_other_resolved_order(transfer: &str, creator: &str, outbox: &str) -> String {
+    format!(
+        "EXISTS (
+             SELECT 1 FROM usdt_transfers_taken taken
+             JOIN outbox owner_outbox ON owner_outbox.id = taken.outbox_id
+             JOIN marketplace_payment_preparations owner_prep
+               ON owner_prep.id = owner_outbox.marketplace_preparation_id
+             WHERE taken.transfer_lookup_hash = {transfer}
+               AND taken.creator_id = {creator}
+               AND taken.outbox_id <> {outbox}
+               AND owner_prep.business_outcome IN ('paid_manually', 'refunded')
          )"
     )
 }

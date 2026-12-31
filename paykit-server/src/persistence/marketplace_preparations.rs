@@ -1540,12 +1540,14 @@ impl MarketplacePreparationStore {
                         WHERE observation.marketplace_preparation_id = $1
                           AND observation.active AND observation.present
                     ),
-                    COALESCE(
-                        (SELECT credited OR crediting AND EXISTS (
-                             SELECT 1 FROM seller_apps
-                             WHERE seller_apps.creator_id = outbox.creator_id AND stage <> 'ended'
-                         ) FROM usdt_proofs WHERE outbox_id = outbox.id),
-                        outbox.receipted_at IS NOT NULL
+                    outbox.receipted_at IS NOT NULL OR EXISTS (
+                        SELECT 1 FROM usdt_proofs
+                        WHERE outbox_id = outbox.id
+                          AND (credited OR crediting AND EXISTS (
+                              SELECT 1 FROM seller_apps
+                              WHERE seller_apps.creator_id = outbox.creator_id
+                                AND stage <> 'ended'
+                          ))
                     )
              FROM outbox
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
@@ -1627,6 +1629,23 @@ impl MarketplacePreparationStore {
             .begin()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
+        // Acquire the creator key-share lock before locking the preparation row, matching
+        // `prepare` and `activate`, so an `INSERT INTO usdt_transfers_taken` foreign-key check
+        // follows the same lock order as concurrent `creators FOR UPDATE`.
+        let creator_lookup = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let creator_present: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR KEY SHARE",
+        )
+        .bind(creator_lookup.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if creator_present.is_none() {
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+            return Ok(None);
+        }
         let Some(row) = self
             .load_lifecycle_locked(&mut tx, creator, invoice_id)
             .await?

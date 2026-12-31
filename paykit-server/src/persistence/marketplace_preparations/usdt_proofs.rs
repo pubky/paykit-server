@@ -6,7 +6,7 @@ use alloy_primitives::Address;
 
 use crate::{
     application::marketplace_status::{MarketplaceUsdtStatus, NotCredited},
-    persistence::usdt_orders::{StoredProof, TransferFacts},
+    persistence::usdt_orders::{StoredProof, TransferFacts, taken_by_other_resolved_order},
     usdt::{ArbitrumVerifier, Fit, OrderTerms, SignedTransfer, VerificationError},
 };
 
@@ -38,6 +38,7 @@ struct ResolvedProofRow {
     proof_envelope: Vec<u8>,
     credited: bool,
     credited_elsewhere: bool,
+    waits: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -57,10 +58,23 @@ struct ProofStatusRow {
     /// Whether Paykit has credited it to this order, and the server heard of that only after the order
     /// was canceled.
     taken: bool,
+    /// Whether Paykit issued a receipt for this order using a transfer already recorded for
+    /// another resolved order of the same seller.
+    receipted_taken: bool,
     /// Whether Paykit has said so about another order of the seller.
     elsewhere_for_another: bool,
     /// Whether the transfer may have paid for something, or can still pay an order here.
     claimed: bool,
+}
+
+fn proof_waits(proof: &str, request: &str) -> String {
+    format!(
+        "({proof}.pays OR {proof}.crediting) AND NOT {proof}.credited
+         AND {request}.owed IS NOT DISTINCT FROM 'receipt' AND EXISTS (
+             SELECT 1 FROM seller_apps
+             WHERE seller_apps.creator_id = {request}.creator_id AND stage <> 'ended'
+         )"
+    )
 }
 
 impl MarketplacePreparationStore {
@@ -201,10 +215,14 @@ impl MarketplacePreparationStore {
             "UPDATE usdt_proofs proof
              SET proof_envelope = $2,
                  pays = $3 AND EXISTS (
-                     SELECT 1 FROM outbox JOIN payment_request_lifecycles lifecycle
+                     SELECT 1 FROM outbox
+                     JOIN payment_request_lifecycles lifecycle
                        ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
+                     LEFT JOIN marketplace_payment_preparations preparation
+                            ON preparation.id = outbox.marketplace_preparation_id
                      WHERE outbox.id = proof.outbox_id AND outbox.canceled_at IS NULL
                        AND lifecycle.request_state NOT IN ('rejected', 'canceled')
+                       AND preparation.business_outcome IS DISTINCT FROM 'refunded'
                  ) AND NOT EXISTS (
                      SELECT 1 FROM usdt_proofs other
                      JOIN outbox theirs ON theirs.id = other.outbox_id
@@ -266,15 +284,17 @@ impl MarketplacePreparationStore {
         if settlement_present.is_none() {
             return Err(PersistenceError::CorruptOrMissing);
         }
-        let proof_row: Option<ResolvedProofRow> = sqlx::query_as(
+        let waits = proof_waits("proof", "outbox");
+        let proof_row: Option<ResolvedProofRow> = sqlx::query_as(&format!(
             "SELECT proof.outbox_id, outbox.creator_id, proof.transfer_lookup_hash,
-                    proof.proof_envelope, proof.credited, proof.credited_elsewhere
+                    proof.proof_envelope, proof.credited, proof.credited_elsewhere,
+                    {waits} AS waits
              FROM outbox
              JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
              WHERE outbox.marketplace_preparation_id = $1
                AND outbox.intent_kind = 'payment_request_proposal'
-             FOR UPDATE OF outbox",
-        )
+             FOR UPDATE OF outbox"
+        ))
         .bind(preparation_id)
         .fetch_optional(&mut **tx)
         .await
@@ -285,6 +305,14 @@ impl MarketplacePreparationStore {
         if proof_row.credited || proof_row.credited_elsewhere {
             return Ok(());
         }
+        StoredProof::lock_transfer(tx, &proof_row.transfer_lookup_hash).await?;
+        if outcome == MarketplaceResolutionOutcome::Refunded {
+            sqlx::query("UPDATE usdt_proofs SET pays = FALSE WHERE outbox_id = $1")
+                .bind(proof_row.outbox_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+        }
         let proof = StoredProof::open(
             &self.crypto,
             creator_hash,
@@ -292,10 +320,9 @@ impl MarketplacePreparationStore {
             proof_row.proof_envelope,
             &proof_row.transfer_lookup_hash,
         )?;
-        if proof.transfer.is_none() || !proof.found_first {
+        if proof.transfer.is_none() || !proof.found_first && !proof_row.waits {
             return Ok(());
         }
-        StoredProof::lock_transfer(tx, &proof_row.transfer_lookup_hash).await?;
         if self.seen_on_v01(tx, &proof.signed).await? {
             return Ok(());
         }
@@ -314,16 +341,26 @@ impl MarketplacePreparationStore {
         .await
         .map_err(unavailable)?;
         if already_claimed {
+            tracing::warn!(
+                event = "resolved_usdt_transfer_already_claimed",
+                "A resolved order's USDT transfer is already claimed by another order"
+            );
             return Ok(());
         }
-        StoredProof::take_transfer_if_unused(
+        if !StoredProof::take_transfer_if_unused(
             tx,
             &proof_row.transfer_lookup_hash,
             proof_row.creator_id,
             proof_row.outbox_id,
             outcome == MarketplaceResolutionOutcome::PaidManually,
         )
-        .await?;
+        .await?
+        {
+            tracing::warn!(
+                event = "resolved_usdt_transfer_already_taken",
+                "A resolved order's USDT transfer was already recorded as taken"
+            );
+        }
         Ok(())
     }
 
@@ -390,16 +427,15 @@ impl MarketplacePreparationStore {
         payment_deadline: OffsetDateTime,
     ) -> Result<Option<Option<(MarketplaceUsdtStatus, Option<OffsetDateTime>)>>, PersistenceError>
     {
-        let waits = |proof: &str, request: &str| {
-            format!(
-                "({proof}.pays OR {proof}.crediting) AND NOT {proof}.credited
-                 AND {request}.owed IS NOT DISTINCT FROM 'receipt' AND EXISTS (
-                     SELECT 1 FROM seller_apps
-                     WHERE seller_apps.creator_id = {request}.creator_id AND stage <> 'ended'
-                 )"
-            )
-        };
-        let (waits, other_waits) = (waits("proof", "outbox"), waits("other", "theirs"));
+        let (waits, other_waits) = (
+            proof_waits("proof", "outbox"),
+            proof_waits("other", "theirs"),
+        );
+        let taken_resolved = taken_by_other_resolved_order(
+            "proof.transfer_lookup_hash",
+            "outbox.creator_id",
+            "proof.outbox_id",
+        );
         let row: Option<ProofStatusRow> = sqlx::query_as(&format!(
             "SELECT proof.outbox_id, proof.proof_envelope, proof.transfer_lookup_hash,
                     proof.credited, proof.pays OR proof.crediting AS pays, {waits} AS waits,
@@ -407,6 +443,12 @@ impl MarketplacePreparationStore {
                         OR taken.transfer_lookup_hash IS NOT NULL
                            AND taken.outbox_id IS DISTINCT FROM proof.outbox_id AS elsewhere,
                     (taken.outbox_id = proof.outbox_id) IS TRUE AS taken,
+                    (outbox.receipted_at IS NOT NULL
+                        AND {taken_resolved}
+                        AND NOT EXISTS (
+                            SELECT 1 FROM marketplace_timely_amount_matched_outpoints timely
+                            WHERE timely.preparation_id = outbox.marketplace_preparation_id
+                        )) IS TRUE AS receipted_taken,
                     others.credited_elsewhere AS elsewhere_for_another,
                     EXISTS (
                         SELECT 1 FROM usdt_proofs same
@@ -468,7 +510,8 @@ impl MarketplacePreparationStore {
             proof.found_first
         };
         if !row.credited
-            && (!waits && !shown || row.elsewhere || self.seen_on_v01(tx, &proof.signed).await?)
+            && (!row.receipted_taken && (!waits && !shown || row.elsewhere)
+                || self.seen_on_v01(tx, &proof.signed).await?)
         {
             return Ok(Some(None));
         }
@@ -492,7 +535,7 @@ impl MarketplacePreparationStore {
             Some(NotCredited::SellerDisconnected)
         };
         // The Shop offers it for a refund, so it is left out in any doubt.
-        let refundable = row.credited || !row.claimed;
+        let refundable = row.credited || !row.claimed && !row.receipted_taken;
         let sender = refundable.then(|| format!("{:#x}", Address::from(proof.signed.sender)));
         let paid_at = row.credited.then_some(transfer.timestamp);
         Ok(Some(Some((

@@ -13,7 +13,7 @@ use super::{
     invoices::InvoicePaymentRecordV1,
     seller_app_state::SellerAppStore,
     seller_apps::{READ_BEFORE, SellerApps},
-    usdt_orders::{StoredProof, paid_another},
+    usdt_orders::{StoredProof, paid_another, taken_by_other_resolved_order},
 };
 use crate::{
     application::semantic_intent::DeliveryIntentV1,
@@ -892,6 +892,12 @@ impl SellerRequests {
         let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
         if transfer.credited {
+            // Before the transfer lock, matching `cancel`, `resolve`, and `given`.
+            sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
             // Only a caller that has locked the order changes these.
             let replaced: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
                 "SELECT transfer_lookup_hash, creator_id
@@ -1342,6 +1348,11 @@ impl SellerRequests {
             .map(|(request, credited)| (request.as_slice(), *credited))
             .unzip();
         let lost = paid_another("proof.transfer_lookup_hash", "outbox.creator_id");
+        let taken_resolved = taken_by_other_resolved_order(
+            "proof.transfer_lookup_hash",
+            "outbox.creator_id",
+            "outbox.id",
+        );
         let settled: Vec<(Uuid, bool)> = sqlx::query_as(&format!(
             "SELECT outbox.id, settled.credited
              FROM UNNEST($2::BYTEA[], $3::BOOLEAN[]) AS settled(request, credited)
@@ -1351,10 +1362,15 @@ impl SellerRequests {
              WHERE creators.creator_lookup_hash = $1 AND NOT proof.credited
                AND CASE WHEN outbox.canceled_at IS NULL
                         THEN proof.crediting OR settled.credited AND NOT ({lost})
-                        ELSE settled.credited AND NOT ({lost}) AND NOT EXISTS (
-                            SELECT 1 FROM usdt_transfers_taken taken
-                            WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
-                              AND taken.outbox_id IS NOT NULL
+                             AND (outbox.receipted_at IS NULL
+                                  OR outbox.owed = 'receipt'
+                                  OR NOT ({taken_resolved}))
+                        ELSE settled.credited AND NOT ({lost}) AND (
+                            NOT EXISTS (
+                                SELECT 1 FROM usdt_transfers_taken taken
+                                WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
+                                  AND taken.outbox_id IS NOT NULL
+                            ) OR outbox.receipted_at IS NULL AND ({taken_resolved})
                         )
                    END"
         ))
@@ -1382,12 +1398,46 @@ impl SellerRequests {
     ) -> Result<bool, PersistenceError> {
         // A cancellation or a drain holds this lock too, so one of the two sees the other.
         lock_order_of(tx, id).await?;
+        if credited {
+            // Before the transfer lock, matching `cancel`, `resolve`, and `given`.
+            sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .execute(&mut **tx)
+                .await
+                .map_err(unavailable)?;
+        }
         let (transfer, creator_id) = lock_transfer_of(tx, id).await?;
         // Neither does the order count with that, nor does a canceled one show it. Its own credit no
         // longer matters, so nothing waits for that.
         if credited && StoredProof::paid_another_seller(tx, &transfer, creator_id).await? {
             sqlx::query(
                 "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE WHERE outbox_id = $1",
+            )
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+            return Ok(false);
+        }
+        // Another resolved order of the same seller already owns this transfer: do not mark this
+        // order credited, but record that Paykit issued a receipt so the seller can decide on it
+        // and the order cannot be canceled.
+        if credited
+            && StoredProof::taken_by_other_resolved_order(tx, &transfer, creator_id, id).await?
+        {
+            sqlx::query(
+                "UPDATE usdt_proofs SET pays = FALSE, crediting = FALSE WHERE outbox_id = $1",
+            )
+            .bind(id)
+            .execute(&mut **tx)
+            .await
+            .map_err(unavailable)?;
+            sqlx::query(
+                "UPDATE outbox
+                 SET receipted_at = COALESCE(receipted_at, NOW()),
+                     owed = CASE WHEN owed = 'receipt' THEN NULL ELSE owed END,
+                     updated_at = NOW()
+                 WHERE id = $1",
             )
             .bind(id)
             .execute(&mut **tx)
