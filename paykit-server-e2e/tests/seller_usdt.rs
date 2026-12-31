@@ -10,9 +10,9 @@ use std::{
 
 use axum::http::StatusCode;
 use orders::{
-    AMOUNT, HOUR, Orders, Payment, ask, lock, locks_usdt_order_v2, make_it, market, now, owed,
-    pass_pause, pay_with, receipted, receipts, report_changed, resolve_with, restarted, shop,
-    shop_order, usdt_order, wait_for, waiting,
+    AMOUNT, HOUR, Orders, Payment, ask, damage_record, lock, locks_usdt_order_v2, make_it, market,
+    now, owed, pass_pause, pay_with, receipted, receipts, repair_record, report_changed,
+    resolve_with, restarted, shop, shop_order, usdt_order, wait_for, waiting,
 };
 use paykit_lib_v02::bodies::PaymentProof;
 use paykit_sdk_v02::{
@@ -3936,9 +3936,9 @@ fn refunded_order_stays_unpayable_even_when_transfer_is_not_taken() {
         let account = Account::new(1);
 
         // Case 1: Order A has an on-time verified transfer (`pays = true`), and another order of
-        // the same seller on the same transfer has `refusals = 1`, so `resolve(refunded)` steps
-        // back without writing `usdt_transfers_taken`. Order A clears `pays` and stays unpayable
-        // across subsequent chain rechecks and settlement passes.
+        // the same seller on the same transfer already has `credited_elsewhere = true`, so
+        // `resolve(refunded)` steps back without writing `usdt_transfers_taken`. Order A clears
+        // `pays` and stays unpayable across subsequent chain rechecks and settlement passes.
         let order_a = offer(&world, &orders, &seller, &buyer, "refund-refused-a").await;
         let sent = transfer(
             &arbitrum,
@@ -3976,7 +3976,7 @@ fn refunded_order_stays_unpayable_even_when_transfer_is_not_taken() {
         look(&world, &arbitrum).await;
         sqlx::query(
             "UPDATE usdt_proofs
-             SET pays = FALSE, refusals = 1, next_check_at = NULL
+             SET pays = FALSE, credited_elsewhere = TRUE, next_check_at = NULL
              FROM outbox
              WHERE outbox.id = usdt_proofs.outbox_id
                AND outbox.marketplace_preparation_id = $1",
@@ -4821,6 +4821,128 @@ fn early_refund_credited_later_blocks_other_seller_sharing_address() {
         }
         world.database.cleanup().await;
     });
+}
+
+#[test]
+fn resolving_order_takes_transfer_even_after_same_seller_passing_refusal() {
+    for outcome in ["refunded", "paid_manually"] {
+        run(async move |world| {
+            let (seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+            let creator = seller.creator.clone();
+            let account = Account::new(1);
+
+            // An unreadable record causes a passing refusal when Paykit tries to credit order B.
+            offer(&world, &orders, &seller, &buyer, "damaged").await;
+            let damaged = damage_record(&world, &creator).await;
+
+            let order_b = offer(&world, &orders, &seller, &buyer, "refused-b").await;
+            let order_a = offer(&world, &orders, &seller, &buyer, "resolved-a").await;
+            let sent = transfer(&arbitrum, &mut buyer, "resolved-a", &account, PRICE, now()).await;
+
+            // Order B tries to credit the transfer and receives one real passing refusal.
+            report_transfer(&world, &mut buyer, &seller, "refused-b", &account, sent).await;
+            settle(&world, &orders, &arbitrum, &creator).await;
+            let (refusals, pays, crediting, credited): (i32, bool, bool, bool) = sqlx::query_as(
+                "SELECT proof.refusals, proof.pays, proof.crediting, proof.credited
+                 FROM usdt_proofs proof
+                 JOIN outbox ON outbox.id = proof.outbox_id
+                 WHERE outbox.marketplace_preparation_id = $1",
+            )
+            .bind(order_b)
+            .fetch_one(world.database.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                (refusals, pays, crediting, credited),
+                (1, true, false, false),
+                "{outcome}"
+            );
+
+            // Waiting order A of the same seller has the same verified transfer and is resolved.
+            report_transfer(&world, &mut buyer, &seller, "resolved-a", &account, sent).await;
+            world.setups.feeds.read(&creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            assert_eq!(proof_of(&world, order_a).await, (true, false), "{outcome}");
+
+            let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
+            assert_eq!(status, StatusCode::OK, "{outcome}: {answer}");
+
+            // Once the passing refusal clears, retrying order B must not credit the resolved transfer.
+            repair_record(&world, &creator, damaged.clone()).await;
+            pass_pause(&world).await;
+            settle(&world, &orders, &arbitrum, &creator).await;
+
+            assert_eq!(
+                seen(&world, &creator, order_b).await,
+                nothing(),
+                "{outcome}"
+            );
+            assert_eq!(proof_of(&world, order_b).await, (false, false), "{outcome}");
+            assert_eq!(taken(&world).await, 1, "{outcome}");
+            if outcome == "refunded" {
+                assert!(!seen(&world, &creator, order_a).await.paid);
+                assert!(receipted(&mut buyer).await.is_empty());
+
+                // A fresh order of the same seller also cannot reuse the refunded transfer.
+                let order_c = offer(&world, &orders, &seller, &buyer, "replay-c").await;
+                report_transfer(&world, &mut buyer, &seller, "replay-c", &account, sent).await;
+                settle(&world, &orders, &arbitrum, &creator).await;
+                assert_eq!(seen(&world, &creator, order_c).await, nothing());
+                assert!(receipted(&mut buyer).await.is_empty());
+
+                // Also when both same-seller orders exhaust credit refusals so the first shows
+                // `unclear()`, resolving the first still takes the transfer and blocks replay.
+                damage(&world, &creator, "damaged").await;
+                let unclear_a = offer(&world, &orders, &seller, &buyer, "unclear-a").await;
+                let unclear_b = offer(&world, &orders, &seller, &buyer, "unclear-b").await;
+                let unclear_tx =
+                    transfer(&arbitrum, &mut buyer, "unclear-a", &account, PRICE, now()).await;
+                for reference in ["unclear-a", "unclear-b"] {
+                    report_transfer(&world, &mut buyer, &seller, reference, &account, unclear_tx)
+                        .await;
+                    settle(&world, &orders, &arbitrum, &creator).await;
+                }
+                let updated = sqlx::query(
+                    "UPDATE usdt_proofs SET refusals = 8
+                     FROM outbox
+                     WHERE outbox.id = usdt_proofs.outbox_id
+                       AND outbox.marketplace_preparation_id = ANY($1)",
+                )
+                .bind(&[unclear_a, unclear_b][..])
+                .execute(world.database.pool())
+                .await
+                .unwrap();
+                assert_eq!(updated.rows_affected(), 2);
+                pass_pause(&world).await;
+                orders.give(&creator).await.unwrap();
+                assert_eq!(seen(&world, &creator, unclear_a).await, unclear());
+                assert_eq!(seen(&world, &creator, unclear_b).await, nothing());
+
+                let (status, answer) = resolve_with(&world, &creator, unclear_a, "refunded").await;
+                assert_eq!(status, StatusCode::OK, "{answer}");
+                assert_eq!(taken(&world).await, 2);
+
+                repair_record(&world, &creator, damaged).await;
+                let unclear_c = offer(&world, &orders, &seller, &buyer, "unclear-c").await;
+                report_transfer(
+                    &world,
+                    &mut buyer,
+                    &seller,
+                    "unclear-c",
+                    &account,
+                    unclear_tx,
+                )
+                .await;
+                settle(&world, &orders, &arbitrum, &creator).await;
+                assert_eq!(seen(&world, &creator, unclear_c).await, nothing());
+                assert!(receipted(&mut buyer).await.is_empty());
+            } else {
+                assert_eq!(seen(&world, &creator, order_a).await, paid(PRICE, false));
+                assert_eq!(receipted(&mut buyer).await, ["resolved-a"]);
+            }
+            world.database.cleanup().await;
+        });
+    }
 }
 
 /// Paykit's own examples, see the file.

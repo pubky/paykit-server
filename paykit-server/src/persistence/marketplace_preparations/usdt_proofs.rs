@@ -331,14 +331,16 @@ impl MarketplacePreparationStore {
         let already_claimed: bool = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM usdt_proofs other
+                 JOIN outbox theirs ON theirs.id = other.outbox_id
                  WHERE other.transfer_lookup_hash = $1
                    AND other.outbox_id <> $2
-                   AND (other.credited OR other.credited_elsewhere
-                        OR other.crediting OR other.refusals > 0)
+                   AND (other.credited OR other.credited_elsewhere OR other.crediting
+                        OR (theirs.creator_id <> $3 AND other.refusals > 0))
              )",
         )
         .bind(&proof_row.transfer_lookup_hash)
         .bind(proof_row.outbox_id)
+        .bind(proof_row.creator_id)
         .fetch_one(&mut **tx)
         .await
         .map_err(unavailable)?;
