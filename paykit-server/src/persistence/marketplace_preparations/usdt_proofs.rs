@@ -31,6 +31,16 @@ struct DueProof {
 }
 
 #[derive(sqlx::FromRow)]
+struct ResolvedProofRow {
+    outbox_id: Uuid,
+    creator_id: Uuid,
+    transfer_lookup_hash: Vec<u8>,
+    proof_envelope: Vec<u8>,
+    credited: bool,
+    credited_elsewhere: bool,
+}
+
+#[derive(sqlx::FromRow)]
 struct ProofStatusRow {
     outbox_id: Uuid,
     proof_envelope: Vec<u8>,
@@ -206,7 +216,14 @@ impl MarketplacePreparationStore {
                             OR other.credited_elsewhere OR other.refusals > 0)
                  ) AND NOT EXISTS (
                      SELECT 1 FROM usdt_transfers_taken taken
+                     LEFT JOIN outbox owner_outbox ON owner_outbox.id = taken.outbox_id
+                     LEFT JOIN marketplace_payment_preparations owner_prep
+                            ON owner_prep.id = owner_outbox.marketplace_preparation_id
                      WHERE taken.transfer_lookup_hash = proof.transfer_lookup_hash
+                       AND (
+                           taken.outbox_id IS DISTINCT FROM proof.outbox_id
+                           OR owner_prep.business_outcome IS DISTINCT FROM 'paid_manually'
+                       )
                  ),
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
@@ -224,6 +241,90 @@ impl MarketplacePreparationStore {
         .await
         .map_err(unavailable)?;
         tx.commit().await.map_err(unavailable)
+    }
+
+    /// Consumes a verified uncredited USDT transfer on an active Marketplace order resolved as
+    /// `paid_manually` or `refunded` so the same transfer cannot be replayed against another order,
+    /// a Locks invoice, or another seller sharing the address.
+    ///
+    /// Follows canonical lock order: preparation (held by caller) -> `marketplace_settlements` ->
+    /// `outbox` -> `StoredProof::lock_transfer` -> `usdt_transfers_taken`.
+    pub(super) async fn consume_resolved_usdt_proof(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        creator_hash: LookupHash,
+        preparation_id: Uuid,
+        outcome: MarketplaceResolutionOutcome,
+    ) -> Result<(), PersistenceError> {
+        let settlement_present: Option<i32> = sqlx::query_scalar(
+            "SELECT 1 FROM marketplace_settlements WHERE preparation_id = $1 FOR UPDATE",
+        )
+        .bind(preparation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        if settlement_present.is_none() {
+            return Err(PersistenceError::CorruptOrMissing);
+        }
+        let proof_row: Option<ResolvedProofRow> = sqlx::query_as(
+            "SELECT proof.outbox_id, outbox.creator_id, proof.transfer_lookup_hash,
+                    proof.proof_envelope, proof.credited, proof.credited_elsewhere
+             FROM outbox
+             JOIN usdt_proofs proof ON proof.outbox_id = outbox.id
+             WHERE outbox.marketplace_preparation_id = $1
+               AND outbox.intent_kind = 'payment_request_proposal'
+             FOR UPDATE OF outbox",
+        )
+        .bind(preparation_id)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        let Some(proof_row) = proof_row else {
+            return Ok(());
+        };
+        if proof_row.credited || proof_row.credited_elsewhere {
+            return Ok(());
+        }
+        let proof = StoredProof::open(
+            &self.crypto,
+            creator_hash,
+            proof_row.outbox_id,
+            proof_row.proof_envelope,
+            &proof_row.transfer_lookup_hash,
+        )?;
+        if proof.transfer.is_none() || !proof.found_first {
+            return Ok(());
+        }
+        StoredProof::lock_transfer(tx, &proof_row.transfer_lookup_hash).await?;
+        if self.seen_on_v01(tx, &proof.signed).await? {
+            return Ok(());
+        }
+        let already_claimed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM usdt_proofs other
+                 WHERE other.transfer_lookup_hash = $1
+                   AND other.outbox_id <> $2
+                   AND (other.credited OR other.credited_elsewhere
+                        OR other.crediting OR other.refusals > 0)
+             )",
+        )
+        .bind(&proof_row.transfer_lookup_hash)
+        .bind(proof_row.outbox_id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(unavailable)?;
+        if already_claimed {
+            return Ok(());
+        }
+        StoredProof::take_transfer_if_unused(
+            tx,
+            &proof_row.transfer_lookup_hash,
+            proof_row.creator_id,
+            proof_row.outbox_id,
+            outcome == MarketplaceResolutionOutcome::PaidManually,
+        )
+        .await?;
+        Ok(())
     }
 
     /// Whether an order or an invoice on Paykit v0.1 has this transfer.

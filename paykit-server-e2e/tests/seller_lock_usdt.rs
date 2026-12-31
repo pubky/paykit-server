@@ -4,9 +4,10 @@
 
 use std::sync::Arc;
 
+use axum::http::StatusCode;
 use orders::{
     AMOUNT, HOUR, Orders, Payment, ask, end_payment_at, invoices, lock, locks_usdt_order,
-    locks_usdt_order_v2, market, now, pass_pause, pay_with, receipted, usdt_order,
+    locks_usdt_order_v2, market, now, pass_pause, pay_with, receipted, resolve_with, usdt_order,
 };
 use paykit_sdk_v02::RequestStatus;
 use paykit_server::{
@@ -774,4 +775,56 @@ fn an_open_request_shows_no_payment() {
         assert_eq!(status().await, (("accepted", "confirmed"), true));
         world.database.cleanup().await;
     });
+}
+
+#[test]
+fn resolved_marketplace_usdt_transfer_does_not_pay_a_lock_invoice() {
+    for outcome in ["paid_manually", "refunded"] {
+        run(async move |world| {
+            let mut shop = Shop::open(&world).await;
+            let creator = shop.creator.creator.clone();
+
+            let order = usdt_order(&world, &creator, &shop.reader, "shop-late").await;
+            shop.orders.send(&creator).await.unwrap();
+            sqlx::query(
+                "UPDATE marketplace_payment_preparations
+                 SET payment_deadline = GREATEST(
+                     clock_timestamp(),
+                     activated_at + INTERVAL '1 microsecond'
+                 )
+                 WHERE id = $1",
+            )
+            .bind(order)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+            let sent = shop
+                .transfer("shop-late", PRICE, now() + time::Duration::MINUTE)
+                .await;
+            shop.report(&world, "shop-late", sent).await;
+            shop.look(&world).await;
+            shop.credit().await;
+            assert!(!seen(&world, &creator, order).await.paid, "{outcome}");
+
+            let (status, answer) = resolve_with(&world, &creator, order, outcome).await;
+            assert_eq!(status, StatusCode::OK, "{outcome}: {answer}");
+
+            shop.ask_v2(&world, FIRST).await;
+            shop.report(&world, FIRST, sent).await;
+            shop.look(&world).await;
+            shop.credit().await;
+            assert_eq!(shop.told(&world, FIRST).await, NOT_PAID, "{outcome}");
+            assert!(receipted(&mut shop.reader).await.is_empty(), "{outcome}");
+            assert_eq!(shop.drain(&world).await, (1, 0), "{outcome}");
+
+            end_payment(&world).await;
+            assert_eq!(
+                shop.told(&world, FIRST).await,
+                expired(Some((true, true, false))),
+                "{outcome}"
+            );
+            assert_eq!(shop.drain(&world).await, (0, 1), "{outcome}");
+            world.database.cleanup().await;
+        });
+    }
 }
