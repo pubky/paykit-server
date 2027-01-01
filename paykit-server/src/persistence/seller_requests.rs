@@ -1529,7 +1529,16 @@ impl SellerRequests {
             return Ok(false);
         }
         let changed = sqlx::query(
-            "UPDATE usdt_proofs proof SET credited = $2, crediting = $3 FROM outbox
+            "UPDATE usdt_proofs proof
+             SET credited = $2,
+                 crediting = $3,
+                 next_check_at = CASE WHEN $2 AND NOT proof.pays AND proof.next_check_at IS NULL
+                                      THEN NOW()
+                                      ELSE proof.next_check_at END,
+                 failure_count = CASE WHEN $2 AND NOT proof.pays AND proof.next_check_at IS NULL
+                                      THEN 0
+                                      ELSE proof.failure_count END
+             FROM outbox
              WHERE outbox.id = outbox_id AND outbox_id = $1
                AND canceled_at IS NULL AND NOT credited
                AND (NOT $3 OR (pays

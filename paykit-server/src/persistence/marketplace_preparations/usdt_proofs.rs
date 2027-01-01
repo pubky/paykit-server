@@ -15,6 +15,14 @@ use crate::{
 /// How long after an order's deadline the chain is still asked about its transfer.
 pub(super) const LAST_CHECK: Duration = Duration::days(7);
 
+#[derive(sqlx::FromRow)]
+struct CurrentProofRow {
+    proof_envelope: Vec<u8>,
+    transfer_lookup_hash: Vec<u8>,
+    credited: bool,
+    next_check_at: Option<OffsetDateTime>,
+}
+
 /// A proof whose transfer has to be looked up.
 #[derive(sqlx::FromRow)]
 struct DueProof {
@@ -141,7 +149,7 @@ impl MarketplacePreparationStore {
         due: DueProof,
     ) -> Result<(), PersistenceError> {
         let creator_hash = stored_hash(&due.creator_lookup_hash)?;
-        let mut proof = StoredProof::open(
+        let proof = StoredProof::open(
             &self.crypto,
             creator_hash,
             due.outbox_id,
@@ -166,7 +174,7 @@ impl MarketplacePreparationStore {
         };
         let over = due.payment_deadline + LAST_CHECK < OffsetDateTime::now_utc();
         // The chain can still take a transfer back until its block is final.
-        let (transfer, last) = match verifier.verify_signed(&recipient, &proof.signed).await {
+        let (raw_transfer, last) = match verifier.verify_signed(&recipient, &proof.signed).await {
             Ok(Some(transfer)) => {
                 let last = over || transfer.finalized;
                 (Some(transfer), last)
@@ -175,13 +183,7 @@ impl MarketplacePreparationStore {
             Err(VerificationError::InvalidProof) => (None, true),
             Err(VerificationError::Unavailable) => return Ok(()),
         };
-        let found = transfer.is_some();
-        // A much older transfer paid something else, so the seller doesn't see it with this order.
-        let transfer = transfer.filter(|transfer| transfer.fit(&terms) != Fit::Older);
-        proof.transfer = transfer
-            .as_ref()
-            .map(|transfer| TransferFacts::new(recipient, transfer));
-        let pays = transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays);
+        let found = raw_transfer.is_some();
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         // A cancellation or a drain holds this lock too, so one of the two sees the other.
         for order_row in [
@@ -197,6 +199,55 @@ impl MarketplacePreparationStore {
         // Two sellers can have the same address, and a buyer can sign one transfer for both. It pays
         // only one of them, also when both are checked at the same time.
         StoredProof::lock_transfer(&mut tx, &due.transfer_lookup_hash).await?;
+        // Re-read the row under the order and transfer locks so a concurrent credit or proof
+        // replacement is observed before updating the stored envelope.
+        let current: Option<CurrentProofRow> = sqlx::query_as(
+            "SELECT proof_envelope, transfer_lookup_hash, credited, next_check_at
+             FROM usdt_proofs
+             WHERE outbox_id = $1",
+        )
+        .bind(due.outbox_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(unavailable)?;
+        let Some(current) = current else {
+            return Ok(());
+        };
+        if current.transfer_lookup_hash != due.transfer_lookup_hash
+            || current.next_check_at != Some(due.next_check_at)
+        {
+            return Ok(());
+        }
+        let credited = current.credited;
+        let mut proof = StoredProof::open(
+            &self.crypto,
+            creator_hash,
+            due.outbox_id,
+            current.proof_envelope,
+            &due.transfer_lookup_hash,
+        )?;
+        // A much older transfer paid something else, so the seller doesn't see it with an
+        // uncredited order; once Paykit has credited it, keep verified transfer facts even if older.
+        let transfer = if credited {
+            raw_transfer
+        } else {
+            raw_transfer.filter(|transfer| transfer.fit(&terms) != Fit::Older)
+        };
+        // A finalized transfer cannot reorg, so once a credited proof has finalized transfer facts
+        // it never downgrades or clears them on a lagging finality tip or later chain miss;
+        // pre-finality transfers remain reorg-sensitive until finalized (while a provider outage
+        // returns `Unavailable` above and keeps the last known facts unchanged).
+        let already_finalized = credited
+            && proof
+                .transfer
+                .as_ref()
+                .is_some_and(|transfer| transfer.finalized);
+        if !already_finalized {
+            proof.transfer = transfer
+                .as_ref()
+                .map(|transfer| TransferFacts::new(recipient, transfer));
+        }
+        let last = last || already_finalized;
         // The order keeps this while a reorg has removed the transfer, as long as it can come back.
         // An invoice of Locks names no account, so an order can still do it.
         proof.found_first = match proof.transfer {
@@ -209,12 +260,14 @@ impl MarketplacePreparationStore {
             }
             None => proof.found_first && !last,
         };
-        let pays = pays && !self.seen_on_v01(&mut tx, &proof.signed).await?;
+        let pays = !credited
+            && transfer.is_some_and(|transfer| transfer.fit(&terms) == Fit::Pays)
+            && !self.seen_on_v01(&mut tx, &proof.signed).await?;
         let envelope = proof.seal(&self.crypto, creator_hash, due.outbox_id)?;
         sqlx::query(
             "UPDATE usdt_proofs proof
              SET proof_envelope = $2,
-                 pays = $3 AND EXISTS (
+                 pays = CASE WHEN proof.credited THEN proof.pays ELSE $3 AND EXISTS (
                      SELECT 1 FROM outbox
                      JOIN payment_request_lifecycles lifecycle
                        ON lifecycle.sdk_payment_request_id = ENCODE(outbox.request_hash, 'hex')
@@ -242,7 +295,7 @@ impl MarketplacePreparationStore {
                            taken.outbox_id IS DISTINCT FROM proof.outbox_id
                            OR owner_prep.business_outcome IS DISTINCT FROM 'paid_manually'
                        )
-                 ),
+                 ) END,
                  next_check_at = CASE WHEN $4 THEN NULL
                                       WHEN $5 THEN NOW() + INTERVAL '1 minute'
                                       ELSE next_check_at END,
