@@ -34,6 +34,7 @@ use crate::{
         bitcoin_orders::PAID_ORDERS,
         invoices::use_up_address,
         seller_requests::{ASKED_ONCE, CREDIT_REFUSALS, WITHDRAWAL},
+        usdt_orders::StoredProof,
     },
 };
 
@@ -1493,10 +1494,30 @@ impl MarketplacePreparationStore {
             .begin()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
+        // Acquire the creator key-share lock before locking the preparation row, matching
+        // `resolve`, `prepare`, and `activate`, so an `INSERT INTO usdt_transfers_taken`
+        // foreign-key check when canceling a crediting proof follows canonical lock order.
+        let creator_lookup = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let creator_present: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR KEY SHARE",
+        )
+        .bind(creator_lookup.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if creator_present.is_none() {
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+            return Ok(None);
+        }
         let Some(row) = self
             .load_lifecycle_locked(&mut tx, creator, invoice_id)
             .await?
         else {
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
             return Ok(None);
         };
         match row.state.as_str() {
@@ -1586,6 +1607,20 @@ impl MarketplacePreparationStore {
             // seller's app can't find it, or their new app may not.
             return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
         }
+        let crediting_transfer: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
+            "SELECT proof.transfer_lookup_hash, outbox.creator_id
+             FROM usdt_proofs proof
+             JOIN outbox ON outbox.id = proof.outbox_id
+             WHERE outbox.marketplace_preparation_id = $1
+               AND proof.crediting",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if let Some((transfer, _)) = &crediting_transfer {
+            StoredProof::lock_transfer(&mut tx, transfer).await?;
+        }
         // From now on its transfer can pay an order of another seller with the same address, unless
         // Paykit was asked to credit it. If the seller has removed the app during that, nobody learns
         // any more how it ended.
@@ -1600,6 +1635,9 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        if let Some((transfer, creator_id)) = crediting_transfer {
+            StoredProof::claim_transfer_for_resolved_order(&mut tx, &transfer, creator_id).await?;
+        }
         let canceled_at = sqlx::query_scalar(&format!(
             "UPDATE outbox SET {WITHDRAWAL}
              WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'

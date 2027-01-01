@@ -517,6 +517,13 @@ impl SellerRequests {
         request: &SentRequest,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        if request
+            .transfer
+            .as_ref()
+            .is_some_and(|transfer| transfer.credited)
+        {
+            lock_creator(&mut tx, self.hash(creator)).await?;
+        }
         // One of this and the observer notes a payment.
         let order = lock_order_of(&mut tx, attempt.order).await?;
         let sent = sqlx::query(&format!(
@@ -852,6 +859,7 @@ impl SellerRequests {
         answers: &[([u8; 32], PaymentRequestLifecycleState)],
         transfers: &[([u8; 32], ProvenTransfer)],
     ) -> Result<bool, PersistenceError> {
+        debug_assert!(transfers.iter().all(|(_, transfer)| !transfer.credited));
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         let all_recorded = self.record_answers(&mut *tx, creator, answers).await?;
         for (request, transfer) in transfers {
@@ -891,6 +899,7 @@ impl SellerRequests {
         };
         let named = self.crypto.signed_transfer_lookup_hash(&transfer.signed);
         let envelope = StoredProof::new(transfer.clone()).seal(&self.crypto, creator, id)?;
+        let mut replaced_crediting: Option<(Vec<u8>, Uuid)> = None;
         if transfer.credited {
             // Before the transfer lock, matching `cancel`, `resolve`, and `given`.
             sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
@@ -898,11 +907,13 @@ impl SellerRequests {
                 .execute(&mut **tx)
                 .await
                 .map_err(unavailable)?;
-            // Only a caller that has locked the order changes these.
-            let replaced: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
-                "SELECT transfer_lookup_hash, creator_id
+            // Lock any replaced transfer and any deferred resolved claim of this order alongside
+            // `named` in sorted order before updating the proof row so concurrent proof
+            // replacements or claim promotions never wait for each other.
+            let replaced: Option<(Vec<u8>, Uuid, bool, bool)> = sqlx::query_as(
+                "SELECT transfer_lookup_hash, creator_id, credited_elsewhere, crediting
                  FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id
-                 WHERE outbox_id = $1 AND credited_elsewhere AND NOT credited
+                 WHERE outbox_id = $1 AND NOT credited
                    AND transfer_lookup_hash <> $2",
             )
             .bind(id)
@@ -910,19 +921,37 @@ impl SellerRequests {
             .fetch_optional(&mut **tx)
             .await
             .map_err(unavailable)?;
+            let claimed: Vec<Vec<u8>> = sqlx::query_scalar(
+                "SELECT transfer_lookup_hash FROM usdt_resolved_claims WHERE outbox_id = $1",
+            )
+            .bind(id)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(unavailable)?;
             let mut transfers = vec![named.as_bytes().as_slice()];
-            transfers.extend(replaced.iter().map(|(replaced, _)| replaced.as_slice()));
+            transfers.extend(
+                replaced
+                    .iter()
+                    .map(|(replaced, _, _, _)| replaced.as_slice()),
+            );
+            transfers.extend(claimed.iter().map(Vec::as_slice));
             // Always in this order, so that no two wait for each other.
             transfers.sort_unstable();
+            transfers.dedup();
             for transfer in transfers {
                 StoredProof::lock_transfer(tx, transfer).await?;
             }
             // Only the proof said that Paykit has credited it to something else. If another order of the
             // seller waits for that credit, it keeps the transfer from other sellers, and shows it.
-            if let Some((replaced, creator_id)) = &replaced
-                && !StoredProof::waits_for_another_order(tx, replaced, *creator_id, id).await?
-            {
-                StoredProof::take_transfer(tx, replaced, *creator_id, None).await?;
+            if let Some((replaced, creator_id, credited_elsewhere, crediting)) = replaced {
+                if credited_elsewhere
+                    && !StoredProof::waits_for_another_order(tx, &replaced, creator_id, id).await?
+                {
+                    StoredProof::take_transfer(tx, &replaced, creator_id, None).await?;
+                }
+                if crediting && !credited_elsewhere {
+                    replaced_crediting = Some((replaced, creator_id));
+                }
             }
         }
         sqlx::query(
@@ -931,7 +960,8 @@ impl SellerRequests {
              ON CONFLICT (outbox_id) DO UPDATE
              SET transfer_lookup_hash = EXCLUDED.transfer_lookup_hash,
                  proof_envelope = EXCLUDED.proof_envelope, pays = FALSE, crediting = FALSE,
-                 credited_elsewhere = FALSE, refusals = 0, next_check_at = NOW(), failure_count = 0
+                 credited_elsewhere = FALSE, refusals = 0,
+                 next_check_at = NOW(), failure_count = 0
              WHERE $4 AND NOT usdt_proofs.credited
                AND usdt_proofs.transfer_lookup_hash <> EXCLUDED.transfer_lookup_hash",
         )
@@ -942,6 +972,9 @@ impl SellerRequests {
         .execute(&mut **tx)
         .await
         .map_err(unavailable)?;
+        if let Some((replaced, creator_id)) = replaced_crediting {
+            StoredProof::claim_transfer_for_resolved_order(tx, &replaced, creator_id).await?;
+        }
         if transfer.credited {
             Self::set_credit(tx, id, true, false).await?;
         }
@@ -983,6 +1016,7 @@ impl SellerRequests {
         .map_err(unavailable)?;
         for (transfer, creator_id) in new {
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            lock_creator(&mut tx, self.hash(creator)).await?;
             StoredProof::lock_transfer(&mut tx, &transfer).await?;
             if !StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await? {
                 StoredProof::take_transfer(&mut tx, &transfer, creator_id, None).await?;
@@ -1322,6 +1356,7 @@ impl SellerRequests {
                 continue;
             };
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            lock_creator(&mut tx, self.hash(creator)).await?;
             // A cancellation or a drain holds this lock too, so one of the two sees the other.
             lock_order_of(&mut tx, *id).await?;
             self.keep_transfer(&mut tx, creator, request, transfer)
@@ -1382,6 +1417,7 @@ impl SellerRequests {
         .map_err(unavailable)?;
         for (id, credited) in settled {
             let mut tx = self.pool.begin().await.map_err(unavailable)?;
+            lock_creator_of(&mut tx, id).await?;
             Self::set_credit(&mut tx, id, credited, false).await?;
             tx.commit().await.map_err(unavailable)?;
         }
@@ -1398,15 +1434,17 @@ impl SellerRequests {
     ) -> Result<bool, PersistenceError> {
         // A cancellation or a drain holds this lock too, so one of the two sees the other.
         lock_order_of(tx, id).await?;
-        if credited {
+        let (transfer, creator_id) = if credited {
             // Before the transfer lock, matching `cancel`, `resolve`, and `given`.
             sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
                 .bind(id)
                 .execute(&mut **tx)
                 .await
                 .map_err(unavailable)?;
-        }
-        let (transfer, creator_id) = lock_transfer_of(tx, id).await?;
+            lock_transfer_and_claims_of(tx, id).await?
+        } else {
+            lock_transfer_of(tx, id).await?
+        };
         // Neither does the order count with that, nor does a canceled one show it. Its own credit no
         // longer matters, so nothing waits for that.
         if credited && StoredProof::paid_another_seller(tx, &transfer, creator_id).await? {
@@ -1417,6 +1455,7 @@ impl SellerRequests {
             .execute(&mut **tx)
             .await
             .map_err(unavailable)?;
+            StoredProof::clear_resolved_claims(tx, &transfer).await?;
             return Ok(false);
         }
         // Another resolved order of the same seller already owns this transfer, or this order
@@ -1541,6 +1580,7 @@ impl SellerRequests {
             .execute(&mut **tx)
             .await
             .map_err(unavailable)?;
+            StoredProof::clear_resolved_claims_for_credited(tx, &transfer, id).await?;
         } else if credited {
             let canceled: bool =
                 sqlx::query_scalar("SELECT canceled_at IS NOT NULL FROM outbox WHERE id = $1")
@@ -1551,6 +1591,8 @@ impl SellerRequests {
             if canceled {
                 StoredProof::take_transfer(tx, &transfer, creator_id, Some(id)).await?;
             }
+        } else if changed && !starts {
+            StoredProof::claim_transfer_for_resolved_order(tx, &transfer, creator_id).await?;
         }
         Ok(changed)
     }
@@ -1564,28 +1606,49 @@ impl SellerRequests {
         mut elsewhere: bool,
     ) -> Result<(), PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
+        if elsewhere || request.uncredited {
+            lock_creator_of(&mut tx, request.id).await?;
+        }
         if elsewhere {
             lock_order_of(&mut tx, request.id).await?;
         }
         // Before the proof, as a cancellation does.
         give_no_more(&mut *tx, request).await?;
-        if elsewhere {
+        let locked_transfer = if elsewhere || request.uncredited {
             let (transfer, creator_id) = lock_transfer_of(&mut tx, request.id).await?;
-            elsewhere = !StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await?;
-        }
+            if elsewhere {
+                elsewhere =
+                    !StoredProof::paid_another_seller(&mut tx, &transfer, creator_id).await?;
+            }
+            Some((transfer, creator_id))
+        } else {
+            None
+        };
         // A credit would have ended `crediting`.
-        sqlx::query(
-            "UPDATE usdt_proofs
+        let cleared_crediting: Option<bool> = sqlx::query_scalar(
+            "WITH prior AS (
+                 SELECT crediting FROM usdt_proofs WHERE outbox_id = $1 AND NOT credited
+             )
+             UPDATE usdt_proofs
              SET crediting = FALSE, refusals = CASE WHEN crediting THEN $2 ELSE refusals END,
                  credited_elsewhere = credited_elsewhere OR $3
-             WHERE outbox_id = $1 AND NOT credited",
+             WHERE outbox_id = $1 AND NOT credited
+             RETURNING (SELECT crediting FROM prior)",
         )
         .bind(request.id)
         .bind(CREDIT_REFUSALS)
         .bind(elsewhere)
-        .execute(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(unavailable)?;
+        if let Some((transfer, creator_id)) = locked_transfer {
+            if elsewhere {
+                StoredProof::clear_resolved_claims(&mut tx, &transfer).await?;
+            } else if cleared_crediting == Some(true) {
+                StoredProof::claim_transfer_for_resolved_order(&mut tx, &transfer, creator_id)
+                    .await?;
+            }
+        }
         tx.commit().await.map_err(unavailable)
     }
 
@@ -1602,12 +1665,14 @@ impl SellerRequests {
     ) -> Result<bool, PersistenceError> {
         let mut tx = self.pool.begin().await.map_err(unavailable)?;
         if request.uncredited {
+            lock_creator_of(&mut tx, request.id).await?;
             // Before the proof, as a cancellation does.
             sqlx::query("SELECT 1 FROM outbox WHERE id = $1 FOR UPDATE")
                 .bind(request.id)
                 .execute(&mut *tx)
                 .await
                 .map_err(unavailable)?;
+            let (transfer, creator_id) = lock_transfer_of(&mut tx, request.id).await?;
             let refusals: i32 = sqlx::query_scalar(
                 "UPDATE usdt_proofs SET refusals = refusals + 1, crediting = FALSE
                  WHERE outbox_id = $1 RETURNING refusals",
@@ -1617,6 +1682,7 @@ impl SellerRequests {
             .await
             .map_err(unavailable)?;
             over |= refusals >= CREDIT_REFUSALS;
+            StoredProof::claim_transfer_for_resolved_order(&mut tx, &transfer, creator_id).await?;
         }
         if over {
             give_no_more(&mut *tx, request).await?;
@@ -1744,6 +1810,38 @@ impl SellerRequests {
     }
 }
 
+/// Locks the seller row in key-share mode before order/outbox/transfer locks, matching
+/// `prepare`, `activate`, `resolve`, and `cancel`, so any subsequent `INSERT INTO
+/// usdt_transfers_taken` foreign-key check on `creators(id)` follows canonical lock order.
+async fn lock_creator(
+    tx: &mut Transaction<'_, Postgres>,
+    creator: LookupHash,
+) -> Result<(), PersistenceError> {
+    sqlx::query("SELECT 1 FROM creators WHERE creator_lookup_hash = $1 FOR KEY SHARE")
+        .bind(creator.as_bytes().as_slice())
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+        .map_err(unavailable)
+}
+
+/// As [`lock_creator`], for the seller of `request`.
+async fn lock_creator_of(
+    tx: &mut Transaction<'_, Postgres>,
+    request: Uuid,
+) -> Result<(), PersistenceError> {
+    sqlx::query(
+        "SELECT 1 FROM creators
+         WHERE id = (SELECT creator_id FROM outbox WHERE id = $1)
+         FOR KEY SHARE",
+    )
+    .bind(request)
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
+    .map_err(unavailable)
+}
+
 /// Locks orders as the observer does before it records their payments. Their requests come after
 /// that.
 async fn lock_orders(
@@ -1795,6 +1893,35 @@ async fn lock_transfer_of(
     .await
     .map_err(unavailable)?;
     StoredProof::lock_transfer(tx, &named.0).await?;
+    Ok(named)
+}
+
+async fn lock_transfer_and_claims_of(
+    tx: &mut Transaction<'_, Postgres>,
+    request: Uuid,
+) -> Result<(Vec<u8>, Uuid), PersistenceError> {
+    let named: (Vec<u8>, Uuid) = sqlx::query_as(
+        "SELECT transfer_lookup_hash, creator_id
+         FROM usdt_proofs JOIN outbox ON outbox.id = outbox_id WHERE outbox_id = $1",
+    )
+    .bind(request)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let claimed: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT transfer_lookup_hash FROM usdt_resolved_claims WHERE outbox_id = $1",
+    )
+    .bind(request)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(unavailable)?;
+    let mut transfers = vec![named.0.as_slice()];
+    transfers.extend(claimed.iter().map(Vec::as_slice));
+    transfers.sort_unstable();
+    transfers.dedup();
+    for transfer in transfers {
+        StoredProof::lock_transfer(tx, transfer).await?;
+    }
     Ok(named)
 }
 

@@ -31,7 +31,7 @@ use paykit_server::{
     usdt_proof::{UsdtProofs, settlement_id, signed_by},
 };
 use pubky_dispatch_client::app::OpBatch;
-use sellers::{Buyer, SellerWallet, World, as_time_passes, run};
+use sellers::{Buyer, SellerWallet, World, as_time_passes, run, until_held_back};
 use serde_json::Value;
 use sqlx::{Executor as _, Postgres, Transaction};
 use time::OffsetDateTime;
@@ -4939,6 +4939,474 @@ fn resolving_order_takes_transfer_even_after_same_seller_passing_refusal() {
             } else {
                 assert_eq!(seen(&world, &creator, order_a).await, paid(PRICE, false));
                 assert_eq!(receipted(&mut buyer).await, ["resolved-a"]);
+            }
+            world.database.cleanup().await;
+        });
+    }
+}
+
+#[test]
+fn resolving_order_during_failed_same_seller_credit_blocks_retry() {
+    for (failure, outcome) in [
+        ("refusal", "refunded"),
+        ("outage", "refunded"),
+        ("lost_answer", "refunded"),
+        ("cancel_crediting", "refunded"),
+        ("app_removed_before_resolve", "refunded"),
+        ("replaced_crediting", "refunded"),
+        ("replaced_resolved_proof", "refunded"),
+        ("permanent_non_credit", "refunded"),
+        ("refusal", "paid_manually"),
+        ("outage", "paid_manually"),
+        ("lost_answer", "paid_manually"),
+        ("cancel_crediting", "paid_manually"),
+        ("app_removed_before_resolve", "paid_manually"),
+        ("replaced_crediting", "paid_manually"),
+        ("replaced_resolved_proof", "paid_manually"),
+    ] {
+        run(async move |world| {
+            let (mut seller, mut buyer, orders, arbitrum) = usdt_market(&world).await;
+            let creator = seller.creator.clone();
+            let account = Account::new(1);
+
+            let damaged = if failure == "refusal" {
+                offer(&world, &orders, &seller, &buyer, "damaged").await;
+                Some(damage_record(&world, &creator).await)
+            } else {
+                None
+            };
+
+            // Report the same transfer for order B first (`found_first = true`) and waiting
+            // order A second (`found_first = false, waits = true`), then defer A so B starts
+            // crediting first while A waits.
+            let order_b = offer(&world, &orders, &seller, &buyer, "concurrent-b").await;
+            let order_a = offer(&world, &orders, &seller, &buyer, "concurrent-a").await;
+            let sent = transfer(
+                &arbitrum,
+                &mut buyer,
+                "concurrent-b",
+                &account,
+                PRICE,
+                now(),
+            )
+            .await;
+            report_transfer(&world, &mut buyer, &seller, "concurrent-b", &account, sent).await;
+            world.setups.feeds.read(&creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            report_transfer(&world, &mut buyer, &seller, "concurrent-a", &account, sent).await;
+            world.setups.feeds.read(&creator).await.unwrap();
+            look(&world, &arbitrum).await;
+            assert_eq!(
+                proof_of(&world, order_a).await,
+                (true, false),
+                "{failure}/{outcome}"
+            );
+            assert_eq!(
+                proof_of(&world, order_b).await,
+                (true, false),
+                "{failure}/{outcome}"
+            );
+
+            sqlx::query(
+                "UPDATE outbox SET next_attempt_at = NOW() + INTERVAL '1 hour'
+                 WHERE marketplace_preparation_id = $1",
+            )
+            .bind(order_a)
+            .execute(world.database.pool())
+            .await
+            .unwrap();
+
+            let check_deferred_claim = async |order_a: Uuid| {
+                let has_deferred_claim: bool = sqlx::query_scalar(
+                    "SELECT EXISTS (
+                         SELECT 1 FROM usdt_resolved_claims claim
+                         JOIN outbox ON outbox.id = claim.outbox_id
+                         WHERE outbox.marketplace_preparation_id = $1
+                     )",
+                )
+                .bind(order_a)
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+                assert!(has_deferred_claim, "{failure}/{outcome}");
+                if outcome == "refunded" {
+                    // Historical `found_first` stays `false` on the later order while B is still
+                    // crediting, so A is not presented as owning the transfer yet.
+                    assert_eq!(
+                        seen(&world, &creator, order_a).await,
+                        nothing(),
+                        "{failure}/{outcome}"
+                    );
+                }
+            };
+
+            if failure == "refusal" {
+                world.dispatch.hold_back_next("GET", "/records/");
+                let resolve_mid_credit = async {
+                    until_held_back(&world).await;
+                    let crediting: bool = sqlx::query_scalar(
+                        "SELECT proof.crediting
+                         FROM usdt_proofs proof
+                         JOIN outbox ON outbox.id = proof.outbox_id
+                         WHERE outbox.marketplace_preparation_id = $1",
+                    )
+                    .bind(order_b)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    assert!(crediting, "{failure}/{outcome}");
+
+                    let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
+                    assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
+                    assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
+                    check_deferred_claim(order_a).await;
+                    world.dispatch.let_go();
+                };
+                let (given, ()) = tokio::join!(orders.give(&creator), resolve_mid_credit);
+                given.unwrap();
+
+                repair_record(&world, &creator, damaged.unwrap()).await;
+                pass_pause(&world).await;
+                settle(&world, &orders, &arbitrum, &creator).await;
+            } else {
+                if failure == "lost_answer" {
+                    world.dispatch.lose_answer("POST", "/ops");
+                    orders.give(&creator).await.unwrap();
+                } else {
+                    begin_outage(&world, "after the feed");
+                    let _ = as_time_passes(&world, orders.give(&creator)).await;
+                }
+                assert_eq!(world.dispatch.faults_left(), 0, "{failure}/{outcome}");
+                let (crediting, pays, credited): (bool, bool, bool) = sqlx::query_as(
+                    "SELECT proof.crediting, proof.pays, proof.credited
+                     FROM usdt_proofs proof
+                     JOIN outbox ON outbox.id = proof.outbox_id
+                     WHERE outbox.marketplace_preparation_id = $1",
+                )
+                .bind(order_b)
+                .fetch_one(world.database.pool())
+                .await
+                .unwrap();
+                assert_eq!(
+                    (crediting, pays, credited),
+                    (true, true, false),
+                    "{failure}/{outcome}"
+                );
+
+                if failure == "app_removed_before_resolve" {
+                    let app = seller.app();
+                    seller.remove(app).await;
+                    world.setups.feeds.follow(&creator).await;
+                }
+
+                let (status, answer) = resolve_with(&world, &creator, order_a, outcome).await;
+                assert_eq!(status, StatusCode::OK, "{failure}/{outcome}: {answer}");
+                assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
+                check_deferred_claim(order_a).await;
+
+                if matches!(failure, "cancel_crediting" | "app_removed_before_resolve") {
+                    if failure == "cancel_crediting" {
+                        let app = seller.app();
+                        seller.remove(app).await;
+                        world.setups.feeds.follow(&creator).await;
+                    }
+                    assert_eq!(
+                        cancel(&world, &creator, order_b).await,
+                        StatusCode::OK,
+                        "{failure}/{outcome}"
+                    );
+                    // Ownership transfers immediately on cancellation even though the seller app
+                    // is ended (`waits = false`) and before any reconnect.
+                    assert_eq!(taken(&world).await, 1, "{failure}/{outcome}");
+                    let owner: Option<Uuid> = sqlx::query_scalar(
+                        "SELECT outbox.marketplace_preparation_id
+                         FROM usdt_transfers_taken taken
+                         JOIN outbox ON outbox.id = taken.outbox_id",
+                    )
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    assert_eq!(owner, Some(order_a), "{failure}/{outcome}");
+                    assert_eq!(
+                        seen(&world, &creator, order_b).await,
+                        nothing(),
+                        "{failure}/{outcome}"
+                    );
+                    assert_eq!(
+                        proof_of(&world, order_b).await,
+                        (false, false),
+                        "{failure}/{outcome}"
+                    );
+                    world.connect_again(&mut seller).await;
+                } else if failure == "replaced_crediting" {
+                    // Order B is credited with a different transfer while `crediting = TRUE` on
+                    // `sent`; replacing B's proof still claims `sent` for resolved order A.
+                    let other_tx = transfer(
+                        &arbitrum,
+                        &mut buyer,
+                        "concurrent-b",
+                        &account,
+                        PRICE,
+                        now(),
+                    )
+                    .await;
+                    let outbox_b: Uuid = sqlx::query_scalar(
+                        "SELECT id FROM outbox WHERE marketplace_preparation_id = $1",
+                    )
+                    .bind(order_b)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    pass_pause(&world).await;
+                    let requests =
+                        SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+                    let owed_b = requests
+                        .owed(&creator)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|owed| owed.id == outbox_b)
+                        .unwrap();
+                    credited_with(&requests, &seller, &buyer, &owed_b, (&account, other_tx)).await;
+                    end_outage(&world, &orders, &creator).await;
+                    pass_pause(&world).await;
+                } else if failure == "replaced_resolved_proof" {
+                    // Another app reports a different credited transfer for resolved order A while
+                    // B is still crediting `sent`. For `refunded`, A keeps its deferred claim on
+                    // `sent` so B's subsequent outage settlement still claims it; for
+                    // `paid_manually`, crediting A with the other transfer clears A's deferred
+                    // claim on `sent` so B can still be credited.
+                    let other_tx = transfer(
+                        &arbitrum,
+                        &mut buyer,
+                        "concurrent-a",
+                        &account,
+                        PRICE,
+                        now(),
+                    )
+                    .await;
+                    let request_hash_a: Vec<u8> = sqlx::query_scalar(
+                        "SELECT request_hash FROM outbox WHERE marketplace_preparation_id = $1",
+                    )
+                    .bind(order_a)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    let request_hash_a: [u8; 32] = request_hash_a.try_into().unwrap();
+                    let requests =
+                        SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+                    let (payer, payee) = (buyer.app.identity(), seller.identity.public());
+                    let other_proof = account.proof(&payer, &payee, other_tx);
+                    let endpoint = PaymentEndpointIdentifier::new(USDT_ENDPOINT).unwrap();
+                    let credited_transfer = ProvenTransfer {
+                        signed: signed_by(&endpoint, &other_proof, &payer, &payee).unwrap(),
+                        requested_at: now() - HOUR,
+                        credited: true,
+                    };
+                    {
+                        let _event_guard = lock_event_capture().await;
+                        requests
+                            .credited(&seller.creator, &[(request_hash_a, credited_transfer)])
+                            .await
+                            .unwrap();
+                    }
+                    let claim_preserved: bool = sqlx::query_scalar(
+                        "SELECT EXISTS (
+                             SELECT 1 FROM usdt_resolved_claims claim
+                             JOIN outbox ON outbox.id = claim.outbox_id
+                             WHERE outbox.marketplace_preparation_id = $1
+                         )",
+                    )
+                    .bind(order_a)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    if outcome == "refunded" {
+                        assert!(claim_preserved, "{failure}/{outcome}");
+                        assert_eq!(taken(&world).await, 1, "{failure}/{outcome}");
+                    } else {
+                        // Once a `paid_manually` order is credited with a different transfer, its
+                        // deferred claim on `sent` is cleared so order B can still be credited.
+                        assert!(!claim_preserved, "{failure}/{outcome}");
+                        assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
+                    }
+                    end_outage(&world, &orders, &creator).await;
+                    pass_pause(&world).await;
+                    settle(&world, &orders, &arbitrum, &creator).await;
+                    if outcome == "refunded" {
+                        // Neither the replacement transfer nor the original transfer can be reused.
+                        let order_d = offer(&world, &orders, &seller, &buyer, "concurrent-d").await;
+                        report_transfer(
+                            &world,
+                            &mut buyer,
+                            &seller,
+                            "concurrent-d",
+                            &account,
+                            other_tx,
+                        )
+                        .await;
+                        pass_pause(&world).await;
+                        settle(&world, &orders, &arbitrum, &creator).await;
+                        assert_eq!(
+                            seen(&world, &creator, order_d).await,
+                            nothing(),
+                            "{failure}/{outcome}"
+                        );
+                        assert_eq!(
+                            proof_of(&world, order_d).await,
+                            (false, false),
+                            "{failure}/{outcome}"
+                        );
+                    }
+                } else if failure == "permanent_non_credit" {
+                    let outbox_b: Uuid = sqlx::query_scalar(
+                        "SELECT id FROM outbox WHERE marketplace_preparation_id = $1",
+                    )
+                    .bind(order_b)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    pass_pause(&world).await;
+                    let requests =
+                        SellerRequests::new(world.database.pool(), Arc::clone(&world.crypto));
+                    let owed_b = requests
+                        .owed(&creator)
+                        .await
+                        .unwrap()
+                        .into_iter()
+                        .find(|owed| owed.id == outbox_b)
+                        .unwrap();
+                    requests.given(&owed_b, false).await.unwrap();
+                    assert_eq!(taken(&world).await, 1, "{failure}/{outcome}");
+                    end_outage(&world, &orders, &creator).await;
+                    pass_pause(&world).await;
+                    settle(&world, &orders, &arbitrum, &creator).await;
+                } else {
+                    if failure == "outage" {
+                        // A chain recheck while B is still crediting leaves A's deferred claim
+                        // intact until B's outage settles.
+                        look(&world, &arbitrum).await;
+                        end_outage(&world, &orders, &creator).await;
+                    }
+                    pass_pause(&world).await;
+                    settle(&world, &orders, &arbitrum, &creator).await;
+                }
+            }
+
+            let pending_claims: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM usdt_resolved_claims")
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+            assert_eq!(pending_claims, 0, "{failure}/{outcome}");
+
+            if failure == "lost_answer"
+                || (failure == "replaced_resolved_proof" && outcome == "paid_manually")
+            {
+                assert_eq!(
+                    seen(&world, &creator, order_b).await,
+                    paid(PRICE, false),
+                    "{failure}/{outcome}"
+                );
+                if failure == "lost_answer" {
+                    assert_eq!(
+                        seen(&world, &creator, order_a).await,
+                        nothing(),
+                        "{failure}/{outcome}"
+                    );
+                } else {
+                    assert_eq!(
+                        seen(&world, &creator, order_a).await,
+                        paid(PRICE, false),
+                        "{failure}/{outcome}"
+                    );
+                    let order_c = offer(&world, &orders, &seller, &buyer, "concurrent-c").await;
+                    report_transfer(&world, &mut buyer, &seller, "concurrent-c", &account, sent)
+                        .await;
+                    pass_pause(&world).await;
+                    settle(&world, &orders, &arbitrum, &creator).await;
+                    assert_eq!(
+                        seen(&world, &creator, order_c).await,
+                        nothing(),
+                        "{failure}/{outcome}"
+                    );
+                    let order_c_state: (bool, bool) = sqlx::query_as(
+                        "SELECT proof.credited, proof.credited_elsewhere
+                         FROM usdt_proofs proof
+                         JOIN outbox ON outbox.id = proof.outbox_id
+                         WHERE outbox.marketplace_preparation_id = $1",
+                    )
+                    .bind(order_c)
+                    .fetch_one(world.database.pool())
+                    .await
+                    .unwrap();
+                    assert_eq!(order_c_state, (false, true), "{failure}/{outcome}");
+                }
+                assert_eq!(taken(&world).await, 0, "{failure}/{outcome}");
+                assert_eq!(receipted(&mut buyer).await, ["concurrent-b"]);
+                world.database.cleanup().await;
+                return;
+            }
+
+            let expected_taken = if failure == "replaced_resolved_proof" && outcome == "refunded" {
+                2
+            } else {
+                1
+            };
+            assert_eq!(taken(&world).await, expected_taken, "{failure}/{outcome}");
+            let taken_owners: Vec<Option<Uuid>> = sqlx::query_scalar(
+                "SELECT outbox.marketplace_preparation_id
+                 FROM usdt_transfers_taken taken
+                 JOIN outbox ON outbox.id = taken.outbox_id",
+            )
+            .fetch_all(world.database.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                taken_owners,
+                vec![Some(order_a); usize::try_from(expected_taken).unwrap()],
+                "{failure}/{outcome}"
+            );
+
+            // A third order of the same seller cannot replay the claimed transfer, and for
+            // `paid_manually` only the original resolved order A receives its receipt.
+            let order_c = offer(&world, &orders, &seller, &buyer, "concurrent-c").await;
+            report_transfer(&world, &mut buyer, &seller, "concurrent-c", &account, sent).await;
+            pass_pause(&world).await;
+            settle(&world, &orders, &arbitrum, &creator).await;
+            assert_eq!(
+                seen(&world, &creator, order_c).await,
+                nothing(),
+                "{failure}/{outcome}"
+            );
+            assert_eq!(
+                proof_of(&world, order_c).await,
+                (false, false),
+                "{failure}/{outcome}"
+            );
+
+            if failure != "replaced_crediting" {
+                assert_eq!(
+                    seen(&world, &creator, order_b).await,
+                    nothing(),
+                    "{failure}/{outcome}"
+                );
+                assert_eq!(
+                    proof_of(&world, order_b).await,
+                    (false, false),
+                    "{failure}/{outcome}"
+                );
+            }
+            if outcome == "refunded" {
+                assert!(!seen(&world, &creator, order_a).await.paid, "{failure}");
+                assert!(receipted(&mut buyer).await.is_empty(), "{failure}");
+            } else {
+                assert_eq!(
+                    seen(&world, &creator, order_a).await,
+                    paid(PRICE, false),
+                    "{failure}"
+                );
+                assert_eq!(receipted(&mut buyer).await, ["concurrent-a"], "{failure}");
             }
             world.database.cleanup().await;
         });
