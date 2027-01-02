@@ -5,7 +5,7 @@ use paykit_server_e2e::postgres::TestDatabase;
 use sqlx::{Connection, PgConnection, PgPool, Row, postgres::PgConnectOptions};
 use uuid::Uuid;
 
-const REQUIRED_TABLES: [&str; 16] = [
+const REQUIRED_TABLES: [&str; 19] = [
     "deployment_metadata",
     "creators",
     "reader_assignments",
@@ -13,15 +13,18 @@ const REQUIRED_TABLES: [&str; 16] = [
     "outbox",
     "bitcoin_observations",
     "usdt_observations",
-    "buyer_contacts",
     "marketplace_payment_preparations",
     "marketplace_settlements",
     "bitcoin_address_owners",
     "invoice_provider_v2",
     "invoice_provider_v2_current_sample",
     "invoice_provider_v2_first_threshold_evidence",
+    "invoice_timely_spent_coins",
     "marketplace_seller_receipts",
     "process_ownership",
+    "seller_apps",
+    "seller_app_state",
+    "usdt_resolved_claims",
 ];
 
 const PRE_SETTLEMENT_MIGRATIONS: [&str; 13] = [
@@ -63,6 +66,8 @@ const PROVIDER_V2_DRAIN_FENCE_MIGRATION: &str =
     include_str!("../../paykit-server/migrations/0025_provider_v2_drain_fence.sql");
 const PROVIDER_V2_USDT_MIGRATION: &str =
     include_str!("../../paykit-server/migrations/0028_provider_v2_usdt.sql");
+const MAYBE_SENT_MIGRATION: &str =
+    include_str!("../../paykit-server/migrations/0039_requests_maybe_sent.sql");
 
 /// These migration tests deliberately use the production migration lock key
 /// and run one at a time. PostgreSQL scopes advisory locks to one database
@@ -359,7 +364,29 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
             .fetch_all(pool)
             .await
             .unwrap();
-    assert_eq!(applied_versions, (1..=30).collect::<Vec<_>>());
+    // Each new migration is named here, so that a forgotten or doubled number fails.
+    let expected: Vec<i64> = (1..=52).collect();
+    assert_eq!(applied_versions, expected);
+
+    // Deleted state is private, so vacuum must not wait for a share of the table.
+    let vacuum_settings: Vec<String> = sqlx::query_scalar(
+        "SELECT unnest(reloptions) FROM pg_class
+         WHERE oid = 'seller_app_state'::regclass
+            OR oid = (SELECT reltoastrelid FROM pg_class
+                      WHERE oid = 'seller_app_state'::regclass)
+         ORDER BY relkind DESC, 1",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        vacuum_settings,
+        [
+            "autovacuum_vacuum_scale_factor=0",
+            "autovacuum_vacuum_threshold=100",
+        ]
+        .repeat(2)
+    );
 
     let proposal_recorded_at: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM information_schema.columns
@@ -490,6 +517,38 @@ async fn migrations_create_the_required_schema_and_are_restart_safe() {
     .unwrap();
     assert_ne!(creator_id, Uuid::nil());
 
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn a_database_takes_a_migration_that_comes_after_later_ones() {
+    let _migration_test_guard = migration_test_lock().lock().await;
+    let database = TestDatabase::create().await;
+    let pool = database.pool();
+    run_migrations(pool).await.unwrap();
+    // The database of a server that had the ones after it, but not this one.
+    sqlx::raw_sql(
+        "ALTER TABLE seller_apps DROP COLUMN homeserver_grant_envelope;
+         DELETE FROM _sqlx_migrations WHERE version = 49;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    run_migrations(pool).await.unwrap();
+
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(applied, (1..=52).collect::<Vec<i64>>());
+    let grants: i64 =
+        sqlx::query_scalar("SELECT count(homeserver_grant_envelope) FROM seller_apps")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(grants, 0);
     database.cleanup().await;
 }
 
@@ -1075,13 +1134,25 @@ async fn schema_uniqueness_constraints_reject_duplicate_lookup_keys() {
     .await
     .unwrap();
     insert_invoice(pool, creator_id, b"bundle-index", b"request-index").await;
+    // Another account of the seller has an address with the same index, but not the same address.
+    sqlx::query(
+        "UPDATE invoices SET derivation_index_lookup_hash = $1
+         WHERE payment_request_lookup_hash = $2",
+    )
+    .bind(first_derivation_hash)
+    .bind(b"request-index".as_slice())
+    .execute(pool)
+    .await
+    .unwrap();
     assert_unique_violation(
         sqlx::query(
-            "UPDATE invoices SET derivation_index_lookup_hash = $1
-             WHERE payment_request_lookup_hash = $2",
+            "UPDATE invoices SET bitcoin_address_lookup_hash = first.bitcoin_address_lookup_hash
+             FROM invoices first
+             WHERE invoices.payment_request_lookup_hash = $1
+               AND first.payment_request_lookup_hash = $2",
         )
-        .bind(first_derivation_hash)
         .bind(b"request-index".as_slice())
+        .bind(b"request-a".as_slice())
         .execute(pool)
         .await,
     );
@@ -1203,7 +1274,7 @@ async fn outbox_sdk_identifier_constraints_reject_unattributable_terminal_rows()
     assert_check_violation(
         sqlx::query(
             "INSERT INTO outbox (creator_id, intent_envelope, intent_kind, status)
-             VALUES ($1, $2, 'endpoint_publication', 'handed_off')",
+             VALUES ($1, $2, 'endpoint_publication', 'sent')",
         )
         .bind(creator_id)
         .bind(b"encrypted-intent".as_slice())
@@ -1233,6 +1304,68 @@ async fn outbox_sdk_identifier_constraints_reject_unattributable_terminal_rows()
         .await,
     );
 
+    // Nothing can be given to a buyer whose request is unknown.
+    assert_check_violation(
+        sqlx::query(
+            "INSERT INTO outbox (creator_id, intent_envelope, intent_kind, status, owed)
+             VALUES ($1, $2, 'endpoint_publication', 'queued', 'cancellation')",
+        )
+        .bind(creator_id)
+        .bind(b"encrypted-intent".as_slice())
+        .execute(pool)
+        .await,
+    );
+
+    database.cleanup().await;
+}
+
+#[tokio::test]
+async fn maybe_sent_migration_marks_requests_whose_earlier_tries_are_unknown() {
+    let _migration_test_guard = migration_test_lock().lock().await;
+    let database = TestDatabase::create().await;
+    let pool = database.pool();
+    run_migrations(pool).await.unwrap();
+    let creator_id = insert_creator(pool).await;
+    let mut requests = Vec::new();
+    for (status, tries, error, maybe_sent) in [
+        ("queued", 0, None, false),
+        ("retryable", 1, Some("registry_fetch"), false),
+        ("retryable", 2, Some("registry_fetch"), true),
+        ("retryable", 1, Some("payment_request_proposal"), true),
+        ("retryable", 1, None, true),
+        ("leased", 1, None, true),
+        ("permanently_failed", 2, Some("permanent"), false),
+    ] {
+        let id: Uuid = sqlx::query_scalar(
+            "INSERT INTO outbox
+             (creator_id, intent_envelope, intent_kind, proposal_lookup_hash, status,
+              attempt_count, error_class)
+             VALUES ($1, $2, 'payment_request_proposal', $3, $4, $5, $6) RETURNING id",
+        )
+        .bind(creator_id)
+        .bind(b"encrypted-intent".as_slice())
+        .bind(b"proposal".as_slice())
+        .bind(status)
+        .bind(tries)
+        .bind(error)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        requests.push((id, maybe_sent));
+    }
+
+    sqlx::raw_sql(MAYBE_SENT_MIGRATION)
+        .execute(pool)
+        .await
+        .unwrap();
+    for (index, (id, maybe_sent)) in requests.into_iter().enumerate() {
+        let marked: bool = sqlx::query_scalar("SELECT maybe_sent FROM outbox WHERE id = $1")
+            .bind(id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(marked, maybe_sent, "request {index}");
+    }
     database.cleanup().await;
 }
 

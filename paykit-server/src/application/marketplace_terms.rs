@@ -188,7 +188,7 @@ impl MarketplaceQuote {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -258,10 +258,10 @@ mod tests {
         PaymentEndpointPayload, PaymentReference, PaymentRequestTerms,
     };
 
-    const BTC_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
-    const USDT_ADDRESS: &str = "0x1111111111111111111111111111111111111111";
+    pub(crate) const BTC_ADDRESS: &str = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+    const USDT_ADDRESS: &str = "0x6813eb9362372eef6200f3b1dbc3f819671cba69";
 
-    fn intent(
+    pub(crate) fn intent(
         amount: &str,
         asset: &str,
         endpoints: &[&str],

@@ -20,17 +20,15 @@ use axum::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bitcoin::{OutPoint, Txid};
 use ed25519_dalek::{Signer, SigningKey};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreateInvoiceError, CreatorReceivingProvider,
-            ReaderAuthorization, RegistryDiscoveryError, SessionValidationError, SessionValidator,
+            CreateInvoiceError, CreatorReceivingProvider, ReaderWallet, ReaderWalletError,
+            ReaderWallets, SessionValidationError, SessionValidator,
         },
         invoice_pricing::ExchangeRates,
         marketplace_lifecycle::MarketplaceLifecycleService,
-        marketplace_preparation::PrepareMarketplaceService,
-        marketplace_receipt::MarketplaceReceiptService,
+        marketplace_preparation::{BuyerWalletUnknown, BuyerWallets, PrepareMarketplaceService},
         marketplace_status::MarketplaceStatusService,
     },
     bitcoin::{ObservationTarget, ObservedOutput},
@@ -41,10 +39,9 @@ use paykit_server::{
         auth::{SignedServiceAuth, signature_preimage},
         marketplace_lifecycle::marketplace_lifecycle_router,
         marketplace_preparation::marketplace_preparation_router,
-        marketplace_receipt::marketplace_receipt_router,
         marketplace_status::marketplace_status_router,
     },
-    persistence::{CreatorCredentials, CreatorStore, MarketplacePreparationStore, run_migrations},
+    persistence::{MarketplacePreparationStore, SellerApps, run_migrations},
     workers::observer::{ElectrumPort, ObserverError},
 };
 use paykit_server_e2e::postgres::TestDatabase;
@@ -57,8 +54,8 @@ pub const FIXTURES: &str = "marketplace-payment-request-prepare-activate";
 pub const STATUS_FIXTURES: &str = "marketplace-payment-request-status";
 pub const PREPARE: &str = "/marketplace/payment-requests/prepare";
 pub const ACTIVATE: &str = "/marketplace/payment-requests/activate";
+pub const CANCEL: &str = "/marketplace/payment-requests/cancel";
 pub const STATUS: &str = "/marketplace/payment-requests/status";
-pub const RECEIPT: &str = "/marketplace/payment-requests/receipt";
 pub const VOLATILE: [(&str, &str); 4] = [
     ("invoice_id", "4c6e66c7-8a8b-4d54-b97b-340cedb3e1d0"),
     ("prepare_expires_at", "2026-10-23T09:15:00Z"),
@@ -109,40 +106,21 @@ impl SessionValidator for ReadySession {
     }
 }
 
-pub struct ReadyRegistry;
+pub struct ReadyReader;
 
 #[async_trait]
-impl AppRegistryDiscovery for ReadyRegistry {
-    async fn discover(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<Option<paykit_lib::PaykitAppRegistry>, RegistryDiscoveryError> {
-        let mut registry = paykit_lib::PaykitAppRegistry::new(Some(
-            paykit_lib::derive_paykit_noise_public_key(&[8; 32]),
-        ));
-        registry
-            .register_app(
-                paykit_lib::PaykitAppId::new("bitkit").unwrap(),
-                paykit_lib::PaykitApp::new(
-                    "Bitkit",
-                    paykit_lib::PaykitAppCapabilities {
-                        private_payments: false,
-                        payment_requests: true,
-                        receipts: false,
-                        outgoing_payments: true,
-                    },
-                )
-                .unwrap(),
-            )
-            .unwrap();
-        Ok(Some(registry))
+impl ReaderWallets for ReadyReader {
+    async fn wallet(&self, _reader: &ReaderPubky) -> Result<ReaderWallet, ReaderWalletError> {
+        Ok(ReaderWallet::Ready)
     }
+}
 
-    async fn authorization(
-        &self,
-        _reader: &ReaderPubky,
-    ) -> Result<ReaderAuthorization, RegistryDiscoveryError> {
-        Ok(ReaderAuthorization::Verified)
+pub struct ReadyBuyer;
+
+#[async_trait]
+impl BuyerWallets for ReadyBuyer {
+    async fn has_wallet(&self, _buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown> {
+        Ok(true)
     }
 }
 
@@ -232,34 +210,22 @@ pub async fn rig_with(
     prepare_ttl: Duration,
     request_deadline: Option<Duration>,
 ) -> Rig {
-    let credentials = CreatorCredentials::new(
-        creator(),
-        "session-secret".into(),
-        PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
-        seller
-            .bitcoin
-            .then(|| paykit_server::domain::receiving::BitcoinAccount {
-                xpub: account_xpub().into(),
-                account_index: 0,
-            }),
-        seller
-            .usdt
-            .then(|| USDT_ADDRESS.to_owned().try_into().unwrap()),
-    );
-    rig_for(credentials, usdt_enabled, prepare_ttl, request_deadline).await
-}
-
-/// A rig for any Creator, such as one with live Pubky credentials.
-pub async fn rig_for(
-    credentials: CreatorCredentials,
-    usdt_enabled: bool,
-    prepare_ttl: Duration,
-    request_deadline: Option<Duration>,
-) -> Rig {
     let database = TestDatabase::create().await;
     run_migrations(database.pool()).await.unwrap();
-    let creators = CreatorStore::new(database.pool(), crypto());
-    creators.create(&credentials).await.unwrap();
+    let creators = SellerApps::new(database.pool(), crypto());
+    let bitcoin = seller
+        .bitcoin
+        .then(|| paykit_server::domain::receiving::BitcoinAccount {
+            xpub: account_xpub().into(),
+            account_index: 0,
+        });
+    let usdt = seller
+        .usdt
+        .then(|| USDT_ADDRESS.to_owned().try_into().unwrap());
+    creators
+        .add_seller(&creator(), bitcoin, usdt)
+        .await
+        .unwrap();
     let store = Arc::new(MarketplacePreparationStore::new(database.pool(), crypto()));
     let feed = Arc::new(Feed {
         price: std::sync::Mutex::new("81000"),
@@ -269,7 +235,7 @@ pub async fn rig_for(
     let credentials: Arc<dyn CreatorReceivingProvider> = Arc::new(creators);
     let mut preparation = PrepareMarketplaceService::new(
         Arc::new(ReadySession),
-        Arc::new(ReadyRegistry),
+        Arc::new(ReadyBuyer),
         credentials,
         store.clone(),
         paykit_lib::PaykitAppId::new("paykit-server").unwrap(),
@@ -284,17 +250,12 @@ pub async fn rig_for(
         preparation = preparation.with_request_deadline(request_deadline);
     }
     let preparation = Arc::new(preparation);
-    let lifecycle = Arc::new(MarketplaceLifecycleService::new(
-        store.clone(),
-        Duration::from_secs(30 * 60),
-    ));
+    let lifecycle = Arc::new(MarketplaceLifecycleService::new(store.clone()));
     let status = Arc::new(MarketplaceStatusService::new(store.clone()));
-    let receipt = Arc::new(MarketplaceReceiptService::new(store.clone()));
     let key = SigningKey::from_bytes(&[11; 32]);
     let router = marketplace_preparation_router(preparation)
         .merge(marketplace_lifecycle_router(lifecycle))
         .merge(marketplace_status_router(status))
-        .merge(marketplace_receipt_router(receipt))
         .layer(Extension(signed_auth(&key)));
     Rig {
         database,
@@ -305,34 +266,33 @@ pub async fn rig_for(
     }
 }
 
+/// Sends a signed request, as the Shop's server does.
+pub async fn post(
+    router: &Router,
+    key: &SigningKey,
+    path: &str,
+    value: serde_json::Value,
+) -> (StatusCode, Vec<u8>) {
+    let body = serde_json_canonicalizer::to_vec(&value).unwrap();
+    let signature = key.sign(&signature_preimage("POST", path, &body));
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri(path)
+        .header(
+            "X-Paykit-Signature",
+            URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await;
+    (status, body.unwrap().to_vec())
+}
+
 impl Rig {
     pub async fn post(&self, path: &str, value: serde_json::Value) -> (StatusCode, Vec<u8>) {
-        let body = serde_json_canonicalizer::to_vec(&value).unwrap();
-        let preimage = signature_preimage("POST", path, &body);
-        let response = self
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri(path)
-                    .header(
-                        "X-Paykit-Signature",
-                        URL_SAFE_NO_PAD.encode(self.key.sign(&preimage).to_bytes()),
-                    )
-                    .body(Body::from(body))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        let status = response.status();
-        (
-            status,
-            axum::body::to_bytes(response.into_body(), 64 * 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
+        post(&self.router, &self.key, path, value).await
     }
 
     /// An empty `accepted` omits the optional filter: offer everything the seller enabled.

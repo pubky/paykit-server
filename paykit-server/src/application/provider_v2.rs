@@ -1,10 +1,10 @@
 //! Replay-first signed provider-v2 invoice and pure persisted status services.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc};
 
 use paykit_lib::{
-    ConversionRate, PaykitAppId, PaymentAmount, PaymentConversion, PaymentEndpointIdentifier,
-    PaymentEndpointPayload, PaymentReference as LibPaymentReference, PaymentRequestTerms,
+    PaykitAppId, PaymentAmount, PaymentEndpointIdentifier, PaymentEndpointPayload,
+    PaymentReference as LibPaymentReference, PaymentRequestTerms,
 };
 use serde_json::{Map, Value};
 use time::OffsetDateTime;
@@ -12,11 +12,9 @@ use time::OffsetDateTime;
 use crate::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreatorReceivingProvider, ReaderAuthorization,
-            RegistryDiscoveryError, SessionValidationError, SessionValidator,
-            derive_bip84_p2wpkh_address,
+            CreatorReceivingProvider, ReaderWallet, ReaderWalletError, ReaderWallets,
+            SessionValidationError, SessionValidator, derive_bip84_p2wpkh_address,
         },
-        reader_registry::reader_is_capable,
         semantic_intent::DeliveryIntentV1,
     },
     config::BitcoinNetwork,
@@ -28,6 +26,7 @@ use crate::{
         InvoicePayloadFactory, InvoicePayloads, InvoicePreflight, InvoiceStore, PersistenceError,
         ProviderV2AtomicInvoiceInput, ProviderV2CreateResult, ProviderV2Status,
     },
+    seller_orders::SellerOrders,
 };
 
 #[derive(Clone, Debug)]
@@ -55,57 +54,45 @@ pub enum ProviderV2Error {
 
 pub struct ProviderV2Service {
     sessions: Arc<dyn SessionValidator>,
-    registries: Arc<dyn AppRegistryDiscovery>,
+    readers: Arc<dyn ReaderWallets>,
     receiving: Arc<dyn CreatorReceivingProvider>,
     store: InvoiceStore,
     app_id: PaykitAppId,
     network: BitcoinNetwork,
-    proposal_acceptance_window: Duration,
     usdt_enabled: bool,
-    rates: Option<Arc<dyn super::invoice_pricing::ExchangeRates>>,
-    conversion_payment_window: Duration,
+    orders: Option<Arc<SellerOrders>>,
 }
 
 impl ProviderV2Service {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sessions: Arc<dyn SessionValidator>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        readers: Arc<dyn ReaderWallets>,
         receiving: Arc<dyn CreatorReceivingProvider>,
         store: InvoiceStore,
         app_id: PaykitAppId,
         network: BitcoinNetwork,
-        proposal_acceptance_window: Duration,
     ) -> Self {
         Self {
             sessions,
-            registries,
+            readers,
             receiving,
             store,
             app_id,
             network,
-            proposal_acceptance_window,
             usdt_enabled: false,
-            rates: None,
-            conversion_payment_window: Duration::from_secs(3600),
+            orders: None,
         }
+    }
+
+    /// Sends the request of an invoice right after its creation, not at the sender's next look.
+    pub fn with_orders(mut self, orders: Arc<SellerOrders>) -> Self {
+        self.orders = Some(orders);
+        self
     }
 
     pub fn with_usdt(mut self, enabled: bool) -> Self {
         self.usdt_enabled = enabled;
-        self
-    }
-
-    pub fn with_exchange_rates(
-        mut self,
-        rates: Arc<dyn super::invoice_pricing::ExchangeRates>,
-    ) -> Self {
-        self.rates = Some(rates);
-        self
-    }
-
-    pub fn with_conversion_payment_window(mut self, window: Duration) -> Self {
-        self.conversion_payment_window = window;
         self
     }
 
@@ -140,31 +127,23 @@ impl ProviderV2Service {
             .validate(&creator)
             .await
             .map_err(|error| match error {
-                SessionValidationError::Invalid => ProviderV2Error::CreatorSessionInvalid,
+                SessionValidationError::Invalid | SessionValidationError::ReconnectRequired => {
+                    ProviderV2Error::CreatorSessionInvalid
+                }
                 SessionValidationError::Unavailable => ProviderV2Error::CreatorSessionUnavailable,
             })?;
 
         self.gate(&creator, request.deadline).await?;
-        let registry = self
-            .registries
-            .discover(&request.reader)
-            .await
-            .map_err(map_registry)?
-            .ok_or(ProviderV2Error::ReaderSetupPending)?;
-        if !reader_is_capable(&registry) {
-            return Err(ProviderV2Error::ReaderNotPayable);
-        }
-
-        self.gate(&creator, request.deadline).await?;
-        match self
-            .registries
-            .authorization(&request.reader)
-            .await
-            .map_err(map_registry)?
-        {
-            ReaderAuthorization::Verified => {}
-            ReaderAuthorization::Missing => return Err(ProviderV2Error::ReaderSetupPending),
-            ReaderAuthorization::Invalid => return Err(ProviderV2Error::ReaderNotPayable),
+        match self.readers.wallet(&request.reader).await {
+            Ok(ReaderWallet::Ready) => {}
+            Ok(ReaderWallet::Missing) => return Err(ProviderV2Error::ReaderSetupPending),
+            Ok(ReaderWallet::CannotPay) => return Err(ProviderV2Error::ReaderNotPayable),
+            Err(ReaderWalletError::Unavailable) => {
+                return Err(ProviderV2Error::ReaderRegistryUnavailable);
+            }
+            Err(ReaderWalletError::Malformed) => {
+                return Err(ProviderV2Error::ReaderRegistryMalformed);
+            }
         }
 
         self.gate(&creator, request.deadline).await?;
@@ -173,43 +152,19 @@ impl ProviderV2Service {
             .receiving(&creator)
             .await
             .map_err(map_store)?;
-        let (bitcoin, usdt, rates, maximum_payment_seconds) = match request.payment.asset() {
+        let (bitcoin, usdt) = match request.payment.asset() {
             ProviderV2Asset::Btc => (
                 Some(receiving.bitcoin.ok_or(ProviderV2Error::Unavailable)?),
                 None,
-                Vec::new(),
-                None,
             ),
+            // Locks opens a lock priced in USDT only for a payment in USDT.
             ProviderV2Asset::Usdt => {
                 if !self.usdt_enabled {
                     return Err(ProviderV2Error::InvalidRequest);
                 }
-                let usdt = receiving.usdt.ok_or(ProviderV2Error::Unavailable)?;
-                let bitcoin = receiving.bitcoin;
-                let crosses_bitcoin = bitcoin.is_some();
-                let rates = if bitcoin.is_some() {
-                    let price = self
-                        .rates
-                        .as_ref()
-                        .ok_or(ProviderV2Error::Unavailable)?
-                        .usd_per_btc()
-                        .await
-                        .map_err(|_| ProviderV2Error::Unavailable)?;
-                    super::invoice_pricing::conversion_rates(
-                        request.payment.asset().criterion_asset(),
-                        true,
-                        true,
-                        Some(&price),
-                    )
-                    .map_err(|_| ProviderV2Error::InvalidRequest)?
-                } else {
-                    Vec::new()
-                };
                 (
-                    bitcoin,
-                    Some(usdt),
-                    rates,
-                    crosses_bitcoin.then_some(self.conversion_payment_window.as_secs()),
+                    None,
+                    Some(receiving.usdt.ok_or(ProviderV2Error::Unavailable)?),
                 )
             }
         };
@@ -219,13 +174,12 @@ impl ProviderV2Service {
             payment: &request.payment,
             bitcoin,
             usdt,
-            rates,
-            maximum_payment_seconds,
             generation: receiving.bitcoin_account_generation,
             app_id: self.app_id.clone(),
             network: self.network.clone(),
         };
-        self.store
+        let created = self
+            .store
             .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
                 creator: &creator,
                 reader: &request.reader,
@@ -235,10 +189,13 @@ impl ProviderV2Service {
                 deadline: request.deadline,
                 minimum_confirmations: request.payment.minimum_confirmations(),
                 invoice_payloads: &payloads,
-                proposal_acceptance_seconds: self.proposal_acceptance_window.as_secs(),
             })
             .await
-            .map_err(map_store)
+            .map_err(map_store)?;
+        if let Some(orders) = &self.orders {
+            orders.new_order(&creator);
+        }
+        Ok(created)
     }
 
     pub async fn status(
@@ -276,8 +233,6 @@ struct ProviderPayloadFactory<'a> {
     payment: &'a ProviderV2Payment,
     bitcoin: Option<crate::domain::receiving::BitcoinAccount>,
     usdt: Option<crate::domain::receiving::UsdtAddress>,
-    rates: Vec<ConversionRate>,
-    maximum_payment_seconds: Option<u64>,
     generation: i64,
     app_id: PaykitAppId,
     network: BitcoinNetwork,
@@ -285,14 +240,14 @@ struct ProviderPayloadFactory<'a> {
 
 impl InvoicePayloadFactory for ProviderPayloadFactory<'_> {
     fn expected_bitcoin_account_generation(&self) -> Option<i64> {
-        self.bitcoin.as_ref().map(|_| self.generation)
+        Some(self.generation)
     }
 
-    fn maximum_payment_seconds(&self) -> Option<u64> {
-        self.maximum_payment_seconds
-    }
-
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        payment_reference: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         let mut endpoints = HashMap::new();
         if let Some(account) = &self.bitcoin {
             let address = derive_bip84_p2wpkh_address(
@@ -329,15 +284,12 @@ impl InvoicePayloadFactory for ProviderPayloadFactory<'_> {
         );
         let terms = PaymentRequestTerms::builder(
             paykit_amount(self.payment)?,
-            LibPaymentReference::new(uuid::Uuid::new_v4().hyphenated().to_string())
+            LibPaymentReference::new(payment_reference)
                 .map_err(|_| PersistenceError::InvalidInput)?,
             endpoint_identifiers,
         )
         .required_app_id(Some(self.app_id.clone()))
         .payment_endpoints(Some(endpoints))
-        .conversion((!self.rates.is_empty()).then(|| PaymentConversion::Fixed {
-            rates: self.rates.clone(),
-        }))
         .metadata(metadata)
         .build()
         .map_err(|_| PersistenceError::InvalidInput)?;
@@ -383,14 +335,6 @@ pub fn provider_v2_request_hash(
     request: &ProviderV2CreateRequest,
 ) -> Result<[u8; 32], ProviderV2Error> {
     Ok(*blake3::hash(&canonical_binding(request)?).as_bytes())
-}
-
-fn map_registry(error: RegistryDiscoveryError) -> ProviderV2Error {
-    match error {
-        RegistryDiscoveryError::InvalidRequest => ProviderV2Error::InvalidRequest,
-        RegistryDiscoveryError::Unavailable => ProviderV2Error::ReaderRegistryUnavailable,
-        RegistryDiscoveryError::Malformed => ProviderV2Error::ReaderRegistryMalformed,
-    }
 }
 
 fn map_store(error: PersistenceError) -> ProviderV2Error {
@@ -446,15 +390,14 @@ mod tests {
                 UsdtAddress::try_from("0x1111111111111111111111111111111111111111".to_owned())
                     .unwrap(),
             ),
-            rates: Vec::new(),
-            maximum_payment_seconds: None,
             generation: 0,
             app_id: PaykitAppId::new("paykit-server").unwrap(),
             network: BitcoinNetwork::Regtest,
         };
 
-        let payload = factory.for_child_index(0).unwrap();
+        let payload = factory.for_child_index(0, "locks-1").unwrap();
         let terms = payload.payment_request_intent.terms().unwrap();
+        assert_eq!(terms.payment_reference, "locks-1");
         assert_eq!(terms.amount, "5.000001");
         assert_eq!(terms.asset, "usdt");
         let encoded = serde_json::to_string(&terms).unwrap();
@@ -462,52 +405,5 @@ mod tests {
         assert!(encoded.contains("0x1111111111111111111111111111111111111111"));
         assert!(!encoded.contains("btc-bitcoin-p2wpkh"));
         assert!(terms.rates.is_empty());
-    }
-
-    #[test]
-    fn usdt_terms_can_offer_independent_bitcoin_settlement_with_fixed_rate() {
-        let creator =
-            parse_creator("pubkytkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy").unwrap();
-        let payment =
-            ProviderV2Payment::parse(&creator.to_string(), "5000001", "USDT", 1, &creator).unwrap();
-        let reader = parse_reader(&creator.to_string()).unwrap();
-        let bundle_id = parse_bundle_id("000G40R40M30E209185GR38E1W").unwrap();
-        let secp = bitcoin::secp256k1::Secp256k1::new();
-        let master =
-            bitcoin::bip32::Xpriv::new_master(bitcoin::Network::Regtest, &[42; 32]).unwrap();
-        let path: bitcoin::bip32::DerivationPath = "m/84'/1'/0'".parse().unwrap();
-        let account = master.derive_priv(&secp, &path).unwrap();
-        let xpub = bitcoin::bip32::Xpub::from_priv(&secp, &account).to_string();
-        let factory = ProviderPayloadFactory {
-            reader: &reader,
-            bundle_id: &bundle_id,
-            payment: &payment,
-            bitcoin: Some(crate::domain::receiving::BitcoinAccount {
-                xpub: xpub.into(),
-                account_index: 0,
-            }),
-            usdt: Some(
-                UsdtAddress::try_from("0x1111111111111111111111111111111111111111".to_owned())
-                    .unwrap(),
-            ),
-            rates: vec![ConversionRate {
-                asset: "btc".into(),
-                value: "0.00001234".into(),
-            }],
-            maximum_payment_seconds: Some(3600),
-            generation: 0,
-            app_id: PaykitAppId::new("paykit-server").unwrap(),
-            network: BitcoinNetwork::Regtest,
-        };
-
-        let payload = factory.for_child_index(7).unwrap();
-        let terms = payload.payment_request_intent.terms().unwrap();
-        assert_eq!(terms.amount, "5.000001");
-        assert_eq!(terms.asset, "usdt");
-        assert_eq!(terms.rates.len(), 1);
-        assert_eq!(factory.maximum_payment_seconds(), Some(3600));
-        let encoded = serde_json::to_string(&terms).unwrap();
-        assert!(encoded.contains(crate::domain::receiving::USDT_ENDPOINT));
-        assert!(encoded.contains("btc-regtest-p2wpkh"));
     }
 }

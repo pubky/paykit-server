@@ -2,10 +2,11 @@ use std::{env, fs, time::Duration};
 
 use paykit_server::{
     Server,
-    config::{Config, ConfigEnvironment},
+    config::{Config, ConfigEnvironment, DATABASE_RESTORED_AT, OPEN_USDT_ORDERS},
     persistence::ProcessLockTiming,
     startup::{acquire_process_lock, initialize_database_holding_process_lock_with_owner},
 };
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -28,8 +29,48 @@ fn production_log_filter() -> EnvFilter {
     EnvFilter::new(format!("off,{APPLICATION_LOG_TARGET}=info"))
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+/// Paykit's calls nest deep: in a debug build they need about 2 MiB of a thread's stack
+/// alone, all that a worker thread has by default.
+const THREAD_STACK_BYTES: usize = 8 << 20;
+
+/// The server keeps one connection for each buyer whom it has asked in the last three minutes, beside up
+/// to 64 that are being asked.
+const OPEN_FILES: u64 = 4_096;
+
+fn main() -> anyhow::Result<()> {
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(THREAD_STACK_BYTES)
+        .build()?
+        .block_on(run())
+}
+
+/// Lets the server open [`OPEN_FILES`] at once, or as many as it may allow itself.
+fn raise_open_files_limit() {
+    let Rlimit { current, maximum } = getrlimit(Resource::Nofile);
+    let wanted = maximum.map_or(OPEN_FILES, |maximum| maximum.min(OPEN_FILES));
+    if current.is_some_and(|current| current < wanted) {
+        let current = Some(wanted);
+        // What comes of it is read below.
+        let _ = setrlimit(Resource::Nofile, Rlimit { current, maximum });
+    }
+    let limit = getrlimit(Resource::Nofile).current;
+    if limit.is_some_and(|limit| limit < OPEN_FILES) {
+        tracing::warn!(
+            event = "paykit_server_open_files",
+            limit,
+            "The server can need {OPEN_FILES} open files, and the system allows it fewer"
+        );
+    } else {
+        tracing::info!(
+            event = "paykit_server_open_files",
+            limit,
+            "How many files the server can have open"
+        );
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(production_log_filter())
@@ -45,16 +86,24 @@ async fn main() -> anyhow::Result<()> {
         env::var("PAYKIT_CONFIG").map_err(|_| anyhow::anyhow!("PAYKIT_CONFIG is required"))?;
     let source = fs::read_to_string(config_path)
         .map_err(|_| anyhow::anyhow!("configuration could not be read"))?;
-    let config = Config::from_toml_and_environment(
+    let mut config = Config::from_toml_and_environment(
         &source,
         ConfigEnvironment {
             database_url: env::var("PAYKIT_DATABASE_URL").ok(),
             master_key: env::var("PAYKIT_MASTER_KEY").ok(),
         },
     )?;
+    config.open_usdt_orders = env::var(OPEN_USDT_ORDERS).ok();
+    if let Some(value) = env::var_os(DATABASE_RESTORED_AT) {
+        config.set_database_restored_at(&value.to_string_lossy())?;
+    }
     if check_config {
         println!("configuration valid");
         return Ok(());
+    }
+    raise_open_files_limit();
+    for key in &config.unused_keys {
+        tracing::warn!("{key} has no effect any more");
     }
     let shutdown = paykit_server::runtime::ShutdownSignal::install();
     let mut process_lock = {

@@ -60,6 +60,31 @@ pub struct MarketplaceUsdtStatus {
     pub(crate) amount_matched: bool,
     pub(crate) paid_on_time: bool,
     pub(crate) finalized: bool,
+    pub(crate) not_credited: Option<NotCredited>,
+    /// The account that the money for the order came from, if it has come.
+    pub(crate) payment_address: Option<String>,
+}
+
+/// Why a transfer that is large enough doesn't pay its order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotCredited {
+    /// Its block came after the payment deadline.
+    Late,
+    /// The order was canceled or declined before.
+    RequestEnded,
+    /// The seller's app can't credit it: they have removed it, or nobody can rule out that the
+    /// transfer has paid for something else.
+    SellerDisconnected,
+}
+
+impl NotCredited {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Late => "late",
+            Self::RequestEnded => "request_ended",
+            Self::SellerDisconnected => "seller_disconnected",
+        }
+    }
 }
 
 impl MarketplaceUsdtStatus {
@@ -81,7 +106,21 @@ impl MarketplaceUsdtStatus {
             amount_matched,
             paid_on_time,
             finalized,
+            not_credited: None,
+            payment_address: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_not_credited(mut self, reason: Option<NotCredited>) -> Self {
+        self.not_credited = reason;
+        self
+    }
+
+    #[must_use]
+    pub fn with_payment_address(mut self, address: Option<String>) -> Self {
+        self.payment_address = address;
+        self
     }
 }
 

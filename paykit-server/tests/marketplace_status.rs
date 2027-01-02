@@ -543,7 +543,8 @@ async fn status_reports_the_usdt_receipt_and_the_paid_asset_next_to_bitcoin() {
         true,
         true,
         false,
-    );
+    )
+    .with_payment_address(Some("0x2222222222222222222222222222222222222222".into()));
     let status = MarketplaceInvoiceStatus::active(
         INVOICE_ID,
         "delivered",
@@ -585,7 +586,8 @@ async fn status_reports_the_usdt_receipt_and_the_paid_asset_next_to_bitcoin() {
             "confirmations": 2,
             "amount_matched": true,
             "paid_on_time": true,
-            "finalized": false
+            "finalized": false,
+            "payment_address": "0x2222222222222222222222222222222222222222"
         })
     );
     assert_eq!(body["paid_asset"], "USDT");

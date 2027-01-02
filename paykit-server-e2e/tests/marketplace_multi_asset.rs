@@ -8,7 +8,6 @@ use paykit_server::{
     bitcoin::ObservedOutput,
     config::BitcoinNetwork,
     crypto::{EncryptedEnvelope, EnvelopeContext},
-    persistence::OutboxStore,
     workers::observer::observe_marketplace_once_at,
 };
 use serde::{Deserialize, Serialize};
@@ -108,6 +107,15 @@ async fn dual_asset_prepare_and_activate_round_trip_with_replay_and_binding() {
     }
     let (_, body) = rig.activate(&invoice, "501", "USD").await;
     common::assert_fixture(FIXTURES, "total-mismatch", &body, &VOLATILE);
+
+    // A new try needs a reference of its own.
+    rig.feed.failing.store(false, Ordering::SeqCst);
+    let (_, second) = rig
+        .prepare("order-1:attempt-2", "500", "USD", &["USDT", "BTC"], 1_800)
+        .await;
+    let (status, body) = rig.activate(&invoice_id(&second), "500", "USD").await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    common::assert_fixture(FIXTURES, "reference-in-use", &body, &VOLATILE);
     rig.cleanup().await;
 }
 
@@ -224,35 +232,40 @@ async fn rig_seller_btc() -> Rig {
 #[tokio::test]
 async fn proposal_carries_exactly_the_accepted_rails_and_the_fixed_rates() {
     let rig = rig(BOTH_RAILS, true).await;
+    let mut own_references = Vec::new();
     for (operation, asset, amount, accepted) in [
         ("dual", "USD", "500", vec!["BTC", "USDT"]),
         ("btc-only", "BTC", "50000", vec!["BTC"]),
         ("usdt-only", "USD", "500", vec!["USDT"]),
         ("derived", "USD", "500", vec![]),
     ] {
+        let reference = uuid::Uuid::new_v4().to_string();
         let (status, prepared) = rig
-            .prepare(operation, amount, asset, &accepted, 1_800)
+            .prepare_with_reference(&reference, operation, amount, asset, &accepted, 1_800)
             .await;
         assert_eq!(status, StatusCode::OK, "{operation}");
-        let (status, _) = rig.activate(&invoice_id(&prepared), amount, asset).await;
+        let invoice = invoice_id(&prepared);
+        let (status, _) = rig.activate(&invoice, amount, asset).await;
         assert_eq!(status, StatusCode::OK, "{operation}");
+        own_references.push(crypto().shop_payment_reference(invoice.parse().unwrap()));
     }
-    let outbox = OutboxStore::new(rig.database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 4, Duration::from_secs(30))
-        .await
-        .unwrap();
-    assert_eq!(claims.len(), 4);
+    let requests = common::queued_requests(rig.database.pool(), &crypto(), &creator()).await;
+    assert_eq!(requests.len(), 4);
     let mut seen = Vec::new();
-    for claim in &claims {
-        let intent = outbox.delivery_intent(claim).unwrap();
+    let mut references = Vec::new();
+    for intent in &requests {
         let terms = intent.terms().unwrap();
+        references.push(terms.payment_reference.clone());
         let mut endpoints: Vec<_> = terms.payment_endpoints.keys().cloned().collect();
         endpoints.sort();
         let mut rates: Vec<_> = terms.rates.iter().map(|rate| rate.asset.clone()).collect();
         rates.sort();
         seen.push((terms.asset.clone(), endpoints, rates));
     }
+    // Each request has a reference of its own, which isn't the Shop's.
+    references.sort();
+    own_references.sort();
+    assert_eq!(references, own_references);
     seen.sort();
     assert_eq!(
         seen,
@@ -315,12 +328,8 @@ async fn rate_is_fixed_at_prepare_and_activation_never_refetches_it() {
         "activation must not read the feed"
     );
 
-    let proposal = OutboxStore::new(rig.database.pool(), crypto());
-    let claims = proposal
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap();
-    let intent = proposal.delivery_intent(&claims[0]).unwrap();
+    let requests = common::queued_requests(rig.database.pool(), &crypto(), &creator()).await;
+    let [intent] = requests.try_into().unwrap();
     assert_eq!(
         intent
             .terms()
@@ -357,6 +366,22 @@ async fn unavailable_or_stale_rate_at_prepare_persists_nothing_and_keeps_the_add
     let (status, _) = rig.prepare("parity", "500", "USD", &["USDT"], 1_800).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(rig.feed.calls.load(Ordering::SeqCst), 1);
+    rig.cleanup().await;
+}
+
+#[tokio::test]
+async fn an_order_in_usdt_alone_uses_up_no_bitcoin_address() {
+    let rig = rig(BOTH_RAILS, true).await;
+    for (operation, accepted, stored) in [
+        ("usdt", vec!["USDT"], (1, 0)),
+        ("both", vec!["BTC", "USDT"], (2, 1)),
+        ("usdt-again", vec!["USDT"], (3, 1)),
+        ("bitcoin", vec!["BTC"], (4, 2)),
+    ] {
+        let (status, _) = rig.prepare(operation, "500", "USD", &accepted, 1_800).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(count_preparations(&rig).await, stored, "{operation}");
+    }
     rig.cleanup().await;
 }
 
@@ -442,7 +467,10 @@ async fn usdt_only_request_activates_without_a_bitcoin_address_and_is_never_watc
     .await;
     let mut invoices = Vec::new();
     for operation in ["usdt-1", "usdt-2"] {
-        let (status, prepared) = rig.prepare(operation, "500", "USD", &["USDT"], 1_800).await;
+        let reference = uuid::Uuid::new_v4().to_string();
+        let (status, prepared) = rig
+            .prepare_with_reference(&reference, operation, "500", "USD", &["USDT"], 1_800)
+            .await;
         assert_eq!(
             status,
             StatusCode::OK,
@@ -486,8 +514,7 @@ async fn usdt_only_request_activates_without_a_bitcoin_address_and_is_never_watc
 }
 
 #[tokio::test]
-async fn one_thousand_eight_hundred_second_window_gives_fifteen_minute_accept_by_and_thirty_minute_deadline()
- {
+async fn a_buyer_can_start_to_pay_until_a_minute_before_the_deadline() {
     let rig = rig(BOTH_RAILS, true).await;
     let (_, prepared) = rig
         .prepare("window", "500", "USD", &["BTC", "USDT"], 1_800)
@@ -503,20 +530,12 @@ async fn one_thousand_eight_hundred_second_window_gives_fifteen_minute_accept_by
     )
     .unwrap();
     assert_eq!(deadline - activated_at, time::Duration::minutes(30));
-    let outbox = OutboxStore::new(rig.database.pool(), crypto());
-    let claims = outbox
-        .claim(uuid::Uuid::new_v4(), 1, Duration::from_secs(30))
-        .await
-        .unwrap();
-    let terms = outbox
-        .delivery_intent(&claims[0])
-        .unwrap()
-        .terms()
-        .unwrap()
-        .clone();
-    let accept_by =
+    let requests = common::queued_requests(rig.database.pool(), &crypto(), &creator()).await;
+    let [intent] = requests.try_into().unwrap();
+    let terms = intent.terms().unwrap();
+    let start_by =
         OffsetDateTime::parse(terms.proposal_expires_at.as_deref().unwrap(), &Rfc3339).unwrap();
-    assert_eq!(accept_by - activated_at, time::Duration::minutes(15));
+    assert_eq!(start_by, deadline - time::Duration::minutes(1));
     assert_eq!(
         OffsetDateTime::parse(terms.payment_deadline.as_deref().unwrap(), &Rfc3339).unwrap(),
         deadline
@@ -544,6 +563,7 @@ async fn bitcoin_payment_on_a_dual_asset_request_matches_the_converted_amount() 
                 outpoint: outpoint(byte),
                 sats,
                 confirmations,
+                block_time: None,
                 present: true,
             };
             observe_marketplace_once_at(

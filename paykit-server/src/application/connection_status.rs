@@ -1,103 +1,75 @@
-//! Read-only Paykit Noise connection state bound to a persisted invoice.
+//! How far an invoice's request has come to its reader, in the words that Locks knows.
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, Weak},
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::Serialize;
-use tokio::sync::OnceCell;
 
 use crate::{
-    domain::locks::{BundleId, CreatorPubky, ReaderPubky},
+    application::create_invoice::{SessionValidationError, SessionValidator},
+    domain::locks::{BundleId, CreatorPubky},
     persistence::{InvoiceStore, PersistenceError},
 };
 
-/// Exact reader identity binding accepted when the invoice was created.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ConnectionBinding {
-    reader: ReaderPubky,
-}
-
-impl ConnectionBinding {
-    pub fn new(reader: ReaderPubky) -> Self {
-        Self { reader }
-    }
-
-    pub fn reader(&self) -> &ReaderPubky {
-        &self.reader
-    }
-}
-
-/// Closed projection of the Creator's shared peer state.
+/// Locks takes no other word.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaykitConnectionState {
+    /// The request hasn't gone out yet.
     None,
+    /// The request has gone out, but it hasn't reached the reader's Dispatch. That can wait for
+    /// the reader to allow the creator.
     Handshake,
+    /// The reader's Dispatch has the request.
     Connected,
+    /// The request goes no further until the creator has connected this server again.
     RecoveryRequired,
-    Blocked,
+}
+
+/// Where the request of an invoice is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestDelivery {
+    Unsent,
+    Sent,
+    Delivered,
 }
 
 #[async_trait]
-pub trait ConnectionBindingRepository: Send + Sync {
-    async fn binding(
+pub trait RequestDeliveries: Send + Sync {
+    /// Returns nothing for an unknown invoice.
+    async fn delivery(
         &self,
         creator: &CreatorPubky,
         bundle_id: &BundleId,
-    ) -> Result<Option<ConnectionBinding>, PersistenceError>;
+    ) -> Result<Option<RequestDelivery>, PersistenceError>;
 }
 
 #[async_trait]
-pub trait PeerConnectionStateRepository: Send + Sync {
-    async fn connection_state(
-        &self,
-        creator: &CreatorPubky,
-        binding: &ConnectionBinding,
-    ) -> Result<PaykitConnectionState, ConnectionStatusError>;
-}
-
-#[async_trait]
-impl ConnectionBindingRepository for InvoiceStore {
-    async fn binding(
+impl RequestDeliveries for InvoiceStore {
+    async fn delivery(
         &self,
         creator: &CreatorPubky,
         bundle_id: &BundleId,
-    ) -> Result<Option<ConnectionBinding>, PersistenceError> {
-        self.connection_binding(creator, bundle_id).await
+    ) -> Result<Option<RequestDelivery>, PersistenceError> {
+        self.request_delivery(creator, bundle_id).await
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionStatusError {
     NotFound,
-    Busy,
     Unavailable,
 }
 
-type PendingPeerState = OnceCell<Result<PaykitConnectionState, ConnectionStatusError>>;
-
-/// Resolves caller-supplied public identity only to persisted server-owned binding data.
-/// Overlapping reads of the same Creator/Reader share an advisory observation;
-/// completed results are not reused. Never use this display state to authorize payments.
+/// Answers from the server's own records. Never use this display state to authorize payments.
 pub struct ConnectionStatusService {
-    bindings: Arc<dyn ConnectionBindingRepository>,
-    peers: Arc<dyn PeerConnectionStateRepository>,
-    pending: Mutex<HashMap<(String, String), Weak<PendingPeerState>>>,
+    requests: Arc<dyn RequestDeliveries>,
+    creators: Arc<dyn SessionValidator>,
 }
 
 impl ConnectionStatusService {
-    pub fn new(
-        bindings: Arc<dyn ConnectionBindingRepository>,
-        peers: Arc<dyn PeerConnectionStateRepository>,
-    ) -> Self {
-        Self {
-            bindings,
-            peers,
-            pending: Mutex::new(HashMap::new()),
-        }
+    pub fn new(requests: Arc<dyn RequestDeliveries>, creators: Arc<dyn SessionValidator>) -> Self {
+        Self { requests, creators }
     }
 
     pub async fn status(
@@ -105,54 +77,27 @@ impl ConnectionStatusService {
         creator: &CreatorPubky,
         bundle_id: &BundleId,
     ) -> Result<PaykitConnectionState, ConnectionStatusError> {
-        let binding = self
-            .bindings
-            .binding(creator, bundle_id)
-            .await
-            .map_err(|error| {
-                crate::diagnostics::failure(
-                    "connection_status",
-                    "invoice_binding_load",
-                    error.diagnostic_label(),
-                );
-                ConnectionStatusError::Unavailable
-            })?
-            .ok_or(ConnectionStatusError::NotFound)?;
-        let pending = self.pending_peer_state(creator, &binding);
-        pending
-            .get_or_init(|| self.peers.connection_state(creator, &binding))
-            .await
-            .inspect_err(|error| {
-                crate::diagnostics::failure(
-                    "connection_status",
-                    "peer_state_load",
-                    match error {
-                        ConnectionStatusError::NotFound => "not_found",
-                        ConnectionStatusError::Busy => "shared_state_busy",
-                        ConnectionStatusError::Unavailable => "unavailable",
-                    },
-                );
-            })
-    }
-
-    fn pending_peer_state(
-        &self,
-        creator: &CreatorPubky,
-        binding: &ConnectionBinding,
-    ) -> Arc<PendingPeerState> {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        // Weak entries retain neither completed results nor canceled requests.
-        // OnceCell lets another waiter retry initialization if its owner is canceled.
-        pending.retain(|_, read| read.upgrade().is_some_and(|read| read.get().is_none()));
-        let key = (creator.to_string(), binding.reader().to_string());
-        if let Some(read) = pending.get(&key).and_then(Weak::upgrade) {
-            return read;
+        let delivery = self.requests.delivery(creator, bundle_id).await;
+        let delivery = delivery.map_err(|error| {
+            crate::diagnostics::failure(
+                "connection_status",
+                "request_delivery_load",
+                error.diagnostic_label(),
+            );
+            ConnectionStatusError::Unavailable
+        })?;
+        let delivery = delivery.ok_or(ConnectionStatusError::NotFound)?;
+        if delivery == RequestDelivery::Delivered {
+            return Ok(PaykitConnectionState::Connected);
         }
-        let read = Arc::new(OnceCell::new());
-        pending.insert(key, Arc::downgrade(&read));
-        read
+        match self.creators.validate(creator).await {
+            Err(SessionValidationError::Invalid | SessionValidationError::ReconnectRequired) => {
+                Ok(PaykitConnectionState::RecoveryRequired)
+            }
+            Ok(()) | Err(SessionValidationError::Unavailable) => Ok(match delivery {
+                RequestDelivery::Unsent => PaykitConnectionState::None,
+                _ => PaykitConnectionState::Handshake,
+            }),
+        }
     }
 }

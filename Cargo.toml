@@ -29,7 +29,15 @@ hmac = "0.13"
 humantime-serde = "1"
 locks-core = { git = "https://github.com/pubky/locks.git", tag = "v0.1.1-rc5" }
 paykit-lib = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9" }
-paykit-sdk = { git = "https://github.com/pubky/paykit-rs.git", tag = "v0.1.1-rc9" }
+# Paykit v0.2. Of v0.1 only the library above is left, for the stored format of the orders. The
+# Dispatch crates are pinned to the commit that this Paykit release pins, so both use the same types.
+paykit-sdk-v02 = { package = "paykit-sdk", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc22" }
+paykit-lib-v02 = { package = "paykit-lib", git = "https://github.com/pubky/paykit-rs.git", tag = "v0.2.0-rc22" }
+pubky-dispatch = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
+pubky-dispatch-client = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5", default-features = false, features = ["approval-inbox", "http", "tokio"] }
+pubky-dispatch-core = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
+pubky-dispatch-harness = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
+pubky-dispatch-signer = { git = "https://github.com/pubky/pubky-dispatch", rev = "0b427f61c1c81651c02dfdda1dc509b5417b13e5" }
 pubky = "=0.16.2"
 pubky-testnet = "=0.16.2"
 prometheus-client = "0.25"
@@ -40,6 +48,7 @@ serde_ignored = "0.1"
 serde_json = "1"
 serde_json_canonicalizer = "=0.3.2"
 rand = "0.10"
+rustix = { version = "1", features = ["process"] }
 rustls-pki-types = "1"
 sha2 = "0.11"
 sqlx = { version = "0.8", default-features = false, features = ["macros", "migrate", "postgres", "runtime-tokio", "time", "tls-rustls-ring", "uuid"] }

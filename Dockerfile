@@ -15,8 +15,6 @@ RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
 COPY . /build/paykit-server
 
 # Dependencies resolve from the public sources pinned in Cargo.toml and Cargo.lock.
-# Dockerfile.local uses path dependencies for local worktree builds; published
-# images use the committed dependency pins.
 # Registry and Git caches are shared across platforms, so serialize writers.
 # Target artifacts are platform-specific; isolate them and same-platform writers.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \

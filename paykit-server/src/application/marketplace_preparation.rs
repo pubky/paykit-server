@@ -16,14 +16,11 @@ use time::OffsetDateTime;
 use crate::{
     application::{
         create_invoice::{
-            AppRegistryDiscovery, CreatorReceivingProvider, FullJitterRegistryRetryDelay,
-            REGISTRY_READ_ATTEMPTS, REQUEST_DEADLINE, ReaderAuthorization, RegistryDiscoveryError,
-            RegistryRetryDelay, SessionValidationError, SessionValidator,
+            CreatorReceivingProvider, REQUEST_DEADLINE, SessionValidationError, SessionValidator,
             derive_bip84_p2wpkh_address,
         },
         invoice_pricing::{ExchangeRates, conversion_rates},
         marketplace_terms::MarketplaceTerms,
-        reader_registry::reader_is_capable,
         semantic_intent::DeliveryIntentV1,
         setup_status::AcceptedAsset,
     },
@@ -71,10 +68,8 @@ pub enum PrepareMarketplaceError {
     Conflict,
     CreatorSessionInvalid,
     CreatorSessionUnavailable,
-    ReaderSetupPending,
-    ReaderNotPayable,
-    ReaderRegistryUnavailable,
-    ReaderRegistryMalformed,
+    /// The buyer has no wallet that takes Paykit requests.
+    BuyerWalletRequired,
     SellerSetupPending(MissingSellerRails),
     /// An accepted asset needs a rail this deployment is not configured for.
     AssetUnsupported,
@@ -91,10 +86,7 @@ impl PrepareMarketplaceError {
             Self::Conflict => "operation_conflict",
             Self::CreatorSessionInvalid => "creator_session_invalid",
             Self::CreatorSessionUnavailable => "creator_session_unavailable",
-            Self::ReaderSetupPending => "reader_setup_pending",
-            Self::ReaderNotPayable => "reader_not_payable",
-            Self::ReaderRegistryUnavailable => "reader_registry_unavailable",
-            Self::ReaderRegistryMalformed => "reader_registry_malformed",
+            Self::BuyerWalletRequired => "buyer_wallet_required",
             Self::SellerSetupPending(_) => "seller_setup_pending",
             Self::AssetUnsupported => "asset_unsupported",
             Self::PaymentWindowExceedsCap => "payment_window_exceeds_cap",
@@ -102,6 +94,16 @@ impl PrepareMarketplaceError {
             Self::Unavailable => "unavailable",
         }
     }
+}
+
+/// Nobody can say right now whether the buyer has a wallet.
+#[derive(Clone, Copy, Debug)]
+pub struct BuyerWalletUnknown;
+
+#[async_trait]
+pub trait BuyerWallets: Send + Sync {
+    /// Whether the buyer has a wallet that takes Paykit requests.
+    async fn has_wallet(&self, buyer: &ReaderPubky) -> Result<bool, BuyerWalletUnknown>;
 }
 
 #[async_trait]
@@ -147,7 +149,7 @@ impl MarketplacePreparationPersistence for MarketplacePreparationStore {
 
 pub struct PrepareMarketplaceService {
     sessions: Arc<dyn SessionValidator>,
-    registries: Arc<dyn AppRegistryDiscovery>,
+    buyers: Arc<dyn BuyerWallets>,
     credentials: Arc<dyn CreatorReceivingProvider>,
     store: Arc<dyn MarketplacePreparationPersistence>,
     app_id: PaykitAppId,
@@ -157,7 +159,6 @@ pub struct PrepareMarketplaceService {
     prepare_ttl: Duration,
     usdt_enabled: bool,
     rates: Option<Arc<dyn ExchangeRates>>,
-    registry_retry_delay: Arc<dyn RegistryRetryDelay>,
     request_deadline: Duration,
 }
 
@@ -165,7 +166,7 @@ impl PrepareMarketplaceService {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sessions: Arc<dyn SessionValidator>,
-        registries: Arc<dyn AppRegistryDiscovery>,
+        buyers: Arc<dyn BuyerWallets>,
         credentials: Arc<dyn CreatorReceivingProvider>,
         store: Arc<dyn MarketplacePreparationPersistence>,
         app_id: PaykitAppId,
@@ -175,7 +176,7 @@ impl PrepareMarketplaceService {
     ) -> Self {
         Self {
             sessions,
-            registries,
+            buyers,
             credentials,
             store,
             app_id,
@@ -185,7 +186,6 @@ impl PrepareMarketplaceService {
             prepare_ttl,
             usdt_enabled: false,
             rates: None,
-            registry_retry_delay: Arc::new(FullJitterRegistryRetryDelay),
             request_deadline: REQUEST_DEADLINE,
         }
     }
@@ -205,14 +205,6 @@ impl PrepareMarketplaceService {
     /// BTC/USD feed read once at prepare for requests that cross Bitcoin.
     pub fn with_exchange_rates(mut self, rates: Arc<dyn ExchangeRates>) -> Self {
         self.rates = Some(rates);
-        self
-    }
-
-    pub fn with_registry_retry_delay(
-        mut self,
-        registry_retry_delay: Arc<dyn RegistryRetryDelay>,
-    ) -> Self {
-        self.registry_retry_delay = registry_retry_delay;
         self
     }
 
@@ -295,7 +287,7 @@ impl PrepareMarketplaceService {
         .await
         .map_err(|_| deadline("creator_session"))?
         .map_err(|error| match error {
-            SessionValidationError::Invalid => {
+            SessionValidationError::Invalid | SessionValidationError::ReconnectRequired => {
                 diagnose(
                     "creator_session",
                     PrepareMarketplaceError::CreatorSessionInvalid,
@@ -310,65 +302,19 @@ impl PrepareMarketplaceService {
                 PrepareMarketplaceError::CreatorSessionUnavailable
             }
         })?;
-        let mut registry_attempt = 1;
-        let registry = loop {
-            let result = tokio::time::timeout(
-                remaining_at(started, self.request_deadline, "reader_app_registry")?,
-                self.registries.discover(&request.reader),
-            )
-            .await
-            .map_err(|_| deadline("reader_app_registry"))?;
-            match result {
-                Ok(Some(registry)) => break registry,
-                Ok(None) if registry_attempt < REGISTRY_READ_ATTEMPTS => {
-                    tokio::time::timeout(
-                        remaining_at(started, self.request_deadline, "reader_app_registry_retry")?,
-                        self.registry_retry_delay.wait(registry_attempt - 1),
-                    )
-                    .await
-                    .map_err(|_| deadline("reader_app_registry_retry"))?;
-                    registry_attempt += 1;
-                }
-                Ok(None) => {
-                    diagnose(
-                        "reader_app_registry_check",
-                        PrepareMarketplaceError::ReaderSetupPending,
-                    );
-                    return Err(PrepareMarketplaceError::ReaderSetupPending);
-                }
-                Err(error) => return Err(registry_failure("reader_app_registry", error)),
-            }
-        };
-        if !reader_is_capable(&registry) {
-            diagnose(
-                "reader_app_registry_check",
-                PrepareMarketplaceError::ReaderNotPayable,
-            );
-            return Err(PrepareMarketplaceError::ReaderNotPayable);
-        }
-        let authorization = tokio::time::timeout(
-            remaining_at(started, self.request_deadline, "reader_authorization")?,
-            self.registries.authorization(&request.reader),
+        let has_wallet = tokio::time::timeout(
+            remaining_at(started, self.request_deadline, "buyer_wallet")?,
+            self.buyers.has_wallet(&request.reader),
         )
         .await
-        .map_err(|_| deadline("reader_authorization"))?
-        .map_err(|error| registry_failure("reader_authorization", error))?;
-        match authorization {
-            ReaderAuthorization::Verified => {}
-            ReaderAuthorization::Missing => {
-                diagnose(
-                    "reader_authorization_check",
-                    PrepareMarketplaceError::ReaderSetupPending,
-                );
-                return Err(PrepareMarketplaceError::ReaderSetupPending);
-            }
-            ReaderAuthorization::Invalid => {
-                diagnose(
-                    "reader_authorization_check",
-                    PrepareMarketplaceError::ReaderNotPayable,
-                );
-                return Err(PrepareMarketplaceError::ReaderNotPayable);
-            }
+        .map_err(|_| deadline("buyer_wallet"))?;
+        if !matches!(has_wallet, Ok(true)) {
+            let error = match has_wallet {
+                Ok(_) => PrepareMarketplaceError::BuyerWalletRequired,
+                Err(BuyerWalletUnknown) => PrepareMarketplaceError::Unavailable,
+            };
+            diagnose("buyer_wallet", error);
+            return Err(error);
         }
         let receiving = tokio::time::timeout(
             remaining_at(started, self.request_deadline, "seller_receiving_details")?,
@@ -381,9 +327,6 @@ impl PrepareMarketplaceService {
         // invoices; a filter only narrows that set and never adds a rail.
         let allowed = |asset: AcceptedAsset| filter.as_ref().is_none_or(|set| set.contains(&asset));
         let bitcoin = receiving.bitcoin.filter(|_| allowed(AcceptedAsset::Btc));
-        let expected_bitcoin_account_generation = bitcoin
-            .as_ref()
-            .map(|_| receiving.bitcoin_account_generation);
         let usdt = receiving
             .usdt
             .filter(|_| self.usdt_enabled && allowed(AcceptedAsset::Usdt));
@@ -445,14 +388,13 @@ impl PrepareMarketplaceService {
         })?;
         let payloads = MarketplacePayloads {
             reader: &request.reader,
-            reference: &request.reference,
             terms: &terms,
             rates,
             description: request.description.as_deref(),
             app_id: &self.app_id,
             bitcoin_network: &self.bitcoin_network,
             bitcoin,
-            bitcoin_account_generation: expected_bitcoin_account_generation,
+            bitcoin_account_generation: receiving.bitcoin_account_generation,
             usdt,
         };
         // The preparation's whole life is fixed here, on the database clock, when the
@@ -503,9 +445,6 @@ impl PrepareMarketplaceService {
 
 type MarketplaceOperationLock = tokio::sync::Mutex<()>;
 
-const MAX_RFC3339_PROPOSAL_EXPIRES_AT: &str = "9999-12-31T23:59:59.999999998Z";
-const MAX_RFC3339_PAYMENT_DEADLINE: &str = "9999-12-31T23:59:59.999999999Z";
-
 fn marketplace_operation_lock(
     creator: &CreatorPubky,
     operation_id: &str,
@@ -533,6 +472,7 @@ impl MarketplacePreparationPayloadFactory for ReplayOnlyPayloads {
     fn for_child_index(
         &self,
         _child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Err(PersistenceError::CorruptOrMissing)
     }
@@ -540,25 +480,26 @@ impl MarketplacePreparationPayloadFactory for ReplayOnlyPayloads {
 
 struct MarketplacePayloads<'a> {
     reader: &'a ReaderPubky,
-    reference: &'a str,
     terms: &'a MarketplaceTerms,
     rates: Vec<ConversionRate>,
     description: Option<&'a str>,
     app_id: &'a PaykitAppId,
     bitcoin_network: &'a BitcoinNetwork,
     bitcoin: Option<BitcoinAccount>,
-    bitcoin_account_generation: Option<i64>,
+    bitcoin_account_generation: i64,
     usdt: Option<UsdtAddress>,
 }
 
 impl MarketplacePreparationPayloadFactory for MarketplacePayloads<'_> {
     fn expected_bitcoin_account_generation(&self) -> Option<i64> {
-        self.bitcoin_account_generation
+        // The seller's USDT address changes with it too.
+        Some(self.bitcoin_account_generation)
     }
 
     fn for_child_index(
         &self,
         child_index: i64,
+        payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         let mut endpoints = HashMap::new();
         if let Some(bitcoin) = &self.bitcoin {
@@ -591,8 +532,7 @@ impl MarketplacePreparationPayloadFactory for MarketplacePayloads<'_> {
                 asset.as_str().to_ascii_lowercase(),
             )
             .map_err(|_| PersistenceError::InvalidInput)?,
-            PaymentReference::new(self.reference.to_owned())
-                .map_err(|_| PersistenceError::InvalidInput)?,
+            PaymentReference::new(payment_reference).map_err(|_| PersistenceError::InvalidInput)?,
             identifiers,
         )
         .required_app_id(Some(self.app_id.clone()))
@@ -610,16 +550,6 @@ impl MarketplacePreparationPayloadFactory for MarketplacePayloads<'_> {
         let intent =
             DeliveryIntentV1::payment_request(self.reader.to_string(), self.app_id.clone(), &terms)
                 .map_err(|_| PersistenceError::InvalidInput)?;
-        // Activation owns real deadline selection. Check its largest possible RFC 3339
-        // shape now so no prepared invoice can later fail only because deadlines grow
-        // the outbound Payment Request past the Noise frame.
-        let mut final_shape = intent.clone();
-        final_shape
-            .set_deadlines(
-                MAX_RFC3339_PROPOSAL_EXPIRES_AT.into(),
-                MAX_RFC3339_PAYMENT_DEADLINE.into(),
-            )
-            .map_err(|_| PersistenceError::InvalidInput)?;
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: intent,
         })
@@ -745,16 +675,6 @@ fn endpoint_identifier(network: &BitcoinNetwork) -> &'static str {
         BitcoinNetwork::Signet => "btc-signet-p2wpkh",
         BitcoinNetwork::Regtest => "btc-regtest-p2wpkh",
     }
-}
-
-fn registry_failure(stage: &'static str, error: RegistryDiscoveryError) -> PrepareMarketplaceError {
-    let mapped = match error {
-        RegistryDiscoveryError::InvalidRequest => PrepareMarketplaceError::InvalidRequest,
-        RegistryDiscoveryError::Unavailable => PrepareMarketplaceError::ReaderRegistryUnavailable,
-        RegistryDiscoveryError::Malformed => PrepareMarketplaceError::ReaderRegistryMalformed,
-    };
-    diagnose(stage, mapped);
-    mapped
 }
 
 fn map_store(error: PersistenceError) -> PrepareMarketplaceError {

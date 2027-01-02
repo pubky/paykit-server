@@ -51,16 +51,6 @@ impl ComponentState {
             _ => Self::Ready,
         }
     }
-
-    fn combine(first: Self, second: Self) -> Self {
-        if first == Self::NotReady || second == Self::NotReady {
-            Self::NotReady
-        } else if first == Self::Degraded || second == Self::Degraded {
-            Self::Degraded
-        } else {
-            Self::Ready
-        }
-    }
 }
 
 struct AdmissionGuard {
@@ -254,12 +244,8 @@ pub struct Runtime {
     idle: Notify,
     capacity: Arc<tokio::sync::Semaphore>,
     electrum: AtomicU8,
-    paykit_enqueue: AtomicU8,
-    paykit_reconciliation: AtomicU8,
-    paykit_lifecycle: AtomicU8,
-    paykit_transport: AtomicU8,
-    outbox_enqueue: AtomicU8,
-    outbox_reconciliation: AtomicU8,
+    paykit_delivery: AtomicU8,
+    outbox: AtomicU8,
     metrics: Arc<Metrics>,
 }
 
@@ -287,12 +273,8 @@ impl Runtime {
             idle: Notify::new(),
             capacity: Arc::new(tokio::sync::Semaphore::new(max_concurrent_requests)),
             electrum: AtomicU8::new(NOT_READY),
-            paykit_enqueue: AtomicU8::new(NOT_READY),
-            paykit_reconciliation: AtomicU8::new(NOT_READY),
-            paykit_lifecycle: AtomicU8::new(NOT_READY),
-            paykit_transport: AtomicU8::new(NOT_READY),
-            outbox_enqueue: AtomicU8::new(NOT_READY),
-            outbox_reconciliation: AtomicU8::new(NOT_READY),
+            paykit_delivery: AtomicU8::new(NOT_READY),
+            outbox: AtomicU8::new(NOT_READY),
             metrics,
         }
     }
@@ -337,19 +319,6 @@ impl Runtime {
         }
         self.request_started();
         if !self.admitting() {
-            self.request_finished();
-            return None;
-        }
-        Some(BackgroundWorkGuard {
-            runtime: self.clone(),
-        })
-    }
-    pub(crate) fn try_enter_owned_background_work(self: &Arc<Self>) -> Option<BackgroundWorkGuard> {
-        if !self.owns_process_lock() {
-            return None;
-        }
-        self.request_started();
-        if !self.owns_process_lock() {
             self.request_finished();
             return None;
         }
@@ -471,37 +440,11 @@ impl Runtime {
         self.metrics.set_electrum_available(available);
     }
     pub fn set_paykit_delivery_available(&self, available: bool) {
-        self.set_paykit_enqueue_available(available);
-        self.set_paykit_reconciliation_available(available);
-        self.set_paykit_lifecycle_available(available);
-        self.set_paykit_transport_available(available);
+        self.paykit_delivery
+            .store(if available { READY } else { DEGRADED }, Ordering::Release);
     }
     pub fn set_outbox_available(&self, available: bool) {
-        self.set_outbox_enqueue_available(available);
-        self.set_outbox_reconciliation_available(available);
-    }
-    pub(crate) fn set_paykit_enqueue_available(&self, available: bool) {
-        self.paykit_enqueue
-            .store(if available { READY } else { DEGRADED }, Ordering::Release);
-    }
-    pub(crate) fn set_paykit_reconciliation_available(&self, available: bool) {
-        self.paykit_reconciliation
-            .store(if available { READY } else { DEGRADED }, Ordering::Release);
-    }
-    pub(crate) fn set_paykit_lifecycle_available(&self, available: bool) {
-        self.paykit_lifecycle
-            .store(if available { READY } else { DEGRADED }, Ordering::Release);
-    }
-    pub(crate) fn set_paykit_transport_available(&self, available: bool) {
-        self.paykit_transport
-            .store(if available { READY } else { DEGRADED }, Ordering::Release);
-    }
-    pub(crate) fn set_outbox_enqueue_available(&self, available: bool) {
-        self.outbox_enqueue
-            .store(if available { READY } else { DEGRADED }, Ordering::Release);
-    }
-    pub(crate) fn set_outbox_reconciliation_available(&self, available: bool) {
-        self.outbox_reconciliation
+        self.outbox
             .store(if available { READY } else { DEGRADED }, Ordering::Release);
     }
     pub fn begin_shutdown(&self) {
@@ -534,20 +477,9 @@ impl Runtime {
                 ComponentState::Ready
             };
         let electrum = ComponentState::from_atomic(self.electrum.load(Ordering::Acquire));
-        let paykit_delivery = ComponentState::combine(
-            ComponentState::combine(
-                ComponentState::from_atomic(self.paykit_enqueue.load(Ordering::Acquire)),
-                ComponentState::from_atomic(self.paykit_reconciliation.load(Ordering::Acquire)),
-            ),
-            ComponentState::combine(
-                ComponentState::from_atomic(self.paykit_transport.load(Ordering::Acquire)),
-                ComponentState::from_atomic(self.paykit_lifecycle.load(Ordering::Acquire)),
-            ),
-        );
-        let outbox = ComponentState::combine(
-            ComponentState::from_atomic(self.outbox_enqueue.load(Ordering::Acquire)),
-            ComponentState::from_atomic(self.outbox_reconciliation.load(Ordering::Acquire)),
-        );
+        let paykit_delivery =
+            ComponentState::from_atomic(self.paykit_delivery.load(Ordering::Acquire));
+        let outbox = ComponentState::from_atomic(self.outbox.load(Ordering::Acquire));
         let status = if postgres == ComponentState::NotReady
             || [electrum, paykit_delivery, outbox]
                 .into_iter()
@@ -759,55 +691,6 @@ mod tests {
         async fn postgres_ready(&self) -> bool {
             true
         }
-    }
-
-    #[tokio::test]
-    async fn composite_worker_health_requires_every_owned_loop() {
-        let runtime = Runtime::new(Arc::new(ReadyPostgres), 1);
-        runtime.set_electrum_available(true);
-
-        runtime.set_outbox_enqueue_available(true);
-        runtime.set_paykit_enqueue_available(true);
-        let one_loop = runtime.readiness().await;
-        assert_eq!(one_loop.outbox, ComponentState::NotReady);
-        assert_eq!(one_loop.paykit_delivery, ComponentState::NotReady);
-
-        runtime.set_outbox_reconciliation_available(true);
-        runtime.set_paykit_reconciliation_available(true);
-        assert_eq!(runtime.readiness().await.status, ComponentState::NotReady);
-        runtime.set_paykit_transport_available(true);
-        assert_eq!(runtime.readiness().await.status, ComponentState::NotReady);
-        runtime.set_paykit_lifecycle_available(true);
-        assert_eq!(runtime.readiness().await.status, ComponentState::Ready);
-
-        runtime.set_paykit_enqueue_available(false);
-        let retrying = runtime.readiness().await;
-        assert_eq!(retrying.status, ComponentState::Degraded);
-        assert_eq!(retrying.paykit_delivery, ComponentState::Degraded);
-        assert_eq!(retrying.outbox, ComponentState::Ready);
-        runtime.set_paykit_enqueue_available(true);
-        runtime.set_paykit_transport_available(false);
-        let receiving = runtime.readiness().await;
-        assert_eq!(receiving.status, ComponentState::Degraded);
-        assert_eq!(receiving.paykit_delivery, ComponentState::Degraded);
-        assert_eq!(receiving.outbox, ComponentState::Ready);
-        runtime.set_paykit_transport_available(true);
-        assert_eq!(runtime.readiness().await.status, ComponentState::Ready);
-
-        runtime.set_paykit_reconciliation_available(false);
-        runtime.set_paykit_lifecycle_available(true);
-        assert_eq!(
-            runtime.readiness().await.paykit_delivery,
-            ComponentState::Degraded
-        );
-        runtime.set_paykit_lifecycle_available(false);
-        runtime.set_paykit_reconciliation_available(true);
-        assert_eq!(
-            runtime.readiness().await.paykit_delivery,
-            ComponentState::Degraded
-        );
-        runtime.set_paykit_lifecycle_available(true);
-        assert_eq!(runtime.readiness().await.status, ComponentState::Ready);
     }
 
     #[tokio::test]

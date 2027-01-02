@@ -2,7 +2,6 @@ use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     bitcoin::{ObservationTarget, ObservedOutput, TrackedOutput},
     config::BitcoinNetwork,
@@ -12,9 +11,9 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     },
     persistence::{
-        CreatorCredentials, CreatorStore, MarketplaceActivationInput, MarketplacePreparationInput,
+        MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, PersistenceError, run_migrations,
+        MarketplacePreparationStore, PersistenceError, SellerApps, run_migrations,
     },
     workers::observer::{
         ElectrumPort, ObserverError, observe_marketplace_once, observe_marketplace_once_at,
@@ -54,6 +53,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         _child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
@@ -67,17 +67,15 @@ impl MarketplacePreparationPayloadFactory for Payloads {
 
 async fn store(database: &TestDatabase) -> MarketplacePreparationStore {
     run_migrations(database.pool()).await.unwrap();
-    CreatorStore::new(database.pool(), crypto())
-        .create(&CreatorCredentials::new(
-            creator(),
-            "session-secret".into(),
-            PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto())
+        .add_seller(
+            &creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "xpub-secret".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
     MarketplacePreparationStore::new(database.pool(), crypto())
@@ -116,7 +114,6 @@ async fn activate(
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: std::time::Duration::from_secs(1),
         })
         .await
         .unwrap()
@@ -149,6 +146,7 @@ fn output(outpoint: OutPoint, sats: u64, confirmations: u32, present: bool) -> O
         outpoint,
         sats,
         confirmations,
+        block_time: None,
         present,
     }
 }

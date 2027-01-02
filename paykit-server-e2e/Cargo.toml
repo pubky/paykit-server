@@ -1,6 +1,6 @@
 [package]
 name = "paykit-server-e2e"
-version = "0.1.1-rc4"
+version = "0.2.0-rc1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,25 +16,37 @@ test = false
 
 [dependencies]
 anyhow.workspace = true
+crypto_secretbox.workspace = true
+ed25519-dalek.workspace = true
 paykit-server = { path = "../paykit-server", features = ["test-utils"] }
+pubky-dispatch-client.workspace = true
+pubky-dispatch-core.workspace = true
+pubky-dispatch-signer.workspace = true
+reqwest.workspace = true
+rustix.workspace = true
+sha2.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util", "net"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+alloy-primitives.workspace = true
+alloy-sol-types.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 base64.workspace = true
 bitcoin.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
-ed25519-dalek.workspace = true
 locks-core.workspace = true
 paykit-lib.workspace = true
-paykit-sdk.workspace = true
+paykit-lib-v02 = { workspace = true, features = ["signer"] }
+paykit-sdk-v02 = { workspace = true, features = ["test-support"] }
 pubky.workspace = true
+pubky-dispatch.workspace = true
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
+pubky-dispatch-harness.workspace = true
 pubky-testnet.workspace = true
 postcard.workspace = true
 serde.workspace = true

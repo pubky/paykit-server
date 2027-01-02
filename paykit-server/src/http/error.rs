@@ -21,7 +21,10 @@ pub enum ApiError {
     PrepareExpired,
     LifecycleTerminal,
     InvoiceActive,
+    InvoiceNotActivated,
+    PaymentDetected,
     TotalMismatch,
+    ReferenceInUse,
     ResolutionConflict,
     RecoveryRequired,
     InvalidConflict,
@@ -35,6 +38,7 @@ pub enum ApiError {
     ReaderNotPayable,
     ReaderRegistryUnavailable,
     ReaderRegistryMalformed,
+    BuyerWalletRequired,
     SellerSetupPending,
     SellerUsdtSetupPending,
     SellerBitcoinAndUsdtSetupPending,
@@ -131,10 +135,25 @@ impl ApiError {
                 "invoice_active",
                 "invoice is already active",
             ),
+            Self::InvoiceNotActivated => (
+                StatusCode::CONFLICT,
+                "invoice_not_activated",
+                "invoice is not activated",
+            ),
+            Self::PaymentDetected => (
+                StatusCode::CONFLICT,
+                "payment_detected",
+                "a payment for this invoice was already detected",
+            ),
             Self::TotalMismatch => (
                 StatusCode::CONFLICT,
                 "total_mismatch",
                 "total does not match prepared payment",
+            ),
+            Self::ReferenceInUse => (
+                StatusCode::CONFLICT,
+                "reference_in_use",
+                "payment reference belongs to another order",
             ),
             Self::ResolutionConflict => (
                 StatusCode::CONFLICT,
@@ -200,6 +219,11 @@ impl ApiError {
                 StatusCode::BAD_GATEWAY,
                 "reader_registry_malformed",
                 "reader registry is malformed",
+            ),
+            Self::BuyerWalletRequired => (
+                StatusCode::CONFLICT,
+                "buyer_wallet_required",
+                "buyer has no wallet that takes Paykit requests",
             ),
             Self::SellerSetupPending => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -273,8 +297,15 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn reader_registry_errors_have_closed_status_body_and_retry_contract() {
+    async fn buyer_errors_have_closed_status_body_and_retry_contract() {
         let cases = [
+            (
+                ApiError::BuyerWalletRequired,
+                StatusCode::CONFLICT,
+                "buyer_wallet_required",
+                "buyer has no wallet that takes Paykit requests",
+                None,
+            ),
             (
                 ApiError::ReaderSetupPending,
                 StatusCode::SERVICE_UNAVAILABLE,

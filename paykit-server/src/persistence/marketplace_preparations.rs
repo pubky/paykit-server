@@ -8,10 +8,9 @@ use thiserror::Error;
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
-mod seller_receipts;
 mod usdt;
-
-pub use seller_receipts::{OpenSellerReceiptRequest, SellerReceiptStored};
+mod usdt_observations;
+mod usdt_proofs;
 
 use crate::{
     application::{
@@ -28,11 +27,22 @@ use crate::{
     domain::{
         invoice::CriterionAsset,
         locks::{CreatorPubky, ReaderPubky, parse_reader},
+        payment::time_to_start,
     },
-    persistence::{BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError},
+    persistence::{
+        BitcoinObservationInput, InvoicePaymentRecordV1, PersistenceError,
+        bitcoin_orders::PAID_ORDERS,
+        invoices::use_up_address,
+        seller_requests::{ASKED_ONCE, CREDIT_REFUSALS, WITHDRAWAL},
+        usdt_orders::StoredProof,
+    },
 };
 
 const OPERATION_BINDING_UNIQUE_CONSTRAINT: &str = "marketplace_preparation_operation_binding_key";
+
+/// How long after an order's deadline the seller's feed is still read often for the proof of a
+/// USDT payment. A later one is found by the daily read.
+pub(super) const LATE_USDT_PROOF: Duration = Duration::days(1);
 
 /// Opaque inputs for one atomic Marketplace preparation.
 pub struct MarketplacePreparationInput<'a> {
@@ -60,7 +70,6 @@ pub struct MarketplaceActivationInput<'a> {
     pub invoice_id: Uuid,
     pub amount: u64,
     pub asset: CriterionAsset,
-    pub proposal_acceptance_window: std::time::Duration,
 }
 
 /// Closed lifecycle failures used to preserve caller recovery semantics.
@@ -75,9 +84,18 @@ pub enum MarketplaceLifecyclePersistenceError {
     /// Void lost to activation; payment remains live and must still be observed.
     #[error("marketplace invoice is already active")]
     InvoiceActive,
+    /// Only an activated invoice can be canceled; a prepared one is voided.
+    #[error("marketplace invoice is not activated")]
+    InvoiceNotActivated,
+    /// Cancellation lost to a payment that counts.
+    #[error("marketplace payment was already detected")]
+    PaymentDetected,
     /// Caller amount or asset differs from the authoritative prepared terms.
     #[error("marketplace payment total does not match")]
     TotalMismatch,
+    /// Another order of the seller was activated with this payment reference.
+    #[error("payment reference belongs to another order")]
+    ReferenceInUse,
     /// A different immutable business outcome was already recorded.
     #[error("marketplace business resolution conflicts with persisted outcome")]
     ResolutionConflict,
@@ -91,7 +109,8 @@ pub struct MarketplacePreparationPayloads {
     pub payment_request_intent: DeliveryIntentV1,
 }
 
-/// Derives immutable proposal material from a transaction-reserved child index.
+/// Derives immutable proposal material from a transaction-reserved child index and the payment
+/// reference that the buyer sees.
 pub trait MarketplacePreparationPayloadFactory: Send + Sync {
     /// Generation observed with a Bitcoin endpoint, or `None` for non-Bitcoin terms.
     fn expected_bitcoin_account_generation(&self) -> Option<i64> {
@@ -101,6 +120,7 @@ pub trait MarketplacePreparationPayloadFactory: Send + Sync {
     fn for_child_index(
         &self,
         child_index: i64,
+        payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError>;
 }
 
@@ -248,6 +268,30 @@ impl MarketplaceVoidResult {
     }
 }
 
+/// Secret-free stored cancellation response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarketplaceCancelResult {
+    invoice_id: Uuid,
+    canceled_at: OffsetDateTime,
+}
+
+impl MarketplaceCancelResult {
+    /// Builds a result returned by an injected persistence adapter.
+    pub fn new(invoice_id: Uuid, canceled_at: OffsetDateTime) -> Self {
+        Self {
+            invoice_id,
+            canceled_at,
+        }
+    }
+
+    pub fn invoice_id(&self) -> Uuid {
+        self.invoice_id
+    }
+    pub fn canceled_at(&self) -> OffsetDateTime {
+        self.canceled_at
+    }
+}
+
 /// Closed Marketplace business outcome vocabulary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MarketplaceResolutionOutcome {
@@ -272,6 +316,10 @@ impl MarketplaceResolutionOutcome {
             Self::Refunded => "refunded",
             Self::Abandoned => "abandoned",
         }
+    }
+
+    pub(crate) fn consumes_usdt_transfer(self) -> bool {
+        matches!(self, Self::PaidManually | Self::Refunded)
     }
 }
 
@@ -871,7 +919,7 @@ impl MarketplacePreparationStore {
                     .to_vec()
             })
             .collect::<Vec<_>>();
-        sqlx::query(
+        let orders: Vec<Uuid> = sqlx::query_scalar(
             "SELECT settlement.preparation_id
              FROM marketplace_settlements settlement
              JOIN marketplace_payment_preparations preparation
@@ -886,6 +934,7 @@ impl MarketplacePreparationStore {
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
+        super::seller_requests::lock_requests(&mut tx, &orders).await?;
         let observed_at = match observed_at {
             Some(observed_at) => observed_at,
             None => sqlx::query_scalar("SELECT clock_timestamp()")
@@ -1051,19 +1100,23 @@ impl MarketplacePreparationStore {
         let prepared_at = prepare_expires_at
             .checked_sub(ttl)
             .ok_or(PersistenceError::InvalidInput)?;
-        let payloads = input.payloads.for_child_index(creator.next_child_index)?;
+        let invoice_id = Uuid::new_v4();
+        let payloads = input.payloads.for_child_index(
+            creator.next_child_index,
+            &self.crypto.shop_payment_reference(invoice_id),
+        )?;
         let terms = MarketplaceTerms::from_intent(
             &payloads.payment_request_intent,
             input.amount,
             input.asset,
         )?;
-        let quote = validate_intent(
+        let quote = self.validate_intent(
+            invoice_id,
             &payloads.payment_request_intent,
             input.reader,
             input.reference,
             &terms,
         )?;
-        let invoice_id = Uuid::new_v4();
         let envelope = PreparationEnvelope {
             version: 2,
             operation_id: input.operation_id.to_owned(),
@@ -1102,23 +1155,17 @@ impl MarketplacePreparationStore {
         .bind(encrypted.as_bytes())
         .bind(prepared_at)
         .bind(prepare_expires_at)
+        // The number of the Bitcoin account. Only the server on Paykit v0.1 read it.
         .bind(
             input
                 .payloads
                 .expected_bitcoin_account_generation()
-                .map(|_| creator.bitcoin_account_generation),
+                .filter(|_| envelope.has_bitcoin()),
         )
         .execute(&mut *tx)
         .await
         .map_err(classify_preparation_insert_error)?;
-        sqlx::query(
-            "UPDATE creators SET next_child_index = next_child_index + 1, updated_at = NOW()
-             WHERE id = $1",
-        )
-        .bind(creator.id)
-        .execute(&mut *tx)
-        .await
-        .map_err(|_| PersistenceError::Unavailable)?;
+        use_up_address(&mut tx, creator.id, envelope.has_bitcoin()).await?;
         tx.commit()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
@@ -1137,7 +1184,7 @@ impl MarketplacePreparationStore {
         &self,
         input: MarketplaceActivationInput<'_>,
     ) -> Result<Option<MarketplaceActivationResult>, MarketplaceLifecyclePersistenceError> {
-        if input.amount == 0 || input.proposal_acceptance_window.is_zero() {
+        if input.amount == 0 {
             return Err(PersistenceError::InvalidInput.into());
         }
         let mut tx = self
@@ -1154,12 +1201,12 @@ impl MarketplacePreparationStore {
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
-        if creator_id.is_none() {
+        let Some(creator_id) = creator_id else {
             tx.commit()
                 .await
                 .map_err(|_| PersistenceError::Unavailable)?;
             return Ok(None);
-        }
+        };
         let Some(row) = self
             .load_lifecycle_locked(&mut tx, input.creator, input.invoice_id)
             .await?
@@ -1236,18 +1283,13 @@ impl MarketplacePreparationStore {
         if !envelope.terms_match(input.amount, input.asset) {
             return Err(MarketplaceLifecyclePersistenceError::TotalMismatch);
         }
-        let window_seconds = i64::try_from(envelope.payment_window_seconds)
-            .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let payment_deadline = now
-            .checked_add(Duration::seconds(window_seconds))
-            .ok_or(PersistenceError::InvalidInput)?;
-        let configured_proposal_duration = Duration::try_from(input.proposal_acceptance_window)
-            .map_err(|_| PersistenceError::InvalidInput)?;
-        let proposal_duration =
-            configured_proposal_duration.min(Duration::seconds(window_seconds) / 2);
-        let proposal_expires_at = now
-            .checked_add(proposal_duration)
-            .ok_or(PersistenceError::InvalidInput)?;
+        let after = |time| {
+            let time = Duration::try_from(time).map_err(|_| PersistenceError::CorruptOrMissing)?;
+            now.checked_add(time).ok_or(PersistenceError::InvalidInput)
+        };
+        let window = std::time::Duration::from_secs(envelope.payment_window_seconds);
+        let proposal_expires_at = after(time_to_start(window))?;
+        let payment_deadline = after(window)?;
         envelope
             .payment_request_intent
             .set_deadlines(
@@ -1259,7 +1301,8 @@ impl MarketplacePreparationStore {
                     .map_err(|_| PersistenceError::InvalidInput)?,
             )
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let quote = validate_intent(
+        let quote = self.validate_intent(
+            row.id,
             &envelope.payment_request_intent,
             &parse_reader(&envelope.reader).map_err(|_| PersistenceError::CorruptOrMissing)?,
             &envelope.reference,
@@ -1275,13 +1318,24 @@ impl MarketplacePreparationStore {
                 &intent_plaintext,
             )
             .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        let proposal_lookup_hash = self.crypto.payment_request_proposal_lookup_hash(
-            envelope
-                .payment_request_intent
-                .proposal_payment_reference()
-                .map_err(|_| PersistenceError::CorruptOrMissing)?
-                .as_bytes(),
-        );
+        // The Shop's own reference stands for one order. The lock on the seller keeps two
+        // activations from both finding it free.
+        let proposal_lookup_hash = self
+            .crypto
+            .payment_request_proposal_lookup_hash(envelope.reference.as_bytes());
+        let in_use: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM outbox WHERE creator_id = $1 AND proposal_lookup_hash = $2
+             )",
+        )
+        .bind(creator_id)
+        .bind(proposal_lookup_hash.as_bytes().as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if in_use {
+            return Err(MarketplaceLifecyclePersistenceError::ReferenceInUse);
+        }
         sqlx::query(
             "UPDATE marketplace_payment_preparations
              SET state = 'active', activated_at = $2, payment_deadline = $3,
@@ -1327,17 +1381,21 @@ impl MarketplacePreparationStore {
         .execute(&mut *tx)
         .await
         .map_err(classify_settlement_insert_error)?;
+        let proof_until = payment_record
+            .has_usdt()
+            .then(|| payment_deadline + LATE_USDT_PROOF);
         let inserted = sqlx::query(
             "INSERT INTO outbox
              (id, creator_id, marketplace_preparation_id, intent_envelope, intent_kind,
-              status, proposal_lookup_hash)
-             SELECT $1, creator_id, id, $2, 'payment_request_proposal', 'queued', $3
+              status, proposal_lookup_hash, usdt_proof_until)
+             SELECT $1, creator_id, id, $2, 'payment_request_proposal', 'queued', $3, $5
              FROM marketplace_payment_preparations WHERE id = $4",
         )
         .bind(outbox_id)
         .bind(intent_envelope.as_bytes())
         .bind(proposal_lookup_hash.as_bytes().as_slice())
         .bind(row.id)
+        .bind(proof_until)
         .execute(&mut *tx)
         .await
         .map_err(|_| PersistenceError::Unavailable)?;
@@ -1424,7 +1482,180 @@ impl MarketplacePreparationStore {
         }))
     }
 
-    /// Records one immutable business outcome without changing protocol or payment facts.
+    /// Cancels an activated invoice that isn't paid: its request never goes out, or is
+    /// withdrawn. The address stays watched, and a later payment is still recorded.
+    pub async fn cancel(
+        &self,
+        creator: &CreatorPubky,
+        invoice_id: Uuid,
+    ) -> Result<Option<MarketplaceCancelResult>, MarketplaceLifecyclePersistenceError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        // Acquire the creator key-share lock before locking the preparation row, matching
+        // `resolve`, `prepare`, and `activate`, so an `INSERT INTO usdt_transfers_taken`
+        // foreign-key check when canceling a crediting proof follows canonical lock order.
+        let creator_lookup = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let creator_present: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR KEY SHARE",
+        )
+        .bind(creator_lookup.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if creator_present.is_none() {
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+            return Ok(None);
+        }
+        let Some(row) = self
+            .load_lifecycle_locked(&mut tx, creator, invoice_id)
+            .await?
+        else {
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+            return Ok(None);
+        };
+        match row.state.as_str() {
+            "active" => {}
+            "prepared" => return Err(MarketplaceLifecyclePersistenceError::InvoiceNotActivated),
+            "voided" => return Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal),
+            _ => return Err(PersistenceError::CorruptOrMissing.into()),
+        }
+        let (Some(activated_at), Some(payment_deadline)) = (row.activated_at, row.payment_deadline)
+        else {
+            return Err(PersistenceError::CorruptOrMissing.into());
+        };
+        // Payments of both kinds are recorded under the same lock.
+        let payment: Vec<u8> = sqlx::query_scalar(
+            "SELECT payment_record_envelope FROM marketplace_settlements
+             WHERE preparation_id = $1 FOR UPDATE",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
+        let (status, requested, untold, canceled_at, detected, receipted): (
+            String,
+            bool,
+            bool,
+            Option<OffsetDateTime>,
+            bool,
+            bool,
+        ) = sqlx::query_as(&format!(
+            "SELECT outbox.status, outbox.request_hash IS NOT NULL,
+                    outbox.sdk_payment_request_id IS NOT NULL
+                        OR outbox.status = 'sending'
+                            AND (outbox.error_class IS NOT NULL OR {ASKED_ONCE}),
+                    outbox.canceled_at,
+                    EXISTS (
+                        SELECT 1 FROM bitcoin_observations observation
+                        JOIN marketplace_timely_amount_matched_outpoints timely
+                          ON timely.preparation_id = observation.marketplace_preparation_id
+                         AND timely.outpoint_lookup_hash = observation.outpoint_lookup_hash
+                        WHERE observation.marketplace_preparation_id = $1
+                          AND observation.active AND observation.present
+                    ),
+                    outbox.receipted_at IS NOT NULL OR EXISTS (
+                        SELECT 1 FROM usdt_proofs
+                        WHERE outbox_id = outbox.id
+                          AND (credited OR crediting AND EXISTS (
+                              SELECT 1 FROM seller_apps
+                              WHERE seller_apps.creator_id = outbox.creator_id
+                                AND stage <> 'ended'
+                          ))
+                    )
+             FROM outbox
+             WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
+             FOR UPDATE"
+        ))
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?
+        .ok_or(PersistenceError::CorruptOrMissing)?;
+        if let Some(canceled_at) = canceled_at {
+            return Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)));
+        }
+        let creator_hash = stored_hash(&row.creator_lookup_hash)?;
+        let payment = self.decrypt_settlement_payment_record(creator_hash, row.id, payment)?;
+        let paid_in_usdt = self
+            .status_usdt(
+                &mut tx,
+                creator_hash,
+                row.id,
+                &payment,
+                activated_at,
+                payment_deadline,
+            )
+            .await?
+            .is_some_and(|(usdt, _)| usdt.paid_on_time);
+        // The buyer keeps a receipt, whatever becomes of the payment. For a USDT transfer there may
+        // be one while Paykit is asked for the credit, and until the seller's app has shown how that
+        // ended.
+        if detected || paid_in_usdt || receipted {
+            return Err(MarketplaceLifecyclePersistenceError::PaymentDetected);
+        }
+        let unsent = matches!(status.as_str(), "queued" | "sending" | "permanently_failed");
+        if !requested && (untold || !unsent) {
+            // Its buyer may have it and can't be told: it may have gone out through Paykit v0.1, the
+            // seller's app can't find it, or their new app may not.
+            return Err(MarketplaceLifecyclePersistenceError::InvoiceActive);
+        }
+        let crediting_transfer: Option<(Vec<u8>, Uuid)> = sqlx::query_as(
+            "SELECT proof.transfer_lookup_hash, outbox.creator_id
+             FROM usdt_proofs proof
+             JOIN outbox ON outbox.id = proof.outbox_id
+             WHERE outbox.marketplace_preparation_id = $1
+               AND proof.crediting",
+        )
+        .bind(row.id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if let Some((transfer, _)) = &crediting_transfer {
+            StoredProof::lock_transfer(&mut tx, transfer).await?;
+        }
+        // From now on its transfer can pay an order of another seller with the same address, unless
+        // Paykit was asked to credit it. If the seller has removed the app during that, nobody learns
+        // any more how it ended.
+        sqlx::query(
+            "UPDATE usdt_proofs
+             SET pays = FALSE, crediting = FALSE,
+                 refusals = CASE WHEN crediting THEN $2 ELSE refusals END
+             FROM outbox WHERE outbox.id = outbox_id AND marketplace_preparation_id = $1",
+        )
+        .bind(row.id)
+        .bind(CREDIT_REFUSALS)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if let Some((transfer, creator_id)) = crediting_transfer {
+            StoredProof::claim_transfer_for_resolved_order(&mut tx, &transfer, creator_id).await?;
+        }
+        let canceled_at = sqlx::query_scalar(&format!(
+            "UPDATE outbox SET {WITHDRAWAL}
+             WHERE marketplace_preparation_id = $1 AND intent_kind = 'payment_request_proposal'
+             RETURNING canceled_at",
+        ))
+        .bind(row.id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        tx.commit()
+            .await
+            .map_err(|_| PersistenceError::Unavailable)?;
+        Ok(Some(MarketplaceCancelResult::new(row.id, canceled_at)))
+    }
+
+    /// Records one immutable business outcome. For active orders resolved as `paid_manually` or
+    /// `refunded`, consumes any verified uncredited USDT transfer on the order so it cannot be
+    /// replayed elsewhere.
     pub async fn resolve(
         &self,
         creator: &CreatorPubky,
@@ -1436,6 +1667,23 @@ impl MarketplacePreparationStore {
             .begin()
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
+        // Acquire the creator key-share lock before locking the preparation row, matching
+        // `prepare` and `activate`, so an `INSERT INTO usdt_transfers_taken` foreign-key check
+        // follows the same lock order as concurrent `creators FOR UPDATE`.
+        let creator_lookup = self.crypto.lookup_hash(creator.to_string().as_bytes());
+        let creator_present: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM creators WHERE creator_lookup_hash = $1 FOR KEY SHARE",
+        )
+        .bind(creator_lookup.as_bytes().as_slice())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| PersistenceError::Unavailable)?;
+        if creator_present.is_none() {
+            tx.commit()
+                .await
+                .map_err(|_| PersistenceError::Unavailable)?;
+            return Ok(None);
+        }
         let Some(row) = self
             .load_lifecycle_locked(&mut tx, creator, invoice_id)
             .await?
@@ -1487,6 +1735,10 @@ impl MarketplacePreparationStore {
         .map_err(|_| PersistenceError::Unavailable)?;
         if updated.rows_affected() != 1 {
             return Err(PersistenceError::CorruptOrMissing.into());
+        }
+        if row.state == "active" && outcome.consumes_usdt_transfer() {
+            self.consume_resolved_usdt_proof(&mut tx, creator_hash, row.id, outcome)
+                .await?;
         }
         tx.commit()
             .await
@@ -1582,7 +1834,7 @@ impl MarketplacePreparationStore {
              FROM marketplace_payment_preparations AS preparation
              JOIN creators ON creators.id = preparation.creator_id
              WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2
-             FOR UPDATE OF preparation",
+             FOR NO KEY UPDATE OF preparation",
         )
         .bind(invoice_id)
         .bind(creator_hash.as_bytes().as_slice())
@@ -1643,7 +1895,8 @@ impl MarketplacePreparationStore {
         {
             return Err(PersistenceError::CorruptOrMissing);
         }
-        validate_intent(
+        self.validate_intent(
+            row.id,
             &envelope.payment_request_intent,
             &parse_reader(&envelope.reader).map_err(|_| PersistenceError::CorruptOrMissing)?,
             &envelope.reference,
@@ -1888,11 +2141,12 @@ impl MarketplacePreparationStore {
         let written = sqlx::query(
             "INSERT INTO bitcoin_observations
              (id, marketplace_preparation_id, observation_envelope, outpoint_lookup_hash,
-              confirmations, present, active, first_observed_at)
-             VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7)
+              confirmations, present, active, first_observed_at, block_time)
+             VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $8)
              ON CONFLICT (outpoint_lookup_hash) DO UPDATE SET
                  confirmations = EXCLUDED.confirmations,
                  present = EXCLUDED.present,
+                 block_time = EXCLUDED.block_time,
                  active = TRUE,
                  updated_at = clock_timestamp()
              WHERE bitcoin_observations.marketplace_preparation_id =
@@ -1905,6 +2159,7 @@ impl MarketplacePreparationStore {
         .bind(confirmations)
         .bind(input.present)
         .bind(first_observed_at)
+        .bind(input.block_time)
         .execute(&mut **tx)
         .await
         .map_err(|_| PersistenceError::Conflict)?;
@@ -1942,6 +2197,7 @@ impl MarketplacePreparationStore {
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
         }
+        super::seller_requests::note_payment(tx, settlement.preparation_id).await?;
         let projected_confirmations = if !input.present {
             0
         } else if amount_matched {
@@ -2005,17 +2261,13 @@ impl MarketplacePreparationStore {
         preparation_id: Uuid,
         envelope: Vec<u8>,
     ) -> Result<InvoicePaymentRecordV1, PersistenceError> {
-        let plaintext = self
-            .crypto
-            .decrypt(
-                &EnvelopeContext::marketplace_settlement_payment_record(
-                    creator_hash,
-                    preparation_id,
-                ),
-                &EncryptedEnvelope::from_bytes(envelope),
-            )
-            .map_err(|_| PersistenceError::CorruptOrMissing)?;
-        postcard::from_bytes(&plaintext).map_err(|_| PersistenceError::CorruptOrMissing)
+        InvoicePaymentRecordV1::of_order(
+            &self.crypto,
+            creator_hash,
+            preparation_id,
+            false,
+            envelope,
+        )
     }
 
     fn decrypt_marketplace_observation(
@@ -2065,8 +2317,15 @@ impl MarketplacePreparationStore {
             .execute(&mut *tx)
             .await
             .map_err(|_| PersistenceError::Unavailable)?;
-        let row = sqlx::query_as::<_, MarketplaceStatusRow>(
-            "SELECT preparation.id, creators.creator_lookup_hash,
+        // A payment stands for the buyer's acceptance if their app has sent none. That is so while
+        // the request still has to go out, and when it went out through Paykit v0.1, where nobody
+        // reads the buyer's answers any more. A buyer whose request may have gone out can have
+        // declined it, so that has to be found out first, as long as the app that was sending it
+        // can tell. Once it can't, the payment counts. A request with a payment that came in time
+        // and waits for its first block hasn't expired.
+        let row = sqlx::query_as::<_, MarketplaceStatusRow>(&format!(
+            "WITH {PAID_ORDERS}
+             SELECT preparation.id, creators.creator_lookup_hash,
                     preparation.preparation_envelope, preparation.state,
                     preparation.prepared_at, preparation.prepare_expires_at,
                     preparation.activated_at, preparation.payment_deadline,
@@ -2085,13 +2344,26 @@ impl MarketplacePreparationStore {
                         AND intent_kind = 'payment_request_proposal' LIMIT 1) AS outbox_status,
                     (SELECT count(*) FROM payment_request_lifecycles
                      WHERE marketplace_preparation_id = preparation.id) AS lifecycle_count,
-                    (SELECT request_state FROM payment_request_lifecycles
-                     WHERE marketplace_preparation_id = preparation.id
-                     ORDER BY CASE request_state
-                         WHEN 'invalid_conflict' THEN 9 WHEN 'recovery_required' THEN 8
-                         WHEN 'proof_submitted' THEN 7 WHEN 'active_recurring' THEN 6
-                         WHEN 'accepted' THEN 5 WHEN 'proposed' THEN 4 ELSE 0 END DESC,
-                         last_event_at DESC, request_state DESC LIMIT 1) AS request_state,
+                    CASE WHEN EXISTS (
+                        SELECT 1 FROM outbox WHERE marketplace_preparation_id = preparation.id
+                          AND canceled_at IS NOT NULL
+                    ) THEN 'canceled'
+                    WHEN EXISTS (
+                        SELECT 1 FROM outbox
+                        JOIN seller_apps ON seller_apps.creator_id = outbox.creator_id
+                        WHERE marketplace_preparation_id = preparation.id
+                          AND outbox.intent_kind = 'payment_request_proposal'
+                          AND outbox.status = 'sending' AND outbox.error_class IS NULL
+                          AND seller_apps.stage = 'ready'
+                          AND seller_apps.created_at <= outbox.updated_at
+                    ) THEN NULL
+                    WHEN COALESCE(lifecycle.request_state, 'proposed')
+                             IN ('proposed', 'proposal_expired')
+                        AND EXISTS (SELECT 1 FROM paid_orders WHERE order_id = preparation.id)
+                    THEN 'accepted'
+                    WHEN lifecycle.request_state = 'proposal_expired'
+                        AND EXISTS (SELECT 1 FROM timely_payments WHERE order_id = preparation.id)
+                    THEN 'proposed' ELSE lifecycle.request_state END AS request_state,
                     observation.id AS observation_id,
                     observation.observation_envelope,
                     observation.outpoint_lookup_hash,
@@ -2110,8 +2382,17 @@ impl MarketplacePreparationStore {
               AND settlement.creator_id = preparation.creator_id
              LEFT JOIN bitcoin_observations observation
                ON observation.marketplace_preparation_id = preparation.id AND observation.active
-             WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2",
-        )
+             LEFT JOIN LATERAL (
+                 SELECT request_state FROM payment_request_lifecycles
+                 WHERE marketplace_preparation_id = preparation.id
+                 ORDER BY CASE request_state
+                     WHEN 'invalid_conflict' THEN 9 WHEN 'recovery_required' THEN 8
+                     WHEN 'proof_submitted' THEN 7 WHEN 'active_recurring' THEN 6
+                     WHEN 'accepted' THEN 5 WHEN 'proposed' THEN 4 ELSE 0 END DESC,
+                     last_event_at DESC, request_state DESC LIMIT 1
+             ) lifecycle ON TRUE
+             WHERE preparation.id = $1 AND creators.creator_lookup_hash = $2"
+        ))
         .bind(invoice_id)
         .bind(creator_hash.as_bytes().as_slice())
         .fetch_optional(&mut *tx)
@@ -2330,7 +2611,11 @@ impl MarketplacePreparationStore {
                     || usdt
                         .as_ref()
                         .is_some_and(|usdt| usdt.observed_at > payment_deadline);
-                let payment_state = if deadline_passed && !paid_on_time {
+                // A USDT payment came in time, but Paykit hasn't credited it yet.
+                let waits_for_credit = usdt
+                    .as_ref()
+                    .is_some_and(|usdt| usdt.paid_on_time && usdt.confirmations == 0);
+                let payment_state = if deadline_passed && !paid_on_time && !waits_for_credit {
                     "expired"
                 } else if projected_payment_status == "confirmed"
                     || usdt.as_ref().is_some_and(|usdt| usdt.confirmations > 0)
@@ -2471,7 +2756,8 @@ impl MarketplacePreparationStore {
         {
             return Err(PersistenceError::CorruptOrMissing);
         }
-        let quote = validate_intent(
+        let quote = self.validate_intent(
+            row.id,
             &envelope.payment_request_intent,
             input.reader,
             input.reference,
@@ -2485,6 +2771,30 @@ impl MarketplacePreparationStore {
             prepare_expires_at: row.prepare_expires_at,
             replayed: true,
         })
+    }
+
+    /// `reference` is the Shop's own, which the requests of orders from before Paykit v0.2 carry.
+    fn validate_intent(
+        &self,
+        invoice_id: Uuid,
+        intent: &DeliveryIntentV1,
+        reader: &ReaderPubky,
+        reference: &str,
+        terms: &MarketplaceTerms,
+    ) -> Result<MarketplaceQuote, PersistenceError> {
+        intent
+            .validate()
+            .map_err(|_| PersistenceError::InvalidInput)?;
+        if parse_reader(intent.reader_pubky()).ok().as_ref() != Some(reader) {
+            return Err(PersistenceError::InvalidInput);
+        }
+        let asked = intent.terms().map_err(|_| PersistenceError::InvalidInput)?;
+        if asked.payment_reference != self.crypto.shop_payment_reference(invoice_id)
+            && asked.payment_reference != reference
+        {
+            return Err(PersistenceError::InvalidInput);
+        }
+        MarketplaceQuote::from_intent(intent, terms)
     }
 }
 
@@ -2506,7 +2816,8 @@ impl MarketplaceStatusPersistence for MarketplacePreparationStore {
 
 fn publication_state(value: &str) -> Result<&'static str, PersistenceError> {
     match value {
-        "queued" | "leased" | "retryable" | "handed_off" => Ok("pending"),
+        "queued" | "sending" | "sent" | "handed_off" => Ok("pending"),
+        "waiting_for_buyer" => Ok("waiting_for_buyer"),
         "delivered" => Ok("delivered"),
         "permanently_failed" => Ok("failed"),
         _ => Err(PersistenceError::CorruptOrMissing),
@@ -2535,29 +2846,6 @@ fn parse_business_outcome(value: &str) -> Result<&'static str, PersistenceError>
         "abandoned" => Ok("abandoned"),
         _ => Err(PersistenceError::CorruptOrMissing),
     }
-}
-
-fn validate_intent(
-    intent: &DeliveryIntentV1,
-    reader: &ReaderPubky,
-    reference: &str,
-    terms: &MarketplaceTerms,
-) -> Result<MarketplaceQuote, PersistenceError> {
-    intent
-        .validate()
-        .map_err(|_| PersistenceError::InvalidInput)?;
-    if parse_reader(intent.reader_pubky()).ok().as_ref() != Some(reader) {
-        return Err(PersistenceError::InvalidInput);
-    }
-    if intent
-        .terms()
-        .map_err(|_| PersistenceError::InvalidInput)?
-        .payment_reference
-        != reference
-    {
-        return Err(PersistenceError::InvalidInput);
-    }
-    MarketplaceQuote::from_intent(intent, terms)
 }
 
 fn stored_hash(bytes: &[u8]) -> Result<LookupHash, PersistenceError> {
@@ -2703,5 +2991,12 @@ mod tests {
             PreparationEnvelope::decode(&[]).err(),
             Some(PersistenceError::CorruptOrMissing)
         );
+    }
+
+    #[test]
+    fn resolution_outcome_consumes_usdt_transfer_only_for_paid_manually_and_refunded() {
+        assert!(MarketplaceResolutionOutcome::PaidManually.consumes_usdt_transfer());
+        assert!(MarketplaceResolutionOutcome::Refunded.consumes_usdt_transfer());
+        assert!(!MarketplaceResolutionOutcome::Abandoned.consumes_usdt_transfer());
     }
 }

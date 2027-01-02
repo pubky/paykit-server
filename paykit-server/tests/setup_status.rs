@@ -126,6 +126,10 @@ async fn signed_status_maps_live_session_outcomes_to_closed_coarse_states() {
             r#"{"status":"setup_required"}"#,
         ),
         (
+            Err(SessionValidationError::ReconnectRequired),
+            r#"{"status":"reconnect_required"}"#,
+        ),
+        (
             Err(SessionValidationError::Unavailable),
             r#"{"status":"unavailable"}"#,
         ),
@@ -137,6 +141,30 @@ async fn signed_status_maps_live_session_outcomes_to_closed_coarse_states() {
 
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response_body(response).await, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_question_that_names_an_asset_never_gets_reconnect_required() {
+    let key = SigningKey::from_bytes(&[7; 32]);
+    for question in [
+        r#""asset":"BTC""#,
+        r#""asset":"USD""#,
+        r#""accepted_asset":"BTC""#,
+        r#""accepted_asset":"USDT""#,
+        r#""accepted_asset":"BTC","asset":"USD""#,
+    ] {
+        let body = format!(r#"{{{question},"creator":"{CREATOR}"}}"#).into_bytes();
+        let response = router(&key, Err(SessionValidationError::ReconnectRequired))
+            .oneshot(signed_request(&key, body))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_body(response).await,
+            r#"{"status":"setup_required"}"#,
+            "{question}"
+        );
     }
 }
 

@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::{
@@ -22,7 +21,7 @@ use paykit_server::{
         marketplace_lifecycle::marketplace_lifecycle_router,
     },
     persistence::{
-        MarketplaceActivationInput, MarketplaceActivationResult,
+        MarketplaceActivationInput, MarketplaceActivationResult, MarketplaceCancelResult,
         MarketplaceLifecyclePersistenceError, MarketplaceResolutionOutcome,
         MarketplaceResolutionResult, MarketplaceVoidResult, PersistenceError,
     },
@@ -40,7 +39,10 @@ enum Outcome {
     PrepareExpired,
     LifecycleTerminal,
     InvoiceActive,
+    InvoiceNotActivated,
+    PaymentDetected,
     TotalMismatch,
+    ReferenceInUse,
     Conflict,
     NotFound,
     Corrupt,
@@ -81,7 +83,12 @@ impl MarketplaceLifecyclePersistence for FakeStore {
                 Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
             }
             Outcome::InvoiceActive => Err(MarketplaceLifecyclePersistenceError::InvoiceActive),
+            Outcome::InvoiceNotActivated => {
+                Err(MarketplaceLifecyclePersistenceError::InvoiceNotActivated)
+            }
+            Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
             Outcome::Conflict => Err(PersistenceError::Conflict.into()),
             Outcome::NotFound => Ok(None),
             Outcome::Corrupt => Err(PersistenceError::CorruptOrMissing.into()),
@@ -104,7 +111,39 @@ impl MarketplaceLifecyclePersistence for FakeStore {
                 Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
             }
             Outcome::InvoiceActive => Err(MarketplaceLifecyclePersistenceError::InvoiceActive),
+            Outcome::InvoiceNotActivated => {
+                Err(MarketplaceLifecyclePersistenceError::InvoiceNotActivated)
+            }
+            Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
+            Outcome::Conflict => Err(PersistenceError::Conflict.into()),
+            Outcome::NotFound => Ok(None),
+            Outcome::Corrupt => Err(PersistenceError::CorruptOrMissing.into()),
+        }
+    }
+
+    async fn cancel(
+        &self,
+        _creator: &CreatorPubky,
+        invoice_id: Uuid,
+    ) -> Result<Option<MarketplaceCancelResult>, MarketplaceLifecyclePersistenceError> {
+        match self.outcome {
+            Outcome::Success => Ok(Some(MarketplaceCancelResult::new(
+                invoice_id,
+                OffsetDateTime::UNIX_EPOCH,
+            ))),
+            Outcome::PrepareExpired => Err(MarketplaceLifecyclePersistenceError::PrepareExpired),
+            Outcome::LifecycleTerminal => {
+                Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
+            }
+            Outcome::InvoiceActive => Err(MarketplaceLifecyclePersistenceError::InvoiceActive),
+            Outcome::InvoiceNotActivated => {
+                Err(MarketplaceLifecyclePersistenceError::InvoiceNotActivated)
+            }
+            Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
+            Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
             Outcome::Conflict => Err(PersistenceError::Conflict.into()),
             Outcome::NotFound => Ok(None),
             Outcome::Corrupt => Err(PersistenceError::CorruptOrMissing.into()),
@@ -132,16 +171,20 @@ impl MarketplaceLifecyclePersistence for FakeStore {
                 Err(MarketplaceLifecyclePersistenceError::LifecycleTerminal)
             }
             Outcome::InvoiceActive => Err(MarketplaceLifecyclePersistenceError::InvoiceActive),
+            Outcome::InvoiceNotActivated => {
+                Err(MarketplaceLifecyclePersistenceError::InvoiceNotActivated)
+            }
+            Outcome::PaymentDetected => Err(MarketplaceLifecyclePersistenceError::PaymentDetected),
             Outcome::TotalMismatch => Err(MarketplaceLifecyclePersistenceError::TotalMismatch),
+            Outcome::ReferenceInUse => Err(MarketplaceLifecyclePersistenceError::ReferenceInUse),
         }
     }
 }
 
 fn service(outcome: Outcome) -> Arc<MarketplaceLifecycleService> {
-    Arc::new(MarketplaceLifecycleService::new(
-        Arc::new(FakeStore { outcome }),
-        Duration::from_secs(30 * 60),
-    ))
+    Arc::new(MarketplaceLifecycleService::new(Arc::new(FakeStore {
+        outcome,
+    })))
 }
 
 fn signed_auth(key: &SigningKey) -> Arc<SignedServiceAuth> {
@@ -290,6 +333,35 @@ async fn signed_activate_and_void_have_closed_success_fixtures() {
 }
 
 #[tokio::test]
+async fn signed_cancel_has_a_closed_success_fixture() {
+    let key = SigningKey::from_bytes(&[11; 32]);
+    let path = "/marketplace/payment-requests/cancel";
+    let router =
+        marketplace_lifecycle_router(service(Outcome::Success)).layer(Extension(signed_auth(&key)));
+    let mut body = serde_json::json!({"creator": CREATOR, "invoice_id": INVOICE_ID});
+    let response = router
+        .clone()
+        .oneshot(signed_request(&key, path, body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        json(response).await,
+        serde_json::json!({
+            "invoice_id": INVOICE_ID,
+            "canceled_at": "1970-01-01T00:00:00Z",
+        })
+    );
+
+    body["reason"] = "forbidden".into();
+    let response = router
+        .oneshot(signed_request(&key, path, body))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn signed_resolve_has_closed_success_and_error_fixtures() {
     let key = SigningKey::from_bytes(&[11; 32]);
     let path = "/marketplace/payment-requests/resolve";
@@ -379,6 +451,11 @@ async fn lifecycle_failures_use_stable_error_fixtures() {
             "total_mismatch",
             "total does not match prepared payment",
         ),
+        (
+            Outcome::ReferenceInUse,
+            "reference_in_use",
+            "payment reference belongs to another order",
+        ),
     ] {
         let conflict = marketplace_lifecycle_router(service(outcome))
             .layer(Extension(signed_auth(&key)))
@@ -410,6 +487,35 @@ async fn lifecycle_failures_use_stable_error_fixtures() {
             "message":"invoice is already active"
         }})
     );
+
+    let cancel_path = "/marketplace/payment-requests/cancel";
+    for (outcome, code, message) in [
+        (
+            Outcome::InvoiceNotActivated,
+            "invoice_not_activated",
+            "invoice is not activated",
+        ),
+        (
+            Outcome::PaymentDetected,
+            "payment_detected",
+            "a payment for this invoice was already detected",
+        ),
+    ] {
+        let refused = marketplace_lifecycle_router(service(outcome))
+            .layer(Extension(signed_auth(&key)))
+            .oneshot(signed_request(
+                &key,
+                cancel_path,
+                serde_json::json!({"creator": CREATOR, "invoice_id": INVOICE_ID}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json(refused).await,
+            serde_json::json!({"error":{"code":code,"message":message}})
+        );
+    }
 
     let absent = marketplace_lifecycle_router(service(Outcome::NotFound))
         .layer(Extension(signed_auth(&key)))

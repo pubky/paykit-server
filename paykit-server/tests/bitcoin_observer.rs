@@ -19,6 +19,7 @@ fn output(label: u8, sats: u64, confirmations: u32, present: bool) -> ObservedOu
         outpoint: outpoint(label),
         sats,
         confirmations,
+        block_time: None,
         present,
     }
 }
@@ -87,6 +88,7 @@ fn bitcoin_observation_debug_redacts_addresses_and_outpoints() {
         outpoint,
         sats: 100,
         confirmations: 0,
+        block_time: None,
         present: true,
     };
     let binding = DirectBinding::new(outpoint.to_string(), 100, 0, true);

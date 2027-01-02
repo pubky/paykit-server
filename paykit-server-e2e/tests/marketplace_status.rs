@@ -1,8 +1,7 @@
-use std::{str::FromStr, sync::Arc, time::Duration};
+use std::{str::FromStr, sync::Arc};
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     application::marketplace_status::{
         MarketplaceBitcoinStatus, MarketplaceInvoiceStatus, MarketplaceStatusError,
@@ -17,9 +16,9 @@ use paykit_server::{
         locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     },
     persistence::{
-        CreatorCredentials, CreatorStore, MarketplaceActivationInput, MarketplacePreparationInput,
+        MarketplaceActivationInput, MarketplacePreparationInput,
         MarketplacePreparationPayloadFactory, MarketplacePreparationPayloads,
-        MarketplacePreparationStore, PersistenceError, run_migrations,
+        MarketplacePreparationStore, PersistenceError, SellerApps, run_migrations,
     },
     workers::observer::{ElectrumPort, ObserverError, observe_marketplace_once_at},
 };
@@ -70,6 +69,7 @@ impl MarketplacePreparationPayloadFactory for Payloads {
     fn for_child_index(
         &self,
         _child_index: i64,
+        _payment_reference: &str,
     ) -> Result<MarketplacePreparationPayloads, PersistenceError> {
         Ok(MarketplacePreparationPayloads {
             payment_request_intent: common::payment_intent_with_reference(
@@ -83,17 +83,15 @@ impl MarketplacePreparationPayloadFactory for Payloads {
 
 async fn store(database: &TestDatabase) -> MarketplacePreparationStore {
     run_migrations(database.pool()).await.unwrap();
-    CreatorStore::new(database.pool(), crypto())
-        .create(&CreatorCredentials::new(
-            creator(),
-            "session-secret".into(),
-            PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto())
+        .add_seller(
+            &creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "xpub-secret".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
     MarketplacePreparationStore::new(database.pool(), crypto())
@@ -194,7 +192,6 @@ async fn status_scopes_owner_and_projects_publication_and_resolution() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -301,7 +298,6 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -318,6 +314,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
                 outpoint: first_outpoint,
                 sats: 100,
                 confirmations: 0,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -365,6 +362,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
                 outpoint: first_outpoint,
                 sats: 100,
                 confirmations: 2,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -394,6 +392,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
                 outpoint: first_outpoint,
                 sats: 99,
                 confirmations: 3,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -423,6 +422,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             outpoint: first_outpoint,
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: false,
         }]),
         &store,
@@ -471,6 +471,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             outpoint: replacement,
             sats: 100,
             confirmations: 1,
+            block_time: None,
             present: true,
         }]),
         &store,
@@ -526,6 +527,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             outpoint: replacement,
             sats: 100,
             confirmations: 6,
+            block_time: None,
             present: true,
         }]),
         &store,
@@ -542,6 +544,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             outpoint: replacement,
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: false,
         },
         ObservedOutput {
@@ -550,6 +553,7 @@ async fn bitcoin_evidence_keeps_identity_amount_and_first_observation_immutable(
             outpoint: outpoint(3),
             sats: 100,
             confirmations: 1,
+            block_time: None,
             present: true,
         },
     ] {
@@ -597,7 +601,6 @@ async fn malformed_active_relations_fail_closed() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap();
@@ -635,7 +638,6 @@ async fn lifecycle_states_project_and_exception_states_fail_closed() {
                 invoice_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(30 * 60),
             })
             .await
             .unwrap()
@@ -678,7 +680,6 @@ async fn lifecycle_states_project_and_exception_states_fail_closed() {
                 invoice_id,
                 amount: 100,
                 asset: CriterionAsset::Btc,
-                proposal_acceptance_window: Duration::from_secs(30 * 60),
             })
             .await
             .unwrap();
@@ -747,7 +748,6 @@ async fn deadline_expiry_underpayment_and_late_match_are_projected() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -763,6 +763,7 @@ async fn deadline_expiry_underpayment_and_late_match_are_projected() {
             outpoint: underpaid,
             sats: 99,
             confirmations: 1,
+            block_time: None,
             present: true,
         }]),
         &store,
@@ -836,6 +837,7 @@ async fn deadline_expiry_underpayment_and_late_match_are_projected() {
             outpoint: late,
             sats: 100,
             confirmations: 1,
+            block_time: None,
             present: true,
         }]),
         &store,
@@ -886,7 +888,6 @@ async fn observation_waits_for_creator_before_locking_preparation() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -915,6 +916,7 @@ async fn observation_waits_for_creator_before_locking_preparation() {
                 outpoint: outpoint(30),
                 sats: 100,
                 confirmations: 0,
+                block_time: None,
                 present: true,
             }]),
             &store_for_task,
@@ -947,7 +949,6 @@ async fn observation_evidence_rejects_direct_rewrite_and_delete() {
             invoice_id,
             amount: 100,
             asset: CriterionAsset::Btc,
-            proposal_acceptance_window: Duration::from_secs(30 * 60),
         })
         .await
         .unwrap()
@@ -960,6 +961,7 @@ async fn observation_evidence_rejects_direct_rewrite_and_delete() {
             outpoint: outpoint(9),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         }]),
         &store,

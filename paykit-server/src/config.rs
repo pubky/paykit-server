@@ -4,10 +4,12 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::VerifyingKey;
 use paykit_lib::PaykitAppId;
 use pubky::{ClientId, PublicKey};
+use pubky_dispatch_core::ops::MAX_OP_BYTES;
 use rustls_pki_types::ServerName;
 use serde::Deserialize;
 use sqlx::postgres::PgConnectOptions;
 use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use url::Url;
 
 /// Stable Pubky grant client ID owned by this Paykit Server application.
@@ -19,6 +21,16 @@ pub const PAYKIT_APP_ID: &str = "paykit-server";
 /// Largest accepted `http.trusted_proxy_hops`. Real proxy chains are a few hops long; a larger
 /// value is a misconfiguration that would key per-IP policy by client-supplied entries.
 pub const MAX_TRUSTED_PROXY_HOPS: u8 = 8;
+
+/// The environment variable with which the operator confirms that open orders can no longer be paid
+/// in USDT after the move from Paykit v0.1: at least as many as there are. An open Locks invoice of
+/// a seller with a USDT address is one, also when its buyer means to pay in Bitcoin.
+pub const OPEN_USDT_ORDERS: &str = "PAYKIT_OPEN_USDT_ORDERS";
+
+/// The environment variable with which the operator says that the database was put back to an
+/// earlier copy: a time between that and the first start with it. Each seller is restored once for
+/// it, however often the server starts.
+pub const DATABASE_RESTORED_AT: &str = "PAYKIT_DATABASE_RESTORED_AT";
 
 #[derive(Debug)]
 pub struct Config {
@@ -33,6 +45,12 @@ pub struct Config {
     pub limits: LimitsConfig,
     pub rate_limits: RateLimitsConfig,
     pub shutdown: ShutdownConfig,
+    /// Keys in the file that have no effect any more.
+    pub unused_keys: Vec<String>,
+    /// The value of [`OPEN_USDT_ORDERS`], if the operator has set it.
+    pub open_usdt_orders: Option<String>,
+    /// The time in [`DATABASE_RESTORED_AT`], if the operator has set it.
+    pub database_restored_at: Option<OffsetDateTime>,
     database_url: DatabaseUrl,
     master_key: MasterKey,
     deployment_invariants: DeploymentInvariants,
@@ -43,7 +61,7 @@ impl Config {
         toml_source: &str,
         environment: ConfigEnvironment,
     ) -> Result<Self, ConfigError> {
-        let value: toml::Value = toml::from_str(toml_source).map_err(|_| ConfigError::Toml)?;
+        let mut value: toml::Value = toml::from_str(toml_source).map_err(|_| ConfigError::Toml)?;
         if value
             .get("locks")
             .and_then(toml::Value::as_table)
@@ -51,6 +69,7 @@ impl Config {
         {
             return Err(ConfigError::LegacyLocksTrustedPublicKey);
         }
+        let unused_keys = take_unused_keys(&mut value);
         let raw: RawConfig = value.try_into().map_err(|_| ConfigError::Toml)?;
         let database_url = DatabaseUrl::parse(environment.database_url)?;
         let master_key = MasterKey::parse(environment.master_key)?;
@@ -98,12 +117,9 @@ impl Config {
                 client_id: client_id.clone(),
                 app_id: app_id.clone(),
                 network: PaykitNetwork::parse(&raw.paykit.network)?,
-                proposal_acceptance_window: raw.paykit.proposal_acceptance_window,
                 payment_window: raw.paykit.payment_window,
                 conversion_payment_window: raw.paykit.conversion_payment_window,
                 marketplace_prepare_ttl: raw.paykit.marketplace_prepare_ttl,
-                allowance_intake: raw.paykit.allowance_intake,
-                marketplace_seller_receipts: raw.paykit.marketplace_seller_receipts,
             },
             electrum: ElectrumConfig {
                 endpoint: electrum_endpoint,
@@ -121,6 +137,9 @@ impl Config {
             limits: LimitsConfig::from(raw.limits),
             rate_limits: RateLimitsConfig::from(raw.rate_limits),
             shutdown: ShutdownConfig::from(raw.shutdown),
+            unused_keys,
+            open_usdt_orders: None,
+            database_restored_at: None,
             database_url,
             master_key,
             deployment_invariants: DeploymentInvariants {
@@ -135,6 +154,14 @@ impl Config {
 
     pub fn master_key(&self) -> &MasterKey {
         &self.master_key
+    }
+
+    /// Takes the value of [`DATABASE_RESTORED_AT`].
+    pub fn set_database_restored_at(&mut self, value: &str) -> Result<(), ConfigError> {
+        let at = OffsetDateTime::parse(value, &Rfc3339);
+        let at = at.ok().filter(|at| *at <= OffsetDateTime::now_utc());
+        self.database_restored_at = Some(at.ok_or(ConfigError::InvalidDatabaseRestoredAt)?);
+        Ok(())
     }
 
     pub(crate) fn database_options(&self) -> &PgConnectOptions {
@@ -154,13 +181,6 @@ impl Config {
             ("electrum.poll_interval", self.electrum.poll_interval),
             ("electrum.request_timeout", self.electrum.request_timeout),
             ("outbox.poll_interval", self.outbox.poll_interval),
-            ("outbox.lease_duration", self.outbox.lease_duration),
-            ("outbox.retry_initial", self.outbox.retry_initial),
-            ("outbox.retry_max", self.outbox.retry_max),
-            (
-                "outbox.rapid_link_retry_interval_ms",
-                self.outbox.rapid_link_retry_interval,
-            ),
             ("limits.lock_fetch_timeout", self.limits.lock_fetch_timeout),
             (
                 "limits.request_body_read_timeout",
@@ -174,10 +194,6 @@ impl Config {
         }
         for (name, value) in [
             ("outbox.batch_size", u64::from(self.outbox.batch_size)),
-            (
-                "outbox.rapid_link_retry_attempts",
-                u64::from(self.outbox.rapid_link_retry_attempts),
-            ),
             ("limits.request_body_bytes", self.limits.request_body_bytes),
             (
                 "limits.lock_resource_bytes",
@@ -213,31 +229,12 @@ impl Config {
                 return Err(ConfigError::ZeroValue(name));
             }
         }
-        for (name, value) in [
-            ("outbox.lease_duration", self.outbox.lease_duration),
-            ("outbox.retry_initial", self.outbox.retry_initial),
-            ("outbox.retry_max", self.outbox.retry_max),
-        ] {
-            if value < Duration::from_secs(1) {
-                return Err(ConfigError::SubsecondPersistenceDuration(name));
-            }
-        }
-        if self.outbox.retry_initial > self.outbox.retry_max {
-            return Err(ConfigError::InconsistentRetries("outbox"));
-        }
-        if self.outbox.rapid_link_retry_attempts > i32::MAX as u32 {
-            return Err(ConfigError::ValueTooLarge(
-                "outbox.rapid_link_retry_attempts",
-            ));
-        }
         if self.paykit.conversion_payment_window.as_secs() < 2
             || self.paykit.conversion_payment_window.subsec_nanos() != 0
-            || self.paykit.proposal_acceptance_window.is_zero()
-            || self.paykit.proposal_acceptance_window.subsec_nanos() != 0
+            || self.paykit.payment_window.as_secs() < 2
             || self.paykit.payment_window.subsec_nanos() != 0
             || self.paykit.marketplace_prepare_ttl.is_zero()
             || self.paykit.marketplace_prepare_ttl.subsec_nanos() != 0
-            || self.paykit.proposal_acceptance_window >= self.paykit.payment_window
         {
             return Err(ConfigError::InvalidInvoiceWindows);
         }
@@ -245,6 +242,10 @@ impl Config {
             return Err(ConfigError::ValueTooLarge(
                 "rate_limits.max_pending_setup_flows",
             ));
+        }
+        // The server reads no more of anybody's public file.
+        if self.limits.lock_resource_bytes > MAX_OP_BYTES as u64 {
+            return Err(ConfigError::ValueTooLarge("limits.lock_resource_bytes"));
         }
         if self.http.trusted_proxy_hops > MAX_TRUSTED_PROXY_HOPS {
             return Err(ConfigError::ValueTooLarge("http.trusted_proxy_hops"));
@@ -540,18 +541,9 @@ pub struct PaykitConfig {
     pub client_id: ClientId,
     pub app_id: PaykitAppId,
     pub network: PaykitNetwork,
-    pub proposal_acceptance_window: Duration,
     pub payment_window: Duration,
     pub conversion_payment_window: Duration,
     pub marketplace_prepare_ttl: Duration,
-    /// Whether the server accepts the Allowance proposals its invoiced readers
-    /// send. Off by default. Each read is one SDK call whose work is bounded
-    /// by a per-link record cap.
-    pub allowance_intake: bool,
-    /// Whether the server reads the Receipts the seller's wallet issues for
-    /// Marketplace requests from the Creator's shared SDK state. Off by
-    /// default. Reads take the shared-state lock the wallet also needs.
-    pub marketplace_seller_receipts: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -588,11 +580,6 @@ impl ElectrumConfig {
 pub struct OutboxConfig {
     pub poll_interval: Duration,
     pub batch_size: u32,
-    pub lease_duration: Duration,
-    pub retry_initial: Duration,
-    pub retry_max: Duration,
-    pub rapid_link_retry_attempts: u32,
-    pub rapid_link_retry_interval: Duration,
 }
 
 #[derive(Debug)]
@@ -721,6 +708,11 @@ pub enum ConfigError {
     Toml,
     #[error("[locks] trusted_public_key was replaced by [signed_services] trusted_public_keys")]
     LegacyLocksTrustedPublicKey,
+    #[error(
+        "{DATABASE_RESTORED_AT} must be a time in the past, such as 2027-01-31T18:00:00Z. Nothing \
+         was changed"
+    )]
+    InvalidDatabaseRestoredAt,
     #[error("PAYKIT_DATABASE_URL is required")]
     MissingDatabaseUrl,
     #[error("PAYKIT_MASTER_KEY is required")]
@@ -767,14 +759,8 @@ pub enum ConfigError {
     UnsupportedPaykitClientId,
     #[error("paykit.network must be mainnet or testnet")]
     InvalidPaykitNetwork,
-    #[error("paykit.receiver_path_priority entries must be canonical Paykit receiver app segments")]
-    InvalidReceiverPathPriority,
-    #[error("paykit.receiver_path_priority must not be empty")]
-    EmptyReceiverPathPriority,
-    #[error("paykit.receiver_path_priority must not contain duplicates")]
-    DuplicateReceiverPathPriority,
     #[error(
-        "paykit windows must use whole seconds; acceptance and Marketplace prepare TTL must be positive, acceptance must be shorter than payment, and conversion must be at least two seconds"
+        "paykit windows must use whole seconds; Marketplace prepare TTL must be positive, and payment and conversion must be at least two seconds"
     )]
     InvalidInvoiceWindows,
     #[error("{0} must be greater than zero")]
@@ -783,10 +769,6 @@ pub enum ConfigError {
     ZeroValue(&'static str),
     #[error("{0} exceeds the supported maximum")]
     ValueTooLarge(&'static str),
-    #[error("{0} must be at least one second")]
-    SubsecondPersistenceDuration(&'static str),
-    #[error("{0}.retry_initial must not exceed {0}.retry_max")]
-    InconsistentRetries(&'static str),
 }
 
 fn decode_base64url_no_pad(value: &str, error: ConfigError) -> Result<Vec<u8>, ConfigError> {
@@ -873,6 +855,44 @@ fn validate_allowed_origins(values: Vec<String>) -> Result<Vec<String>, ConfigEr
         .collect()
 }
 
+/// Keys that only the server on Paykit v0.1 used, by section.
+const UNUSED_KEYS: [(&str, &[&str]); 2] = [
+    (
+        "paykit",
+        &[
+            "proposal_acceptance_window",
+            "allowance_intake",
+            "marketplace_seller_receipts",
+        ],
+    ),
+    (
+        "outbox",
+        &[
+            "lease_duration",
+            "retry_initial",
+            "retry_max",
+            "rapid_link_retry_attempts",
+            "rapid_link_retry_interval_ms",
+        ],
+    ),
+];
+
+/// Removes the keys that have no effect any more, so that a file from before still loads.
+fn take_unused_keys(config: &mut toml::Value) -> Vec<String> {
+    let mut taken = Vec::new();
+    for (section, keys) in UNUSED_KEYS {
+        let Some(values) = config.get_mut(section).and_then(toml::Value::as_table_mut) else {
+            continue;
+        };
+        for key in keys {
+            if values.remove(*key).is_some() {
+                taken.push(format!("{section}.{key}"));
+            }
+        }
+    }
+    taken
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
@@ -923,27 +943,18 @@ struct RawPaykitConfig {
     client_id: Option<String>,
     app_id: String,
     network: String,
-    #[serde(
-        default = "default_proposal_acceptance_window",
-        with = "humantime_serde"
-    )]
-    proposal_acceptance_window: Duration,
     #[serde(default = "default_payment_window", with = "humantime_serde")]
     payment_window: Duration,
     #[serde(
-        default = "default_proposal_acceptance_window",
+        default = "default_conversion_payment_window",
         with = "humantime_serde"
     )]
     conversion_payment_window: Duration,
     #[serde(default = "default_marketplace_prepare_ttl", with = "humantime_serde")]
     marketplace_prepare_ttl: Duration,
-    #[serde(default)]
-    allowance_intake: bool,
-    #[serde(default)]
-    marketplace_seller_receipts: bool,
 }
 
-const fn default_proposal_acceptance_window() -> Duration {
+const fn default_conversion_payment_window() -> Duration {
     Duration::from_secs(60 * 60)
 }
 
@@ -996,16 +1007,6 @@ struct RawOutboxConfig {
     poll_interval: Duration,
     #[serde(default = "default_outbox_batch_size")]
     batch_size: u32,
-    #[serde(default = "default_lease_duration", with = "humantime_serde")]
-    lease_duration: Duration,
-    #[serde(default = "default_retry_initial", with = "humantime_serde")]
-    retry_initial: Duration,
-    #[serde(default = "default_outbox_retry_max", with = "humantime_serde")]
-    retry_max: Duration,
-    #[serde(default = "default_rapid_link_retry_attempts")]
-    rapid_link_retry_attempts: u32,
-    #[serde(default = "default_rapid_link_retry_interval_ms")]
-    rapid_link_retry_interval_ms: u32,
 }
 
 #[derive(Deserialize)]
@@ -1088,13 +1089,6 @@ impl From<RawOutboxConfig> for OutboxConfig {
         Self {
             poll_interval: value.poll_interval,
             batch_size: value.batch_size,
-            lease_duration: value.lease_duration,
-            retry_initial: value.retry_initial,
-            retry_max: value.retry_max,
-            rapid_link_retry_attempts: value.rapid_link_retry_attempts,
-            rapid_link_retry_interval: Duration::from_millis(u64::from(
-                value.rapid_link_retry_interval_ms,
-            )),
         }
     }
 }
@@ -1134,21 +1128,6 @@ impl From<RawShutdownConfig> for ShutdownConfig {
 
 const fn default_electrum_poll_interval() -> Duration {
     Duration::from_secs(10)
-}
-const fn default_lease_duration() -> Duration {
-    Duration::from_secs(30)
-}
-const fn default_retry_initial() -> Duration {
-    Duration::from_secs(1)
-}
-const fn default_outbox_retry_max() -> Duration {
-    Duration::from_secs(5 * 60)
-}
-const fn default_rapid_link_retry_attempts() -> u32 {
-    120
-}
-const fn default_rapid_link_retry_interval_ms() -> u32 {
-    1_000
 }
 
 const fn default_request_body_bytes() -> u64 {

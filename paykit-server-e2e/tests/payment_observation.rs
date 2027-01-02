@@ -1,11 +1,7 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use bitcoin::{OutPoint, Txid, hashes::Hash};
-use paykit_sdk::PaykitIdentitySecretKey;
 use paykit_server::{
     bitcoin::{ObservationTarget, ObservedOutput, TrackedOutput},
     config::BitcoinNetwork,
@@ -13,9 +9,8 @@ use paykit_server::{
     domain::locks::{CreatorPubky, ReaderPubky, parse_creator, parse_reader},
     domain::payment::BitcoinOutpoint,
     persistence::{
-        AtomicInvoiceInput, CreatorCredentials, CreatorStore, InvoicePayloadFactory,
-        InvoicePayloads, InvoiceStore, PersistenceError, ProviderV2AtomicInvoiceInput,
-        run_migrations,
+        AtomicInvoiceInput, InvoicePayloadFactory, InvoicePayloads, InvoiceStore, PersistenceError,
+        ProviderV2AtomicInvoiceInput, SellerApps, run_migrations,
     },
     workers::observer::{ElectrumPort, ObserverError, observe_once, observe_once_at},
 };
@@ -31,7 +26,11 @@ const REGTEST_ADDRESS: &str = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
 
 struct Payloads;
 impl InvoicePayloadFactory for Payloads {
-    fn for_child_index(&self, child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(
                 &reader(),
@@ -73,17 +72,15 @@ fn reader() -> ReaderPubky {
 async fn store(database: &TestDatabase) -> InvoiceStore {
     run_migrations(database.pool()).await.unwrap();
     let crypto = crypto();
-    CreatorStore::new(database.pool(), crypto.clone())
-        .create(&CreatorCredentials::new(
-            creator(),
-            "session".into(),
-            PaykitIdentitySecretKey::new([9; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto.clone())
+        .add_seller(
+            &creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "xpub".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
     InvoiceStore::new(database.pool(), crypto)
@@ -110,7 +107,6 @@ async fn provider_v2_current_sample_changes_but_first_threshold_evidence_is_immu
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -181,32 +177,31 @@ async fn provider_v2_current_sample_changes_but_first_threshold_evidence_is_immu
             .unwrap();
     assert_eq!(current_observation_id, replacement_id);
 
+    // A payment that came too late doesn't take the place of the one that came in time, whose
+    // sample still changes after the deadline.
     let late = persisted_outpoint("provider-v2-late");
-    store
-        .apply_bitcoin_observation_at(
-            address,
-            &late,
-            100,
-            6,
-            true,
-            deadline + time::Duration::microseconds(1),
-        )
-        .await
-        .unwrap();
-    let late_current_id: uuid::Uuid = sqlx::query_scalar(
-        "SELECT observation_id FROM invoice_provider_v2_current_sample WHERE invoice_id = $1",
-    )
-    .bind(created.invoice_id())
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    let late_id: uuid::Uuid =
-        sqlx::query_scalar("SELECT id FROM bitcoin_observations WHERE invoice_id = $1 AND active")
-            .bind(created.invoice_id())
-            .fetch_one(database.pool())
+    for (outpoint, confirmations, shown) in [(&late, 1, 6), (&replacement, 5, 5)] {
+        store
+            .apply_bitcoin_observation_at(
+                address,
+                outpoint,
+                100,
+                confirmations,
+                true,
+                deadline + time::Duration::microseconds(1),
+            )
             .await
             .unwrap();
-    assert_eq!(late_current_id, late_id);
+        let current: (uuid::Uuid, i16) = sqlx::query_as(
+            "SELECT observation_id, confirmations
+             FROM invoice_provider_v2_current_sample WHERE invoice_id = $1",
+        )
+        .bind(created.invoice_id())
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(current, (replacement_id, shown));
+    }
     let evidence_after_late: String = sqlx::query_scalar(
         "SELECT row_to_json(evidence)::text
          FROM invoice_provider_v2_first_threshold_evidence evidence
@@ -281,7 +276,6 @@ async fn provider_v2_sample_timeliness_never_transfers_between_outpoints() {
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -344,7 +338,6 @@ async fn provider_v2_sample_timeliness_never_transfers_between_outpoints() {
             deadline,
             minimum_confirmations: 1,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -400,7 +393,6 @@ async fn provider_v2_threshold_zero_and_six_require_amount_matched_detected_outp
             deadline,
             minimum_confirmations: 0,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -434,7 +426,6 @@ async fn provider_v2_threshold_zero_and_six_require_amount_matched_detected_outp
             deadline,
             minimum_confirmations: 6,
             invoice_payloads: &PAYLOADS,
-            proposal_acceptance_seconds: 60,
         })
         .await
         .unwrap();
@@ -487,19 +478,6 @@ async fn provider_v2_threshold_zero_and_six_require_amount_matched_detected_outp
     database.cleanup().await;
 }
 
-struct CountingElectrum(Arc<AtomicUsize>);
-
-#[async_trait]
-impl ElectrumPort for CountingElectrum {
-    async fn observations(
-        &self,
-        _targets: &[ObservationTarget],
-    ) -> Result<Vec<ObservedOutput>, ObserverError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok(Vec::new())
-    }
-}
-
 struct ControlledElectrum {
     entered: Arc<Notify>,
     release: Arc<Notify>,
@@ -539,7 +517,6 @@ async fn provider_v2_deadline_invoice(
             deadline,
             minimum_confirmations: 0,
             invoice_payloads: &FixedPayloads(REGTEST_ADDRESS),
-            proposal_acceptance_seconds: 1,
         })
         .await
         .unwrap();
@@ -553,6 +530,7 @@ fn matched_output(label: u8) -> ObservedOutput {
         outpoint: provider_outpoint(label),
         sats: 100,
         confirmations: 0,
+        block_time: None,
         present: true,
     }
 }
@@ -579,7 +557,7 @@ async fn provider_v2_delayed_electrum_response_cannot_backdate_first_evidence() 
         .await
     });
     entered.notified().await;
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_300)).await;
     release.notify_one();
     assert_eq!(task.await.unwrap().unwrap(), 1);
 
@@ -631,7 +609,7 @@ async fn provider_v2_apply_lock_wait_cannot_backdate_first_evidence() {
         .await
         .unwrap();
     release.notify_one();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(2_400)).await;
     blocker.commit().await.unwrap();
     assert_eq!(task.await.unwrap().unwrap(), 1);
 
@@ -655,138 +633,36 @@ async fn provider_v2_apply_lock_wait_cannot_backdate_first_evidence() {
 }
 
 #[tokio::test]
-async fn provider_v2_observer_does_not_start_electrum_at_the_deadline() {
+async fn provider_v2_look_that_begins_after_the_deadline_gives_no_evidence() {
     let database = TestDatabase::create().await;
-    let store = store(&database).await;
-    let now: OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(database.pool())
-        .await
-        .unwrap();
-    let _created = store
-        .create_provider_v2_atomic(ProviderV2AtomicInvoiceInput {
-            creator: &creator(),
-            reader: &reader(),
-            bundle_binding: b"provider-v2-observer-deadline",
-            lock_resource_binding: b"provider-v2-observer-deadline",
-            request_hash: [82; 32],
-            deadline: now + time::Duration::milliseconds(100),
-            minimum_confirmations: 0,
-            invoice_payloads: &FixedPayloads(REGTEST_ADDRESS),
-            proposal_acceptance_seconds: 60,
-        })
-        .await
-        .unwrap();
+    let (store, invoice_id, _) =
+        provider_v2_deadline_invoice(&database, time::Duration::milliseconds(100), [82; 32]).await;
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
-    let calls = Arc::new(AtomicUsize::new(0));
-    let port = CountingElectrum(calls.clone());
-    assert_eq!(
-        observe_once(
-            &port,
-            &store,
-            &BitcoinNetwork::Regtest,
-            &[ObservationTarget::new(REGTEST_ADDRESS, None)],
-        )
-        .await
-        .unwrap(),
-        0
-    );
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let applied = observe_once(
+        &FixedBatch(vec![matched_output(82)]),
+        &store,
+        &BitcoinNetwork::Regtest,
+        &[ObservationTarget::new(REGTEST_ADDRESS, None)],
+    )
+    .await;
+    assert_eq!(applied, Ok(1));
+    let evidence: (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM invoice_timely_amount_matched_outpoints WHERE invoice_id = $1),
+                (SELECT COUNT(*) FROM invoice_provider_v2_first_threshold_evidence
+                 WHERE invoice_id = $1)",
+    )
+    .bind(invoice_id)
+    .fetch_one(database.pool())
+    .await
+    .unwrap();
+    assert_eq!(evidence, (0, 0));
 
     database.cleanup().await;
 }
 
 async fn invoice(store: &InvoiceStore) -> (uuid::Uuid, String) {
     invoice_for(store, b"bundle", b"request", "bitcoin-address-0").await
-}
-
-#[tokio::test]
-async fn verified_timely_payment_queues_one_contact_attempt_per_buyer() {
-    let database = TestDatabase::create().await;
-    let store = store(&database).await;
-    let (id, address) = invoice(&store).await;
-    assert!(store.claim_buyer_contact().await.unwrap().is_none());
-    let underpayment = persisted_outpoint("buyer-contact-underpayment");
-    for present in [true, false] {
-        store
-            .apply_bitcoin_observation(&address, &underpayment, 99, 1, present)
-            .await
-            .unwrap();
-        assert!(store.claim_buyer_contact().await.unwrap().is_none());
-    }
-    store
-        .apply_bitcoin_observation(
-            &address,
-            &persisted_outpoint("buyer-contact-payment"),
-            100,
-            0,
-            true,
-        )
-        .await
-        .unwrap();
-    let pending = store.claim_buyer_contact().await.unwrap().unwrap();
-    assert_eq!(pending.invoice_id, id);
-    assert_eq!(pending.reader, reader());
-    assert!(store.claim_buyer_contact().await.unwrap().is_none());
-
-    // An interrupted save is retryable after restart, without another chain observation.
-    sqlx::query("UPDATE buyer_contacts SET next_attempt_at = NOW() WHERE invoice_id = $1")
-        .bind(id)
-        .execute(database.pool())
-        .await
-        .unwrap();
-    let restarted = InvoiceStore::new(database.pool(), crypto());
-    let retried = restarted.claim_buyer_contact().await.unwrap().unwrap();
-    assert_eq!(retried.invoice_id, id);
-    restarted.complete_buyer_contact(&retried).await.unwrap();
-    let (_, second_address) = invoice_for(
-        &store,
-        b"second-bundle",
-        b"second-request",
-        "bitcoin-address-1",
-    )
-    .await;
-    store
-        .apply_bitcoin_observation(
-            &second_address,
-            &persisted_outpoint("second-payment"),
-            100,
-            1,
-            true,
-        )
-        .await
-        .unwrap();
-    assert!(
-        store.claim_buyer_contact().await.unwrap().is_none(),
-        "repeat purchases must not recreate a deleted contact"
-    );
-    database.cleanup().await;
-}
-
-#[tokio::test]
-async fn late_payment_does_not_queue_a_buyer_contact() {
-    let database = TestDatabase::create().await;
-    let store = store(&database).await;
-    let (id, address) = invoice(&store).await;
-    let deadline: OffsetDateTime =
-        sqlx::query_scalar("SELECT payment_deadline FROM invoices WHERE id = $1")
-            .bind(id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    store
-        .apply_bitcoin_observation_at(
-            &address,
-            &persisted_outpoint("late-payment"),
-            100,
-            1,
-            true,
-            deadline + time::Duration::seconds(1),
-        )
-        .await
-        .unwrap();
-    assert!(store.claim_buyer_contact().await.unwrap().is_none());
-    database.cleanup().await;
 }
 
 async fn invoice_for(
@@ -814,7 +690,11 @@ async fn invoice_for(
 
 struct FixedPayloads(&'static str);
 impl InvoicePayloadFactory for FixedPayloads {
-    fn for_child_index(&self, _child_index: i64) -> Result<InvoicePayloads, PersistenceError> {
+    fn for_child_index(
+        &self,
+        _child_index: i64,
+        _: &str,
+    ) -> Result<InvoicePayloads, PersistenceError> {
         Ok(InvoicePayloads {
             payment_request_intent: common::payment_intent(&reader(), self.0.to_owned()),
         })
@@ -822,17 +702,15 @@ impl InvoicePayloadFactory for FixedPayloads {
 }
 
 async fn create_other_creator(database: &TestDatabase) {
-    CreatorStore::new(database.pool(), crypto())
-        .create(&CreatorCredentials::new(
-            other_creator(),
-            "other-session".into(),
-            PaykitIdentitySecretKey::new([8; 32], 1).unwrap(),
+    SellerApps::new(database.pool(), crypto())
+        .add_seller(
+            &other_creator(),
             Some(paykit_server::domain::receiving::BitcoinAccount {
                 xpub: "other-xpub".to_owned().into(),
                 account_index: 0,
             }),
             None,
-        ))
+        )
         .await
         .unwrap();
 }
@@ -983,6 +861,7 @@ async fn assert_reorg_batch_preserves_replacement_for_invoice(
                 outpoint: original,
                 sats: 100,
                 confirmations: 1,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -1002,6 +881,7 @@ async fn assert_reorg_batch_preserves_replacement_for_invoice(
                     outpoint: replacement,
                     sats: 100,
                     confirmations: 0,
+                    block_time: None,
                     present: true,
                 },
                 ObservedOutput {
@@ -1010,6 +890,7 @@ async fn assert_reorg_batch_preserves_replacement_for_invoice(
                     outpoint: original,
                     sats: 100,
                     confirmations: 0,
+                    block_time: None,
                     present: false,
                 },
             ]),
@@ -1110,6 +991,7 @@ async fn amount_match_at_deadline_persists_first_observation_and_continues_confi
                 outpoint: initial_provider_outpoint,
                 sats: 100,
                 confirmations: 0,
+                block_time: None,
                 present: true,
             }]),
             &store,
@@ -1199,20 +1081,24 @@ async fn overdue_undetected_invoice_is_durably_expired_and_remains_observable_af
     let database = TestDatabase::create().await;
     let (store, invoice_id) = batch_invoice(&database).await;
     let deadline = timestamp("2030-01-02T00:00:00Z");
-    let after_deadline = deadline + time::Duration::microseconds(1);
+    // The server can learn of a payment in time a little later.
+    let known_by = deadline + time::Duration::minutes(2);
+    let after_deadline = known_by + time::Duration::microseconds(1);
     set_invoice_deadline(&database, invoice_id, deadline).await;
 
-    assert_eq!(
-        store.observation_targets_at(after_deadline).await.unwrap(),
-        vec![invoice_target()]
-    );
-    let expired_at: Option<OffsetDateTime> =
-        sqlx::query_scalar("SELECT payment_expired_at FROM invoices WHERE id = $1")
-            .bind(invoice_id)
-            .fetch_one(database.pool())
-            .await
-            .unwrap();
-    assert_eq!(expired_at, Some(after_deadline));
+    for (looked_at, expected) in [(known_by, None), (after_deadline, Some(after_deadline))] {
+        assert_eq!(
+            store.observation_targets_at(looked_at).await.unwrap(),
+            vec![invoice_target()]
+        );
+        let expired_at: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT payment_expired_at FROM invoices WHERE id = $1")
+                .bind(invoice_id)
+                .fetch_one(database.pool())
+                .await
+                .unwrap();
+        assert_eq!(expired_at, expected);
+    }
 
     let restarted = InvoiceStore::new(database.pool(), crypto());
     assert_eq!(
@@ -1247,6 +1133,11 @@ async fn first_late_match_is_persisted_as_factual_evidence_but_remains_expired()
         facts(&database, invoice_id).await,
         ("detected".into(), 0, true)
     );
+    let looked_again = observed_at + time::Duration::hours(1);
+    assert_eq!(
+        store.observation_targets_at(looked_again).await.unwrap(),
+        vec![tracked_invoice_target(provider_outpoint, 100)]
+    );
     let lifecycle: (Option<OffsetDateTime>, Option<OffsetDateTime>, i64) = sqlx::query_as(
         "SELECT first_amount_matched_observed_at, payment_expired_at,
                 (SELECT COUNT(*) FROM bitcoin_observations WHERE invoice_id = $1)
@@ -1256,14 +1147,7 @@ async fn first_late_match_is_persisted_as_factual_evidence_but_remains_expired()
     .fetch_one(database.pool())
     .await
     .unwrap();
-    assert_eq!(lifecycle, (Some(observed_at), Some(observed_at), 1));
-    assert_eq!(
-        store
-            .observation_targets_at(observed_at + time::Duration::hours(1))
-            .await
-            .unwrap(),
-        vec![tracked_invoice_target(provider_outpoint, 100)]
-    );
+    assert_eq!(lifecycle, (Some(observed_at), Some(looked_again), 1));
 
     database.cleanup().await;
 }
@@ -1370,7 +1254,7 @@ async fn production_observation_samples_database_time_after_invoice_lock_wait() 
             .0
             .is_some_and(|first_observed_at| first_observed_at > deadline)
     );
-    assert!(lifecycle.1.is_some_and(|expired_at| expired_at > deadline));
+    assert_eq!(lifecycle.1, None);
     database.cleanup().await;
 }
 
@@ -1404,7 +1288,7 @@ async fn late_qualifying_replacement_is_factual_without_upgrading_timeliness() {
                 100,
                 0,
                 true,
-                deadline + time::Duration::microseconds(1),
+                deadline + time::Duration::minutes(3),
             )
             .await
             .unwrap()
@@ -1426,8 +1310,8 @@ async fn late_qualifying_replacement_is_factual_without_upgrading_timeliness() {
     assert_eq!(
         lifecycle,
         (
-            Some(deadline + time::Duration::microseconds(1)),
-            Some(deadline + time::Duration::microseconds(1)),
+            Some(deadline + time::Duration::minutes(3)),
+            Some(deadline + time::Duration::minutes(3)),
             2,
         )
     );
@@ -1495,7 +1379,7 @@ async fn expired_replacement_survives_stale_absence_applied_after_it() {
 }
 
 #[tokio::test]
-async fn underpayment_at_deadline_is_persisted_and_terminally_expired() {
+async fn underpayment_at_deadline_is_persisted_and_expires() {
     let database = TestDatabase::create().await;
     let (store, invoice_id) = batch_invoice(&database).await;
     let deadline = timestamp("2030-01-02T00:00:00Z");
@@ -1512,18 +1396,22 @@ async fn underpayment_at_deadline_is_persisted_and_terminally_expired() {
         facts(&database, invoice_id).await,
         ("detected".into(), 0, false)
     );
-    let lifecycle: (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
-        "SELECT first_amount_matched_observed_at, payment_expired_at FROM invoices WHERE id = $1",
-    )
-    .bind(invoice_id)
-    .fetch_one(database.pool())
-    .await
-    .unwrap();
-    assert_eq!(lifecycle, (None, Some(deadline)));
-    assert_eq!(
-        store.observation_targets_at(deadline).await.unwrap(),
-        vec![tracked_invoice_target(provider_outpoint(93), 99)]
-    );
+    let over = deadline + time::Duration::minutes(3);
+    for (looked_at, expired_at) in [(deadline, None), (over, Some(over))] {
+        assert_eq!(
+            store.observation_targets_at(looked_at).await.unwrap(),
+            vec![tracked_invoice_target(provider_outpoint(93), 99)]
+        );
+        let lifecycle: (Option<OffsetDateTime>, Option<OffsetDateTime>) = sqlx::query_as(
+            "SELECT first_amount_matched_observed_at, payment_expired_at
+             FROM invoices WHERE id = $1",
+        )
+        .bind(invoice_id)
+        .fetch_one(database.pool())
+        .await
+        .unwrap();
+        assert_eq!(lifecycle, (None, expired_at));
+    }
 
     database.cleanup().await;
 }
@@ -1544,6 +1432,7 @@ async fn matching_output_later_in_exact_deadline_batch_wins_before_expiry() {
                     outpoint: provider_outpoint(95),
                     sats: 99,
                     confirmations: 0,
+                    block_time: None,
                     present: true,
                 },
                 ObservedOutput {
@@ -1552,6 +1441,7 @@ async fn matching_output_later_in_exact_deadline_batch_wins_before_expiry() {
                     outpoint: provider_outpoint(96),
                     sats: 100,
                     confirmations: 0,
+                    block_time: None,
                     present: true,
                 },
             ]),
@@ -1635,6 +1525,7 @@ async fn provider_output_for_an_unrequested_address_causes_no_database_write() {
         outpoint: provider_outpoint(9),
         sats: 100,
         confirmations: 0,
+        block_time: None,
         present: true,
     }]);
 
@@ -1651,6 +1542,26 @@ async fn provider_output_for_an_unrequested_address_causes_no_database_write() {
 }
 
 #[tokio::test]
+async fn an_output_in_no_block_has_no_block_time() {
+    let database = TestDatabase::create().await;
+    let (store, invoice_id) = batch_invoice(&database).await;
+    let unconfirmed = ObservedOutput {
+        block_time: Some(OffsetDateTime::now_utc()),
+        ..matched_output(8)
+    };
+    let (network, targets) = (BitcoinNetwork::Regtest, [invoice_target()]);
+    assert_eq!(
+        observe_once(&FixedBatch(vec![unconfirmed]), &store, &network, &targets).await,
+        Err(ObserverError::InvalidObservation)
+    );
+    assert_eq!(
+        facts(&database, invoice_id).await,
+        ("undetected".into(), 0, false)
+    );
+    database.cleanup().await;
+}
+
+#[tokio::test]
 async fn invalid_output_late_in_provider_batch_causes_no_database_write() {
     let database = TestDatabase::create().await;
     let (store, invoice_id) = batch_invoice(&database).await;
@@ -1661,6 +1572,7 @@ async fn invalid_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(1),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1669,6 +1581,7 @@ async fn invalid_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(2),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1709,6 +1622,7 @@ async fn malformed_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(3),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1717,6 +1631,7 @@ async fn malformed_output_late_in_provider_batch_causes_no_database_write() {
             outpoint: provider_outpoint(4),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1757,6 +1672,7 @@ async fn noncanonical_address_late_in_provider_batch_causes_no_database_write() 
             outpoint: provider_outpoint(31),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1765,6 +1681,7 @@ async fn noncanonical_address_late_in_provider_batch_causes_no_database_write() 
             outpoint: provider_outpoint(32),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1796,6 +1713,7 @@ async fn inconsistent_absence_late_in_provider_batch_causes_no_database_write() 
             outpoint: provider_outpoint(34),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1804,6 +1722,7 @@ async fn inconsistent_absence_late_in_provider_batch_causes_no_database_write() 
             outpoint: tracked_outpoint,
             sats: 100,
             confirmations: 1,
+            block_time: None,
             present: false,
         },
     ]);
@@ -1835,6 +1754,7 @@ async fn duplicate_outpoint_late_in_provider_batch_causes_no_database_write() {
             outpoint: duplicate,
             sats: 50,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1843,6 +1763,7 @@ async fn duplicate_outpoint_late_in_provider_batch_causes_no_database_write() {
             outpoint: duplicate,
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1873,6 +1794,7 @@ async fn unrepresentable_confirmation_late_in_batch_causes_no_database_write() {
             outpoint: provider_outpoint(7),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1881,6 +1803,7 @@ async fn unrepresentable_confirmation_late_in_batch_causes_no_database_write() {
             outpoint: provider_outpoint(8),
             sats: 100,
             confirmations: u32::MAX,
+            block_time: None,
             present: true,
         },
     ]);
@@ -1943,6 +1866,7 @@ async fn persistence_conflict_late_in_batch_rolls_back_earlier_observations() {
             outpoint: provider_outpoint(10),
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -1951,6 +1875,7 @@ async fn persistence_conflict_late_in_batch_rolls_back_earlier_observations() {
             outpoint: conflicting_provider_outpoint,
             sats: 100,
             confirmations: 0,
+            block_time: None,
             present: true,
         },
     ]);
@@ -2004,6 +1929,7 @@ async fn multiple_underpaying_outputs_remain_separate_and_are_not_accumulated() 
             outpoint: provider_outpoint(5),
             sats: 50,
             confirmations: 1,
+            block_time: None,
             present: true,
         },
         ObservedOutput {
@@ -2012,6 +1938,7 @@ async fn multiple_underpaying_outputs_remain_separate_and_are_not_accumulated() 
             outpoint: provider_outpoint(6),
             sats: 50,
             confirmations: 1,
+            block_time: None,
             present: true,
         },
     ]);
@@ -2063,6 +1990,10 @@ async fn direct_observation_persists_replacement_reorg_and_six_confirmation_fina
 
     store
         .apply_bitcoin_observation(&address, &persisted_outpoint("rbf-old"), 100, 0, true)
+        .await
+        .unwrap();
+    store
+        .apply_bitcoin_observation(&address, &persisted_outpoint("rbf-old"), 100, 0, false)
         .await
         .unwrap();
     store

@@ -10,3 +10,4 @@ These files are bodies emitted by the signed `POST /marketplace/payment-requests
 - `payment-window-exceeds-cap.json`: `400`, window over the applicable cap.
 - `operation-conflict.json`: `409`, changed terms under the same `operation_id`.
 - `total-mismatch.json`: `409`, activation with a different amount or asset.
+- `reference-in-use.json`: `409`, activation with the `reference` of another activated invoice of the Creator.

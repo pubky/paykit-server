@@ -17,17 +17,24 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+use crate::{domain::locks::CreatorPubky, usdt::SignedTransfer};
+
 const ENVELOPE_VERSION: u8 = 1;
 const NONCE_LENGTH: usize = 24;
 const TAG_LENGTH: usize = 16;
 const DERIVED_KEY_LENGTH: usize = 32;
 const AEAD_LABEL: &[u8] = b"paykit-server/aead/v1";
 const LOOKUP_HMAC_LABEL: &[u8] = b"paykit-server/lookup-hmac/v1";
+const PAYMENT_REFERENCE_LABEL: &[u8] = b"paykit-server/payment-reference/v1";
+/// Starts every payment reference of a Locks invoice. The seller's Bitkit recognizes Locks
+/// readers by it. A Shop reference is lowercase hex and so never starts this way.
+pub const LOCKS_REFERENCE_PREFIX: &str = "locks-";
 
 /// In-memory cryptographic material derived from a deployment master key.
 pub struct Crypto {
     aead_key: Zeroizing<[u8; DERIVED_KEY_LENGTH]>,
     lookup_hmac_key: Zeroizing<[u8; DERIVED_KEY_LENGTH]>,
+    payment_reference_key: Zeroizing<[u8; DERIVED_KEY_LENGTH]>,
 }
 
 impl fmt::Debug for Crypto {
@@ -46,14 +53,18 @@ impl Crypto {
         let hkdf = Hkdf::<Sha256>::new(None, master_key);
         let mut aead_key = Zeroizing::new([0_u8; DERIVED_KEY_LENGTH]);
         let mut lookup_hmac_key = Zeroizing::new([0_u8; DERIVED_KEY_LENGTH]);
+        let mut payment_reference_key = Zeroizing::new([0_u8; DERIVED_KEY_LENGTH]);
         hkdf.expand(AEAD_LABEL, &mut *aead_key)
             .map_err(|_| CryptoError::InvalidConfiguration)?;
         hkdf.expand(LOOKUP_HMAC_LABEL, &mut *lookup_hmac_key)
+            .map_err(|_| CryptoError::InvalidConfiguration)?;
+        hkdf.expand(PAYMENT_REFERENCE_LABEL, &mut *payment_reference_key)
             .map_err(|_| CryptoError::InvalidConfiguration)?;
 
         Ok(Self {
             aead_key,
             lookup_hmac_key,
+            payment_reference_key,
         })
     }
 
@@ -148,6 +159,11 @@ impl Crypto {
         self.domain_separated_lookup_hash(b"paykit-server:bitcoin-outpoint:v1", outpoint)
     }
 
+    /// The value that finds a Bitcoin account by its extended public key.
+    pub(crate) fn bitcoin_account_lookup_hash(&self, xpub: &str) -> LookupHash {
+        self.domain_separated_lookup_hash(b"paykit-server:bitcoin-account:v1", xpub.as_bytes())
+    }
+
     /// Produces an opaque capability bound to one immutable payment drain.
     pub fn payment_drain_cleanup_token(&self, drain_id: uuid::Uuid) -> LookupHash {
         self.domain_separated_lookup_hash(
@@ -156,13 +172,43 @@ impl Crypto {
         )
     }
 
+    /// The value that finds a USDT transfer that was seen on Paykit v0.1.
     pub fn usdt_transfer_lookup_hash(&self, identity: &[u8]) -> LookupHash {
         self.domain_separated_lookup_hash(b"paykit-server:usdt-transfer", identity)
     }
 
-    /// Produces a keyed lookup hash scoped exclusively to seller Receipt IDs.
-    pub fn seller_receipt_lookup_hash(&self, receipt_id: &[u8]) -> LookupHash {
-        self.domain_separated_lookup_hash(b"paykit-server:seller-receipt:v1", receipt_id)
+    /// The value that finds the proofs of a USDT transfer on Paykit v0.2. It covers the account that
+    /// signed them. Anybody can name any transfer, so a proof of another account than the one that
+    /// sent it doesn't stand in the way of the others.
+    pub(crate) fn signed_transfer_lookup_hash(&self, transfer: &SignedTransfer) -> LookupHash {
+        let named = [&transfer.sender[..], transfer.identity.as_bytes()].concat();
+        self.domain_separated_lookup_hash(b"paykit-server:signed-usdt-transfer", &named)
+    }
+
+    /// The payment reference of a Shop order: 32 hex characters.
+    ///
+    /// The buyer sees a payment reference, and some payment methods copy it into the payment,
+    /// so it tells nothing. It is computed instead of stored, so that a server with an older
+    /// database finds the order of a request again.
+    pub fn shop_payment_reference(&self, invoice_id: Uuid) -> String {
+        self.payment_reference(&format!("shop:{invoice_id}"))
+    }
+
+    /// The payment reference of a Locks invoice: [`LOCKS_REFERENCE_PREFIX`] and 32 hex
+    /// characters. It covers what Locks asks for the invoice by.
+    pub fn locks_payment_reference(&self, creator: &CreatorPubky, bundle_id: &str) -> String {
+        let hash = self.payment_reference(&format!("locks:{creator}:{bundle_id}"));
+        format!("{LOCKS_REFERENCE_PREFIX}{hash}")
+    }
+
+    fn payment_reference(&self, order: &str) -> String {
+        let mut mac =
+            match <Hmac<Sha256> as hmac::KeyInit>::new_from_slice(&*self.payment_reference_key) {
+                Ok(mac) => mac,
+                Err(_) => unreachable!("a fixed-length HMAC-SHA256 key is valid"),
+            };
+        mac.update(order.as_bytes());
+        alloy_primitives::hex::encode(&mac.finalize().into_bytes()[..16])
     }
 
     fn domain_separated_lookup_hash(&self, domain: &[u8], logical_bytes: &[u8]) -> LookupHash {
@@ -203,6 +249,8 @@ pub enum EnvelopeType {
     MarketplaceUsdtObservation,
     /// The Payment Request attempt a USDT receipt was verified for.
     UsdtObservationAttempt,
+    /// The USDT transfer that the proof for an outbox request names.
+    UsdtProof,
     /// Versioned server-owned semantic inputs for an outbound SDK handoff.
     OutboxSemanticIntent,
     /// Canonical addressed lock resource bound to one operational drain.
@@ -211,8 +259,14 @@ pub enum EnvelopeType {
     MarketplacePreparation,
     /// Encrypted Bitcoin settlement record for an activated Marketplace preparation.
     MarketplaceSettlementPaymentRecord,
-    /// The Receipt the seller's wallet issued for a Marketplace request.
-    MarketplaceSellerReceipt,
+    /// What opening a seller's app takes and, until it has joined, its approval.
+    SellerApp,
+    /// The grant for a seller's Homeserver and the key that it names.
+    HomeserverGrant,
+    /// A key of the state the Paykit SDK keeps for a seller's app.
+    SellerAppStateKey,
+    /// The value stored under a [`Self::SellerAppStateKey`].
+    SellerAppStateValue,
 }
 
 impl EnvelopeType {
@@ -227,11 +281,15 @@ impl EnvelopeType {
             Self::UsdtObservation => b"usdt-observation",
             Self::MarketplaceUsdtObservation => b"marketplace-usdt-observation",
             Self::UsdtObservationAttempt => b"usdt-observation-attempt",
+            Self::UsdtProof => b"usdt-proof",
             Self::OutboxSemanticIntent => b"outbox-semantic-intent",
             Self::PaymentDrain => b"payment-drain",
             Self::MarketplacePreparation => b"marketplace-preparation",
             Self::MarketplaceSettlementPaymentRecord => b"marketplace-settlement-payment-record",
-            Self::MarketplaceSellerReceipt => b"marketplace-seller-receipt",
+            Self::SellerApp => b"seller-app",
+            Self::HomeserverGrant => b"homeserver-grant",
+            Self::SellerAppStateKey => b"seller-app-state-key",
+            Self::SellerAppStateValue => b"seller-app-state-value",
         }
     }
 }
@@ -351,6 +409,11 @@ impl EnvelopeContext {
         context.parent_row_id = Some(owner_id);
         context
     }
+    /// Binds the USDT transfer that a buyer's proof names to their request, a row of `outbox`.
+    pub fn usdt_proof(creator_lookup_hash: LookupHash, row_id: Uuid) -> Self {
+        Self::new(EnvelopeType::UsdtProof, creator_lookup_hash, row_id)
+    }
+
     /// Creates the binding context for an outbox semantic intent.
     pub fn outbox_semantic_intent(creator_lookup_hash: LookupHash, row_id: Uuid) -> Self {
         Self::new(
@@ -385,16 +448,44 @@ impl EnvelopeContext {
         )
     }
 
-    /// Creates the binding context for the seller Receipt of one Marketplace preparation.
-    pub fn marketplace_seller_receipt(
-        creator_lookup_hash: LookupHash,
-        preparation_id: Uuid,
-    ) -> Self {
+    /// Binds a seller's app to its row and its seller.
+    pub fn seller_app(creator_lookup_hash: LookupHash, seller_app_id: Uuid) -> Self {
+        Self::new(EnvelopeType::SellerApp, creator_lookup_hash, seller_app_id)
+    }
+
+    /// Binds the grant that came with a seller's app to the row of that app and its seller.
+    pub fn homeserver_grant(creator_lookup_hash: LookupHash, seller_app_id: Uuid) -> Self {
         Self::new(
-            EnvelopeType::MarketplaceSellerReceipt,
+            EnvelopeType::HomeserverGrant,
             creator_lookup_hash,
-            preparation_id,
+            seller_app_id,
         )
+    }
+
+    /// Binds a key of a seller app's state to its row and the app.
+    pub fn seller_app_state_key(
+        creator_lookup_hash: LookupHash,
+        row_id: Uuid,
+        seller_app_id: Uuid,
+    ) -> Self {
+        let mut context = Self::new(EnvelopeType::SellerAppStateKey, creator_lookup_hash, row_id);
+        context.parent_row_id = Some(seller_app_id);
+        context
+    }
+
+    /// Binds a value of a seller app's state to its row and the app.
+    pub fn seller_app_state_value(
+        creator_lookup_hash: LookupHash,
+        row_id: Uuid,
+        seller_app_id: Uuid,
+    ) -> Self {
+        let mut context = Self::new(
+            EnvelopeType::SellerAppStateValue,
+            creator_lookup_hash,
+            row_id,
+        );
+        context.parent_row_id = Some(seller_app_id);
+        context
     }
 
     fn new(envelope_type: EnvelopeType, creator_lookup_hash: LookupHash, row_id: Uuid) -> Self {

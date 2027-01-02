@@ -1,6 +1,6 @@
 [package]
 name = "paykit-server"
-version = "0.1.1-rc4"
+version = "0.2.0-rc1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -32,8 +32,11 @@ hmac.workspace = true
 humantime-serde.workspace = true
 locks-core.workspace = true
 paykit-lib.workspace = true
-paykit-sdk.workspace = true
+paykit-lib-v02.workspace = true
+paykit-sdk-v02.workspace = true
 pubky.workspace = true
+pubky-dispatch-client.workspace = true
+pubky-dispatch-core.workspace = true
 prometheus-client.workspace = true
 qrcode.workspace = true
 postcard.workspace = true
@@ -42,6 +45,7 @@ serde_ignored.workspace = true
 serde_json.workspace = true
 serde_json_canonicalizer.workspace = true
 rand.workspace = true
+rustix.workspace = true
 rustls-pki-types.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
@@ -56,5 +60,5 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-http-relay = { version = "0.7", default-features = false, features = ["server"] }
+pubky-dispatch-client = { workspace = true, features = ["test-support"] }
 tower = { version = "0.5", features = ["util"] }

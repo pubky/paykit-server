@@ -1,8 +1,12 @@
 use std::{
     fs,
-    process::Command,
+    io::{BufRead as _, BufReader},
+    process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+use paykit_server::config::DATABASE_RESTORED_AT;
+use serde_json::Value;
 
 const KEY: &str = "pubky7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
 const MASTER_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
@@ -35,6 +39,15 @@ poll_interval = "5s"
 }
 
 fn run_check(source: &str, extra_args: &[&str]) -> std::process::Output {
+    run_check_in(&[], source, extra_args)
+}
+
+/// Runs the check with more environment variables.
+fn run_check_in(
+    environment: &[(&str, &str)],
+    source: &str,
+    extra_args: &[&str],
+) -> std::process::Output {
     let nonce = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -47,6 +60,7 @@ fn run_check(source: &str, extra_args: &[&str]) -> std::process::Output {
         .env("PAYKIT_CONFIG", &path)
         .env("PAYKIT_DATABASE_URL", DATABASE_URL)
         .env("PAYKIT_MASTER_KEY", MASTER_KEY)
+        .envs(environment.iter().copied())
         .output()
         .unwrap();
     fs::remove_file(path).unwrap();
@@ -94,6 +108,26 @@ fn check_config_reports_missing_client_id_without_secrets() {
     assert!(!combined.contains(MASTER_KEY));
     assert!(!combined.contains(DATABASE_URL));
     assert!(!combined.contains("deployment-check-secret"));
+}
+
+#[test]
+fn the_database_was_put_back_at_a_time_in_the_past() {
+    let run = |at| run_check_in(&[(DATABASE_RESTORED_AT, at)], &config(true), &[]);
+    for at in ["2026-11-30T18:00:00Z", "2026-11-30T18:00:00.5+01:00"] {
+        assert!(run(at).status.success(), "{at}");
+    }
+    for at in [
+        "",
+        "1",
+        "2026-12-23",
+        "2026-12-23T18:00:00",
+        "9999-01-01T00:00:00Z",
+    ] {
+        let refused = run(at);
+        assert!(!refused.status.success(), "{at}");
+        let error = String::from_utf8_lossy(&refused.stderr).into_owned();
+        assert!(error.contains(DATABASE_RESTORED_AT), "{error}");
+    }
 }
 
 #[test]
@@ -223,4 +257,43 @@ fn malformed_toml_error_does_not_echo_endpoint_source() {
     );
     assert!(combined.contains("configuration TOML is invalid"));
     assert!(!combined.contains(sentinel));
+}
+
+/// Starts the server after these `ulimit` options, and returns the first line of its log. There is no
+/// database, so it comes no further.
+fn first_log_line(limits: &str) -> Value {
+    let path = std::env::temp_dir().join(format!("paykit-open-files-{}.toml", std::process::id()));
+    fs::write(&path, config(true)).unwrap();
+    let mut server = Command::new("sh")
+        .args(["-c", &format!("ulimit {limits} && exec \"$0\"")])
+        .arg(env!("CARGO_BIN_EXE_paykit-server"))
+        .env("PAYKIT_CONFIG", &path)
+        .env("PAYKIT_DATABASE_URL", DATABASE_URL)
+        .env("PAYKIT_MASTER_KEY", MASTER_KEY)
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    let mut log = BufReader::new(server.stdout.take().unwrap());
+    log.read_line(&mut line).unwrap();
+    server.kill().unwrap();
+    server.wait().unwrap();
+    fs::remove_file(path).unwrap();
+    serde_json::from_str(&line).unwrap()
+}
+
+#[test]
+fn the_server_raises_its_limit_of_open_files() {
+    for (limits, level, expected) in [
+        ("-S -n 256", "INFO", 4_096),
+        ("-S -n 8192", "INFO", 8_192),
+        // The hard limit too. It starts all the same.
+        ("-n 1024", "WARN", 1_024),
+    ] {
+        let line = first_log_line(limits);
+        let fields = &line["fields"];
+        assert_eq!(fields["event"], "paykit_server_open_files", "{line}");
+        assert_eq!(line["level"], level, "{line}");
+        assert_eq!(fields["limit"], expected, "{line}");
+    }
 }

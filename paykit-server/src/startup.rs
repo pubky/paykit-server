@@ -7,11 +7,11 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    config::Config,
+    config::{Config, OPEN_USDT_ORDERS},
     crypto::Crypto,
     persistence::{
-        CreatorStore, DeploymentStore, InvoiceStore, MarketplacePreparationStore, ProcessLock,
-        ProcessLockLoss, ProcessLockTiming, run_migrations,
+        DeploymentStore, InvoiceStore, MarketplacePreparationStore, MigrationError, ProcessLock,
+        ProcessLockLoss, ProcessLockTiming, SellerApps, migrate,
     },
     server::LOST_PROCESS_LOCK_DRAIN_LIMIT,
 };
@@ -28,6 +28,16 @@ pub enum StartupError {
     /// Embedded migrations could not be applied.
     #[error("postgres migration failed")]
     Migration,
+    /// The move from Paykit v0.1 ends open orders for buyers who pay in USDT, and the operator
+    /// hasn't confirmed so many. The move is undone.
+    #[error(
+        "{open} open orders can no longer be paid in USDT after this upgrade{}. The database was \
+         not moved to Paykit v0.2. Open Locks invoices of a seller with a USDT address count too, \
+         also when their buyer means to pay in Bitcoin. Wait until a day after they have ended, or \
+         set {OPEN_USDT_ORDERS} to at least {open}",
+        .confirmed.map(|confirmed| format!(", and only {confirmed} are confirmed")).unwrap_or_default()
+    )]
+    OpenUsdtOrders { open: u64, confirmed: Option<u64> },
     /// Deployment invariants could not be recorded or validated.
     #[error("deployment initialization failed")]
     Deployment,
@@ -43,6 +53,9 @@ pub enum StartupError {
     /// At least one Marketplace settlement or Bitcoin evidence row failed authentication.
     #[error("marketplace observation integrity check failed")]
     MarketplaceObservationIntegrity,
+    /// The database was put back to an earlier copy, and that couldn't be recorded.
+    #[error("the restored database could not be taken over")]
+    DatabaseRestored,
 }
 
 const PROCESS_LOCK_RETRY_INTERVAL: Duration = Duration::from_secs(1);
@@ -254,10 +267,19 @@ async fn connect_and_migrate(config: &Config) -> Result<PgPool, StartupError> {
         .connect_with(config.database_options().clone())
         .await
         .map_err(|_| StartupError::Connection)?;
-    run_migrations(&pool)
-        .await
-        .map_err(|_| StartupError::Migration)?;
-    Ok(pool)
+    let crypto = crypto(config)?;
+    match migrate(&pool, &crypto, config.open_usdt_orders.as_deref()).await {
+        Ok(()) => Ok(pool),
+        Err(MigrationError::Failed) => Err(StartupError::Migration),
+        Err(MigrationError::Unreadable) => Err(StartupError::CreatorIntegrity),
+        Err(MigrationError::OpenUsdtOrders { open, confirmed }) => {
+            Err(StartupError::OpenUsdtOrders { open, confirmed })
+        }
+    }
+}
+
+fn crypto(config: &Config) -> Result<Crypto, StartupError> {
+    Crypto::from_master_key(config.master_key().as_bytes()).map_err(|_| StartupError::Crypto)
 }
 
 async fn finalize_database_initialization(
@@ -269,11 +291,8 @@ async fn finalize_database_initialization(
         .await
         .map_err(|_| StartupError::Deployment)?;
 
-    let crypto = Arc::new(
-        Crypto::from_master_key(config.master_key().as_bytes())
-            .map_err(|_| StartupError::Crypto)?,
-    );
-    CreatorStore::new(pool, crypto.clone())
+    let crypto = Arc::new(crypto(config)?);
+    SellerApps::new(pool, crypto.clone())
         .scan_integrity()
         .await
         .map_err(|_| StartupError::CreatorIntegrity)?;
@@ -286,9 +305,20 @@ async fn finalize_database_initialization(
         .scan_payment_record_integrity()
         .await
         .map_err(|_| StartupError::PaymentRecordIntegrity)?;
-    MarketplacePreparationStore::new(pool, crypto)
+    MarketplacePreparationStore::new(pool, crypto.clone())
         .scan_observation_integrity()
         .await
         .map_err(|_| StartupError::MarketplaceObservationIntegrity)?;
+    if let Some(at) = config.database_restored_at {
+        // Before anything reads or sends for a seller.
+        let apps = SellerApps::new(pool, crypto);
+        let sellers = apps.database_restored(at).await;
+        let sellers = sellers.map_err(|_| StartupError::DatabaseRestored)?;
+        tracing::info!(
+            event = "paykit_database_restored",
+            sellers,
+            "The database was put back to an earlier copy, and these sellers are restored from it now"
+        );
+    }
     Ok(())
 }

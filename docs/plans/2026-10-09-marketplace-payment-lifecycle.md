@@ -68,7 +68,7 @@ Accepted behavior:
 13. A seller missing a receiving rail the request asked for returns `503 seller_setup_pending`, distinct from malformed buyer input and Reader setup; the message names the missing rail (Bitcoin, USDT, or both).
 14. PostgreSQL Creator-row locking and the post-lock operation read serialize commits across processes. The process-local operation mutex only suppresses duplicate external reads within one server process; it is not a horizontal-replica persistence fence.
 15. An optional `description` is an immutable part of the request binding and is copied exactly to Payment Request `metadata.note`. It must contain 1–140 Unicode scalar values and cannot be blank, contain control or bidi direction-control characters, or contain Unicode line/paragraph separators. Explicit `null` and non-string values are invalid; accepted text is not trimmed, normalized, or truncated.
-16. A scalar-valid description must also fit in the actual complete serialized Payment Request under the pinned Pubky Noise frame. Oversized requests return `400 invalid_request` before persistence. There is no guessed fixed UTF-8 description limit or description-free retry.
+16. Every scalar-valid description fits: the largest complete Payment Request stays far below the 16,384 bytes that Paykit v0.2 allows. There is no guessed fixed UTF-8 description limit or description-free retry.
 
 ## Activation and void contract — current implementation slice
 

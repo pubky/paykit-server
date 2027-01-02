@@ -3,6 +3,7 @@
 use std::fmt;
 
 use bitcoin::OutPoint;
+use time::OffsetDateTime;
 
 use crate::config::BitcoinNetwork;
 
@@ -80,6 +81,8 @@ pub struct ObservedOutput {
     pub outpoint: OutPoint,
     pub sats: u64,
     pub confirmations: u32,
+    /// The time in the header of its block; `None` in no block.
+    pub block_time: Option<OffsetDateTime>,
     /// False models an output removed by a replacement or reorganization.
     pub present: bool,
 }
@@ -93,6 +96,7 @@ impl fmt::Debug for ObservedOutput {
             .field("outpoint", &"<redacted>")
             .field("sats", &"<redacted>")
             .field("confirmations", &self.confirmations)
+            .field("block_time", &self.block_time)
             .field("present", &self.present)
             .finish()
     }
